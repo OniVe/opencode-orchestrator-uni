@@ -101,8 +101,9 @@ see [Write Guard](https://github.com/OniVe/opencode-orchestrator-uni/blob/main/d
 
 - **OpenCode 2.x** with the V2 plugin API (`plugins` field). V1's loader expects
   the legacy `server()` export and will not load this plugin.
-- **Bun** for tests and check scripts, **Node.js 22.14+** for release tooling.
-  The plugin has no build step and no `dist/`.
+- **Bun** for tests and check scripts. **Node.js 22.14+ and npm 11.5.1+** are
+  needed only for the release tooling (CI uses Node 24); the plugin has no build
+  step or `dist/`, and consumers do not need Node.
 - A git checkout for `npm run check:locales` and `npm run verify:kit`; the npm
   package ships no `tools/` directory.
 
