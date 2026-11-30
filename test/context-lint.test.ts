@@ -2447,21 +2447,25 @@ describe("N53/N56 streamed link checks", () => {
     }
   }, 30_000)
 
-  test("abort(100 ms) on 20k short links is E_ABORTED in about the pre-link time", async () => {
+  test("an abort observed during the link scan is E_ABORTED without a timer race", async () => {
     const root = await temporary()
     try {
       const links = Array.from({ length: 20_000 }, (_, index) => `[x](d${index}.md)`)
       await write(root, "AGENTS.md", [VALID_AGENTS, ...links].join("\n"))
-      const controller = new AbortController()
-      const timer = setTimeout(() => controller.abort(), 100)
-      const started = performance.now()
-      const result = await lintContext({ root, target: "AGENTS.md", signal: controller.signal })
-      const elapsed = performance.now() - started
-      clearTimeout(timer)
+      // Structural AbortSignal double: no timer, so a fast machine cannot
+      // finish the scan before the abort is observed. The getter flips after
+      // 1_000 reads; the link loop reads it per line, so the abort lands in
+      // the scan deterministically.
+      let checks = 0
+      const signal = {
+        get aborted() {
+          checks += 1
+          return checks > 1_000
+        },
+      } as unknown as AbortSignal
+      const result = await lintContext({ root, target: "AGENTS.md", maxLines: 100_000, signal })
       expect(result).toMatchObject({ ok: false, code: "E_ABORTED" })
-      // Measured ~300 ms standalone (100 ms timer + the pre-link mask/checks
-      // that run before checkLinks); 1000 ms only fails a real regression.
-      expect(elapsed, `abort(100 ms) returned in ${Math.round(elapsed)} ms`).toBeLessThan(1000)
+      expect(checks).toBeGreaterThan(1_000)
     } finally {
       await rm(root, { recursive: true, force: true })
     }
