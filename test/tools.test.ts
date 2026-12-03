@@ -421,7 +421,8 @@ describe("orch_uni_sessions", () => {
       variant: "default",
       title: "child",
       cost: 0.01,
-      tokens: { input: 10, output: 20 },
+      tokens: { input: 10, output: 20, reasoning: 0, cacheRead: 0, cacheWrite: 0, total: 30 },
+      cacheHitRate: 0,
       created: new Date(1_700_000_000_000).toISOString(),
       updated: new Date(1_700_000_001_000).toISOString(),
     })
@@ -432,6 +433,71 @@ describe("orch_uni_sessions", () => {
       "ses_child_b",
       "ses_grand",
     ])
+    harness.dispose()
+  })
+
+  test("recursive totals sum the children; reasoning and cache tokens are reported", async () => {
+    const harness = await createHarness({
+      sessions: {
+        list: async ({ parentID }: { parentID?: string }) => ({
+          data:
+            parentID === "ses_parent"
+              ? [
+                  {
+                    ...child("ses_child_a", "ses_parent", "empiric"),
+                    cost: 0.01,
+                    tokens: { input: 1000, output: 100, reasoning: 50, cache: { read: 9000, write: 200 } },
+                  },
+                  {
+                    ...child("ses_child_b", "ses_parent", "invariant"),
+                    cost: 0.02,
+                    tokens: { input: 2000, output: 200, reasoning: 100, cache: { read: 8000, write: 300 } },
+                  },
+                ]
+              : [],
+          cursor: {},
+        }),
+      },
+    })
+    const direct = await runTool(harness, "orch_uni_sessions", { sessionID: "ses_parent" })
+    expect((direct.sessions as Record<string, unknown>[])[0]).toMatchObject({
+      tokens: { input: 1000, output: 100, reasoning: 50, cacheRead: 9000, cacheWrite: 200, total: 10350 },
+      cacheHitRate: 0.9,
+    })
+    // `totals` is a recursive-only field.
+    expect(direct.totals).toBeUndefined()
+
+    const deep = await runTool(harness, "orch_uni_sessions", { sessionID: "ses_parent", recursive: true })
+    const totals = deep.totals as Record<string, unknown>
+    expect(totals.tokens).toEqual({
+      input: 3000,
+      output: 300,
+      reasoning: 150,
+      cacheRead: 17_000,
+      cacheWrite: 500,
+      total: 20_950,
+    })
+    expect(totals.cost as number).toBeCloseTo(0.03)
+    expect(totals.cacheHitRate as number).toBeCloseTo(0.85)
+    harness.dispose()
+  })
+
+  test("a build without cache/reasoning tokens reports zeros instead of failing", async () => {
+    const harness = await createHarness({
+      sessions: {
+        list: async () => ({
+          data: [
+            { id: "ses_child", parentID: "ses_parent", agent: "meta", cost: 0.01, tokens: { input: 5, output: 6 } },
+          ],
+          cursor: {},
+        }),
+      },
+    })
+    const result = await runTool(harness, "orch_uni_sessions", { sessionID: "ses_parent" })
+    expect((result.sessions as Record<string, unknown>[])[0]).toMatchObject({
+      tokens: { input: 5, output: 6, reasoning: 0, cacheRead: 0, cacheWrite: 0, total: 11 },
+      cacheHitRate: 0,
+    })
     harness.dispose()
   })
 

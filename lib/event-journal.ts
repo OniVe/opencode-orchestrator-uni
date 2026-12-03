@@ -13,9 +13,9 @@
  *
  * `counts` is an all-time aggregate: it survives ring eviction, so a capped
  * journal still says how many reminders/compactions/commands/validations/loop/
- * artifact facts happened. `events` keeps the newest `maxEvents` entries.
+ * artifact/cost facts happened. `events` keeps the newest `maxEvents` entries.
  *
- * The journal stores only whitelisted primitives of the six kinds below. It
+ * The journal stores only whitelisted primitives of the seven kinds below. It
  * never stores prompt text, tool arguments, file paths or report bodies: a
  * caller that passes extra fields gets them dropped by `sanitizeEvent`, and the
  * append call sites only pass the documented shape.
@@ -49,7 +49,7 @@ export interface SessionJournalConfig {
 }
 
 /** Protocol facts the journal understands; anything else is refused. */
-export type JournalKind = "reminder" | "compaction" | "command" | "validation" | "loop" | "artifact"
+export type JournalKind = "reminder" | "compaction" | "command" | "validation" | "loop" | "artifact" | "cost-note"
 
 const KINDS: ReadonlySet<string> = new Set<JournalKind>([
   "reminder",
@@ -58,6 +58,7 @@ const KINDS: ReadonlySet<string> = new Set<JournalKind>([
   "validation",
   "loop",
   "artifact",
+  "cost-note",
 ])
 
 /** Loop classes reported by the protocol guard. */
@@ -104,6 +105,13 @@ export type JournalEventInput =
       readonly state: boolean
       readonly reports: number
       readonly warning: boolean
+    }
+  | {
+      readonly kind: "cost-note"
+      readonly coldMisses: number
+      readonly coldMissInputTokens: number
+      /** Cold-miss spend in integer micro-USD (the journal stores integers only). */
+      readonly coldMissCostMicroUsd: number
     }
 
 /** A stored event: the whitelisted payload plus the wall-clock time of the fact. */
@@ -249,6 +257,15 @@ export function sanitizeEvent(input: unknown, at: number = Date.now()): JournalE
         return undefined
       }
       return { kind: "artifact", at: timestamp, handoff, state, reports, warning }
+    }
+    case "cost-note": {
+      const coldMisses = record?.coldMisses
+      const coldMissInputTokens = record?.coldMissInputTokens
+      const coldMissCostMicroUsd = record?.coldMissCostMicroUsd
+      if (!isCount(coldMisses) || !isCount(coldMissInputTokens) || !isCount(coldMissCostMicroUsd)) {
+        return undefined
+      }
+      return { kind: "cost-note", at: timestamp, coldMisses, coldMissInputTokens, coldMissCostMicroUsd }
     }
   }
   return undefined

@@ -266,9 +266,18 @@ Commands, HTML-комментарий вроде `<!-- npm install -->` кома
   "limitations": [ … ],
   "sessions": [ { "sessionID": "ses_child", "parentID": "ses_parent", "agent": "explore",
                   "model": "deepseek/deepseek-flash", "variant": "default", "title": "…",
-                  "cost": 0.0005, "tokens": { "input": 3491, "output": 2 },
+                  "cost": 0.0005,
+                  "tokens": { "input": 3491, "output": 2, "reasoning": 0,
+                              "cacheRead": 0, "cacheWrite": 0, "total": 3493 },
+                  "cacheHitRate": 0,
                   "created": "2026-10-15T04:01:06.627Z", "updated": "…" } ] }
 ```
+
+`tokens` всегда несёт пять компонентов и `total` (их сумму);
+`cacheHitRate = cacheRead / (input + cacheRead)` (`0` без prompt-токенов).
+Сборка, которая не отдаёт cache/reasoning-токены, показывает нули, а не ошибку.
+При `recursive: true` ответ добавляет `totals` — сумму по возвращённым детям
+(`cost`, `tokens`, `cacheHitRate`); без `recursive` поля `totals` нет.
 
 `source` говорит, какой маршрут дал ответ:
 
@@ -307,9 +316,19 @@ Commands, HTML-комментарий вроде `<!-- npm install -->` кома
     "reminders": 2, "toolCalls": 31, "outputsCapped": 1,
     "outputCharsSaved": 18422, "errors": 0,
     "toolCallsByTool": { "shell": 18, "bash": 6, "webfetch": 2, "read": 5 },
-    "toolOutputsCappedByTool": { "shell": 1, "bash": 0, "webfetch": 0, "read": 0 }
+    "toolOutputsCappedByTool": { "shell": 1, "bash": 0, "webfetch": 0, "read": 0 },
+    "usage": {
+      "available": true, "costUsd": 0.1234,
+      "tokens": { "input": 250000, "output": 20000, "reasoning": 10000,
+                  "cacheRead": 1000000, "cacheWrite": 15000, "total": 1295000 },
+      "cacheHitRate": 0.8, "effectiveUsdPerM": 0.0953,
+      "coldMisses": { "count": 2, "inputTokens": 180000, "costUsd": 0.027 }
+    }
   },
-  "limits": { "promptTokensSoft": 150000, "maxCompactions": 1, "maxToolOutputChars": 20000 },
+  "limits": { "promptTokensSoft": 150000, "maxCompactions": 1, "maxToolOutputChars": 20000,
+              "costGuard": { "enabled": true, "coldMissInputTokens": 100000,
+                             "coldMissCacheTokens": 20000, "coldMissPromptTokens": 150000,
+                             "maxColdMisses": 3, "maxColdCostUsd": 0.05 } },
   "overBudget": true, "compactionLimitReached": true, "toolsPerTurn": 2.58,
   "tracked": true,
   "guard": { "available": true, "hooksRegistered": true, "sessionEnabled": true,
@@ -326,7 +345,7 @@ Commands, HTML-комментарий вроде `<!-- npm install -->` кома
 
 `journal` — необязательное обратно-совместимое поле: `{available, counts, events}`.
 `counts` — агрегат за всё время по видам (`reminder`, `compaction`, `command`,
-`validation`); `events` хранит последние `options.sessionJournal.maxEvents`
+`validation`, `cost-note`); `events` хранит последние `options.sessionJournal.maxEvents`
 (по умолчанию 200) записей, поэтому усечённый журнал всё равно отдаёт все факты в
 `counts`. Журнал лежит в хранилище плагина по ключу
 `orchestrator.uni/session-journal/v1/<sessionID>`; в нём только whitelisted
@@ -364,6 +383,20 @@ database`) — `E_INTERNAL`; известная сессия без запрос
 `E_NO_API`, наблюдаемая — `ok` с `session: null` и записью в `limitations`.
 Коды: `E_INPUT`, `E_NOT_FOUND`, `E_INTERNAL`, `E_NO_API`, `E_UNAVAILABLE`
 (guard не зарегистрирован или его хуки не установились), `E_ABORTED`.
+
+`usage` — телеметрия стоимости, собранная из событий `message.updated` (assistant
+info: `cost`, `tokens.input/output/reasoning`, `cache.read/write`, модель, вариант,
+агент). Дополнительных LLM-вызовов нет. `message.updated` приходит несколько раз на
+сообщение и несёт кумулятивный снимок: guard помнит последний снимок по `info.id` и
+добавляет только прирост, поэтому повторная доставка не двоит счёт (а запоздавший
+меньший снимок не вычитает). `available: false` и нули означают, что ни одно
+событие ещё не принесло usage, — это не ошибка. `cacheHitRate` — доля cache read в
+prompt-токенах; `effectiveUsdPerM` — стоимость на 1M суммарных токенов.
+`coldMisses` — диагностика холодных промахов: `count`, `inputTokens`, `costUsd`.
+Холодный промах: `input >= coldMissInputTokens` (по умолчанию 100k) **и**
+`cache.read <= coldMissCacheTokens` (20k) **и** `input + cache.read >=
+coldMissPromptTokens` (150k). Порог — эвристика, метрика диагностическая, а не
+вердикт. `limits.costGuard` повторяет действующую конфигурацию.
 
 ## Гигиена сессии
 
@@ -430,6 +463,14 @@ Runtime-часть — три хука (`session.context`, `session.compaction`,
           "tools": ["shell", "bash", "webfetch"]
         },
         "auditBudget": { "enabled": true, "softToolCalls": 150, "agents": ["empiric", "invariant"] },
+        "costGuard": {
+          "enabled": true,
+          "coldMissInputTokens": 100000,
+          "coldMissCacheTokens": 20000,
+          "coldMissPromptTokens": 150000,
+          "maxColdMisses": 3,
+          "maxColdCostUsd": 0.05
+        },
         "sessionJournal": { "enabled": true, "maxEvents": 200 }
       }
     }
@@ -438,9 +479,11 @@ Runtime-часть — три хука (`session.context`, `session.compaction`,
 ```
 
 **Журнал событий** (`options.sessionJournal`) — отдельный fail-open персист
-четырёх протокольных фактов: `reminder` (после реального push в системный
-промпт), `compaction` (подтверждённая или неудачная, после дедупликации),
-`command` (слэш-команда отработала) и `validation` (валидатор вернул ответ). Он
+протокольных фактов: `reminder` (после реального push в системный промпт),
+`compaction` (подтверждённая или неудачная, после дедупликации),
+`command` (слэш-команда отработала), `validation` (валидатор вернул ответ) и
+`cost-note` (однократная подсказка о холодном кэше: `coldMisses`,
+`coldMissInputTokens`, `coldMissCostMicroUsd`). Он
 не хранит текст промпта, аргументы инструментов, пути или тела отчётов, держит
 последние `maxEvents` на сессию (по умолчанию 200), при этом `counts` переживает
 вытеснение, и удаляется на `session.deleted`. Ошибка хранилища даёт один warning
@@ -476,13 +519,27 @@ snapshot, ревизия и матрица заявок идут в оба пр�
 суффикс `-d`. Пустой список отключает бюджет с warning; невалидные значения
 заменяются дефолтом с warning.
 
+**Стоимость и холодный кэш.** `options.costGuard` (по умолчанию `{ "enabled":
+true, "coldMissInputTokens": 100000, "coldMissCacheTokens": 20000,
+"coldMissPromptTokens": 150000, "maxColdMisses": 3, "maxColdCostUsd": 0.05 }`)
+классифицирует холодный промах по правилу выше и при достижении
+`maxColdMisses` или `maxColdCostUsd` один раз на сессию ставит system-note к
+следующему `session.context`: «Холодный кэш на большом промпте. Закрой срез по
+handoff/state и начни новую сессию; не переигрывай всю историю». Note не
+повторяется; `enabled: false` оставляет метрики, но отключает note; `0` в
+`maxColdMisses`/`maxColdCostUsd` выключает соответствующий триггер. Факт
+доставки пишется в журнал как `cost-note` (только счётчики и стоимость, без
+текста промпта и путей). Инструменты не блокируются.
+
 **Как мерить.** По сессии `tools.orch_uni.session_stats` отдаёт
-`counters.toolCalls`, `counters.requests`, `counters.toolCallsByTool` и
-`counters.promptTokensMax` (плюс `reminders` и урезанные выводы по инструментам).
-`tools.orch_uni.validate_report` даёт долю `valid` и находки отчёта. Цель —
-медиана ≤150 tool-вызовов у `empiric`/`invariant` **без падения доли valid и числа
-находок**. Сравнивай когорты до/после изменения (тот же проект, тот же тип среза,
-минимум несколько сессий в каждой) и приводи медиану и разброс, а не один прогон.
+`counters.toolCalls`, `counters.requests`, `counters.toolCallsByTool`,
+`counters.promptTokensMax` (плюс `reminders` и урезанные выводы по инструментам) и
+`counters.usage` (`costUsd`, `tokens`, `cacheHitRate`, `effectiveUsdPerM`,
+`coldMisses`). `tools.orch_uni.validate_report` даёт долю `valid` и находки отчёта.
+Цель — медиана ≤150 tool-вызовов у `empiric`/`invariant` **без падения доли valid и
+числа находок**. Сравнивай когорты до/после изменения (тот же проект, тот же тип
+среза, минимум несколько сессий в каждой) и приводи медиану и разброс, а не один
+прогон.
 
 ## Цикл и артефакты
 

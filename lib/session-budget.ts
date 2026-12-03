@@ -25,7 +25,14 @@
  *   path. Only tools that produce read-only text (shell/bash/webfetch by
  *   default) are capped — `read`, `execute` (Code Mode), edit tools and the
  *   kit's own tools keep their contract. The same hook counts tool calls per
- *   auditor and queues one soft-budget note at `auditBudget.softToolCalls`.
+ *   auditor and queues one soft-budget note at `auditBudget.softToolCalls`;
+ * - `message.updated` — aggregate the assistant usage snapshot (`cost`,
+ *   `tokens.input/output/reasoning/cache.read/write`) per session. Snapshots are
+ *   cumulative per message id, so a repeated event contributes only its growth;
+ *   a prompt with a large fresh input and almost no cache read is classified as
+ *   a cold cache miss, and `costGuard` may queue one cost note for the next
+ *   context request. The event journal records the fact as `cost-note` (counts
+ *   and costs only — never prompt text or paths).
  *
  * Everything here is fail-open: a hook error leaves the request/tool result
  * untouched and increments `errors`, because a broken guard must never break the
@@ -62,6 +69,20 @@ export const DEFAULT_AUDIT_BUDGET = {
   agents: ["empiric", "invariant"],
 } as const
 
+/**
+ * Cost telemetry defaults: a cold miss is a prompt with at least 100k fresh
+ * input tokens, at most 20k cache-read tokens and at least 150k prompt tokens.
+ * Reaching 3 cold misses or $0.05 of cold-miss spend queues one cost note.
+ */
+export const DEFAULT_COST_GUARD = {
+  enabled: true,
+  coldMissInputTokens: 100_000,
+  coldMissCacheTokens: 20_000,
+  coldMissPromptTokens: 150_000,
+  maxColdMisses: 3,
+  maxColdCostUsd: 0.05,
+} as const
+
 export interface SessionGuardConfig {
   readonly enabled: boolean
   readonly promptTokensSoft: number
@@ -81,10 +102,52 @@ export interface AuditBudgetConfig {
   readonly agents: readonly string[]
 }
 
+export interface CostGuardConfig {
+  readonly enabled: boolean
+  readonly coldMissInputTokens: number
+  readonly coldMissCacheTokens: number
+  readonly coldMissPromptTokens: number
+  /** Cold-miss count that queues the note; `0` disables this trigger. */
+  readonly maxColdMisses: number
+  /** Cold-miss spend in USD that queues the note; `0` disables this trigger. */
+  readonly maxColdCostUsd: number
+}
+
 export interface SessionBudgetConfig {
   readonly session: SessionGuardConfig
   readonly toolOutput: ToolOutputGuardConfig
   readonly auditBudget: AuditBudgetConfig
+  readonly costGuard: CostGuardConfig
+}
+
+/** Accumulated token usage of one session; `total` is the sum of the five components. */
+export interface SessionUsageTokens {
+  readonly input: number
+  readonly output: number
+  readonly reasoning: number
+  readonly cacheRead: number
+  readonly cacheWrite: number
+  readonly total: number
+}
+
+/** Cold-cache misses observed in one session (diagnostic, never a verdict). */
+export interface SessionColdMisses {
+  readonly count: number
+  readonly inputTokens: number
+  readonly costUsd: number
+}
+
+/** Per-session usage telemetry collected from assistant `message.updated` events. */
+export interface SessionUsage {
+  /** `false` until an assistant `message.updated` carried usage for this session. */
+  readonly available: boolean
+  readonly costUsd: number
+  readonly tokens: SessionUsageTokens
+  /** `cacheRead / (input + cacheRead)`, `0` without prompt tokens. */
+  readonly cacheHitRate: number
+  /** `costUsd` per 1M total tokens, `0` without tokens. */
+  readonly effectiveUsdPerM: number
+  readonly coldMisses: SessionColdMisses
 }
 
 /** Where compaction counts come from: the event stream, or the legacy hook fallback. */
@@ -114,6 +177,34 @@ export interface SessionBudgetCounters {
   readonly toolCallsByTool: Readonly<Record<string, number>>
   /** Capped outputs by normalized tool name; every called tool has an entry (possibly 0). */
   readonly toolOutputsCappedByTool: Readonly<Record<string, number>>
+  /** Cost/cache telemetry from assistant `message.updated` events (zeros until one arrives). */
+  readonly usage: SessionUsage
+}
+
+/** Last cumulative usage snapshot of one assistant message, deduplicated by `info.id`. */
+interface MutableMessageUsage {
+  costUsd: number
+  input: number
+  output: number
+  reasoning: number
+  cacheRead: number
+  cacheWrite: number
+  /** The message currently satisfies the cold-miss rule. */
+  cold: boolean
+}
+
+interface MutableUsage {
+  costUsd: number
+  input: number
+  output: number
+  reasoning: number
+  cacheRead: number
+  cacheWrite: number
+  coldMissCount: number
+  coldMissInputTokens: number
+  coldMissCostUsd: number
+  /** Message id → its last cumulative snapshot (repeated events add only the growth). */
+  messages: Map<string, MutableMessageUsage>
 }
 
 interface MutableCounters {
@@ -141,6 +232,12 @@ interface MutableCounters {
   errors: number
   toolCallsByTool: Record<string, number>
   toolOutputsCappedByTool: Record<string, number>
+  /** Cost/cache telemetry and the per-message deduplication window. */
+  usage: MutableUsage
+  /** The cold-miss note already fired for this session (once per session). */
+  costNoteWarned: boolean
+  /** The cold-miss note is waiting for the next context request. */
+  pendingCostNote: boolean
   /** Deduplication window for compaction events (`event.id` / durable position). */
   seenCompactionEvents: Set<string>
 }
@@ -204,6 +301,7 @@ const DEFAULT_CONFIG: SessionBudgetConfig = {
   session: DEFAULT_SESSION_GUARD,
   toolOutput: DEFAULT_TOOL_OUTPUT_GUARD,
   auditBudget: DEFAULT_AUDIT_BUDGET,
+  costGuard: DEFAULT_COST_GUARD,
 }
 
 function asRecord(value: unknown): Record<string, unknown> | undefined {
@@ -341,6 +439,7 @@ export function readSessionBudgetOptions(options: unknown, warn: Warn): SessionB
   const sessionRaw = asRecord(root?.sessionGuard)
   const outputRaw = asRecord(root?.toolOutputGuard)
   const auditRaw = asRecord(root?.auditBudget)
+  const costRaw = asRecord(root?.costGuard)
   if (root?.sessionGuard !== undefined && sessionRaw === undefined) {
     warn("options.sessionGuard: expected an object, ignored")
   }
@@ -349,6 +448,9 @@ export function readSessionBudgetOptions(options: unknown, warn: Warn): SessionB
   }
   if (root?.auditBudget !== undefined && auditRaw === undefined) {
     warn("options.auditBudget: expected an object, ignored")
+  }
+  if (root?.costGuard !== undefined && costRaw === undefined) {
+    warn("options.costGuard: expected an object, ignored")
   }
 
   const session: SessionGuardConfig = {
@@ -441,6 +543,50 @@ export function readSessionBudgetOptions(options: unknown, warn: Warn): SessionB
     booleanOption(auditRaw?.enabled, DEFAULT_AUDIT_BUDGET.enabled, "options.auditBudget.enabled", warn) &&
     auditAgents.length > 0
 
+  const costGuard: CostGuardConfig = {
+    enabled: booleanOption(costRaw?.enabled, DEFAULT_COST_GUARD.enabled, "options.costGuard.enabled", warn),
+    coldMissInputTokens: finiteNumber(
+      costRaw?.coldMissInputTokens,
+      DEFAULT_COST_GUARD.coldMissInputTokens,
+      0,
+      "options.costGuard.coldMissInputTokens",
+      warn,
+    ),
+    coldMissCacheTokens: finiteNumber(
+      costRaw?.coldMissCacheTokens,
+      DEFAULT_COST_GUARD.coldMissCacheTokens,
+      0,
+      "options.costGuard.coldMissCacheTokens",
+      warn,
+    ),
+    coldMissPromptTokens: finiteNumber(
+      costRaw?.coldMissPromptTokens,
+      DEFAULT_COST_GUARD.coldMissPromptTokens,
+      0,
+      "options.costGuard.coldMissPromptTokens",
+      warn,
+    ),
+    maxColdMisses: Math.max(
+      0,
+      Math.floor(
+        finiteNumber(
+          costRaw?.maxColdMisses,
+          DEFAULT_COST_GUARD.maxColdMisses,
+          0,
+          "options.costGuard.maxColdMisses",
+          warn,
+        ),
+      ),
+    ),
+    maxColdCostUsd: finiteNumber(
+      costRaw?.maxColdCostUsd,
+      DEFAULT_COST_GUARD.maxColdCostUsd,
+      0,
+      "options.costGuard.maxColdCostUsd",
+      warn,
+    ),
+  }
+
   return {
     session,
     toolOutput: {
@@ -459,6 +605,7 @@ export function readSessionBudgetOptions(options: unknown, warn: Warn): SessionB
       softToolCalls,
       agents: auditAgents,
     },
+    costGuard,
   }
 }
 
@@ -492,6 +639,158 @@ export function formatThreshold(value: number): string {
 /** `maxCompactions: 0` disables the limit; otherwise the comparison is inclusive. */
 export function compactionLimitReached(config: SessionBudgetConfig, count: number): boolean {
   return config.session.maxCompactions > 0 && count >= config.session.maxCompactions
+}
+
+/**
+ * The cold-miss note fires when either limit is reached; `0` disables that
+ * trigger. Reaching the limit is inclusive (`count >= maxColdMisses`), matching
+ * `maxCompactions` / `auditBudget.softToolCalls`.
+ */
+export function coldMissLimitReached(
+  config: CostGuardConfig,
+  coldMisses: { readonly count: number; readonly costUsd: number },
+): boolean {
+  return (
+    (config.maxColdMisses > 0 && coldMisses.count >= config.maxColdMisses) ||
+    (config.maxColdCostUsd > 0 && coldMisses.costUsd >= config.maxColdCostUsd)
+  )
+}
+
+/** One cold miss: a large fresh input on a large prompt with almost no cache read. */
+function isColdMiss(input: number, cacheRead: number, config: CostGuardConfig): boolean {
+  return (
+    input >= config.coldMissInputTokens &&
+    cacheRead <= config.coldMissCacheTokens &&
+    input + cacheRead >= config.coldMissPromptTokens
+  )
+}
+
+function emptyUsage(): SessionUsage {
+  return {
+    available: false,
+    costUsd: 0,
+    tokens: { input: 0, output: 0, reasoning: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+    cacheHitRate: 0,
+    effectiveUsdPerM: 0,
+    coldMisses: { count: 0, inputTokens: 0, costUsd: 0 },
+  }
+}
+
+function emptyMutableUsage(): MutableUsage {
+  return {
+    costUsd: 0,
+    input: 0,
+    output: 0,
+    reasoning: 0,
+    cacheRead: 0,
+    cacheWrite: 0,
+    coldMissCount: 0,
+    coldMissInputTokens: 0,
+    coldMissCostUsd: 0,
+    messages: new Map<string, MutableMessageUsage>(),
+  }
+}
+
+/** Read-only view of the mutable aggregate, with derived rates recomputed per call. */
+function usageView(usage: MutableUsage): SessionUsage {
+  const tokens: SessionUsageTokens = {
+    input: usage.input,
+    output: usage.output,
+    reasoning: usage.reasoning,
+    cacheRead: usage.cacheRead,
+    cacheWrite: usage.cacheWrite,
+    total: usage.input + usage.output + usage.reasoning + usage.cacheRead + usage.cacheWrite,
+  }
+  const promptTokens = tokens.input + tokens.cacheRead
+  return {
+    available: usage.messages.size > 0,
+    costUsd: usage.costUsd,
+    tokens,
+    cacheHitRate: promptTokens > 0 ? tokens.cacheRead / promptTokens : 0,
+    effectiveUsdPerM: tokens.total > 0 ? (usage.costUsd / tokens.total) * 1_000_000 : 0,
+    coldMisses: {
+      count: usage.coldMissCount,
+      inputTokens: usage.coldMissInputTokens,
+      costUsd: usage.coldMissCostUsd,
+    },
+  }
+}
+
+/** A usage number from a hostile event: a finite non-negative number, or `0`. */
+function usageNumber(value: unknown): number {
+  return typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : 0
+}
+
+/**
+ * Fold one assistant `message.updated` snapshot into the session aggregate.
+ *
+ * `message.updated` arrives several times per message and carries the
+ * **cumulative** usage of that message (`info.id` is the message id). The guard
+ * keeps the component-wise maximum seen for the id and adds only the growth:
+ * a repeated snapshot adds nothing, a later larger one adds exactly the delta,
+ * and an out-of-order smaller one never subtracts. Cold misses are recomputed
+ * for the message's current cumulative snapshot, so the cold aggregate counts
+ * each cold message once and follows its growth without double counting.
+ *
+ * A user message or an event without an assistant role/id is ignored; missing or
+ * malformed numbers count as `0` (the contract is "no data is not an error").
+ */
+function recordMessageUsage(state: MutableCounters, info: unknown, config: CostGuardConfig): void {
+  const record = asRecord(info)
+  if (record?.role !== "assistant") return
+  const id = record.id
+  if (typeof id !== "string" || id === "") return
+  const tokens = asRecord(record.tokens)
+  const cache = asRecord(tokens?.cache)
+  const usage = state.usage
+  const previous = usage.messages.get(id)
+  const snapshot: MutableMessageUsage = {
+    costUsd: Math.max(previous?.costUsd ?? 0, usageNumber(record.cost)),
+    input: Math.max(previous?.input ?? 0, usageNumber(tokens?.input)),
+    output: Math.max(previous?.output ?? 0, usageNumber(tokens?.output)),
+    reasoning: Math.max(previous?.reasoning ?? 0, usageNumber(tokens?.reasoning)),
+    cacheRead: Math.max(previous?.cacheRead ?? 0, usageNumber(cache?.read)),
+    cacheWrite: Math.max(previous?.cacheWrite ?? 0, usageNumber(cache?.write)),
+    cold: false,
+  }
+  usage.costUsd += snapshot.costUsd - (previous?.costUsd ?? 0)
+  usage.input += snapshot.input - (previous?.input ?? 0)
+  usage.output += snapshot.output - (previous?.output ?? 0)
+  usage.reasoning += snapshot.reasoning - (previous?.reasoning ?? 0)
+  usage.cacheRead += snapshot.cacheRead - (previous?.cacheRead ?? 0)
+  usage.cacheWrite += snapshot.cacheWrite - (previous?.cacheWrite ?? 0)
+
+  const cold = isColdMiss(snapshot.input, snapshot.cacheRead, config)
+  const wasCold = previous?.cold === true
+  snapshot.cold = cold
+  if (cold !== wasCold) usage.coldMissCount += cold ? 1 : -1
+  usage.coldMissInputTokens += (cold ? snapshot.input : 0) - (wasCold ? (previous?.input ?? 0) : 0)
+  usage.coldMissCostUsd += (cold ? snapshot.costUsd : 0) - (wasCold ? (previous?.costUsd ?? 0) : 0)
+  usage.messages.set(id, snapshot)
+
+  if (
+    config.enabled &&
+    !state.costNoteWarned &&
+    coldMissLimitReached(config, { count: usage.coldMissCount, costUsd: usage.coldMissCostUsd })
+  ) {
+    state.costNoteWarned = true
+    state.pendingCostNote = true
+  }
+}
+
+/** One cost note per session; count and spend only, no prompt text or paths. */
+function costNoteText(locale: Locale, coldMisses: SessionColdMisses): string {
+  const usd = coldMisses.costUsd.toFixed(4)
+  if (locale === "ru") {
+    return (
+      `[Стоимость] Холодный кэш на большом промпте: промахов ${coldMisses.count}, $${usd}. ` +
+      "Закрой срез по handoff/state и начни новую сессию; не переигрывай всю историю."
+    )
+  }
+  return (
+    `[Cost] Cold cache on a large prompt: ${coldMisses.count} misses, $${usd}. ` +
+    "Close the slice via handoff/state and start a new session; do not replay the whole history."
+  )
 }
 
 function reminderText(locale: Locale, band: number, config: SessionBudgetConfig): string {
@@ -622,6 +921,7 @@ function emptyCounters(sessionID: string, source: CompactionSource): SessionBudg
     errors: 0,
     toolCallsByTool: {},
     toolOutputsCappedByTool: {},
+    usage: emptyUsage(),
   }
 }
 
@@ -753,7 +1053,7 @@ interface SessionDurableEnvelopeLike {
 interface SessionEventLike {
   readonly id?: unknown
   readonly type?: unknown
-  readonly data?: { readonly sessionID?: unknown }
+  readonly data?: { readonly sessionID?: unknown; readonly info?: unknown }
   readonly durable?: SessionDurableEnvelopeLike
 }
 
@@ -963,6 +1263,9 @@ export async function createSessionBudget(
         // must not collide with `Object.prototype`.
         toolCallsByTool: Object.create(null) as Record<string, number>,
         toolOutputsCappedByTool: Object.create(null) as Record<string, number>,
+        usage: emptyMutableUsage(),
+        costNoteWarned: false,
+        pendingCostNote: false,
         seenCompactionEvents: new Set<string>(),
       }
       states.set(sessionID, state)
@@ -1025,9 +1328,14 @@ export async function createSessionBudget(
                 if (type !== "session.created") continue
                 deletedSessions.delete(sessionID)
               }
+              // A user message, or a build whose event carries no assistant info,
+              // has no usage: it must not create a tracked session bucket.
+              if (type === "message.updated" && asRecord(record.data?.info)?.role !== "assistant") continue
               const state = stateFor(sessionID)
               try {
-                if (type === "session.compaction.ended") {
+                if (type === "message.updated") {
+                  recordMessageUsage(state, record.data?.info, config.costGuard)
+                } else if (type === "session.compaction.ended") {
                   const key = compactionEventKey(record)
                   if (key !== undefined && !firstSighting(state, key)) continue
                   state.compactions += 1
@@ -1130,6 +1438,15 @@ export async function createSessionBudget(
             }
             sessionNote = confirmedNote || tentativeNote
           }
+          // Cost telemetry is its own policy: the note is delivered even when the
+          // prompt/compaction guard is disabled, gated only by `costGuard.enabled`.
+          const costPending = state.pendingCostNote && config.costGuard.enabled
+          const coldMisses: SessionColdMisses = {
+            count: state.usage.coldMissCount,
+            inputTokens: state.usage.coldMissInputTokens,
+            costUsd: state.usage.coldMissCostUsd,
+          }
+          if (costPending) parts.push(costNoteText(locale, coldMisses))
           if (parts.length === 0) return
           input.system.push(...parts.map((text) => ({ type: "text" as const, text })))
           // Marks move only after the reminder was actually delivered to the
@@ -1141,6 +1458,7 @@ export async function createSessionBudget(
             if (sessionNote) state.tentative = false
           }
           if (auditPending) state.pendingAuditBudget = false
+          if (costPending) state.pendingCostNote = false
           state.reminders += parts.length
           // One journal event per delivered request, not per part: the fact is
           // "a reminder went out at this level", not "two strings were pushed".
@@ -1149,6 +1467,16 @@ export async function createSessionBudget(
             band: state.band,
             ...(deliveredCompactions > 0 ? { compactionCount: deliveredCompactions } : {}),
           })
+          // The cold-miss fact is journaled separately: counts and spend only,
+          // never prompt text or paths.
+          if (costPending) {
+            void journal?.append(sessionID, {
+              kind: "cost-note",
+              coldMisses: Math.round(coldMisses.count),
+              coldMissInputTokens: Math.round(coldMisses.inputTokens),
+              coldMissCostMicroUsd: Math.round(coldMisses.costUsd * 1_000_000),
+            })
+          }
         } catch {
           if (state !== undefined) state.errors += 1
         }
@@ -1381,6 +1709,7 @@ export async function createSessionBudget(
         errors: state.errors,
         toolCallsByTool: { ...state.toolCallsByTool },
         toolOutputsCappedByTool: { ...state.toolOutputsCappedByTool },
+        usage: usageView(state.usage),
       }
     },
   }

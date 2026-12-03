@@ -20,8 +20,10 @@ import { EventJournal } from "../lib/event-journal"
 import {
   asyncIteratorOf,
   closeIteratorQuietly,
+  coldMissLimitReached,
   compactionLimitReached,
   DEFAULT_AUDIT_BUDGET,
+  DEFAULT_COST_GUARD,
   DEFAULT_SESSION_GUARD,
   DEFAULT_TOOL_OUTPUT_GUARD,
   estimateTokens,
@@ -236,6 +238,7 @@ function config(overrides: Partial<SessionBudgetConfig> = {}): SessionBudgetConf
     session: { ...DEFAULT_SESSION_GUARD, ...overrides.session },
     toolOutput: { ...DEFAULT_TOOL_OUTPUT_GUARD, ...overrides.toolOutput },
     auditBudget: { ...DEFAULT_AUDIT_BUDGET, ...overrides.auditBudget },
+    costGuard: { ...DEFAULT_COST_GUARD, ...overrides.costGuard },
   }
 }
 
@@ -442,6 +445,68 @@ describe("options", () => {
     expect(fallback.auditBudget).toEqual(DEFAULT_AUDIT_BUDGET)
     expect(nonObjectWarnings).toHaveLength(1)
   })
+
+  test("cost guard defaults, overrides and ignored unknown keys", () => {
+    const defaults = readSessionBudgetOptions(undefined, () => {})
+    expect(defaults.costGuard).toEqual(DEFAULT_COST_GUARD)
+
+    const warnings: string[] = []
+    const parsed = readSessionBudgetOptions(
+      {
+        costGuard: {
+          enabled: false,
+          coldMissInputTokens: 50_000,
+          coldMissCacheTokens: 1000,
+          coldMissPromptTokens: 60_000,
+          maxColdMisses: 2.9,
+          maxColdCostUsd: 0.1,
+          unknownKey: "ignored",
+        },
+      },
+      (message) => warnings.push(message),
+    )
+    expect(parsed.costGuard).toEqual({
+      enabled: false,
+      coldMissInputTokens: 50_000,
+      coldMissCacheTokens: 1000,
+      coldMissPromptTokens: 60_000,
+      maxColdMisses: 2,
+      maxColdCostUsd: 0.1,
+    })
+    expect(warnings).toEqual([])
+  })
+
+  test("invalid cost guard fields fall back with warnings", () => {
+    const warnings: string[] = []
+    const parsed = readSessionBudgetOptions(
+      {
+        costGuard: {
+          enabled: "yes",
+          coldMissInputTokens: -1,
+          coldMissCacheTokens: "many",
+          coldMissPromptTokens: null,
+          maxColdMisses: -2,
+          maxColdCostUsd: "cheap",
+        },
+      },
+      (message) => warnings.push(message),
+    )
+    expect(parsed.costGuard).toEqual(DEFAULT_COST_GUARD)
+    expect(warnings).toHaveLength(6)
+
+    const nonObjectWarnings: string[] = []
+    const fallback = readSessionBudgetOptions({ costGuard: true }, (message) => nonObjectWarnings.push(message))
+    expect(fallback.costGuard).toEqual(DEFAULT_COST_GUARD)
+    expect(nonObjectWarnings).toHaveLength(1)
+  })
+
+  test("cold-miss limits are inclusive and 0 disables one trigger", () => {
+    expect(coldMissLimitReached(DEFAULT_COST_GUARD, { count: 3, costUsd: 0 })).toBe(true)
+    expect(coldMissLimitReached(DEFAULT_COST_GUARD, { count: 2, costUsd: 0.05 })).toBe(true)
+    expect(coldMissLimitReached(DEFAULT_COST_GUARD, { count: 2, costUsd: 0.049 })).toBe(false)
+    expect(coldMissLimitReached({ ...DEFAULT_COST_GUARD, maxColdMisses: 0 }, { count: 99, costUsd: 0 })).toBe(false)
+    expect(coldMissLimitReached({ ...DEFAULT_COST_GUARD, maxColdCostUsd: 0 }, { count: 0, costUsd: 99 })).toBe(false)
+  })
 })
 
 describe("estimateTokens", () => {
@@ -570,6 +635,265 @@ describe("audit budget", () => {
     expect(input.system).toHaveLength(1)
     expect(input.system[0]?.text).toContain("[Бюджет аудита]")
     expect(budget.stats(s).band).toBe(0)
+  })
+})
+
+interface UsageFixture {
+  readonly cost?: number
+  readonly input?: number
+  readonly output?: number
+  readonly reasoning?: number
+  readonly cacheRead?: number
+  readonly cacheWrite?: number
+  readonly role?: string
+  /** Replace the whole tokens block (a build without usage, or a hostile value). */
+  readonly tokens?: unknown
+}
+
+/** One synthetic assistant `message.updated` event (cumulative usage of the message). */
+function usageEvent(sessionID: string, id: string, usage: UsageFixture = {}) {
+  return {
+    type: "message.updated",
+    data: {
+      sessionID,
+      info: {
+        id,
+        role: usage.role ?? "assistant",
+        cost: usage.cost ?? 0,
+        tokens:
+          usage.tokens !== undefined
+            ? usage.tokens
+            : {
+                input: usage.input ?? 0,
+                output: usage.output ?? 0,
+                reasoning: usage.reasoning ?? 0,
+                cache: { read: usage.cacheRead ?? 0, write: usage.cacheWrite ?? 0 },
+              },
+        modelID: "deepseek-flash",
+        providerID: "deepseek",
+        agent: "build",
+        variant: "max",
+      },
+    },
+  }
+}
+
+describe("cost telemetry", () => {
+  test("assistant usage is aggregated with derived rates", async () => {
+    const harness = createBudgetHarness({ events: true })
+    const budget = await createSessionBudget(harness.ctx, config(), "ru")
+    const s = sessionFor("usage_one")
+
+    harness.events.push(
+      usageEvent(s, "msg_1", {
+        cost: 0.01,
+        input: 1000,
+        output: 100,
+        reasoning: 50,
+        cacheRead: 5000,
+        cacheWrite: 200,
+      }),
+    )
+    await drain(harness)
+
+    const usage = budget.stats(s).usage
+    expect(usage.available).toBe(true)
+    expect(usage.costUsd).toBeCloseTo(0.01)
+    expect(usage.tokens).toEqual({
+      input: 1000,
+      output: 100,
+      reasoning: 50,
+      cacheRead: 5000,
+      cacheWrite: 200,
+      total: 6350,
+    })
+    expect(usage.cacheHitRate).toBeCloseTo(5000 / 6000)
+    expect(usage.effectiveUsdPerM).toBeCloseTo((0.01 / 6350) * 1_000_000)
+    expect(usage.coldMisses).toEqual({ count: 0, inputTokens: 0, costUsd: 0 })
+    await budget.cleanup()
+  })
+
+  test("a repeated event with the same id adds only the cumulative delta", async () => {
+    const harness = createBudgetHarness({ events: true })
+    const budget = await createSessionBudget(harness.ctx, config(), "ru")
+    const s = sessionFor("usage_dedup")
+
+    harness.events.push(usageEvent(s, "msg_1", { cost: 0.001, input: 1000, output: 10 }))
+    await drain(harness)
+    expect(budget.stats(s).usage.tokens.input).toBe(1000)
+
+    // The same message arrives again with a larger cumulative snapshot.
+    harness.events.push(usageEvent(s, "msg_1", { cost: 0.002, input: 1500, output: 20 }))
+    await drain(harness)
+    expect(budget.stats(s).usage).toMatchObject({
+      costUsd: 0.002,
+      tokens: { input: 1500, output: 20, total: 1520 },
+    })
+
+    // An identical redelivery changes nothing (no double count).
+    harness.events.push(usageEvent(s, "msg_1", { cost: 0.002, input: 1500, output: 20 }))
+    await drain(harness)
+    expect(budget.stats(s).usage.tokens.input).toBe(1500)
+    await budget.cleanup()
+  })
+
+  test("two messages add up", async () => {
+    const harness = createBudgetHarness({ events: true })
+    const budget = await createSessionBudget(harness.ctx, config(), "ru")
+    const s = sessionFor("usage_two")
+
+    harness.events.push(usageEvent(s, "msg_a", { cost: 0.001, input: 1000, output: 10 }))
+    harness.events.push(usageEvent(s, "msg_b", { cost: 0.002, input: 2000, output: 20 }))
+    await drain(harness)
+    expect(budget.stats(s).usage).toMatchObject({
+      costUsd: 0.003,
+      tokens: { input: 3000, output: 30, total: 3030 },
+    })
+    await budget.cleanup()
+  })
+
+  test("a cold miss is classified, a warm large-cache prompt is not", async () => {
+    const harness = createBudgetHarness({ events: true })
+    const budget = await createSessionBudget(harness.ctx, config(), "ru")
+    const s = sessionFor("usage_cold")
+
+    // Cold: 160k fresh input, 1k cache read, 161k prompt, $0.04.
+    harness.events.push(usageEvent(s, "msg_cold", { cost: 0.04, input: 160_000, output: 10, cacheRead: 1000 }))
+    // Warm: the cache read dominates.
+    harness.events.push(usageEvent(s, "msg_warm_cache", { cost: 0.005, input: 500, output: 10, cacheRead: 180_000 }))
+    // Not cold: the whole prompt is below 150k.
+    harness.events.push(usageEvent(s, "msg_short", { cost: 0.002, input: 50_000, output: 10, cacheRead: 1000 }))
+    await drain(harness)
+
+    expect(budget.stats(s).usage.coldMisses).toEqual({ count: 1, inputTokens: 160_000, costUsd: 0.04 })
+    await budget.cleanup()
+  })
+
+  test("the cold-miss note is delivered once per session and journaled as cost-note", async () => {
+    const harness = createBudgetHarness({ events: true })
+    const journal = new EventJournal(harness.ctx.storage)
+    const budget = await createSessionBudget(
+      harness.ctx,
+      config({ costGuard: { ...DEFAULT_COST_GUARD, maxColdMisses: 1, maxColdCostUsd: 0 } }),
+      "ru",
+      () => {},
+      { journal },
+    )
+    const context = harness.hooks.get("session.context") as HookCallback
+    const s = sessionFor("usage_note")
+
+    harness.events.push(usageEvent(s, "msg_cold_1", { cost: 0.04, input: 160_000, cacheRead: 1000 }))
+    await drain(harness)
+
+    const first = contextInput(s, 100)
+    await context(first)
+    expect(first.system).toHaveLength(1)
+    expect(first.system[0]?.text).toContain("Холодный кэш на большом промпте")
+    expect(first.system[0]?.text).toContain("промахов 1")
+    expect(first.system[0]?.text).toContain("handoff/state")
+
+    // The note is one-shot: a second context request carries nothing.
+    const second = contextInput(s, 100)
+    await context(second)
+    expect(second.system).toHaveLength(0)
+
+    // Another cold miss raises the counter but never repeats the note.
+    harness.events.push(usageEvent(s, "msg_cold_2", { cost: 0.04, input: 160_000, cacheRead: 1000 }))
+    await drain(harness)
+    const third = contextInput(s, 100)
+    await context(third)
+    expect(third.system).toHaveLength(0)
+    expect(budget.stats(s).usage.coldMisses).toMatchObject({ count: 2, inputTokens: 320_000 })
+
+    await journal.flush()
+    const snapshot = await journal.read(s)
+    expect(snapshot.counts["cost-note"]).toBe(1)
+    expect(snapshot.events.find((event) => event.kind === "cost-note")).toMatchObject({
+      kind: "cost-note",
+      coldMisses: 1,
+      coldMissInputTokens: 160_000,
+      coldMissCostMicroUsd: 40_000,
+    })
+    await budget.cleanup()
+  })
+
+  test("costGuard.enabled=false keeps the metrics but never delivers the note", async () => {
+    const harness = createBudgetHarness({ events: true })
+    const journal = new EventJournal(harness.ctx.storage)
+    const budget = await createSessionBudget(
+      harness.ctx,
+      config({
+        costGuard: { ...DEFAULT_COST_GUARD, enabled: false, maxColdMisses: 1, maxColdCostUsd: 0 },
+      }),
+      "ru",
+      () => {},
+      { journal },
+    )
+    const context = harness.hooks.get("session.context") as HookCallback
+    const s = sessionFor("usage_disabled")
+
+    harness.events.push(usageEvent(s, "msg_cold", { cost: 0.04, input: 160_000, cacheRead: 1000 }))
+    await drain(harness)
+    expect(budget.stats(s).usage.coldMisses.count).toBe(1)
+
+    const input = contextInput(s, 100)
+    await context(input)
+    expect(input.system).toHaveLength(0)
+    await journal.flush()
+    expect((await journal.read(s)).counts["cost-note"]).toBeUndefined()
+    await budget.cleanup()
+  })
+
+  test("session.deleted forgets the usage and the dedup window", async () => {
+    const harness = createBudgetHarness({ events: true })
+    const budget = await createSessionBudget(harness.ctx, config(), "ru")
+    const s = sessionFor("usage_deleted")
+
+    harness.events.push(usageEvent(s, "msg_1", { cost: 0.01, input: 1000, output: 10 }))
+    await drain(harness)
+    expect(budget.stats(s).usage.available).toBe(true)
+
+    harness.events.push({ type: "session.deleted", data: { sessionID: s } })
+    await drain(harness)
+    expect(budget.tracked(s)).toBe(false)
+    expect(budget.stats(s).usage).toMatchObject({
+      available: false,
+      costUsd: 0,
+      tokens: { input: 0, output: 0, total: 0 },
+      coldMisses: { count: 0, inputTokens: 0, costUsd: 0 },
+    })
+
+    // A late event for the deleted id does not resurrect the counters either.
+    harness.events.push(usageEvent(s, "msg_1", { cost: 0.02, input: 2000, output: 20 }))
+    await drain(harness)
+    expect(budget.stats(s).usage.costUsd).toBe(0)
+    await budget.cleanup()
+  })
+
+  test("events without assistant info or tokens never throw and report zeros", async () => {
+    const harness = createBudgetHarness({ events: true })
+    const budget = await createSessionBudget(harness.ctx, config(), "ru")
+    const s = sessionFor("usage_empty")
+
+    harness.events.push({ type: "message.updated", data: { sessionID: s } })
+    harness.events.push(usageEvent(s, "msg_user", { role: "user", cost: 99, input: 999 }))
+    harness.events.push({
+      type: "message.updated",
+      data: { sessionID: s, info: { id: "msg_no_tokens", role: "assistant" } },
+    })
+    harness.events.push({
+      type: "message.updated",
+      data: { sessionID: s, info: { id: "msg_hostile", role: "assistant", cost: "cheap", tokens: "nope" } },
+    })
+    await drain(harness)
+
+    const usage = budget.stats(s).usage
+    expect(usage.available).toBe(true)
+    expect(usage.costUsd).toBe(0)
+    expect(usage.tokens).toEqual({ input: 0, output: 0, reasoning: 0, cacheRead: 0, cacheWrite: 0, total: 0 })
+    expect(usage.cacheHitRate).toBe(0)
+    expect(usage.effectiveUsdPerM).toBe(0)
+    await budget.cleanup()
   })
 })
 
@@ -2168,6 +2492,21 @@ describe("orch_uni_session_stats", () => {
     errors: 0,
     toolCallsByTool: { shell: 5, read: 4 },
     toolOutputsCappedByTool: { shell: 2, read: 0 },
+    usage: {
+      available: true,
+      costUsd: 0.1234,
+      tokens: {
+        input: 250_000,
+        output: 4000,
+        reasoning: 2000,
+        cacheRead: 900_000,
+        cacheWrite: 12_000,
+        total: 1_168_000,
+      },
+      cacheHitRate: 900_000 / 1_150_000,
+      effectiveUsdPerM: (0.1234 / 1_168_000) * 1_000_000,
+      coldMisses: { count: 2, inputTokens: 180_000, costUsd: 0.027 },
+    },
   }
 
   const guard = {
@@ -2224,8 +2563,26 @@ describe("orch_uni_session_stats", () => {
       compactionAttempts: 1,
       toolCallsByTool: { shell: 5, read: 4 },
       toolOutputsCappedByTool: { shell: 2, read: 0 },
+      usage: {
+        available: true,
+        costUsd: 0.1234,
+        tokens: {
+          input: 250_000,
+          output: 4000,
+          reasoning: 2000,
+          cacheRead: 900_000,
+          cacheWrite: 12_000,
+          total: 1_168_000,
+        },
+        cacheHitRate: 900_000 / 1_150_000,
+        coldMisses: { count: 2, inputTokens: 180_000, costUsd: 0.027 },
+      },
     })
-    expect(body.limits).toMatchObject({ promptTokensSoft: 150_000, maxCompactions: 1 })
+    expect(body.limits).toMatchObject({
+      promptTokensSoft: 150_000,
+      maxCompactions: 1,
+      costGuard: DEFAULT_COST_GUARD,
+    })
     expect(body.journal).toEqual({ available: false, counts: {}, events: [] })
     harness.dispose()
   })

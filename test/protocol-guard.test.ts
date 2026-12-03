@@ -23,6 +23,7 @@ import {
   type ProtocolGuardConfig,
   readProtocolGuardOptions,
 } from "../lib/protocol-guard"
+import { DEFAULT_COST_GUARD } from "../lib/session-budget"
 import { createHarness, memoryStorage, runTool } from "./support/harness"
 
 const directories: string[] = []
@@ -862,6 +863,14 @@ describe("protocol guard: session_stats protocol field", () => {
       errors: 0,
       toolCallsByTool: {},
       toolOutputsCappedByTool: {},
+      usage: {
+        available: false,
+        costUsd: 0,
+        tokens: { input: 0, output: 0, reasoning: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+        cacheHitRate: 0,
+        effectiveUsdPerM: 0,
+        coldMisses: { count: 0, inputTokens: 0, costUsd: 0 },
+      },
     }
     const budget = {
       available: true,
@@ -869,6 +878,7 @@ describe("protocol guard: session_stats protocol field", () => {
         session: { enabled: true, promptTokensSoft: 150_000, maxCompactions: 1 },
         toolOutput: { enabled: false, maxChars: 20_000, headChars: 4_000, tools: [] as readonly string[] },
         auditBudget: { enabled: false, softToolCalls: 150, agents: [] as readonly string[] },
+        costGuard: DEFAULT_COST_GUARD,
       },
       stats: (sessionID: string) => ({ ...counters, sessionID }),
       tracked: () => true,

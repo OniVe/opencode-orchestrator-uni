@@ -270,9 +270,19 @@ picks up fixture trees such as `eval/`; pass an explicit path for the canonical 
   "limitations": [ … ],
   "sessions": [ { "sessionID": "ses_child", "parentID": "ses_parent", "agent": "explore",
                   "model": "deepseek/deepseek-flash", "variant": "default", "title": "…",
-                  "cost": 0.0005, "tokens": { "input": 3491, "output": 2 },
+                  "cost": 0.0005,
+                  "tokens": { "input": 3491, "output": 2, "reasoning": 0,
+                              "cacheRead": 0, "cacheWrite": 0, "total": 3493 },
+                  "cacheHitRate": 0,
                   "created": "2026-10-15T04:01:06.627Z", "updated": "…" } ] }
 ```
+
+`tokens` always carries the five components plus `total` (their sum);
+`cacheHitRate = cacheRead / (input + cacheRead)` (`0` without prompt tokens).
+A build that returns no cache/reasoning tokens reports zeros instead of failing.
+With `recursive: true` the answer adds `totals` — the sum over the returned
+children (`cost`, `tokens`, `cacheHitRate`); without `recursive` there is no
+`totals` field.
 
 `source` tells which route produced the answer:
 
@@ -310,9 +320,19 @@ picks up fixture trees such as `eval/`; pass an explicit path for the canonical 
     "reminders": 2, "toolCalls": 31, "outputsCapped": 1,
     "outputCharsSaved": 18422, "errors": 0,
     "toolCallsByTool": { "shell": 18, "bash": 6, "webfetch": 2, "read": 5 },
-    "toolOutputsCappedByTool": { "shell": 1, "bash": 0, "webfetch": 0, "read": 0 }
+    "toolOutputsCappedByTool": { "shell": 1, "bash": 0, "webfetch": 0, "read": 0 },
+    "usage": {
+      "available": true, "costUsd": 0.1234,
+      "tokens": { "input": 250000, "output": 20000, "reasoning": 10000,
+                  "cacheRead": 1000000, "cacheWrite": 15000, "total": 1295000 },
+      "cacheHitRate": 0.8, "effectiveUsdPerM": 0.0953,
+      "coldMisses": { "count": 2, "inputTokens": 180000, "costUsd": 0.027 }
+    }
   },
-  "limits": { "promptTokensSoft": 150000, "maxCompactions": 1, "maxToolOutputChars": 20000 },
+  "limits": { "promptTokensSoft": 150000, "maxCompactions": 1, "maxToolOutputChars": 20000,
+              "costGuard": { "enabled": true, "coldMissInputTokens": 100000,
+                             "coldMissCacheTokens": 20000, "coldMissPromptTokens": 150000,
+                             "maxColdMisses": 3, "maxColdCostUsd": 0.05 } },
   "overBudget": true, "compactionLimitReached": true, "toolsPerTurn": 2.58,
   "tracked": true,
   "guard": { "available": true, "hooksRegistered": true, "sessionEnabled": true,
@@ -329,7 +349,7 @@ picks up fixture trees such as `eval/`; pass an explicit path for the canonical 
 
 `journal` is an optional, backward-compatible field: `{available, counts, events}`.
 `counts` is an all-time aggregate per kind (`reminder`, `compaction`, `command`,
-`validation`); `events` keeps the newest `options.sessionJournal.maxEvents`
+`validation`, `cost-note`); `events` keeps the newest `options.sessionJournal.maxEvents`
 (default 200) entries, so a capped journal still reports every fact in `counts`.
 The journal lives in plugin storage under
 `orchestrator.uni/session-journal/v1/<sessionID>`; it contains only whitelisted
@@ -367,6 +387,20 @@ answer; a transient `session.get` failure (a lock, permission, `unknown database
 an untracked session is `E_NO_API`, a tracked one is `ok` with `session: null` and a
 `limitations` entry. Codes: `E_INPUT`, `E_NOT_FOUND`, `E_INTERNAL`, `E_NO_API`,
 `E_UNAVAILABLE` (the guard is not registered or its hooks failed), `E_ABORTED`.
+
+`usage` is cost telemetry collected from `message.updated` (assistant info:
+`cost`, `tokens.input/output/reasoning`, `cache.read/write`, model, variant,
+agent). It costs no extra LLM calls. `message.updated` arrives several times per
+message with a cumulative snapshot: the guard keeps the last snapshot per
+`info.id` and adds only the growth, so a redelivery never double counts (and a
+late smaller snapshot never subtracts). `available: false` with zeros means no
+event has carried usage yet — that is not an error. `cacheHitRate` is the cache
+read share of the prompt tokens; `effectiveUsdPerM` is the cost per 1M total
+tokens. `coldMisses` is cold-miss diagnostics: `count`, `inputTokens`,
+`costUsd`. A cold miss is `input >= coldMissInputTokens` (default 100k) **and**
+`cache.read <= coldMissCacheTokens` (20k) **and** `input + cache.read >=
+coldMissPromptTokens` (150k). The threshold is a heuristic and the metric is
+diagnostic, not a verdict. `limits.costGuard` mirrors the effective config.
 
 ## Session Hygiene
 
@@ -434,6 +468,14 @@ part can be disabled with its `enabled` flag:
           "tools": ["shell", "bash", "webfetch"]
         },
         "auditBudget": { "enabled": true, "softToolCalls": 150, "agents": ["empiric", "invariant"] },
+        "costGuard": {
+          "enabled": true,
+          "coldMissInputTokens": 100000,
+          "coldMissCacheTokens": 20000,
+          "coldMissPromptTokens": 150000,
+          "maxColdMisses": 3,
+          "maxColdCostUsd": 0.05
+        },
         "sessionJournal": { "enabled": true, "maxEvents": 200 }
       }
     }
@@ -442,9 +484,11 @@ part can be disabled with its `enabled` flag:
 ```
 
 The **event journal** (`options.sessionJournal`) is a separate, fail-open
-persistence of four protocol facts: `reminder` (after a real system-prompt push),
+persistence of protocol facts: `reminder` (after a real system-prompt push),
 `compaction` (confirmed or failed, after deduplication), `command` (a slash command
-ran) and `validation` (the validator returned). It stores no prompt text, tool
+ran), `validation` (the validator returned) and `cost-note` (the one-shot
+cold-cache note: `coldMisses`, `coldMissInputTokens`, `coldMissCostMicroUsd`). It
+stores no prompt text, tool
 arguments, paths or report bodies, keeps the newest `maxEvents` per session
 (default 200) while `counts` survives eviction, and is removed on `session.deleted`.
 A storage failure produces one warning and turns journaling off for the instance;
@@ -480,14 +524,27 @@ changes the result shape. Configuration: `{ "enabled": true, "softToolCalls": 15
 prefix and the `-d` suffix. An empty list disables the budget with a warning;
 invalid values fall back to the default with a warning.
 
+**Cost and the cold cache.** `options.costGuard` (defaults: `{ "enabled": true,
+"coldMissInputTokens": 100000, "coldMissCacheTokens": 20000,
+"coldMissPromptTokens": 150000, "maxColdMisses": 3, "maxColdCostUsd": 0.05 }`)
+classifies a cold miss by the rule above and, on reaching `maxColdMisses` or
+`maxColdCostUsd`, queues one system note for the next `session.context`: "Cold
+cache on a large prompt. Close the slice via handoff/state and start a new
+session; do not replay the whole history." The note never repeats;
+`enabled: false` keeps the metrics but disables the note; `0` in
+`maxColdMisses`/`maxColdCostUsd` disables that trigger. Delivery is journaled as
+`cost-note` (counts and cost only, no prompt text or paths). Tools are never
+blocked.
+
 **How to measure.** Per session, `tools.orch_uni.session_stats` returns
-`counters.toolCalls`, `counters.requests`, `counters.toolCallsByTool` and
-`counters.promptTokensMax` (plus `reminders` and per-tool capped outputs).
-`tools.orch_uni.validate_report` gives the report's `valid` share and its
-findings. The target: a median of ≤150 tool calls for `empiric`/`invariant`
-**without a drop in the valid share or the findings count**. Compare cohorts from
-before and after the change (same project, same slice type, at least a few sessions
-each) and report the median and the spread, not a single run.
+`counters.toolCalls`, `counters.requests`, `counters.toolCallsByTool`,
+`counters.promptTokensMax` (plus `reminders` and per-tool capped outputs) and
+`counters.usage` (`costUsd`, `tokens`, `cacheHitRate`, `effectiveUsdPerM`,
+`coldMisses`). `tools.orch_uni.validate_report` gives the report's `valid` share
+and its findings. The target: a median of ≤150 tool calls for
+`empiric`/`invariant` **without a drop in the valid share or the findings count**.
+Compare cohorts from before and after the change (same project, same slice type, at
+least a few sessions each) and report the median and the spread, not a single run.
 
 ## Loop And Artifacts
 
