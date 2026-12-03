@@ -149,9 +149,13 @@ All options are optional and live on the plugin entry:
 - `auditBudget` — one soft reminder to `empiric`/`invariant` at 150 tool calls;
   it never blocks a tool. Default:
   `{ enabled: true, softToolCalls: 150, agents: ["empiric", "invariant"] }`.
+- `costGuard` — cost/cache telemetry from assistant step events (V1
+  `message.updated`, V2 `session.step.*`), a cumulative `session.usage.updated` /
+  `session.get` fallback at terminal events, and one cold-miss note for the next
+  context.
 - `sessionJournal` — persists protocol events (reminders, compactions, commands,
-  validations, loop/artifact snapshots) in plugin storage; enabled by default,
-  newest 200 events per session.
+  validations, loop/artifact snapshots, cold-cache `cost-note` facts) in plugin
+  storage; enabled by default, newest 200 events per session.
 - `protocolGuard` — the source-write loop metric and the root artifact gate:
   warns on the next context when edits ran outside a full
   `empiric`+`invariant` → `fix-runner` cycle, or when a slice ended with no

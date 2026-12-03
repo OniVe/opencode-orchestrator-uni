@@ -864,6 +864,7 @@ describe("protocol guard: session_stats protocol field", () => {
       toolCallsByTool: {},
       toolOutputsCappedByTool: {},
       usage: {
+        source: "none" as const,
         available: false,
         costUsd: 0,
         tokens: { input: 0, output: 0, reasoning: 0, cacheRead: 0, cacheWrite: 0, total: 0 },

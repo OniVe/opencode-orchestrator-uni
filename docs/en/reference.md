@@ -277,12 +277,16 @@ picks up fixture trees such as `eval/`; pass an explicit path for the canonical 
                   "created": "2026-10-15T04:01:06.627Z", "updated": "…" } ] }
 ```
 
-`tokens` always carries the five components plus `total` (their sum);
-`cacheHitRate = cacheRead / (input + cacheRead)` (`0` without prompt tokens).
-A build that returns no cache/reasoning tokens reports zeros instead of failing.
-With `recursive: true` the answer adds `totals` — the sum over the returned
-children (`cost`, `tokens`, `cacheHitRate`); without `recursive` there is no
-`totals` field.
+`tokens` always carries the five components plus `total` (a saturating sum:
+capped at `Number.MAX_SAFE_INTEGER`, so `1e308` never becomes `Infinity`);
+`cacheHitRate = cacheRead / (input + cacheRead)` (`0` without prompt tokens) is
+always finite. `cost` is a finite `>= 0` number or `null` (a negative/NaN cost is
+never summed). A build that returns no cache/reasoning tokens reports zeros
+instead of failing. With `recursive: true` the answer adds `totals` — the sum
+over the returned children (`cost`, `tokens`, `cacheHitRate`) with
+`partial: boolean` and `missing: number`; `partial=true` when `session.get`
+failed for at least one child (that child carries `unavailable: true` and zero
+tokens). Without `recursive` there is no `totals` field.
 
 `source` tells which route produced the answer:
 
@@ -322,7 +326,7 @@ children (`cost`, `tokens`, `cacheHitRate`); without `recursive` there is no
     "toolCallsByTool": { "shell": 18, "bash": 6, "webfetch": 2, "read": 5 },
     "toolOutputsCappedByTool": { "shell": 1, "bash": 0, "webfetch": 0, "read": 0 },
     "usage": {
-      "available": true, "costUsd": 0.1234,
+      "source": "steps", "available": true, "costUsd": 0.1234,
       "tokens": { "input": 250000, "output": 20000, "reasoning": 10000,
                   "cacheRead": 1000000, "cacheWrite": 15000, "total": 1295000 },
       "cacheHitRate": 0.8, "effectiveUsdPerM": 0.0953,
@@ -330,7 +334,7 @@ children (`cost`, `tokens`, `cacheHitRate`); without `recursive` there is no
     }
   },
   "limits": { "promptTokensSoft": 150000, "maxCompactions": 1, "maxToolOutputChars": 20000,
-              "costGuard": { "enabled": true, "coldMissInputTokens": 100000,
+              "costGuard": { "enabled": true, "coldMissInputTokens": 130000,
                              "coldMissCacheTokens": 20000, "coldMissPromptTokens": 150000,
                              "maxColdMisses": 3, "maxColdCostUsd": 0.05 } },
   "overBudget": true, "compactionLimitReached": true, "toolsPerTurn": 2.58,
@@ -388,19 +392,41 @@ an untracked session is `E_NO_API`, a tracked one is `ok` with `session: null` a
 `limitations` entry. Codes: `E_INPUT`, `E_NOT_FOUND`, `E_INTERNAL`, `E_NO_API`,
 `E_UNAVAILABLE` (the guard is not registered or its hooks failed), `E_ABORTED`.
 
-`usage` is cost telemetry collected from `message.updated` (assistant info:
-`cost`, `tokens.input/output/reasoning`, `cache.read/write`, model, variant,
-agent). It costs no extra LLM calls. `message.updated` arrives several times per
-message with a cumulative snapshot: the guard keeps the last snapshot per
-`info.id` and adds only the growth, so a redelivery never double counts (and a
-late smaller snapshot never subtracts). `available: false` with zeros means no
-event has carried usage yet — that is not an error. `cacheHitRate` is the cache
-read share of the prompt tokens; `effectiveUsdPerM` is the cost per 1M total
-tokens. `coldMisses` is cold-miss diagnostics: `count`, `inputTokens`,
-`costUsd`. A cold miss is `input >= coldMissInputTokens` (default 100k) **and**
-`cache.read <= coldMissCacheTokens` (20k) **and** `input + cache.read >=
-coldMissPromptTokens` (150k). The threshold is a heuristic and the metric is
-diagnostic, not a verdict. `limits.costGuard` mirrors the effective config.
+`usage` is cost telemetry. Sources (`usage.source`):
+
+- `steps` — per-message events: V1 `message.updated` (assistant `info`, key
+  `info.id`) and V2 `session.step.ended` / `session.step.failed` (key
+  `assistantMessageID`); a `step.failed` without `cost`/`tokens` is ignored.
+- `session` — a cumulative session aggregate: `session.usage.updated` is applied
+  only at a terminal event (`session.idle`,
+  `session.execution.succeeded/failed/interrupted`), and only when no per-step
+  usage was observed; otherwise it is ignored so the two cannot double count.
+  When neither step events nor `session.usage.updated` happened, the terminal
+  handler does a fail-open `ctx.session.get({sessionID})` and takes its
+  cumulative `cost`/`tokens`. After `source: "session"` later step events are
+  ignored (the aggregate already includes them); cold-miss detection is
+  unavailable for this source — there is no per-message breakdown.
+- `none` — no usage observed; `available: false` (an id alone is not usage).
+
+`available = source != "none"` **and** at least one numeric usage field was
+seen. It costs no extra LLM calls.
+
+Per-message snapshots are cumulative: the guard keeps a component-wise maximum
+per message key and adds only the growth. A redelivery never double counts, a
+late smaller snapshot never subtracts, and mixing V1 and V2 for one id does not
+double count. `cacheHitRate` is the cache read share of the prompt tokens;
+`effectiveUsdPerM` is the cost per 1M total tokens. Rates are always finite or
+`0`; sums saturate at `Number.MAX_SAFE_INTEGER`.
+
+`coldMisses` is cold-miss diagnostics: `count`, `inputTokens`, `costUsd`.
+`fresh = input + cache.write`, `prompt = input + cache.read + cache.write`.
+A cold miss requires a finite `cache.read` (**no** `tokens.cache` → no cold
+miss), `fresh >= coldMissInputTokens` (default 130k), `cache.read <=
+coldMissCacheTokens` (20k) and `prompt >= coldMissPromptTokens` (150k).
+`coldMisses.inputTokens` sums `fresh`. The 130k floor is the effective minimum:
+with a ≥150k prompt and ≤20k cache read, lower fresh tokens are unreachable.
+The threshold is a heuristic and the metric is diagnostic, not a verdict.
+`limits.costGuard` mirrors the effective config.
 
 ## Session Hygiene
 
@@ -470,7 +496,7 @@ part can be disabled with its `enabled` flag:
         "auditBudget": { "enabled": true, "softToolCalls": 150, "agents": ["empiric", "invariant"] },
         "costGuard": {
           "enabled": true,
-          "coldMissInputTokens": 100000,
+          "coldMissInputTokens": 130000,
           "coldMissCacheTokens": 20000,
           "coldMissPromptTokens": 150000,
           "maxColdMisses": 3,
@@ -525,13 +551,16 @@ prefix and the `-d` suffix. An empty list disables the budget with a warning;
 invalid values fall back to the default with a warning.
 
 **Cost and the cold cache.** `options.costGuard` (defaults: `{ "enabled": true,
-"coldMissInputTokens": 100000, "coldMissCacheTokens": 20000,
+"coldMissInputTokens": 130000, "coldMissCacheTokens": 20000,
 "coldMissPromptTokens": 150000, "maxColdMisses": 3, "maxColdCostUsd": 0.05 }`)
 classifies a cold miss by the rule above and, on reaching `maxColdMisses` or
 `maxColdCostUsd`, queues one system note for the next `session.context`: "Cold
 cache on a large prompt. Close the slice via handoff/state and start a new
-session; do not replay the whole history." The note never repeats;
-`enabled: false` keeps the metrics but disables the note; `0` in
+session; do not replay the whole history." Before delivery the trigger is
+re-checked against the current `coldMisses`: a cold→warm transition drops the
+pending note without spending the one-shot, while a reached limit delivers the
+current values. After delivery the note never repeats; `enabled: false` keeps
+the metrics but disables the note; `0` in
 `maxColdMisses`/`maxColdCostUsd` disables that trigger. Delivery is journaled as
 `cost-note` (counts and cost only, no prompt text or paths). Tools are never
 blocked.
@@ -539,12 +568,13 @@ blocked.
 **How to measure.** Per session, `tools.orch_uni.session_stats` returns
 `counters.toolCalls`, `counters.requests`, `counters.toolCallsByTool`,
 `counters.promptTokensMax` (plus `reminders` and per-tool capped outputs) and
-`counters.usage` (`costUsd`, `tokens`, `cacheHitRate`, `effectiveUsdPerM`,
-`coldMisses`). `tools.orch_uni.validate_report` gives the report's `valid` share
-and its findings. The target: a median of ≤150 tool calls for
-`empiric`/`invariant` **without a drop in the valid share or the findings count**.
-Compare cohorts from before and after the change (same project, same slice type, at
-least a few sessions each) and report the median and the spread, not a single run.
+`counters.usage` (`source`, `available`, `costUsd`, `tokens`, `cacheHitRate`,
+`effectiveUsdPerM`, `coldMisses`). `tools.orch_uni.validate_report` gives the
+report's `valid` share and its findings. The target: a median of ≤150 tool calls
+for `empiric`/`invariant` **without a drop in the valid share or the findings
+count**. Compare cohorts from before and after the change (same project, same
+slice type, at least a few sessions each) and report the median and the spread,
+not a single run.
 
 ## Loop And Artifacts
 

@@ -479,6 +479,8 @@ describe("orch_uni_sessions", () => {
     })
     expect(totals.cost as number).toBeCloseTo(0.03)
     expect(totals.cacheHitRate as number).toBeCloseTo(0.85)
+    expect(totals.partial).toBe(false)
+    expect(totals.missing).toBe(0)
     harness.dispose()
   })
 
@@ -498,6 +500,56 @@ describe("orch_uni_sessions", () => {
       tokens: { input: 5, output: 6, reasoning: 0, cacheRead: 0, cacheWrite: 0, total: 11 },
       cacheHitRate: 0,
     })
+    harness.dispose()
+  })
+
+  test("an unavailable child is marked and makes recursive totals partial", async () => {
+    const harness = await createHarness({
+      sessions: {
+        get: async ({ sessionID }: { sessionID: string }) => {
+          if (sessionID === "ses_grand") throw new Error("session not found")
+          return child(sessionID, "ses_parent", "meta")
+        },
+      },
+      index: { ses_child_a: "ses_parent", ses_grand: "ses_child_a" },
+    })
+    const result = await runTool(harness, "orch_uni_sessions", { sessionID: "ses_parent", recursive: true })
+    const rows = result.sessions as Record<string, unknown>[]
+    const grand = rows.find((row) => row.sessionID === "ses_grand")
+    expect(grand).toMatchObject({ unavailable: true, cost: null })
+    const totals = result.totals as Record<string, unknown>
+    expect(totals.partial).toBe(true)
+    expect(totals.missing).toBe(1)
+    harness.dispose()
+  })
+
+  test("negative costs are null and huge values saturate in totals", async () => {
+    const harness = await createHarness({
+      sessions: {
+        list: async () => ({
+          data: [
+            { id: "ses_negative", parentID: "ses_parent", agent: "meta", cost: -5, tokens: { input: 10 } },
+            {
+              id: "ses_huge",
+              parentID: "ses_parent",
+              agent: "meta",
+              cost: 1e308,
+              tokens: { input: 1e308, output: 1, cache: { read: 1e308, write: 0 } },
+            },
+          ],
+          cursor: {},
+        }),
+      },
+    })
+    const result = await runTool(harness, "orch_uni_sessions", { sessionID: "ses_parent", recursive: true })
+    const rows = result.sessions as Record<string, unknown>[]
+    expect(rows[0]).toMatchObject({ sessionID: "ses_negative", cost: null })
+    expect(rows[1]).toMatchObject({ cost: Number.MAX_SAFE_INTEGER })
+    const totals = result.totals as Record<string, unknown>
+    expect(totals.cost).toBe(Number.MAX_SAFE_INTEGER)
+    expect((totals.tokens as Record<string, number>).input).toBe(Number.MAX_SAFE_INTEGER)
+    expect((totals.tokens as Record<string, number>).total).toBe(Number.MAX_SAFE_INTEGER)
+    expect(Number.isFinite(totals.cacheHitRate as number)).toBe(true)
     harness.dispose()
   })
 

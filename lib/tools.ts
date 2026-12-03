@@ -361,6 +361,8 @@ interface SessionInfoLike {
     readonly cache?: { readonly read?: number; readonly write?: number } | null
   } | null
   readonly time?: { readonly created?: number; readonly updated?: number } | null
+  /** The store could not answer `session.get` for this child: only the id is known. */
+  readonly unavailable?: boolean
 }
 
 interface SessionPage {
@@ -381,12 +383,30 @@ function isoTime(value: number | null | undefined): string | null {
   return typeof value === "number" && Number.isFinite(value) ? new Date(value).toISOString() : null
 }
 
-/** A usage number from the session store: a finite non-negative number, or `0`. */
-function usageNumber(value: unknown): number {
-  return typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : 0
+/** Aggregates saturate at `Number.MAX_SAFE_INTEGER`, so a hostile/huge value stays a finite number. */
+const MAX_SAFE_SUM = Number.MAX_SAFE_INTEGER
+
+function addSaturated(current: number, delta: number): number {
+  if (!Number.isFinite(current)) return MAX_SAFE_SUM
+  if (!Number.isFinite(delta)) return current
+  const next = current + delta
+  if (!Number.isFinite(next) || next > MAX_SAFE_SUM) return MAX_SAFE_SUM
+  return next < 0 ? 0 : next
 }
 
-/** Normalized token block of one session; `total` is the sum of the five components. */
+/** A usage number from the session store: a finite non-negative number capped at MAX_SAFE_SUM, or `0`. */
+function usageNumber(value: unknown): number {
+  if (typeof value !== "number" || !Number.isFinite(value) || value < 0) return 0
+  return Math.min(value, MAX_SAFE_SUM)
+}
+
+/** A cost from the session store: a finite non-negative number, or `null`. */
+function sessionCost(value: unknown): number | null {
+  if (typeof value !== "number" || !Number.isFinite(value) || value < 0) return null
+  return Math.min(value, MAX_SAFE_SUM)
+}
+
+/** Normalized token block of one session; `total` is the saturating sum of the five components. */
 interface SessionTokenCounts {
   readonly input: number
   readonly output: number
@@ -407,13 +427,19 @@ function sessionTokenCounts(info: SessionInfoLike): SessionTokenCounts {
   const reasoning = usageNumber(tokens?.reasoning)
   const cacheRead = usageNumber(tokens?.cache?.read)
   const cacheWrite = usageNumber(tokens?.cache?.write)
-  return { input, output, reasoning, cacheRead, cacheWrite, total: input + output + reasoning + cacheRead + cacheWrite }
+  let total = addSaturated(0, input)
+  total = addSaturated(total, output)
+  total = addSaturated(total, reasoning)
+  total = addSaturated(total, cacheRead)
+  total = addSaturated(total, cacheWrite)
+  return { input, output, reasoning, cacheRead, cacheWrite, total }
 }
 
 /** `cacheRead / (input + cacheRead)`, `0` when the session has no prompt tokens. */
 function sessionCacheHitRate(tokens: { readonly input: number; readonly cacheRead: number }): number {
   const promptTokens = tokens.input + tokens.cacheRead
-  return promptTokens > 0 ? tokens.cacheRead / promptTokens : 0
+  const rate = promptTokens > 0 ? tokens.cacheRead / promptTokens : 0
+  return Number.isFinite(rate) ? rate : 0
 }
 
 function sessionSummary(info: SessionInfoLike): Record<string, unknown> {
@@ -426,29 +452,37 @@ function sessionSummary(info: SessionInfoLike): Record<string, unknown> {
     model: typeof model?.id === "string" ? `${model.providerID ?? "?"}/${model.id}` : null,
     variant: model?.variant ?? null,
     title: info.title ?? null,
-    cost: typeof info.cost === "number" && Number.isFinite(info.cost) ? info.cost : null,
+    cost: sessionCost(info.cost),
     tokens,
     cacheHitRate: sessionCacheHitRate(tokens),
+    ...(info.unavailable === true ? { unavailable: true } : {}),
     created: isoTime(info.time?.created),
     updated: isoTime(info.time?.updated),
   }
 }
 
-/** Sum of a recursive listing's children: cost, tokens and the cache hit rate. */
+/**
+ * Sum of a recursive listing's children: cost, tokens and the cache hit rate.
+ * A child whose `session.get` failed contributes zeros and is counted in
+ * `missing`; `partial` says the totals are incomplete.
+ */
 function sessionTotals(children: readonly SessionInfoLike[]): Record<string, unknown> {
   let cost = 0
   const tokens = { input: 0, output: 0, reasoning: 0, cacheRead: 0, cacheWrite: 0, total: 0 }
+  let missing = 0
   for (const info of children) {
-    if (typeof info.cost === "number" && Number.isFinite(info.cost)) cost += info.cost
+    if (info.unavailable === true) missing += 1
+    const childCost = sessionCost(info.cost)
+    if (childCost !== null) cost = addSaturated(cost, childCost)
     const item = sessionTokenCounts(info)
-    tokens.input += item.input
-    tokens.output += item.output
-    tokens.reasoning += item.reasoning
-    tokens.cacheRead += item.cacheRead
-    tokens.cacheWrite += item.cacheWrite
-    tokens.total += item.total
+    tokens.input = addSaturated(tokens.input, item.input)
+    tokens.output = addSaturated(tokens.output, item.output)
+    tokens.reasoning = addSaturated(tokens.reasoning, item.reasoning)
+    tokens.cacheRead = addSaturated(tokens.cacheRead, item.cacheRead)
+    tokens.cacheWrite = addSaturated(tokens.cacheWrite, item.cacheWrite)
+    tokens.total = addSaturated(tokens.total, item.total)
   }
-  return { cost, tokens, cacheHitRate: sessionCacheHitRate(tokens) }
+  return { cost, tokens, cacheHitRate: sessionCacheHitRate(tokens), partial: missing > 0, missing }
 }
 
 async function listChildren(listFn: SessionListFn, parentID: string, signal: AbortSignal): Promise<SessionInfoLike[]> {
@@ -928,13 +962,13 @@ export async function registerAuditTools(
         }
         for (const id of ids) {
           if (getFn === undefined) {
-            children.push({ id })
+            children.push({ id, unavailable: true })
             continue
           }
           try {
             children.push(await getFn({ sessionID: id }))
           } catch {
-            children.push({ id })
+            children.push({ id, unavailable: true })
           }
         }
       }
@@ -1114,9 +1148,9 @@ export async function registerAuditTools(
       description:
         "Canonical call: tools.orch_uni.sessions({ recursive: true }). " +
         "List child sessions of a session (sessionID, parentID, agent, model, title, cost, tokens {input, output, " +
-        "reasoning, cacheRead, cacheWrite, total}, cacheHitRate, created, updated). " +
-        "Defaults to the calling session; `recursive: true` walks the whole subtree and adds `totals` (cost, tokens, " +
-        "cacheHitRate) summed over the children. Read-only.",
+        "reasoning, cacheRead, cacheWrite, total}, cacheHitRate, created, updated). A child whose session.get failed " +
+        "carries unavailable:true and zero tokens. Defaults to the calling session; `recursive: true` walks the whole " +
+        "subtree and adds `totals` (cost, tokens, cacheHitRate, partial, missing) summed over the children. Read-only.",
       input: SESSIONS_INPUT,
       options: { namespace: TOOL_NAMESPACE, codemode: true },
       execute: sessionsTool,
@@ -1128,9 +1162,10 @@ export async function registerAuditTools(
         "Session protocol counters of a session: requests, estimated prompt tokens (last/max/median), budget band, " +
         "confirmed compactions and compaction attempts, failed compactions, the live compaction source, reminders " +
         "injected, tool calls and capped tool outputs (totals and per normalized tool name), chars kept out of " +
-        "context, and `usage` — cost, tokens {input, output, reasoning, cacheRead, cacheWrite, total}, cacheHitRate, " +
-        "effectiveUsdPerM and coldMisses {count, inputTokens, costUsd} collected from assistant message events " +
-        "(zeros with available:false when no event carried usage), plus the configured limits (including " +
+        "context, and `usage` — source (none|steps|session), available, cost, tokens {input, output, reasoning, " +
+        "cacheRead, cacheWrite, total}, cacheHitRate, effectiveUsdPerM and coldMisses {count, inputTokens, costUsd} " +
+        "collected from V1 message.updated / V2 session.step.* events, with a terminal session.usage.updated or " +
+        "session.get fallback (source:none with available:false when no numeric usage was seen), plus the configured limits (including " +
         "`limits.costGuard`) and toolsPerTurn. The optional `journal` field carries the persisted protocol events " +
         "({available, counts, events}); it is available:false when journaling is off or storage failed, never an " +
         "E_NOT_FOUND. The `protocol` field carries the loop/artifact snapshot of the protocol guard ({loop, writes, " +

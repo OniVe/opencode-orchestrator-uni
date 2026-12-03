@@ -70,13 +70,15 @@ export const DEFAULT_AUDIT_BUDGET = {
 } as const
 
 /**
- * Cost telemetry defaults: a cold miss is a prompt with at least 100k fresh
- * input tokens, at most 20k cache-read tokens and at least 150k prompt tokens.
- * Reaching 3 cold misses or $0.05 of cold-miss spend queues one cost note.
+ * Cost telemetry defaults: a cold miss is a prompt with at least 130k fresh
+ * tokens (`input + cache.write`), at most 20k cache-read tokens and at least
+ * 150k prompt tokens (read + write included). The 130k floor is the effective
+ * minimum: with a 150k prompt and at most 20k cache read, fresh tokens cannot
+ * be lower. Reaching 3 cold misses or $0.05 of cold-miss spend queues one note.
  */
 export const DEFAULT_COST_GUARD = {
   enabled: true,
-  coldMissInputTokens: 100_000,
+  coldMissInputTokens: 130_000,
   coldMissCacheTokens: 20_000,
   coldMissPromptTokens: 150_000,
   maxColdMisses: 3,
@@ -137,9 +139,19 @@ export interface SessionColdMisses {
   readonly costUsd: number
 }
 
-/** Per-session usage telemetry collected from assistant `message.updated` events. */
+/** Where the usage aggregate came from: per-step events, a session-level cumulative snapshot, or nothing. */
+export type SessionUsageSource = "none" | "steps" | "session"
+
+/** Per-session usage telemetry collected from assistant step/message events. */
 export interface SessionUsage {
-  /** `false` until an assistant `message.updated` carried usage for this session. */
+  /**
+   * `steps` — per-message `message.updated` / `session.step.*` usage;
+   * `session` — a cumulative `session.usage.updated` snapshot or a `session.get`
+   * fallback (no per-message breakdown, so cold-miss detection is unavailable);
+   * `none` — no usage was ever observed.
+   */
+  readonly source: SessionUsageSource
+  /** `true` only when the source exists **and** at least one numeric usage field was seen. */
   readonly available: boolean
   readonly costUsd: number
   readonly tokens: SessionUsageTokens
@@ -181,16 +193,27 @@ export interface SessionBudgetCounters {
   readonly usage: SessionUsage
 }
 
-/** Last cumulative usage snapshot of one assistant message, deduplicated by `info.id`. */
+/** Last cumulative usage snapshot of one assistant message, deduplicated by its id. */
 interface MutableMessageUsage {
   costUsd: number
   input: number
   output: number
   reasoning: number
-  cacheRead: number
+  /** `undefined` until an event carried a finite `cache.read`: absence is not 0 for cold detection. */
+  cacheRead: number | undefined
   cacheWrite: number
   /** The message currently satisfies the cold-miss rule. */
   cold: boolean
+}
+
+/** One parsed cumulative usage snapshot; a field stays `undefined` when it was absent or invalid. */
+interface ParsedUsage {
+  readonly costUsd?: number
+  readonly input?: number
+  readonly output?: number
+  readonly reasoning?: number
+  readonly cacheRead?: number
+  readonly cacheWrite?: number
 }
 
 interface MutableUsage {
@@ -203,6 +226,11 @@ interface MutableUsage {
   coldMissCount: number
   coldMissInputTokens: number
   coldMissCostUsd: number
+  source: SessionUsageSource
+  /** At least one numeric usage field was observed; an id alone is not usage. */
+  hasNumbers: boolean
+  /** Last cumulative session-level snapshot (`session.usage.updated`), applied only at terminal. */
+  sessionSnapshot?: ParsedUsage
   /** Message id → its last cumulative snapshot (repeated events add only the growth). */
   messages: Map<string, MutableMessageUsage>
 }
@@ -656,17 +684,85 @@ export function coldMissLimitReached(
   )
 }
 
-/** One cold miss: a large fresh input on a large prompt with almost no cache read. */
-function isColdMiss(input: number, cacheRead: number, config: CostGuardConfig): boolean {
+/** Aggregate counters saturate at `Number.MAX_SAFE_INTEGER` instead of drifting into imprecise floats. */
+const MAX_SAFE_SUM = Number.MAX_SAFE_INTEGER
+
+/** Saturating non-negative add: a hostile huge value can neither overflow nor make the aggregate negative. */
+function addSaturated(current: number, delta: number): number {
+  if (!Number.isFinite(current)) return MAX_SAFE_SUM
+  if (!Number.isFinite(delta)) return current
+  const next = current + delta
+  if (!Number.isFinite(next) || next > MAX_SAFE_SUM) return MAX_SAFE_SUM
+  return next < 0 ? 0 : next
+}
+
+/** A finite non-negative value clamped to the safe integer range, or `0`. */
+function clampSaturated(value: number): number {
+  if (!Number.isFinite(value) || value <= 0) return 0
+  return Math.min(value, MAX_SAFE_SUM)
+}
+
+/** A hostile usage number: a finite non-negative number, or `undefined` (absent is not zero). */
+function optionalUsageNumber(value: unknown): number | undefined {
+  return typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : undefined
+}
+
+/** Parse one cumulative usage snapshot (V1 `info`, V2 `data`, or a `session.get` answer). */
+function parseUsage(record: Record<string, unknown> | undefined): ParsedUsage {
+  const tokens = asRecord(record?.tokens)
+  const cache = asRecord(tokens?.cache)
+  return {
+    costUsd: optionalUsageNumber(record?.cost),
+    input: optionalUsageNumber(tokens?.input),
+    output: optionalUsageNumber(tokens?.output),
+    reasoning: optionalUsageNumber(tokens?.reasoning),
+    cacheRead: optionalUsageNumber(cache?.read),
+    cacheWrite: optionalUsageNumber(cache?.write),
+  }
+}
+
+/** At least one numeric usage field: an id alone is not usage, a zero is. */
+function hasUsageNumbers(usage: ParsedUsage | undefined): boolean {
   return (
-    input >= config.coldMissInputTokens &&
+    usage !== undefined &&
+    (usage.costUsd !== undefined ||
+      usage.input !== undefined ||
+      usage.output !== undefined ||
+      usage.reasoning !== undefined ||
+      usage.cacheRead !== undefined ||
+      usage.cacheWrite !== undefined)
+  )
+}
+
+/** Merge a newer cumulative snapshot into the stored one; an absent field keeps its last value. */
+function mergeSnapshot(previous: ParsedUsage | undefined, next: ParsedUsage): ParsedUsage {
+  return {
+    costUsd: next.costUsd ?? previous?.costUsd,
+    input: next.input ?? previous?.input,
+    output: next.output ?? previous?.output,
+    reasoning: next.reasoning ?? previous?.reasoning,
+    cacheRead: next.cacheRead ?? previous?.cacheRead,
+    cacheWrite: next.cacheWrite ?? previous?.cacheWrite,
+  }
+}
+
+/**
+ * One cold miss: a large fresh prompt with a **known** small cache read.
+ * `fresh = input + cache.write`, `prompt = input + cache.read + cache.write`;
+ * an event without a finite `cache.read` is never a cold miss.
+ */
+function isColdMiss(cacheRead: number | undefined, fresh: number, prompt: number, config: CostGuardConfig): boolean {
+  return (
+    cacheRead !== undefined &&
+    fresh >= config.coldMissInputTokens &&
     cacheRead <= config.coldMissCacheTokens &&
-    input + cacheRead >= config.coldMissPromptTokens
+    prompt >= config.coldMissPromptTokens
   )
 }
 
 function emptyUsage(): SessionUsage {
   return {
+    source: "none",
     available: false,
     costUsd: 0,
     tokens: { input: 0, output: 0, reasoning: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
@@ -687,27 +783,37 @@ function emptyMutableUsage(): MutableUsage {
     coldMissCount: 0,
     coldMissInputTokens: 0,
     coldMissCostUsd: 0,
+    source: "none",
+    hasNumbers: false,
     messages: new Map<string, MutableMessageUsage>(),
   }
 }
 
 /** Read-only view of the mutable aggregate, with derived rates recomputed per call. */
 function usageView(usage: MutableUsage): SessionUsage {
+  let total = addSaturated(0, usage.input)
+  total = addSaturated(total, usage.output)
+  total = addSaturated(total, usage.reasoning)
+  total = addSaturated(total, usage.cacheRead)
+  total = addSaturated(total, usage.cacheWrite)
   const tokens: SessionUsageTokens = {
     input: usage.input,
     output: usage.output,
     reasoning: usage.reasoning,
     cacheRead: usage.cacheRead,
     cacheWrite: usage.cacheWrite,
-    total: usage.input + usage.output + usage.reasoning + usage.cacheRead + usage.cacheWrite,
+    total,
   }
-  const promptTokens = tokens.input + tokens.cacheRead
+  const promptTokens = usage.input + usage.cacheRead
+  const cacheHitRate = promptTokens > 0 ? usage.cacheRead / promptTokens : 0
+  const effectiveUsdPerM = total > 0 ? (usage.costUsd / total) * 1_000_000 : 0
   return {
-    available: usage.messages.size > 0,
+    source: usage.source,
+    available: usage.source !== "none" && usage.hasNumbers,
     costUsd: usage.costUsd,
     tokens,
-    cacheHitRate: promptTokens > 0 ? tokens.cacheRead / promptTokens : 0,
-    effectiveUsdPerM: tokens.total > 0 ? (usage.costUsd / tokens.total) * 1_000_000 : 0,
+    cacheHitRate: Number.isFinite(cacheHitRate) ? cacheHitRate : 0,
+    effectiveUsdPerM: Number.isFinite(effectiveUsdPerM) ? effectiveUsdPerM : 0,
     coldMisses: {
       count: usage.coldMissCount,
       inputTokens: usage.coldMissInputTokens,
@@ -716,65 +822,167 @@ function usageView(usage: MutableUsage): SessionUsage {
   }
 }
 
-/** A usage number from a hostile event: a finite non-negative number, or `0`. */
-function usageNumber(value: unknown): number {
-  return typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : 0
+/** Queue the one-shot cold-miss note when either configured limit is reached. */
+function triggerCostNote(state: MutableCounters, config: CostGuardConfig): void {
+  if (!config.enabled || state.costNoteWarned) return
+  if (!coldMissLimitReached(config, { count: state.usage.coldMissCount, costUsd: state.usage.coldMissCostUsd })) {
+    return
+  }
+  state.costNoteWarned = true
+  state.pendingCostNote = true
 }
 
 /**
- * Fold one assistant `message.updated` snapshot into the session aggregate.
+ * Fold one cumulative per-message usage snapshot into the session aggregate.
  *
- * `message.updated` arrives several times per message and carries the
- * **cumulative** usage of that message (`info.id` is the message id). The guard
- * keeps the component-wise maximum seen for the id and adds only the growth:
- * a repeated snapshot adds nothing, a later larger one adds exactly the delta,
- * and an out-of-order smaller one never subtracts. Cold misses are recomputed
- * for the message's current cumulative snapshot, so the cold aggregate counts
- * each cold message once and follows its growth without double counting.
+ * `message.updated` (V1, key `info.id`) and `session.step.ended/failed` (V2, key
+ * `assistantMessageID`) arrive several times per message and carry the
+ * **cumulative** usage of that message. The guard keeps the component-wise
+ * maximum seen for the id and adds only the growth: a repeated snapshot adds
+ * nothing, a later larger one adds exactly the delta, and an out-of-order
+ * smaller one never subtracts. Cold misses are recomputed for the message's
+ * current cumulative snapshot, so the cold aggregate counts each cold message
+ * once and follows its growth without double counting.
  *
- * A user message or an event without an assistant role/id is ignored; missing or
- * malformed numbers count as `0` (the contract is "no data is not an error").
+ * Once a session-level aggregate (`source: "session"`) was applied, per-message
+ * events are ignored: that aggregate already includes them, and adding more
+ * would double count. Returns `true` when numeric usage was folded.
  */
+function recordCumulativeMessage(
+  state: MutableCounters,
+  id: string,
+  parsed: ParsedUsage,
+  config: CostGuardConfig,
+): boolean {
+  const usage = state.usage
+  if (usage.source === "session") return false
+  if (!hasUsageNumbers(parsed)) return false
+  const previous = usage.messages.get(id)
+  const snapshot: MutableMessageUsage = {
+    costUsd: Math.max(previous?.costUsd ?? 0, parsed.costUsd ?? 0),
+    input: Math.max(previous?.input ?? 0, parsed.input ?? 0),
+    output: Math.max(previous?.output ?? 0, parsed.output ?? 0),
+    reasoning: Math.max(previous?.reasoning ?? 0, parsed.reasoning ?? 0),
+    cacheRead:
+      parsed.cacheRead === undefined ? previous?.cacheRead : Math.max(previous?.cacheRead ?? 0, parsed.cacheRead),
+    cacheWrite: Math.max(previous?.cacheWrite ?? 0, parsed.cacheWrite ?? 0),
+    cold: false,
+  }
+  usage.costUsd = addSaturated(usage.costUsd, snapshot.costUsd - (previous?.costUsd ?? 0))
+  usage.input = addSaturated(usage.input, snapshot.input - (previous?.input ?? 0))
+  usage.output = addSaturated(usage.output, snapshot.output - (previous?.output ?? 0))
+  usage.reasoning = addSaturated(usage.reasoning, snapshot.reasoning - (previous?.reasoning ?? 0))
+  usage.cacheRead = addSaturated(usage.cacheRead, (snapshot.cacheRead ?? 0) - (previous?.cacheRead ?? 0))
+  usage.cacheWrite = addSaturated(usage.cacheWrite, snapshot.cacheWrite - (previous?.cacheWrite ?? 0))
+
+  const fresh = snapshot.input + snapshot.cacheWrite
+  const prompt = snapshot.input + (snapshot.cacheRead ?? 0) + snapshot.cacheWrite
+  const cold = isColdMiss(snapshot.cacheRead, fresh, prompt, config)
+  const wasCold = previous?.cold === true
+  const previousFresh = previous === undefined ? 0 : previous.input + previous.cacheWrite
+  snapshot.cold = cold
+  if (cold !== wasCold) usage.coldMissCount += cold ? 1 : -1
+  usage.coldMissInputTokens = addSaturated(
+    usage.coldMissInputTokens,
+    (cold ? fresh : 0) - (wasCold ? previousFresh : 0),
+  )
+  usage.coldMissCostUsd = addSaturated(
+    usage.coldMissCostUsd,
+    (cold ? snapshot.costUsd : 0) - (wasCold ? (previous?.costUsd ?? 0) : 0),
+  )
+  usage.messages.set(id, snapshot)
+  usage.hasNumbers = true
+  if (usage.source === "none") usage.source = "steps"
+  triggerCostNote(state, config)
+  return true
+}
+
+/** V1 `message.updated`: assistant info keyed by `info.id`; a user message or a missing id is ignored. */
 function recordMessageUsage(state: MutableCounters, info: unknown, config: CostGuardConfig): void {
   const record = asRecord(info)
   if (record?.role !== "assistant") return
   const id = record.id
   if (typeof id !== "string" || id === "") return
-  const tokens = asRecord(record.tokens)
-  const cache = asRecord(tokens?.cache)
-  const usage = state.usage
-  const previous = usage.messages.get(id)
-  const snapshot: MutableMessageUsage = {
-    costUsd: Math.max(previous?.costUsd ?? 0, usageNumber(record.cost)),
-    input: Math.max(previous?.input ?? 0, usageNumber(tokens?.input)),
-    output: Math.max(previous?.output ?? 0, usageNumber(tokens?.output)),
-    reasoning: Math.max(previous?.reasoning ?? 0, usageNumber(tokens?.reasoning)),
-    cacheRead: Math.max(previous?.cacheRead ?? 0, usageNumber(cache?.read)),
-    cacheWrite: Math.max(previous?.cacheWrite ?? 0, usageNumber(cache?.write)),
-    cold: false,
-  }
-  usage.costUsd += snapshot.costUsd - (previous?.costUsd ?? 0)
-  usage.input += snapshot.input - (previous?.input ?? 0)
-  usage.output += snapshot.output - (previous?.output ?? 0)
-  usage.reasoning += snapshot.reasoning - (previous?.reasoning ?? 0)
-  usage.cacheRead += snapshot.cacheRead - (previous?.cacheRead ?? 0)
-  usage.cacheWrite += snapshot.cacheWrite - (previous?.cacheWrite ?? 0)
+  recordCumulativeMessage(state, id, parseUsage(record), config)
+}
 
-  const cold = isColdMiss(snapshot.input, snapshot.cacheRead, config)
-  const wasCold = previous?.cold === true
-  snapshot.cold = cold
-  if (cold !== wasCold) usage.coldMissCount += cold ? 1 : -1
-  usage.coldMissInputTokens += (cold ? snapshot.input : 0) - (wasCold ? (previous?.input ?? 0) : 0)
-  usage.coldMissCostUsd += (cold ? snapshot.costUsd : 0) - (wasCold ? (previous?.costUsd ?? 0) : 0)
-  usage.messages.set(id, snapshot)
+/** V2 `session.step.ended/failed`: a per-message snapshot keyed by `assistantMessageID`. */
+function recordStepUsage(state: MutableCounters, data: unknown, config: CostGuardConfig): void {
+  const record = asRecord(data)
+  const id = record?.assistantMessageID
+  if (typeof id !== "string" || id === "") return
+  recordCumulativeMessage(state, id, parseUsage(record), config)
+}
 
-  if (
-    config.enabled &&
-    !state.costNoteWarned &&
-    coldMissLimitReached(config, { count: usage.coldMissCount, costUsd: usage.coldMissCostUsd })
-  ) {
-    state.costNoteWarned = true
-    state.pendingCostNote = true
+/**
+ * V2 `session.usage.updated`: a **cumulative session aggregate**. It is stored,
+ * never added; the terminal handler applies it only when no per-step usage was
+ * observed, so a step event and the session aggregate cannot double count.
+ */
+function recordSessionSnapshot(state: MutableCounters, data: unknown): void {
+  const parsed = parseUsage(asRecord(data))
+  const merged = mergeSnapshot(state.usage.sessionSnapshot, parsed)
+  if (!hasUsageNumbers(merged)) return
+  state.usage.sessionSnapshot = merged
+}
+
+/**
+ * Apply a cumulative session-level snapshot (replacing, never adding) and mark
+ * the source `session`. Per-step events observed afterwards are ignored by
+ * `recordCumulativeMessage`; cold-miss detection is unavailable for this
+ * source because there is no per-message breakdown.
+ */
+function applySessionSnapshot(usage: MutableUsage, snapshot: ParsedUsage | undefined): boolean {
+  if (!hasUsageNumbers(snapshot)) return false
+  usage.costUsd = Math.max(usage.costUsd, clampSaturated(snapshot?.costUsd ?? 0))
+  usage.input = Math.max(usage.input, clampSaturated(snapshot?.input ?? 0))
+  usage.output = Math.max(usage.output, clampSaturated(snapshot?.output ?? 0))
+  usage.reasoning = Math.max(usage.reasoning, clampSaturated(snapshot?.reasoning ?? 0))
+  usage.cacheRead = Math.max(usage.cacheRead, clampSaturated(snapshot?.cacheRead ?? 0))
+  usage.cacheWrite = Math.max(usage.cacheWrite, clampSaturated(snapshot?.cacheWrite ?? 0))
+  usage.source = "session"
+  usage.hasNumbers = true
+  return true
+}
+
+/** Terminal event names that may finalize session-level usage. */
+const TERMINAL_EVENTS: ReadonlySet<string> = new Set([
+  "session.idle",
+  "session.execution.succeeded",
+  "session.execution.failed",
+  "session.execution.interrupted",
+])
+
+type SessionGetLike = (input: { readonly sessionID: string }) => Promise<unknown>
+
+/** `ctx.session.get` when this build exposes it; a missing API is never fatal. */
+function sessionGetter(ctx: Plugin.Context): SessionGetLike | undefined {
+  const session = (ctx as { session?: unknown }).session
+  if (typeof session !== "object" || session === null) return undefined
+  const get = (session as Record<string, unknown>).get
+  return typeof get === "function" ? (get.bind(session) as SessionGetLike) : undefined
+}
+
+/**
+ * Terminal settlement, fail-open:
+ * 1. per-step usage wins — the session aggregate is ignored (it includes steps);
+ * 2. otherwise the last `session.usage.updated` snapshot is applied;
+ * 3. otherwise `session.get` is asked for the cumulative session usage.
+ * Applying is a component-wise max of a cumulative snapshot, never an add.
+ */
+async function settleTerminalUsage(
+  state: MutableCounters,
+  sessionID: string,
+  get: SessionGetLike | undefined,
+): Promise<void> {
+  if (state.usage.source === "steps") return
+  if (applySessionSnapshot(state.usage, state.usage.sessionSnapshot)) return
+  if (get === undefined) return
+  try {
+    const info = await get({ sessionID })
+    applySessionSnapshot(state.usage, parseUsage(asRecord(info)))
+  } catch {
+    // fail-open: an unavailable session store leaves the aggregate as it was
   }
 }
 
@@ -1228,6 +1436,8 @@ export async function createSessionBudget(
   const auditAgents = new Set(config.auditBudget.agents.map(normalizeAuditAgent).filter((name) => name !== ""))
   /** Persisted protocol journal; absent in isolation and in older tests. */
   const journal = runtime.journal
+  /** Cumulative session fallback (`ctx.session.get`) used only at a terminal event. */
+  const sessionGet = sessionGetter(ctx)
   /** `sessionID → realpath` of its private directory, evicted with `session.deleted`. */
   const sessionDirectories = new Map<string, string>()
   /** Ids whose `session.deleted` was observed: late events/hooks must not resurrect them. */
@@ -1328,13 +1538,21 @@ export async function createSessionBudget(
                 if (type !== "session.created") continue
                 deletedSessions.delete(sessionID)
               }
-              // A user message, or a build whose event carries no assistant info,
+              // A user message or a build whose event carries no assistant info
               // has no usage: it must not create a tracked session bucket.
+              // `session.usage.updated` is kept for terminal settlement even when
+              // its numbers are unusable.
               if (type === "message.updated" && asRecord(record.data?.info)?.role !== "assistant") continue
               const state = stateFor(sessionID)
               try {
                 if (type === "message.updated") {
                   recordMessageUsage(state, record.data?.info, config.costGuard)
+                } else if (type === "session.step.ended" || type === "session.step.failed") {
+                  recordStepUsage(state, record.data, config.costGuard)
+                } else if (type === "session.usage.updated") {
+                  recordSessionSnapshot(state, record.data)
+                } else if (typeof type === "string" && TERMINAL_EVENTS.has(type)) {
+                  await settleTerminalUsage(state, sessionID, sessionGet)
                 } else if (type === "session.compaction.ended") {
                   const key = compactionEventKey(record)
                   if (key !== undefined && !firstSighting(state, key)) continue
@@ -1440,11 +1658,19 @@ export async function createSessionBudget(
           }
           // Cost telemetry is its own policy: the note is delivered even when the
           // prompt/compaction guard is disabled, gated only by `costGuard.enabled`.
-          const costPending = state.pendingCostNote && config.costGuard.enabled
+          // Re-check the trigger at delivery: a transient cold miss may have grown
+          // a cache read by now, in which case the pending note is dropped and the
+          // one-shot is not spent.
+          let costPending = state.pendingCostNote && config.costGuard.enabled
           const coldMisses: SessionColdMisses = {
             count: state.usage.coldMissCount,
             inputTokens: state.usage.coldMissInputTokens,
             costUsd: state.usage.coldMissCostUsd,
+          }
+          if (costPending && !coldMissLimitReached(config.costGuard, coldMisses)) {
+            state.pendingCostNote = false
+            state.costNoteWarned = false
+            costPending = false
           }
           if (costPending) parts.push(costNoteText(locale, coldMisses))
           if (parts.length === 0) return

@@ -273,11 +273,16 @@ Commands, HTML-комментарий вроде `<!-- npm install -->` кома
                   "created": "2026-10-15T04:01:06.627Z", "updated": "…" } ] }
 ```
 
-`tokens` всегда несёт пять компонентов и `total` (их сумму);
-`cacheHitRate = cacheRead / (input + cacheRead)` (`0` без prompt-токенов).
-Сборка, которая не отдаёт cache/reasoning-токены, показывает нули, а не ошибку.
-При `recursive: true` ответ добавляет `totals` — сумму по возвращённым детям
-(`cost`, `tokens`, `cacheHitRate`); без `recursive` поля `totals` нет.
+`tokens` всегда несёт пять компонентов и `total` (их сумму); суммы saturating —
+ограничены `Number.MAX_SAFE_INTEGER`, поэтому `1e308` не превращается в
+`Infinity`. `cacheHitRate = cacheRead / (input + cacheRead)` (`0` без
+prompt-токенов) всегда finite. `cost` — finite `>= 0`, иначе `null`
+(отрицательный/NaN не суммируется). Сборка, которая не отдаёт
+cache/reasoning-токены, показывает нули, а не ошибку. При `recursive: true`
+ответ добавляет `totals` — сумму по возвращённым детям (`cost`, `tokens`,
+`cacheHitRate`) с `partial: boolean` и `missing: number`; `partial=true`, если
+хотя бы у одного ребёнка `session.get` не ответил (такой ребёнок несёт
+`unavailable: true` и нулевые токены). Без `recursive` поля `totals` нет.
 
 `source` говорит, какой маршрут дал ответ:
 
@@ -318,7 +323,7 @@ Commands, HTML-комментарий вроде `<!-- npm install -->` кома
     "toolCallsByTool": { "shell": 18, "bash": 6, "webfetch": 2, "read": 5 },
     "toolOutputsCappedByTool": { "shell": 1, "bash": 0, "webfetch": 0, "read": 0 },
     "usage": {
-      "available": true, "costUsd": 0.1234,
+      "source": "steps", "available": true, "costUsd": 0.1234,
       "tokens": { "input": 250000, "output": 20000, "reasoning": 10000,
                   "cacheRead": 1000000, "cacheWrite": 15000, "total": 1295000 },
       "cacheHitRate": 0.8, "effectiveUsdPerM": 0.0953,
@@ -326,7 +331,7 @@ Commands, HTML-комментарий вроде `<!-- npm install -->` кома
     }
   },
   "limits": { "promptTokensSoft": 150000, "maxCompactions": 1, "maxToolOutputChars": 20000,
-              "costGuard": { "enabled": true, "coldMissInputTokens": 100000,
+              "costGuard": { "enabled": true, "coldMissInputTokens": 130000,
                              "coldMissCacheTokens": 20000, "coldMissPromptTokens": 150000,
                              "maxColdMisses": 3, "maxColdCostUsd": 0.05 } },
   "overBudget": true, "compactionLimitReached": true, "toolsPerTurn": 2.58,
@@ -384,19 +389,41 @@ database`) — `E_INTERNAL`; известная сессия без запрос
 Коды: `E_INPUT`, `E_NOT_FOUND`, `E_INTERNAL`, `E_NO_API`, `E_UNAVAILABLE`
 (guard не зарегистрирован или его хуки не установились), `E_ABORTED`.
 
-`usage` — телеметрия стоимости, собранная из событий `message.updated` (assistant
-info: `cost`, `tokens.input/output/reasoning`, `cache.read/write`, модель, вариант,
-агент). Дополнительных LLM-вызовов нет. `message.updated` приходит несколько раз на
-сообщение и несёт кумулятивный снимок: guard помнит последний снимок по `info.id` и
-добавляет только прирост, поэтому повторная доставка не двоит счёт (а запоздавший
-меньший снимок не вычитает). `available: false` и нули означают, что ни одно
-событие ещё не принесло usage, — это не ошибка. `cacheHitRate` — доля cache read в
-prompt-токенах; `effectiveUsdPerM` — стоимость на 1M суммарных токенов.
+`usage` — телеметрия стоимости. Источники (`usage.source`):
+
+- `steps` — per-message события: V1 `message.updated` (assistant `info`, ключ
+  `info.id`) и V2 `session.step.ended` / `session.step.failed` (ключ
+  `assistantMessageID`); `step.failed` без `cost`/`tokens` игнорируется.
+- `session` — кумулятивный агрегат сессии: `session.usage.updated` применяется
+  только на terminal-событии (`session.idle`,
+  `session.execution.succeeded/failed/interrupted`) и только если per-step usage
+  не наблюдался; иначе он игнорируется, чтобы не двоить. Если не было ни
+  step-событий, ни `session.usage.updated`, на terminal делается fail-open
+  `ctx.session.get({sessionID})` и берётся его кумулятивный `cost`/`tokens`.
+  После `source: "session"` поздние step-события игнорируются (агрегат их уже
+  содержит); cold-miss детекция для этого источника недоступна — нет разбивки по
+  сообщениям.
+- `none` — usage не наблюдался; `available: false` (один id — ещё не usage).
+
+`available = source != "none"` **и** есть хотя бы одно числовое usage-поле.
+Дополнительных LLM-вызовов нет.
+
+Per-message снимки кумулятивны: guard хранит component-wise max по ключу
+сообщения и добавляет только прирост. Повторная доставка не двоит счёт,
+запоздавший меньший снимок не вычитает, а смешение V1 и V2 по одному id не
+двоит. `cacheHitRate` — доля cache read в prompt-токенах; `effectiveUsdPerM` —
+стоимость на 1M суммарных токенов. Rates всегда finite или `0`, суммы saturating
+до `Number.MAX_SAFE_INTEGER`.
+
 `coldMisses` — диагностика холодных промахов: `count`, `inputTokens`, `costUsd`.
-Холодный промах: `input >= coldMissInputTokens` (по умолчанию 100k) **и**
-`cache.read <= coldMissCacheTokens` (20k) **и** `input + cache.read >=
-coldMissPromptTokens` (150k). Порог — эвристика, метрика диагностическая, а не
-вердикт. `limits.costGuard` повторяет действующую конфигурацию.
+`fresh = input + cache.write`, `prompt = input + cache.read + cache.write`.
+Холодный промах: `cache.read` — присутствующее конечное число (**нет**
+`tokens.cache` → не промах) **и** `fresh >= coldMissInputTokens` (по умолчанию
+130k) **и** `cache.read <= coldMissCacheTokens` (20k) **и** `prompt >=
+coldMissPromptTokens` (150k). `coldMisses.inputTokens` — сумма `fresh`. Порог
+130k — эффективный пол: при prompt ≥150k и cache.read ≤20k меньший fresh
+недостижим. Порог — эвристика, метрика диагностическая, а не вердикт.
+`limits.costGuard` повторяет действующую конфигурацию.
 
 ## Гигиена сессии
 
@@ -465,7 +492,7 @@ Runtime-часть — три хука (`session.context`, `session.compaction`,
         "auditBudget": { "enabled": true, "softToolCalls": 150, "agents": ["empiric", "invariant"] },
         "costGuard": {
           "enabled": true,
-          "coldMissInputTokens": 100000,
+          "coldMissInputTokens": 130000,
           "coldMissCacheTokens": 20000,
           "coldMissPromptTokens": 150000,
           "maxColdMisses": 3,
@@ -520,13 +547,16 @@ snapshot, ревизия и матрица заявок идут в оба пр�
 заменяются дефолтом с warning.
 
 **Стоимость и холодный кэш.** `options.costGuard` (по умолчанию `{ "enabled":
-true, "coldMissInputTokens": 100000, "coldMissCacheTokens": 20000,
+true, "coldMissInputTokens": 130000, "coldMissCacheTokens": 20000,
 "coldMissPromptTokens": 150000, "maxColdMisses": 3, "maxColdCostUsd": 0.05 }`)
 классифицирует холодный промах по правилу выше и при достижении
 `maxColdMisses` или `maxColdCostUsd` один раз на сессию ставит system-note к
 следующему `session.context`: «Холодный кэш на большом промпте. Закрой срез по
-handoff/state и начни новую сессию; не переигрывай всю историю». Note не
-повторяется; `enabled: false` оставляет метрики, но отключает note; `0` в
+handoff/state и начни новую сессию; не переигрывай всю историю». Перед доставкой
+триггер перепроверяется по текущим `coldMisses`: если промах стал тёплым
+(cold→warm), pending снимается без note, и one-shot не расходуется; при
+достигнутом пороге уходят текущие значения. После доставки note не повторяется;
+`enabled: false` оставляет метрики, но отключает note; `0` в
 `maxColdMisses`/`maxColdCostUsd` выключает соответствующий триггер. Факт
 доставки пишется в журнал как `cost-note` (только счётчики и стоимость, без
 текста промпта и путей). Инструменты не блокируются.
@@ -534,8 +564,9 @@ handoff/state и начни новую сессию; не переигрывай
 **Как мерить.** По сессии `tools.orch_uni.session_stats` отдаёт
 `counters.toolCalls`, `counters.requests`, `counters.toolCallsByTool`,
 `counters.promptTokensMax` (плюс `reminders` и урезанные выводы по инструментам) и
-`counters.usage` (`costUsd`, `tokens`, `cacheHitRate`, `effectiveUsdPerM`,
-`coldMisses`). `tools.orch_uni.validate_report` даёт долю `valid` и находки отчёта.
+`counters.usage` (`source`, `available`, `costUsd`, `tokens`, `cacheHitRate`,
+`effectiveUsdPerM`, `coldMisses`). `tools.orch_uni.validate_report` даёт долю
+`valid` и находки отчёта.
 Цель — медиана ≤150 tool-вызовов у `empiric`/`invariant` **без падения доли valid и
 числа находок**. Сравнивай когорты до/после изменения (тот же проект, тот же тип
 среза, минимум несколько сессий в каждой) и приводи медиану и разброс, а не один

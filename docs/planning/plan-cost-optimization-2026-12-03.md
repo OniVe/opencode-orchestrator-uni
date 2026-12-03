@@ -21,6 +21,13 @@
 | Вызовы с промптом >150k | ~54% |
 | Медиана / p90 / p99 кэш-контекста | ~159k / ~556k / ~846k |
 
+Цифры пилота **slice-specific**: один пользователь, один проект и период с
+преимущественно аудиторскими срезами; на другой кодовой базе доли будут иными.
+Точный baseline по полной базе OpenCode: **0.67% вызовов** с холодным кэшем и
+**4.92% стоимости** (против ~1.7% / ~33% в пилоте). Расхождение объясняется
+составом среза: пилот — длинные аудиторские промпты с дорогим свежим input, а
+полная база разбавлена короткими вызовами, где доля cache read выше.
+
 Главный вывод: **оптимизировать «сырой объём токенов» бессмысленно**. Кэш уже даёт 96.6% токенов за 30% денег. Деньги уходят в:
 
 1. свежий input при холодных промахах кэша на огромных промптах;
@@ -45,14 +52,30 @@
 
 **Изменение.**
 
-- Добавить сбор usage из события `message.updated` (assistant info: `cost`, `tokens.input`, `output`, `reasoning`, `cache.read`, `cache.write`, `model`, `variant`, `agent`). Если событие не несёт usage — fallback на `session.get()` на `session.idle`/терминальных событиях.
-- Новый модуль `lib/cost-budget.ts` (или расширение `session-budget.ts`) с per-session агрегатами:
-  - `requests`, `costUsd`, `tokens.*`, `cacheHitRate`, `effectiveUsdPerM`;
-  - `coldMisses`: количество, суммарный input, суммарная стоимость;
-  - `byModel` / `byAgent` — опционально, с ограничением размера.
+- Собирать usage из V1 `message.updated` (assistant info: `cost`, `tokens.input`,
+  `output`, `reasoning`, `cache.read`, `cache.write`) и V2 `session.step.ended` /
+  `session.step.failed` (ключ `assistantMessageID`, без `cost`/`tokens` —
+  игнор). Кумулятивный `session.usage.updated` только сохраняется; terminal
+  (`session.idle`, `session.execution.succeeded/failed/interrupted`) применяет его
+  лишь если per-step usage не наблюдался. Если не было ни step-событий, ни
+  `session.usage.updated`, terminal делает fail-open `ctx.session.get()`.
+  Источник — `usage.source: "none" | "steps" | "session"`; `available` истинно
+  только при source != `none` и хотя бы одном числовом usage-поле (id сам по
+  себе — не usage). **Fallback реализован**; у `source: "session"` нет
+  cold-miss детекции (нет разбивки по сообщениям).
+- Расширение `session-budget.ts` (отдельный `cost-budget.ts` не понадобился) с
+  per-session агрегатами:
+  - `costUsd`, `tokens.*`, `cacheHitRate`, `effectiveUsdPerM`;
+  - `coldMisses`: количество, суммарный fresh input, суммарная стоимость;
+  - `byModel` / `byAgent` — не реализовано в первой итерации (не было запроса).
+- Per-message снимки кумулятивны: component-wise max по id сообщения, в агрегат
+  идёт только прирост; повторная доставка не двоит, запоздавший меньший снимок
+  не вычитает. Суммы saturating до `Number.MAX_SAFE_INTEGER`, rates всегда
+  finite или 0.
 - Расширить `tools.orch_uni.session_stats` блоком `usage`:
   ```jsonc
   "usage": {
+    "source": "steps", "available": true,
     "costUsd": 0.1234,
     "tokens": { "input": 0, "output": 0, "reasoning": 0, "cacheRead": 0, "cacheWrite": 0, "total": 0 },
     "cacheHitRate": 0.97,
@@ -60,19 +83,30 @@
     "coldMisses": { "count": 2, "inputTokens": 180000, "costUsd": 0.027 }
   }
   ```
-- Расширить `tools.orch_uni.sessions`: в `sessionSummary` добавить `reasoning`, `cacheRead`, `cacheWrite`, `total`, `cacheHitRate`; при `recursive: true` — агрегат `totals` по поддереву.
-- Не добавлять отдельный `cost_stats` в первой итерации: `sessions` + `session_stats` покрывают запрос; отдельный инструмент — только если появится реальная потребность в топ-N по стоимости.
+- Расширить `tools.orch_uni.sessions`: в `sessionSummary` добавить `reasoning`,
+  `cacheRead`, `cacheWrite`, `total`, `cacheHitRate`; при `recursive: true` —
+  агрегат `totals` с `partial`/`missing`; `cost` нормализуется (finite `>= 0`,
+  иначе `null`), недоступный child помечается `unavailable: true`.
+- Не добавлять отдельный `cost_stats` в первой итерации: `sessions` +
+  `session_stats` покрывают запрос; отдельный инструмент — только если появится
+  реальная потребность в топ-N по стоимости.
 
-**Файлы:** `lib/session-budget.ts`, `lib/tools.ts`, `index.ts`, `test/session-budget.test.ts`, `test/tools.test.ts`, `docs/{ru,en}/reference.md`.
+**Файлы:** `lib/session-budget.ts`, `lib/tools.ts`, `lib/event-journal.ts`,
+`test/session-budget.test.ts`, `test/tools.test.ts`, `test/protocol-guard.test.ts`,
+`docs/{ru,en}/reference.md`, `README.md`, `README.ru.md`.
 
 **Приёмка.**
 
-- Синтетические `message.updated` суммируются в `usage` без потерь.
-- `usage` не меняет форму ответа при отсутствии событий: `available: false`/нули, без ошибки.
-- `sessions(recursive)` отдаёт `totals`, равный сумме детей.
+- Синтетические V1/V2 события суммируются в `usage` без потерь и без двойного
+  счёта при повторной доставке.
+- `usage` не меняет форму ответа при отсутствии событий: `source: "none"`,
+  `available: false`/нули, без ошибки.
+- `sessions(recursive)` отдаёт `totals`, равный сумме детей, с `partial/missing`.
 - Стоимость не запрашивается дополнительными LLM-вызовами.
 
-**Риск.** Форма `message.updated` может отличаться между сборками OpenCode. Fallback и контракт «нет данных — не ошибка» обязательны.
+**Риск.** Форма событий может отличаться между сборками OpenCode: V1
+`message.updated`, V2 `session.step.*`/`session.usage.updated` и `session.get`
+покрывают наблюдаемые сборки; контракт «нет данных — не ошибка» обязателен.
 
 ### P0. Детектор холодных промахов кэша
 
@@ -80,16 +114,27 @@
 
 **Изменение.**
 
-- Классифицировать вызов как cold miss: `input >= coldMissInputTokens` (по умолчанию 100k) **и** `cache.read <= coldMissCacheTokens` (по умолчанию 20k) **и** `input + cache.read >= coldMissPromptTokens` (по умолчанию 150k).
-- Считать `coldMisses.count`, `coldMisses.inputTokens`, `coldMisses.costUsd` в `usage`.
-- При превышении порога (`maxColdMisses`, `maxColdCostUsd`) один раз на сессию добавить system-note:
+- Классифицировать вызов как cold miss: `cache.read` присутствует конечным
+  числом (нет `tokens.cache` → не промах) **и** `fresh = input + cache.write >=
+  coldMissInputTokens` (по умолчанию **130k**) **и** `cache.read <=
+  coldMissCacheTokens` (20k) **и** `prompt = input + cache.read + cache.write >=
+  coldMissPromptTokens` (150k). 130k — эффективный пол: при prompt ≥150k и
+  cache.read ≤20k меньший fresh недостижим.
+- Считать `coldMisses.count`, `coldMisses.inputTokens` (сумма `fresh`),
+  `coldMisses.costUsd` в `usage`.
+- При достижении порога (`maxColdMisses`, `maxColdCostUsd`) один раз на сессию
+  добавить system-note:
   > «Холодный кэш на большом промпте. Закрой срез по handoff/state и начни новую сессию; не переигрывай всю историю.»
-- Записывать факт в event journal как `cost-note` (без текста промпта и путей).
+  Перед доставкой триггер перепроверяется по текущим `coldMisses`: cold→warm
+  снимает pending без note и не расходует one-shot; достигнутый порог отдаёт
+  текущие значения.
+- Записывать факт в event journal как `cost-note` (без текста промпта и путей:
+  `coldMisses`, `coldMissInputTokens`, `coldMissCostMicroUsd`).
 - Конфиг:
   ```jsonc
   "costGuard": {
     "enabled": true,
-    "coldMissInputTokens": 100000,
+    "coldMissInputTokens": 130000,
     "coldMissCacheTokens": 20000,
     "coldMissPromptTokens": 150000,
     "maxColdMisses": 3,
@@ -98,16 +143,19 @@
   ```
 - Не блокировать инструменты: первая итерация — диагностика и одна подсказка.
 
-**Файлы:** `lib/cost-budget.ts`/`lib/session-budget.ts`, `index.ts`, `test/session-budget.test.ts`, docs.
+**Файлы:** `lib/session-budget.ts`, `lib/event-journal.ts`,
+`test/session-budget.test.ts`, `docs/{ru,en}/reference.md`.
 
 **Приёмка.**
 
-- Холодный вызов классифицируется; обычный вызов с большим `cache.read` — нет.
+- Холодный вызов классифицируется; обычный вызов с большим `cache.read` и
+  вызов без `cache.read` — нет.
 - Подсказка доставляется один раз; повторные промахи не ломают префикс-кэш.
-- При `enabled: false` поведение не меняется.
+- `enabled: false` оставляет метрики и отключает подсказку.
 - В `session_stats` видны `coldMisses` и стоимость.
 
-**Риск.** Порог — эвристика. Нельзя обещать «поймать все» промахи; метрика должна быть диагностической, а не вердиктом.
+**Риск.** Порог — эвристика. Нельзя обещать «поймать все» промахи; метрика
+должна быть диагностической, а не вердиктом.
 
 ### P1. Жёсткий бюджет среза и авто-handoff
 
@@ -259,7 +307,7 @@
 | Метрика | Цель | Где |
 |---|---:|---|
 | Стоимость на успешный срез | **−25%** (stretch −40%) | `usage.costUsd`, eval |
-| Доля cold-miss в стоимости | **<10%** (было ~33%) | `usage.coldMisses` |
+| Доля cold-miss в стоимости | **<10%** (было ~33% в пилоте / 4.92% на full DB) | `usage.coldMisses` |
 | p95 prompt tokens | **≤200k** | `session_stats.promptTokens*` |
 | Медиана tool-вызовов аудита | **≤150** | `counters.toolCalls` |
 | `recall` / `recall MAJOR` | **не ниже baseline** | eval |
@@ -269,29 +317,37 @@
 
 ## 6. Риски и открытые вопросы
 
-1. **Форма `message.updated`.** В разных сборках OpenCode событие может не нести usage. Нужен fallback `session.get` и контракт «нет данных — не ошибка».
+1. **Форма событий usage.** V1 `message.updated`, V2 `session.step.ended/failed` и
+   `session.usage.updated` плюс terminal-фолбэк `session.get` покрывают
+   наблюдаемые сборки; контракт «нет данных — не ошибка» реализован. Новая
+   сборка может добавить поле — парсер игнорирует неизвестное.
 2. **Pre-tool hook.** Если host не даёт `tool.execute.before`/permission API, жёсткий стоп остаётся промптовым; это слабее. Нужен spike по API перед обещанием блокировки.
 3. **Качество handoff.** Жёсткий стоп может оборвать аудит. Смягчение: шаблон handoff, `not_verified`, A/B, по умолчанию не включать hard stop.
-4. **Эвристика cold miss.** Порог 100k/20k — отправная точка; калибровать на 2–3 семействах, не на одном прогоне.
+4. **Эвристика cold miss.** Порог 130k/20k/150k — отправная точка; калибровать на 2–3 семействах, не на одном прогоне. 130k — эффективный пол при 150k prompt и 20k cache read.
 5. **Провайдерский кэш.** Поведение кэша может меняться; метрика относительная, не гарантия.
 6. **Приватность.** В event journal и отчёты не писать текст промптов, пути и тела файлов; только счётчики и флаги.
 7. **Не overfit.** Пилот — один пользователь; eval-кейсы и другие проекты могут дать другую экономию.
+8. **Tombstone lift by design.** `session.created` — единственное событие, снимающее
+   tombstone `session.deleted`; позднее событие для удалённого id до
+   `session.created` игнорируется. Это осознанное решение, а не баг.
+9. **Unbounded per-message map (accepted risk).** Карта последних снимков по
+   `info.id`/`assistantMessageID` не ограничена по размеру: bound сломал бы
+   гарантию «повторная доставка не двоит счёт». Принято для P0; при росте памяти
+   — отдельная задача с lossy-эвикцией и явным предупреждением.
 
 ## 7. Файловая карта
 
 | Файл | Изменение |
 |---|---|
-| `lib/cost-budget.ts` (новый) | сбор usage, cold miss, агрегаты |
-| `lib/session-budget.ts` | опции `costGuard`, `costPolicy`, hard budget, счётчики |
-| `lib/tools.ts` | `session_stats.usage`, `sessions.totals`, поля usage |
-| `index.ts` | парсинг опций, подписка на `message.updated`, wiring |
-| `lib/protocol-guard.ts` | использование `budgetStop`/revision для re-audit (если нужно) |
-| `agents/{ru,en}/*.md` | бюджеты, evidence pack, модель-политика |
-| `docs/{ru,en}/*.md` | контракты, конфиг, протокол |
-| `test/cost-budget.test.ts` (новый) | синтетические события, cold miss, fail-open |
-| `test/session-budget.test.ts` | hard budget, notes, счётчики |
-| `test/tools.test.ts` | `session_stats`/`sessions` контракт |
-| `eval/run.ts`, `eval/report.ts` | cost gate и cost per finding |
+| `lib/session-budget.ts` | V1/V2 usage, terminal-фолбэк `session.get`, `costGuard`, `source`/`available`, cold miss, saturating-агрегаты |
+| `lib/event-journal.ts` | whitelisted kind `cost-note` (целые счётчики и micro-USD, без текста/путей) |
+| `lib/tools.ts` | `session_stats.counters.usage` + `limits.costGuard`; `sessions` token/cache поля, `totals` с `partial`/`missing`, `unavailable`, нормализация cost |
+| `index.ts` | без изменений: подписка на события и парсинг options уже подключены |
+| `test/session-budget.test.ts` | V1/V2 порядок, fallback, dedup, cold/warm, note, saturating, fail-open |
+| `test/tools.test.ts` | `sessions`/`session_stats` контракт, totals partial/unavailable, saturation |
+| `test/protocol-guard.test.ts` | фикстура расширенного SessionBudgetReport |
+| `docs/{ru,en}/reference.md` | usage/source, cold rule, totals, конфиг |
+| `README.md`, `README.ru.md` | список journal kinds + `costGuard` |
 
 ## 8. Не делать сейчас
 

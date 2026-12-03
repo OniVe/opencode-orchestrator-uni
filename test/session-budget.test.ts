@@ -103,6 +103,8 @@ interface BudgetHarnessOptions {
   readonly stream?: AsyncIterable<unknown>
   /** Make every hook registration throw. */
   readonly failingHooks?: boolean
+  /** `ctx.session.get` for the terminal usage fallback. */
+  readonly sessionGet?: (input: { readonly sessionID: string }) => Promise<unknown>
 }
 
 function createBudgetHarness(options: BudgetHarnessOptions = {}): BudgetHarness {
@@ -134,6 +136,7 @@ function createBudgetHarness(options: BudgetHarnessOptions = {}): BudgetHarness 
           },
         }
       },
+      ...(options.sessionGet === undefined ? {} : { get: options.sessionGet }),
     },
     tool: {
       hook: async (name: string, callback: HookCallback) => {
@@ -678,6 +681,65 @@ function usageEvent(sessionID: string, id: string, usage: UsageFixture = {}) {
   }
 }
 
+/** One synthetic V2 `session.step.ended`/`session.step.failed` payload (cumulative per message). */
+function stepEvent(
+  sessionID: string,
+  id: string,
+  usage: UsageFixture = {},
+  type: "session.step.ended" | "session.step.failed" = "session.step.ended",
+) {
+  const base = {
+    sessionID,
+    assistantMessageID: id,
+    finish: type === "session.step.ended" ? "stop" : "content-filter",
+  }
+  if (usage.tokens === null) {
+    // `step.failed` may omit cost/tokens entirely.
+    return { type, data: { ...base, error: { type: "api", message: "boom" } } }
+  }
+  return {
+    type,
+    data: {
+      ...base,
+      cost: usage.cost ?? 0,
+      tokens:
+        usage.tokens !== undefined
+          ? usage.tokens
+          : {
+              input: usage.input ?? 0,
+              output: usage.output ?? 0,
+              reasoning: usage.reasoning ?? 0,
+              cache: { read: usage.cacheRead ?? 0, write: usage.cacheWrite ?? 0 },
+            },
+    },
+  }
+}
+
+/** One synthetic V2 `session.usage.updated` cumulative session aggregate. */
+function usageUpdatedEvent(sessionID: string, usage: UsageFixture = {}) {
+  return {
+    type: "session.usage.updated",
+    data: {
+      sessionID,
+      cost: usage.cost ?? 0,
+      tokens:
+        usage.tokens !== undefined
+          ? usage.tokens
+          : {
+              input: usage.input ?? 0,
+              output: usage.output ?? 0,
+              reasoning: usage.reasoning ?? 0,
+              cache: { read: usage.cacheRead ?? 0, write: usage.cacheWrite ?? 0 },
+            },
+    },
+  }
+}
+
+/** One synthetic terminal event (`session.idle` by default). */
+function terminalEvent(sessionID: string, type = "session.idle") {
+  return { type, data: { sessionID } }
+}
+
 describe("cost telemetry", () => {
   test("assistant usage is aggregated with derived rates", async () => {
     const harness = createBudgetHarness({ events: true })
@@ -697,6 +759,7 @@ describe("cost telemetry", () => {
     await drain(harness)
 
     const usage = budget.stats(s).usage
+    expect(usage.source).toBe("steps")
     expect(usage.available).toBe(true)
     expect(usage.costUsd).toBeCloseTo(0.01)
     expect(usage.tokens).toEqual({
@@ -888,11 +951,398 @@ describe("cost telemetry", () => {
     await drain(harness)
 
     const usage = budget.stats(s).usage
-    expect(usage.available).toBe(true)
+    expect(usage.source).toBe("none")
+    expect(usage.available).toBe(false)
     expect(usage.costUsd).toBe(0)
     expect(usage.tokens).toEqual({ input: 0, output: 0, reasoning: 0, cacheRead: 0, cacheWrite: 0, total: 0 })
     expect(usage.cacheHitRate).toBe(0)
     expect(usage.effectiveUsdPerM).toBe(0)
+    await budget.cleanup()
+  })
+
+  test("V2 session.step.ended is per-message usage keyed by assistantMessageID", async () => {
+    const harness = createBudgetHarness({ events: true })
+    const budget = await createSessionBudget(harness.ctx, config(), "ru")
+    const s = sessionFor("v2_step")
+
+    harness.events.push(
+      stepEvent(s, "msg_step_1", {
+        cost: 0.01,
+        input: 1000,
+        output: 100,
+        reasoning: 50,
+        cacheRead: 5000,
+        cacheWrite: 200,
+      }),
+    )
+    await drain(harness)
+    expect(budget.stats(s).usage).toMatchObject({
+      source: "steps",
+      available: true,
+      costUsd: 0.01,
+      tokens: { input: 1000, output: 100, reasoning: 50, cacheRead: 5000, cacheWrite: 200, total: 6350 },
+    })
+
+    // A redelivered step for the same assistant message adds nothing.
+    harness.events.push(
+      stepEvent(s, "msg_step_1", {
+        cost: 0.01,
+        input: 1000,
+        output: 100,
+        reasoning: 50,
+        cacheRead: 5000,
+        cacheWrite: 200,
+      }),
+    )
+    await drain(harness)
+    expect(budget.stats(s).usage.tokens.input).toBe(1000)
+
+    // A larger cumulative value adds only its delta.
+    harness.events.push(stepEvent(s, "msg_step_1", { cost: 0.02, input: 1500, output: 120, cacheRead: 5000 }))
+    await drain(harness)
+    expect(budget.stats(s).usage).toMatchObject({ costUsd: 0.02, tokens: { input: 1500, output: 120 } })
+    await budget.cleanup()
+  })
+
+  test("V2 step after usage.updated wins: the session aggregate is not added", async () => {
+    const harness = createBudgetHarness({ events: true })
+    const budget = await createSessionBudget(harness.ctx, config(), "ru")
+    const s = sessionFor("v2_step_first")
+
+    harness.events.push(usageUpdatedEvent(s, { cost: 0.02, input: 2000, output: 20, cacheRead: 200 }))
+    harness.events.push(stepEvent(s, "msg_step", { cost: 0.01, input: 1000, output: 10, cacheRead: 100 }))
+    harness.events.push(terminalEvent(s))
+    await drain(harness)
+
+    expect(budget.stats(s).usage).toMatchObject({
+      source: "steps",
+      available: true,
+      costUsd: 0.01,
+      tokens: { input: 1000, output: 10, cacheRead: 100 },
+    })
+    await budget.cleanup()
+  })
+
+  test("V2 step before usage.updated wins: the terminal ignores the session aggregate", async () => {
+    const harness = createBudgetHarness({ events: true })
+    const budget = await createSessionBudget(harness.ctx, config(), "ru")
+    const s = sessionFor("v2_usage_after")
+
+    harness.events.push(stepEvent(s, "msg_step", { cost: 0.01, input: 1000, output: 10, cacheRead: 100 }))
+    harness.events.push(usageUpdatedEvent(s, { cost: 0.02, input: 2000, output: 20, cacheRead: 200 }))
+    harness.events.push(terminalEvent(s))
+    await drain(harness)
+
+    expect(budget.stats(s).usage).toMatchObject({ source: "steps", costUsd: 0.01, tokens: { input: 1000 } })
+
+    // A second terminal is idempotent: the aggregate is still the step sum.
+    harness.events.push(terminalEvent(s))
+    await drain(harness)
+    expect(budget.stats(s).usage).toMatchObject({ costUsd: 0.01, tokens: { input: 1000 } })
+    await budget.cleanup()
+  })
+
+  test("V2 usage.updated is stored, applied only at terminal, and replaces (never adds)", async () => {
+    const harness = createBudgetHarness({ events: true })
+    const budget = await createSessionBudget(harness.ctx, config(), "ru")
+    const s = sessionFor("v2_usage_only")
+
+    harness.events.push(
+      usageUpdatedEvent(s, { cost: 0.02, input: 2000, output: 100, reasoning: 50, cacheRead: 10_000, cacheWrite: 100 }),
+    )
+    await drain(harness)
+    // Stored but not applied: no source, no availability yet.
+    expect(budget.stats(s).usage).toMatchObject({ source: "none", available: false, costUsd: 0 })
+
+    harness.events.push(terminalEvent(s))
+    await drain(harness)
+    expect(budget.stats(s).usage).toMatchObject({
+      source: "session",
+      available: true,
+      costUsd: 0.02,
+      tokens: { input: 2000, output: 100, reasoning: 50, cacheRead: 10_000, cacheWrite: 100, total: 12_250 },
+    })
+
+    // A newer cumulative snapshot replaces the aggregate on the next terminal.
+    harness.events.push(
+      usageUpdatedEvent(s, { cost: 0.03, input: 3000, output: 150, reasoning: 60, cacheRead: 12_000, cacheWrite: 200 }),
+    )
+    harness.events.push(terminalEvent(s))
+    await drain(harness)
+    expect(budget.stats(s).usage).toMatchObject({
+      source: "session",
+      costUsd: 0.03,
+      tokens: { input: 3000, output: 150, reasoning: 60, cacheRead: 12_000, cacheWrite: 200 },
+    })
+    await budget.cleanup()
+  })
+
+  test("terminal fallback through session.get applies cumulative usage and ignores later steps", async () => {
+    let calls = 0
+    const harness = createBudgetHarness({
+      events: true,
+      sessionGet: async ({ sessionID }) => {
+        calls += 1
+        return {
+          id: sessionID,
+          cost: 0.05,
+          tokens: { input: 5000, output: 500, reasoning: 100, cache: { read: 20_000, write: 200 } },
+        }
+      },
+    })
+    const budget = await createSessionBudget(harness.ctx, config(), "ru")
+    const s = sessionFor("v2_fallback")
+
+    harness.events.push(terminalEvent(s))
+    await drain(harness)
+    await waitFor(() => budget.stats(s).usage.source === "session", "session.get fallback")
+    expect(calls).toBe(1)
+    expect(budget.stats(s).usage).toMatchObject({
+      source: "session",
+      available: true,
+      costUsd: 0.05,
+      tokens: { input: 5000, output: 500, reasoning: 100, cacheRead: 20_000, cacheWrite: 200 },
+      // A session-level aggregate has no per-message breakdown: no cold detection.
+      coldMisses: { count: 0, inputTokens: 0, costUsd: 0 },
+    })
+
+    // A late step would be double counting (the session aggregate already includes it).
+    harness.events.push(stepEvent(s, "msg_late", { cost: 0.01, input: 1000, cacheRead: 0 }))
+    await drain(harness)
+    expect(budget.stats(s).usage).toMatchObject({ source: "session", costUsd: 0.05, tokens: { input: 5000 } })
+    await budget.cleanup()
+  })
+
+  test("a failing or empty session.get fallback is fail-open", async () => {
+    const failing = createBudgetHarness({
+      events: true,
+      sessionGet: async () => {
+        throw new Error("session not found")
+      },
+    })
+    const budget = await createSessionBudget(failing.ctx, config(), "ru")
+    const s = sessionFor("v2_fallback_error")
+    failing.events.push(terminalEvent(s))
+    await drain(failing)
+    expect(budget.stats(s).usage).toMatchObject({ source: "none", available: false })
+    expect(budget.stats(s).errors).toBe(0)
+    await budget.cleanup()
+
+    const empty = createBudgetHarness({ events: true, sessionGet: async () => ({}) })
+    const emptyBudget = await createSessionBudget(empty.ctx, config(), "ru")
+    const e = sessionFor("v2_fallback_empty")
+    empty.events.push(terminalEvent(e))
+    await drain(empty)
+    expect(emptyBudget.stats(e).usage).toMatchObject({ source: "none", available: false })
+    await emptyBudget.cleanup()
+  })
+
+  test("V2 session.step.failed records cost/tokens when present and is ignored when absent", async () => {
+    const harness = createBudgetHarness({ events: true })
+    const budget = await createSessionBudget(harness.ctx, config(), "ru")
+    const s = sessionFor("v2_failed")
+
+    harness.events.push(stepEvent(s, "msg_failed_1", { cost: 0.01, input: 1000, output: 10 }, "session.step.failed"))
+    harness.events.push(stepEvent(s, "msg_failed_2", { tokens: null }, "session.step.failed"))
+    await drain(harness)
+    expect(budget.stats(s).usage).toMatchObject({
+      source: "steps",
+      costUsd: 0.01,
+      tokens: { input: 1000, output: 10 },
+    })
+    await budget.cleanup()
+  })
+
+  test("an out-of-order smaller per-message snapshot never subtracts", async () => {
+    const harness = createBudgetHarness({ events: true })
+    const budget = await createSessionBudget(harness.ctx, config(), "ru")
+    const s = sessionFor("usage_out_of_order")
+
+    harness.events.push(usageEvent(s, "msg_1", { cost: 0.02, input: 1500, output: 20, cacheRead: 5000 }))
+    harness.events.push(usageEvent(s, "msg_1", { cost: 0.01, input: 1000, output: 10, cacheRead: 1000 }))
+    await drain(harness)
+    expect(budget.stats(s).usage).toMatchObject({
+      costUsd: 0.02,
+      tokens: { input: 1500, output: 20, cacheRead: 5000 },
+    })
+    await budget.cleanup()
+  })
+
+  test("cold -> warm decrements all three cold fields", async () => {
+    const harness = createBudgetHarness({ events: true })
+    const budget = await createSessionBudget(harness.ctx, config(), "ru")
+    const s = sessionFor("cold_warm")
+
+    harness.events.push(usageEvent(s, "msg_1", { cost: 0.04, input: 160_000, cacheRead: 0 }))
+    await drain(harness)
+    expect(budget.stats(s).usage.coldMisses).toEqual({ count: 1, inputTokens: 160_000, costUsd: 0.04 })
+
+    // The same cumulative message now has a large cache read: warm.
+    harness.events.push(usageEvent(s, "msg_1", { cost: 0.04, input: 160_000, cacheRead: 200_000 }))
+    await drain(harness)
+    expect(budget.stats(s).usage.coldMisses).toEqual({ count: 0, inputTokens: 0, costUsd: 0 })
+    // The cost of the message itself is still counted.
+    expect(budget.stats(s).usage.costUsd).toBeCloseTo(0.04)
+    await budget.cleanup()
+  })
+
+  test("a missing cache block is never a cold miss", async () => {
+    const harness = createBudgetHarness({ events: true })
+    const budget = await createSessionBudget(harness.ctx, config(), "ru")
+    const s = sessionFor("no_cache")
+
+    harness.events.push(
+      usageEvent(s, "msg_no_cache", { cost: 0.04, tokens: { input: 200_000, output: 10, reasoning: 0 } }),
+    )
+    harness.events.push(
+      stepEvent(s, "msg_step_no_cache", { cost: 0.04, tokens: { input: 200_000, output: 10, reasoning: 0 } }),
+    )
+    await drain(harness)
+    expect(budget.stats(s).usage.coldMisses).toEqual({ count: 0, inputTokens: 0, costUsd: 0 })
+    expect(budget.stats(s).usage.tokens.input).toBe(400_000)
+    await budget.cleanup()
+  })
+
+  test("cache.write is part of fresh tokens; the 130k/20k/150k boundaries are inclusive", async () => {
+    const harness = createBudgetHarness({ events: true })
+    const budget = await createSessionBudget(harness.ctx, config(), "ru")
+    const s = sessionFor("cold_boundary")
+
+    // Exactly 130k fresh, 20k read, 150k prompt: cold.
+    harness.events.push(usageEvent(s, "msg_exact", { cost: 0.01, input: 130_000, cacheRead: 20_000, cacheWrite: 0 }))
+    // 20 001 read: above the cache-read limit.
+    harness.events.push(
+      usageEvent(s, "msg_read_over", { cost: 0.01, input: 130_000, cacheRead: 20_001, cacheWrite: 0 }),
+    )
+    // 149 999 prompt: below the prompt limit.
+    harness.events.push(
+      usageEvent(s, "msg_prompt_low", { cost: 0.01, input: 129_999, cacheRead: 20_000, cacheWrite: 0 }),
+    )
+    // Cache write counts as fresh: 110k + 39k = 149k fresh, 150k prompt.
+    harness.events.push(usageEvent(s, "msg_write", { cost: 0.01, input: 110_000, cacheRead: 1000, cacheWrite: 39_000 }))
+    await drain(harness)
+
+    const cold = budget.stats(s).usage.coldMisses
+    expect(cold.count).toBe(2)
+    expect(cold.inputTokens).toBe(130_000 + 149_000)
+    expect(cold.costUsd).toBeCloseTo(0.02)
+    await budget.cleanup()
+  })
+
+  test("a revoked pending cost note is dropped and the one-shot is not spent", async () => {
+    const harness = createBudgetHarness({ events: true })
+    const budget = await createSessionBudget(
+      harness.ctx,
+      config({ costGuard: { ...DEFAULT_COST_GUARD, maxColdMisses: 1, maxColdCostUsd: 0 } }),
+      "ru",
+    )
+    const context = harness.hooks.get("session.context") as HookCallback
+    const s = sessionFor("cold_revoked")
+
+    harness.events.push(usageEvent(s, "msg_cold", { cost: 0.04, input: 160_000, cacheRead: 0 }))
+    await drain(harness)
+    // The trigger is revoked before delivery: the message grew a cache read.
+    harness.events.push(usageEvent(s, "msg_cold", { cost: 0.04, input: 160_000, cacheRead: 200_000 }))
+    await drain(harness)
+
+    const revoked = contextInput(s, 100)
+    await context(revoked)
+    expect(revoked.system).toHaveLength(0)
+    expect(budget.stats(s).usage.coldMisses.count).toBe(0)
+
+    // A fresh cold miss triggers the note again: the one-shot was not spent.
+    harness.events.push(usageEvent(s, "msg_cold_2", { cost: 0.04, input: 160_000, cacheRead: 0 }))
+    await drain(harness)
+    const retriggered = contextInput(s, 100)
+    await context(retriggered)
+    expect(retriggered.system).toHaveLength(1)
+    expect(retriggered.system[0]?.text).toContain("Холодный кэш")
+    await budget.cleanup()
+  })
+
+  test("a frozen system push keeps the pending cost note for the next context", async () => {
+    const harness = createBudgetHarness({ events: true })
+    const budget = await createSessionBudget(
+      harness.ctx,
+      config({ costGuard: { ...DEFAULT_COST_GUARD, maxColdMisses: 1, maxColdCostUsd: 0 } }),
+      "ru",
+    )
+    const context = harness.hooks.get("session.context") as HookCallback
+    const s = sessionFor("cold_frozen")
+
+    harness.events.push(usageEvent(s, "msg_cold", { cost: 0.04, input: 160_000, cacheRead: 0 }))
+    await drain(harness)
+
+    const frozen = {
+      ...contextInput(s, 100),
+      system: Object.freeze([]) as unknown as { type: "text"; text: string }[],
+    }
+    await context(frozen)
+    expect(budget.stats(s)).toMatchObject({ errors: 1, reminders: 0 })
+
+    const retry = contextInput(s, 100)
+    await context(retry)
+    expect(retry.system).toHaveLength(1)
+    expect(retry.system[0]?.text).toContain("Холодный кэш")
+    expect(budget.stats(s).reminders).toBe(1)
+    await budget.cleanup()
+  })
+
+  test("maxColdMisses:0 and maxColdCostUsd:0 disable their triggers independently", async () => {
+    const noTriggers = createBudgetHarness({ events: true })
+    const none = await createSessionBudget(
+      noTriggers.ctx,
+      config({ costGuard: { ...DEFAULT_COST_GUARD, maxColdMisses: 0, maxColdCostUsd: 0 } }),
+      "ru",
+    )
+    const contextNone = noTriggers.hooks.get("session.context") as HookCallback
+    const sNone = sessionFor("cold_no_triggers")
+    noTriggers.events.push(usageEvent(sNone, "msg_cold", { cost: 0.04, input: 160_000, cacheRead: 0 }))
+    await drain(noTriggers)
+    const quiet = contextInput(sNone, 100)
+    await contextNone(quiet)
+    expect(quiet.system).toHaveLength(0)
+    await none.cleanup()
+
+    const costOnly = createBudgetHarness({ events: true })
+    const byCost = await createSessionBudget(
+      costOnly.ctx,
+      config({ costGuard: { ...DEFAULT_COST_GUARD, maxColdMisses: 0, maxColdCostUsd: 0.01 } }),
+      "ru",
+    )
+    const contextCost = costOnly.hooks.get("session.context") as HookCallback
+    const sCost = sessionFor("cold_cost_only")
+    costOnly.events.push(usageEvent(sCost, "msg_cold", { cost: 0.04, input: 160_000, cacheRead: 0 }))
+    await drain(costOnly)
+    const note = contextInput(sCost, 100)
+    await contextCost(note)
+    expect(note.system).toHaveLength(1)
+    await byCost.cleanup()
+  })
+
+  test("huge usage values saturate and derived rates stay finite", async () => {
+    const harness = createBudgetHarness({ events: true })
+    const budget = await createSessionBudget(harness.ctx, config(), "ru")
+    const s = sessionFor("usage_huge")
+
+    harness.events.push(
+      usageEvent(s, "msg_huge", {
+        cost: 1e308,
+        input: 1e308,
+        output: 1e308,
+        reasoning: 1e308,
+        cacheRead: 1e308,
+        cacheWrite: 1e308,
+      }),
+    )
+    await drain(harness)
+    const usage = budget.stats(s).usage
+    expect(usage.tokens.input).toBe(Number.MAX_SAFE_INTEGER)
+    expect(usage.tokens.output).toBe(Number.MAX_SAFE_INTEGER)
+    expect(usage.tokens.cacheRead).toBe(Number.MAX_SAFE_INTEGER)
+    expect(usage.tokens.total).toBe(Number.MAX_SAFE_INTEGER)
+    expect(Number.isFinite(usage.cacheHitRate)).toBe(true)
+    expect(Number.isFinite(usage.effectiveUsdPerM)).toBe(true)
     await budget.cleanup()
   })
 })
@@ -2493,6 +2943,7 @@ describe("orch_uni_session_stats", () => {
     toolCallsByTool: { shell: 5, read: 4 },
     toolOutputsCappedByTool: { shell: 2, read: 0 },
     usage: {
+      source: "steps",
       available: true,
       costUsd: 0.1234,
       tokens: {
@@ -2564,6 +3015,7 @@ describe("orch_uni_session_stats", () => {
       toolCallsByTool: { shell: 5, read: 4 },
       toolOutputsCappedByTool: { shell: 2, read: 0 },
       usage: {
+        source: "steps",
         available: true,
         costUsd: 0.1234,
         tokens: {
