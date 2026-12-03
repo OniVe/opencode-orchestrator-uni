@@ -326,7 +326,7 @@ tokens). Without `recursive` there is no `totals` field.
     "toolCallsByTool": { "shell": 18, "bash": 6, "webfetch": 2, "read": 5 },
     "toolOutputsCappedByTool": { "shell": 1, "bash": 0, "webfetch": 0, "read": 0 },
     "usage": {
-      "source": "steps", "available": true, "costUsd": 0.1234,
+      "source": "steps", "available": true, "partial": false, "costUsd": 0.1234,
       "tokens": { "input": 250000, "output": 20000, "reasoning": 10000,
                   "cacheRead": 1000000, "cacheWrite": 15000, "total": 1295000 },
       "cacheHitRate": 0.8, "effectiveUsdPerM": 0.0953,
@@ -376,8 +376,9 @@ injected stub is subtracted). `compactions` counts confirmed
 `session.compaction` hook call, so on a host with a dead or absent event stream
 attempts keep growing while `compactions` and `compactionLimitReached` stay put (a
 failed attempt is never a stop signal). A dead stream is reported once in
-`guard.streamFailures`; the per-session `errors` counts hook failures only, so a
-transport incident is not attributed to every session. Duplicate compaction events
+`guard.streamFailures`; the per-session `errors` counts hook failures **and**
+bounded terminal `session.get` timeouts/failures, so a transport incident is not
+attributed to every session. Duplicate compaction events
 are counted once only when the host supplies `event.id` or a durable position;
 without either identity a re-delivered event may be counted again (fail-open in the
 direction of counting). A
@@ -396,7 +397,11 @@ an untracked session is `E_NO_API`, a tracked one is `ok` with `session: null` a
 
 - `steps` — per-message events: V1 `message.updated` (assistant `info`, key
   `info.id`) and V2 `session.step.ended` / `session.step.failed` (key
-  `assistantMessageID`); a `step.failed` without `cost`/`tokens` is ignored.
+  `assistantMessageID`); a `step.failed` without `cost`/`tokens` is ignored. If a
+  snapshot carried cost without tokens (or the reverse), `usage.partial = true`;
+  at a terminal such an aggregate does not early-return but is completed from
+  `session.usage.updated`/`session.get` via component-wise max (cost is never
+  added), and a complete snapshot clears `partial`.
 - `session` — a cumulative session aggregate: `session.usage.updated` is applied
   only at a terminal event (`session.idle`,
   `session.execution.succeeded/failed/interrupted`), and only when no per-step
@@ -407,13 +412,21 @@ an untracked session is `E_NO_API`, a tracked one is `ok` with `session: null` a
   `session.usage.updated` happened, the terminal handler does a fail-open
   `ctx.session.get({sessionID})` bounded by a ~500 ms timeout and the cleanup
   abort signal; a timeout/failure leaves usage untouched and increments
-  `counters.errors`. After `source: "session"` later step events are ignored
-  (the aggregate already includes them); cold-miss detection is unavailable for
-  this source — there is no per-message breakdown.
+  `counters.errors`. After `source: "session"` later step events are not added
+  but mark the aggregate dirty; the next terminal does a bounded `session.get`
+  (or a fresh `session.usage.updated` applies and clears the dirty flag) and
+  updates via component-wise max. If get is unavailable/times out, values stay
+  stale and dirty is kept for the next terminal. Cold-miss detection is
+  unavailable for this source — there is no per-message breakdown.
 - `none` — no usage observed; `available: false` (an id alone is not usage).
 
 `available = source != "none"` **and** at least one numeric usage field was
-seen. It costs no extra LLM calls.
+seen. `partial = true` while the aggregate may lack cost or token components:
+some step/message snapshot arrived without one of them and a complete
+session-level snapshot has not filled the gap yet. A missing `cache.read` is
+tracked separately (the cold rule) and is not part of `partial`. The transition
+`source: "steps"` → `"session"` can happen exactly through such a terminal
+completion. It costs no extra LLM calls.
 
 Per-message snapshots are cumulative: the guard keeps a component-wise maximum
 per message key and adds only the growth. A redelivery never double counts, a
@@ -454,7 +467,8 @@ The runtime part is three hooks (`session.context`, `session.compaction`,
   note and keeps a confirmed note that is still waiting for delivery. If the event
   stream ends or throws, `guard.eventLive` turns `false`,
   `guard.compactionSource` becomes `hook` and `guard.streamFailures` becomes `1`
-  (the per-session `errors` stays `0`); the hook keeps counting attempts, but no
+  (the per-session `errors` stays `0` — this is neither a hook nor a terminal
+  `session.get`); the hook keeps counting attempts, but no
   confirmed compaction and no false "limit reached" is invented on that path.
 - `tool.execute.after` — for `shell`, `bash`, `webfetch` it caps output over
   `maxChars`: the full text goes to a private per-process root

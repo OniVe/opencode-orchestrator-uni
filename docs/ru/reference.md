@@ -323,7 +323,7 @@ cache/reasoning-токены, показывает нули, а не ошибк�
     "toolCallsByTool": { "shell": 18, "bash": 6, "webfetch": 2, "read": 5 },
     "toolOutputsCappedByTool": { "shell": 1, "bash": 0, "webfetch": 0, "read": 0 },
     "usage": {
-      "source": "steps", "available": true, "costUsd": 0.1234,
+      "source": "steps", "available": true, "partial": false, "costUsd": 0.1234,
       "tokens": { "input": 250000, "output": 20000, "reasoning": 10000,
                   "cacheRead": 1000000, "cacheWrite": 15000, "total": 1295000 },
       "cacheHitRate": 0.8, "effectiveUsdPerM": 0.0953,
@@ -374,8 +374,9 @@ per-tool счётчики включают вложенные вызовы Code 
 умершим или отсутствующим потоком событий попытки растут, а `compactions` и
 `compactionLimitReached` стоят (неудачная попытка не становится стоп-сигналом).
 Умерший поток событий один раз виден в `guard.streamFailures`; per-session
-`errors` считает только ошибки хуков, поэтому транспортная авария не
-приписывается каждой сессии. Дубликаты событий компакции считаются один раз
+`errors` считает ошибки хуков **и** таймауты/сбои bounded terminal `session.get`,
+поэтому транспортная авария не приписывается каждой сессии. Дубликаты событий
+компакции считаются один раз
 только при наличии `event.id` или durable-позиции; без identity повторная
 доставка может пересчитать событие (fail-open в сторону счёта).
 Сессия, которую не отдаёт хранилище и не наблюдал этот инстанс, — `E_NOT_FOUND`
@@ -393,7 +394,11 @@ database`) — `E_INTERNAL`; известная сессия без запрос
 
 - `steps` — per-message события: V1 `message.updated` (assistant `info`, ключ
   `info.id`) и V2 `session.step.ended` / `session.step.failed` (ключ
-  `assistantMessageID`); `step.failed` без `cost`/`tokens` игнорируется.
+  `assistantMessageID`); `step.failed` без `cost`/`tokens` игнорируется. Если
+  snapshot принёс cost без tokens (или наоборот), `usage.partial = true`; на
+  terminal такой агрегат не делает early return, а добирается из
+  `session.usage.updated`/`session.get` через component-wise max (cost не
+  складывается); полный snapshot снимает `partial`.
 - `session` — кумулятивный агрегат сессии. `session.usage.updated` хранится и
   применяется на terminal-событии (`session.idle`,
   `session.execution.succeeded/failed/interrupted`) только если per-step usage не наблюдался;
@@ -403,12 +408,20 @@ database`) — `E_INTERNAL`; известная сессия без запрос
   terminal делает fail-open `ctx.session.get({sessionID})`, ограниченный
   таймаутом ~500 ms и сигналом cleanup; таймаут/ошибка не меняют usage и
   увеличивают `counters.errors`. После `source: "session"` поздние step-события
-  игнорируются (агрегат их уже содержит); cold-miss детекция недоступна — нет
+  не добавляются, но помечают агрегат dirty; следующий terminal делает bounded
+  `session.get` (или применяет свежий `session.usage.updated`, который снимает
+  dirty) и обновляет значения через component-wise max. Если get
+  недоступен/таймаут — значения остаются stale, dirty сохраняется для следующего
+  terminal. Cold-miss детекция для `source: "session"` недоступна — нет
   разбивки по сообщениям.
 - `none` — usage не наблюдался; `available: false` (один id — ещё не usage).
 
 `available = source != "none"` **и** есть хотя бы одно числовое usage-поле.
-Дополнительных LLM-вызовов нет.
+`partial = true`, пока агрегат может не иметь cost или tokens-компонентов:
+какой-то step/message snapshot пришёл без одного из них, и полный session-level
+snapshot ещё не заполнил пробел. Отсутствие `cache.read` отслеживается отдельно
+(cold-правило) и в `partial` не входит. Переход `source: "steps"` → `"session"`
+возможен именно через такой terminal-добор. Дополнительных LLM-вызовов нет.
 
 Per-message снимки кумулятивны: guard хранит component-wise max по ключу
 сообщения и добавляет только прирост. Повторная доставка не двоит счёт,
@@ -449,7 +462,8 @@ Runtime-часть — три хука (`session.context`, `session.compaction`,
   tentative-note и сохраняет confirmed-note, ещё ждущий доставки. Если поток
   событий завершился или упал, `guard.eventLive` становится `false`,
   `guard.compactionSource` — `"hook"`, а `guard.streamFailures` — `1`
-  (per-session `errors` остаётся `0`); хук продолжает считать попытки, но
+  (per-session `errors` остаётся `0` — это не хук и не terminal `session.get`);
+  хук продолжает считать попытки, но
   подтверждённых компакций и ложного «лимит исчерпан» на этом пути нет.
 - `tool.execute.after` — для `shell`, `bash`, `webfetch` урезает вывод больше
   `maxChars`: полный текст пишется в приватный корень на инстанс плагина

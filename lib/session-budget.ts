@@ -153,6 +153,12 @@ export interface SessionUsage {
   readonly source: SessionUsageSource
   /** `true` only when the source exists **and** at least one numeric usage field was seen. */
   readonly available: boolean
+  /**
+   * `true` while the aggregate may lack cost or token totals: a step/message
+   * snapshot arrived without one of them and no complete session-level snapshot
+   * filled the gap yet. Absence of `cache.read` is tracked separately (cold rule).
+   */
+  readonly partial: boolean
   readonly costUsd: number
   readonly tokens: SessionUsageTokens
   /** `cacheRead / (input + cacheRead)`, `0` without prompt tokens. */
@@ -183,7 +189,7 @@ export interface SessionBudgetCounters {
   readonly toolCalls: number
   readonly outputsCapped: number
   readonly outputCharsSaved: number
-  /** Hook errors observed while handling this session; a dead event stream is in `guard.streamFailures`. */
+  /** Hook errors plus bounded terminal `session.get` timeouts/failures; a dead event stream is in `guard.streamFailures`. */
   readonly errors: number
   /** All tool calls by normalized tool name (namespace stripped, lower-case). */
   readonly toolCallsByTool: Readonly<Record<string, number>>
@@ -229,6 +235,14 @@ interface MutableUsage {
   source: SessionUsageSource
   /** At least one numeric usage field was observed; an id alone is not usage. */
   hasNumbers: boolean
+  /** A cost field was observed in some per-message snapshot. */
+  hasCost: boolean
+  /** A token component (input/output/reasoning) was observed in some per-message snapshot. */
+  hasTokens: boolean
+  /** Some per-message snapshot lacked cost or token components. */
+  sawIncomplete: boolean
+  /** A late per-step event arrived after `source` became `session`: refresh at the next terminal. */
+  sessionDirty: boolean
   /** Last cumulative session-level snapshot (`session.usage.updated`), applied only at terminal. */
   sessionSnapshot?: ParsedUsage
   /** Message id → its last cumulative snapshot (repeated events add only the growth). */
@@ -744,6 +758,17 @@ function hasUsageNumbers(usage: ParsedUsage | undefined): boolean {
   )
 }
 
+/** A session-level snapshot with both cost and every token component (cache is tracked separately). */
+function isCompleteUsage(usage: ParsedUsage | undefined): boolean {
+  return (
+    usage !== undefined &&
+    usage.costUsd !== undefined &&
+    usage.input !== undefined &&
+    usage.output !== undefined &&
+    usage.reasoning !== undefined
+  )
+}
+
 /** Merge a newer cumulative snapshot into the stored one; an absent field keeps its last value. */
 function mergeSnapshot(previous: ParsedUsage | undefined, next: ParsedUsage): ParsedUsage {
   return {
@@ -774,6 +799,7 @@ function emptyUsage(): SessionUsage {
   return {
     source: "none",
     available: false,
+    partial: false,
     costUsd: 0,
     tokens: { input: 0, output: 0, reasoning: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
     cacheHitRate: 0,
@@ -795,8 +821,17 @@ function emptyMutableUsage(): MutableUsage {
     coldMissCostUsd: 0,
     source: "none",
     hasNumbers: false,
+    hasCost: false,
+    hasTokens: false,
+    sawIncomplete: false,
+    sessionDirty: false,
     messages: new Map<string, MutableMessageUsage>(),
   }
+}
+
+/** The aggregate may still lack cost or token totals. */
+function isPartialUsage(usage: MutableUsage): boolean {
+  return usage.sawIncomplete || !usage.hasCost || !usage.hasTokens
 }
 
 /** Read-only view of the mutable aggregate, with derived rates recomputed per call. */
@@ -820,6 +855,7 @@ function usageView(usage: MutableUsage): SessionUsage {
   return {
     source: usage.source,
     available: usage.source !== "none" && usage.hasNumbers,
+    partial: usage.source === "none" ? false : isPartialUsage(usage),
     costUsd: usage.costUsd,
     tokens,
     cacheHitRate: Number.isFinite(cacheHitRate) ? cacheHitRate : 0,
@@ -855,8 +891,11 @@ function triggerCostNote(state: MutableCounters, config: CostGuardConfig): void 
  * once and follows its growth without double counting.
  *
  * Once a session-level aggregate (`source: "session"`) was applied, per-message
- * events are ignored: that aggregate already includes them, and adding more
- * would double count. Returns `true` when numeric usage was folded.
+ * events are not added (that aggregate already includes them, and adding more
+ * would double count); a numeric late event marks the aggregate dirty so the
+ * next terminal refreshes it. A snapshot without cost or without a token
+ * component sets `partial`, which a complete session snapshot at a terminal
+ * clears. Returns `true` when numeric usage was folded.
  */
 function recordCumulativeMessage(
   state: MutableCounters,
@@ -865,8 +904,19 @@ function recordCumulativeMessage(
   config: CostGuardConfig,
 ): boolean {
   const usage = state.usage
-  if (usage.source === "session") return false
-  if (!hasUsageNumbers(parsed)) return false
+  const parsedHasNumbers = hasUsageNumbers(parsed)
+  if (usage.source === "session") {
+    // The session aggregate already includes this step; adding it would double
+    // count, but the aggregate is now stale and needs a terminal refresh.
+    if (parsedHasNumbers) usage.sessionDirty = true
+    return false
+  }
+  if (!parsedHasNumbers) return false
+  const eventHasCost = parsed.costUsd !== undefined
+  const eventHasTokens = parsed.input !== undefined || parsed.output !== undefined || parsed.reasoning !== undefined
+  if (eventHasCost) usage.hasCost = true
+  if (eventHasTokens) usage.hasTokens = true
+  if (!eventHasCost || !eventHasTokens) usage.sawIncomplete = true
   const previous = usage.messages.get(id)
   const snapshot: MutableMessageUsage = {
     costUsd: Math.max(previous?.costUsd ?? 0, parsed.costUsd ?? 0),
@@ -936,7 +986,10 @@ function recordSessionSnapshot(state: MutableCounters, data: unknown): void {
   const merged = mergeSnapshot(state.usage.sessionSnapshot, parsed)
   if (!hasUsageNumbers(merged)) return
   state.usage.sessionSnapshot = merged
-  if (state.usage.source === "session") applySessionSnapshot(state.usage, merged)
+  if (state.usage.source === "session") {
+    applySessionSnapshot(state.usage, merged)
+    state.usage.sessionDirty = false
+  }
 }
 
 /**
@@ -953,6 +1006,11 @@ function applySessionSnapshot(usage: MutableUsage, snapshot: ParsedUsage | undef
   usage.reasoning = Math.max(usage.reasoning, clampSaturated(snapshot?.reasoning ?? 0))
   usage.cacheRead = Math.max(usage.cacheRead, clampSaturated(snapshot?.cacheRead ?? 0))
   usage.cacheWrite = Math.max(usage.cacheWrite, clampSaturated(snapshot?.cacheWrite ?? 0))
+  if (snapshot?.costUsd !== undefined) usage.hasCost = true
+  if (snapshot?.input !== undefined || snapshot?.output !== undefined || snapshot?.reasoning !== undefined) {
+    usage.hasTokens = true
+  }
+  if (isCompleteUsage(snapshot)) usage.sawIncomplete = false
   usage.source = "session"
   usage.hasNumbers = true
   return true
@@ -1028,12 +1086,14 @@ function boundedSessionGet(
 
 /**
  * Terminal settlement, fail-open:
- * 1. per-step usage wins — the session aggregate is ignored (it includes steps);
- * 2. otherwise the last `session.usage.updated` snapshot is applied;
- * 3. otherwise `session.get` is asked for the cumulative session usage, bounded
- *    by a timeout and the guard's abort signal so a hung store cannot block the
- *    event loop. A timeout/failure increments the visible `errors` counter and
- *    leaves the aggregate untouched.
+ * 1. a complete per-step aggregate wins — the session snapshot is ignored;
+ * 2. a partial per-step aggregate (`source: "steps"` + `partial`) is completed
+ *    from the stored session snapshot or `session.get`, component-wise max;
+ * 3. a clean `source: "session"` applies the stored snapshot, a dirty one skips
+ *    it and asks the store, so a late step is reflected without double counting.
+ * `session.get` is bounded by a timeout and the guard's abort signal; a
+ * timeout/failure increments the visible `errors` counter, leaves usage
+ * untouched, and keeps the dirty flag for the next terminal.
  * Applying is a component-wise max of a cumulative snapshot, never an add.
  */
 async function settleTerminalUsage(
@@ -1043,8 +1103,14 @@ async function settleTerminalUsage(
   timeoutMs: number,
   signal: AbortSignal,
 ): Promise<void> {
-  if (state.usage.source === "steps") return
-  if (applySessionSnapshot(state.usage, state.usage.sessionSnapshot)) return
+  const usage = state.usage
+  const stepsPartial = usage.source === "steps" && isPartialUsage(usage)
+  const dirtySession = usage.source === "session" && usage.sessionDirty
+  if (usage.source === "steps" && !stepsPartial) return
+  // A dirty session aggregate is stale: skip the stored snapshot and ask the
+  // store. A clean session or a partial step aggregate may apply the last
+  // stored cumulative snapshot (component-wise max, never add).
+  if (!dirtySession && applySessionSnapshot(usage, usage.sessionSnapshot)) return
   if (get === undefined) return
   const outcome = await boundedSessionGet(get, sessionID, timeoutMs, signal)
   if (outcome.status === "timeout" || outcome.status === "failed") {
@@ -1052,7 +1118,9 @@ async function settleTerminalUsage(
     return
   }
   if (outcome.status === "resolved") {
-    applySessionSnapshot(state.usage, parseUsage(asRecord(outcome.info)))
+    if (applySessionSnapshot(usage, parseUsage(asRecord(outcome.info)))) {
+      usage.sessionDirty = false
+    }
   }
 }
 

@@ -1162,7 +1162,7 @@ export async function registerAuditTools(
         "Session protocol counters of a session: requests, estimated prompt tokens (last/max/median), budget band, " +
         "confirmed compactions and compaction attempts, failed compactions, the live compaction source, reminders " +
         "injected, tool calls and capped tool outputs (totals and per normalized tool name), chars kept out of " +
-        "context, and `usage` — source (none|steps|session), available, cost, tokens {input, output, reasoning, " +
+        "context, and `usage` — source (none|steps|session), available, partial, cost, tokens {input, output, reasoning, " +
         "cacheRead, cacheWrite, total}, cacheHitRate, effectiveUsdPerM and coldMisses {count, inputTokens, costUsd} " +
         "collected from V1 message.updated / V2 session.step.* events, with a terminal session.usage.updated or " +
         "session.get fallback (source:none with available:false when no numeric usage was seen), plus the configured limits (including " +

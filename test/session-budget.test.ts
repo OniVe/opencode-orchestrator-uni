@@ -642,7 +642,7 @@ describe("audit budget", () => {
 })
 
 interface UsageFixture {
-  readonly cost?: number
+  readonly cost?: number | null
   readonly input?: number
   readonly output?: number
   readonly reasoning?: number
@@ -688,31 +688,26 @@ function stepEvent(
   usage: UsageFixture = {},
   type: "session.step.ended" | "session.step.failed" = "session.step.ended",
 ) {
-  const base = {
+  const data: Record<string, unknown> = {
     sessionID,
     assistantMessageID: id,
     finish: type === "session.step.ended" ? "stop" : "content-filter",
   }
+  if (usage.cost !== null) data.cost = usage.cost ?? 0
   if (usage.tokens === null) {
-    // `step.failed` may omit cost/tokens entirely.
-    return { type, data: { ...base, error: { type: "api", message: "boom" } } }
+    data.error = { type: "api", message: "boom" }
+  } else {
+    data.tokens =
+      usage.tokens !== undefined
+        ? usage.tokens
+        : {
+            input: usage.input ?? 0,
+            output: usage.output ?? 0,
+            reasoning: usage.reasoning ?? 0,
+            cache: { read: usage.cacheRead ?? 0, write: usage.cacheWrite ?? 0 },
+          }
   }
-  return {
-    type,
-    data: {
-      ...base,
-      cost: usage.cost ?? 0,
-      tokens:
-        usage.tokens !== undefined
-          ? usage.tokens
-          : {
-              input: usage.input ?? 0,
-              output: usage.output ?? 0,
-              reasoning: usage.reasoning ?? 0,
-              cache: { read: usage.cacheRead ?? 0, write: usage.cacheWrite ?? 0 },
-            },
-    },
-  }
+  return { type, data }
 }
 
 /** One synthetic V2 `session.usage.updated` cumulative session aggregate. */
@@ -1151,6 +1146,164 @@ describe("cost telemetry", () => {
       costUsd: 0.01,
       tokens: { input: 1000, output: 10 },
     })
+    await budget.cleanup()
+  })
+
+  test("D1: a cost-only failed step is completed by the terminal session.get fallback without doubling cost", async () => {
+    const harness = createBudgetHarness({
+      events: true,
+      sessionGet: async ({ sessionID }) => ({
+        id: sessionID,
+        cost: 0.02,
+        tokens: { input: 2000, output: 20, reasoning: 10, cache: { read: 100, write: 0 } },
+      }),
+    })
+    const budget = await createSessionBudget(harness.ctx, config(), "ru")
+    const s = sessionFor("d1_cost_only")
+
+    harness.events.push(stepEvent(s, "msg_cost_only", { cost: 0.02, tokens: null }, "session.step.failed"))
+    await drain(harness)
+    expect(budget.stats(s).usage).toMatchObject({
+      source: "steps",
+      partial: true,
+      costUsd: 0.02,
+      tokens: { input: 0, output: 0, reasoning: 0 },
+    })
+
+    harness.events.push(terminalEvent(s))
+    await drain(harness)
+    await waitFor(() => budget.stats(s).usage.source === "session", "partial step fallback")
+    expect(budget.stats(s).usage).toMatchObject({
+      source: "session",
+      partial: false,
+      costUsd: 0.02,
+      tokens: { input: 2000, output: 20, reasoning: 10 },
+    })
+    await budget.cleanup()
+  })
+
+  test("D1: a tokens-only failed step gets its cost from the terminal session.get fallback", async () => {
+    const harness = createBudgetHarness({
+      events: true,
+      sessionGet: async ({ sessionID }) => ({
+        id: sessionID,
+        cost: 0.03,
+        tokens: { input: 3000, output: 30, reasoning: 15, cache: { read: 200, write: 0 } },
+      }),
+    })
+    const budget = await createSessionBudget(harness.ctx, config(), "ru")
+    const s = sessionFor("d1_tokens_only")
+
+    harness.events.push(
+      stepEvent(
+        s,
+        "msg_tokens_only",
+        { cost: null, input: 1000, output: 10, reasoning: 5, cacheRead: 100 },
+        "session.step.failed",
+      ),
+    )
+    await drain(harness)
+    expect(budget.stats(s).usage).toMatchObject({
+      source: "steps",
+      partial: true,
+      costUsd: 0,
+      tokens: { input: 1000, output: 10, reasoning: 5 },
+    })
+
+    harness.events.push(terminalEvent(s))
+    await drain(harness)
+    await waitFor(() => budget.stats(s).usage.source === "session", "tokens-only step fallback")
+    expect(budget.stats(s).usage).toMatchObject({
+      source: "session",
+      partial: false,
+      costUsd: 0.03,
+      tokens: { input: 3000, output: 30, reasoning: 15 },
+    })
+    await budget.cleanup()
+  })
+
+  test("D2: a late step after source=session dirties the aggregate and the next terminal refreshes it", async () => {
+    let snapshot = { cost: 0.05, input: 5000, output: 500, reasoning: 100, cacheRead: 20_000, cacheWrite: 200 }
+    let failNext = false
+    let getCalls = 0
+    const harness = createBudgetHarness({
+      events: true,
+      sessionGet: async ({ sessionID }) => {
+        getCalls += 1
+        if (failNext) {
+          failNext = false
+          throw new Error("store locked")
+        }
+        return {
+          id: sessionID,
+          cost: snapshot.cost,
+          tokens: {
+            input: snapshot.input,
+            output: snapshot.output,
+            reasoning: snapshot.reasoning,
+            cache: { read: snapshot.cacheRead, write: snapshot.cacheWrite },
+          },
+        }
+      },
+    })
+    const budget = await createSessionBudget(harness.ctx, config(), "ru")
+    const s = sessionFor("d2_dirty")
+
+    harness.events.push(
+      usageUpdatedEvent(s, {
+        cost: 0.05,
+        input: 5000,
+        output: 500,
+        reasoning: 100,
+        cacheRead: 20_000,
+        cacheWrite: 200,
+      }),
+    )
+    harness.events.push(terminalEvent(s))
+    await drain(harness)
+    expect(budget.stats(s).usage).toMatchObject({ source: "session", costUsd: 0.05, tokens: { input: 5000 } })
+    expect(getCalls).toBe(0)
+
+    // A late step is ignored for totals but marks the aggregate dirty.
+    harness.events.push(stepEvent(s, "msg_late", { cost: 0.01, input: 1000, cacheRead: 0 }))
+    await drain(harness)
+    expect(budget.stats(s).usage).toMatchObject({ costUsd: 0.05, tokens: { input: 5000 } })
+
+    // A failed refresh leaves the aggregate stale and the dirty flag in place.
+    failNext = true
+    const errorsBefore = budget.stats(s).errors
+    harness.events.push(terminalEvent(s))
+    await drain(harness)
+    await waitFor(() => budget.stats(s).errors === errorsBefore + 1, "failed dirty refresh")
+    expect(budget.stats(s).usage).toMatchObject({ costUsd: 0.05, tokens: { input: 5000 } })
+
+    // The store catches up; the next terminal retries and applies the cumulative value.
+    snapshot = { cost: 0.06, input: 6000, output: 600, reasoning: 120, cacheRead: 21_000, cacheWrite: 220 }
+    harness.events.push(terminalEvent(s))
+    await drain(harness)
+    await waitFor(() => budget.stats(s).usage.costUsd === 0.06, "dirty refresh")
+    expect(budget.stats(s).usage).toMatchObject({ source: "session", costUsd: 0.06, tokens: { input: 6000 } })
+    await budget.cleanup()
+  })
+
+  test("V1 message.updated and V2 step.ended for one id do not double count", async () => {
+    const harness = createBudgetHarness({ events: true })
+    const budget = await createSessionBudget(harness.ctx, config(), "ru")
+    const s = sessionFor("v1_v2_same")
+
+    harness.events.push(usageEvent(s, "msg_same", { cost: 0.01, input: 1000, output: 10, cacheRead: 100 }))
+    harness.events.push(stepEvent(s, "msg_same", { cost: 0.01, input: 1000, output: 10, cacheRead: 100 }))
+    await drain(harness)
+    expect(budget.stats(s).usage).toMatchObject({
+      source: "steps",
+      partial: false,
+      costUsd: 0.01,
+      tokens: { input: 1000, output: 10 },
+    })
+
+    harness.events.push(stepEvent(s, "msg_same", { cost: 0.012, input: 1200, output: 12, cacheRead: 100 }))
+    await drain(harness)
+    expect(budget.stats(s).usage).toMatchObject({ costUsd: 0.012, tokens: { input: 1200, output: 12 } })
     await budget.cleanup()
   })
 
@@ -3000,6 +3153,7 @@ describe("orch_uni_session_stats", () => {
     usage: {
       source: "steps",
       available: true,
+      partial: false,
       costUsd: 0.1234,
       tokens: {
         input: 250_000,
@@ -3072,6 +3226,7 @@ describe("orch_uni_session_stats", () => {
       usage: {
         source: "steps",
         available: true,
+        partial: false,
         costUsd: 0.1234,
         tokens: {
           input: 250_000,

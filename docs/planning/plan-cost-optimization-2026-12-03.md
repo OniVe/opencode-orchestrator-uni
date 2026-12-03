@@ -62,9 +62,17 @@
   было ни step-событий, ни `session.usage.updated`, terminal делает fail-open
   `ctx.session.get()`, ограниченный 500 ms и сигналом cleanup (тестовый seam
   `SessionBudgetRuntime.sessionGetTimeoutMs`); таймаут/ошибка не меняют usage и
-  увеличивают `counters.errors`. Источник — `usage.source: "none" | "steps" |
-  "session"`; `available` истинно только при source != `none` и хотя бы одном
-  числовом usage-поле (id сам по себе — не usage). **Fallback реализован**; у
+  увеличивают `counters.errors` (этот счётчик = ошибки хуков + таймауты/сбои
+  bounded terminal `session.get`; авария потока — `guard.streamFailures`).
+  Источник — `usage.source: "none" | "steps" | "session"`; `available` истинно
+  только при source != `none` и хотя бы одном числовом usage-поле (id сам по
+  себе — не usage). `usage.partial` отмечает агрегат, где step/message пришёл без
+  cost или без tokens-компонентов; на terminal такой `source: "steps"` +
+  `partial` не делает early return, а добирается из session-snapshot/get через
+  component-wise max (cost не складывается), полный snapshot снимает `partial`.
+  Поздний step после `source: "session"` не добавляется, но ставит внутренний
+  dirty; следующий terminal обновляет через bounded get или свежий
+  `session.usage.updated`, который снимает dirty. **Fallback реализован**; у
   `source: "session"` нет cold-miss детекции (нет разбивки по сообщениям).
   Числовые поля usage клэмпятся до `Number.MAX_SAFE_INTEGER`, поэтому
   `fresh`/`prompt` остаются finite даже на `1e308`.
@@ -80,7 +88,7 @@
 - Расширить `tools.orch_uni.session_stats` блоком `usage`:
   ```jsonc
   "usage": {
-    "source": "steps", "available": true,
+    "source": "steps", "available": true, "partial": false,
     "costUsd": 0.1234,
     "tokens": { "input": 0, "output": 0, "reasoning": 0, "cacheRead": 0, "cacheWrite": 0, "total": 0 },
     "cacheHitRate": 0.97,
@@ -343,6 +351,9 @@
     сам host-promise не отменяется (API без abort), поэтому зависший store
     оставляет один pending-promise на терминал. Поток событий и cleanup не
     блокируются; тестовый seam — `SessionBudgetRuntime.sessionGetTimeoutMs`.
+11. **`source: "session"` без cold-детекции (accepted).** У кумулятивного
+    session-агрегата нет разбивки по сообщениям, поэтому `coldMisses` для него
+    не считаются; cold-диагностика доступна только на `source: "steps"`.
 
 ## 7. Файловая карта
 
