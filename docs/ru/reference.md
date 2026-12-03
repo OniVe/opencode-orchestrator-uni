@@ -410,16 +410,23 @@ database`) — `E_INTERNAL`; известная сессия без запрос
   увеличивают `counters.errors`. После `source: "session"` поздние step-события
   не добавляются, но помечают агрегат dirty; следующий terminal делает bounded
   `session.get` (или применяет свежий `session.usage.updated`, который снимает
-  dirty) и обновляет значения через component-wise max. Если get
-  недоступен/таймаут — значения остаются stale, dirty сохраняется для следующего
-  terminal. Cold-miss детекция для `source: "session"` недоступна — нет
-  разбивки по сообщениям.
+  dirty, только если он реально продвинул cost/tokens) и обновляет значения
+  через component-wise max. Пустой `session.usage.updated` (без числовых полей)
+  игнорируется и не трогает dirty; stale/равный snapshot и успешный, но не
+  продвинувший агрегат `get` dirty не снимают. Если после применения
+  сохранённого snapshot агрегат всё ещё `partial`, guard продолжает к
+  `session.get`. Если get недоступен/таймаут — значения остаются stale, dirty
+  сохраняется для следующего terminal. Cold-miss детекция для `source:
+  "session"` недоступна — новые промахи не считаются; уже найденные на steps
+  `coldMisses` сохраняются (историческая диагностика).
 - `none` — usage не наблюдался; `available: false` (один id — ещё не usage).
 
 `available = source != "none"` **и** есть хотя бы одно числовое usage-поле.
 `partial = true`, пока агрегат может не иметь cost или tokens-компонентов:
 какой-то step/message snapshot пришёл без одного из них, и полный session-level
-snapshot ещё не заполнил пробел. Отсутствие `cache.read` отслеживается отдельно
+snapshot ещё не заполнил пробел. Флаг исторический/консервативный: полный
+per-message snapshot по тому же сообщению его не сбрасывает — только полный
+session-level snapshot. Отсутствие `cache.read` отслеживается отдельно
 (cold-правило) и в `partial` не входит. Переход `source: "steps"` → `"session"`
 возможен именно через такой terminal-добор. Дополнительных LLM-вызовов нет.
 

@@ -712,22 +712,20 @@ function stepEvent(
 
 /** One synthetic V2 `session.usage.updated` cumulative session aggregate. */
 function usageUpdatedEvent(sessionID: string, usage: UsageFixture = {}) {
-  return {
-    type: "session.usage.updated",
-    data: {
-      sessionID,
-      cost: usage.cost ?? 0,
-      tokens:
-        usage.tokens !== undefined
-          ? usage.tokens
-          : {
-              input: usage.input ?? 0,
-              output: usage.output ?? 0,
-              reasoning: usage.reasoning ?? 0,
-              cache: { read: usage.cacheRead ?? 0, write: usage.cacheWrite ?? 0 },
-            },
-    },
+  const data: Record<string, unknown> = { sessionID }
+  if (usage.cost !== null) data.cost = usage.cost ?? 0
+  if (usage.tokens !== null) {
+    data.tokens =
+      usage.tokens !== undefined
+        ? usage.tokens
+        : {
+            input: usage.input ?? 0,
+            output: usage.output ?? 0,
+            reasoning: usage.reasoning ?? 0,
+            cache: { read: usage.cacheRead ?? 0, write: usage.cacheWrite ?? 0 },
+          }
   }
+  return { type: "session.usage.updated", data }
 }
 
 /** One synthetic terminal event (`session.idle` by default). */
@@ -1283,6 +1281,328 @@ describe("cost telemetry", () => {
     await drain(harness)
     await waitFor(() => budget.stats(s).usage.costUsd === 0.06, "dirty refresh")
     expect(budget.stats(s).usage).toMatchObject({ source: "session", costUsd: 0.06, tokens: { input: 6000 } })
+    await budget.cleanup()
+  })
+
+  test("N5: a stale usage.updated keeps dirty; the next advancing get recovers", async () => {
+    let snapshot = { cost: 0.05, input: 5000, output: 500, reasoning: 100, cacheRead: 20_000, cacheWrite: 200 }
+    const harness = createBudgetHarness({
+      events: true,
+      sessionGet: async ({ sessionID }) => ({
+        id: sessionID,
+        cost: snapshot.cost,
+        tokens: {
+          input: snapshot.input,
+          output: snapshot.output,
+          reasoning: snapshot.reasoning,
+          cache: { read: snapshot.cacheRead, write: snapshot.cacheWrite },
+        },
+      }),
+    })
+    const budget = await createSessionBudget(harness.ctx, config(), "ru")
+    const s = sessionFor("n5_stale")
+
+    harness.events.push(
+      usageUpdatedEvent(s, {
+        cost: 0.05,
+        input: 5000,
+        output: 500,
+        reasoning: 100,
+        cacheRead: 20_000,
+        cacheWrite: 200,
+      }),
+    )
+    harness.events.push(terminalEvent(s))
+    await drain(harness)
+    expect(budget.stats(s).usage).toMatchObject({ source: "session", costUsd: 0.05, tokens: { input: 5000 } })
+
+    // A late step dirties the aggregate; the store has not caught up yet.
+    harness.events.push(stepEvent(s, "msg_late", { cost: 0.06, input: 6000, output: 600, cacheRead: 21_000 }))
+    await drain(harness)
+    expect(budget.stats(s).usage).toMatchObject({ costUsd: 0.05, tokens: { input: 5000 } })
+
+    // A stale usage.updated (same as the old snapshot) must not clear dirty.
+    harness.events.push(
+      usageUpdatedEvent(s, {
+        cost: 0.05,
+        input: 5000,
+        output: 500,
+        reasoning: 100,
+        cacheRead: 20_000,
+        cacheWrite: 200,
+      }),
+    )
+    await drain(harness)
+    expect(budget.stats(s).usage).toMatchObject({ costUsd: 0.05, tokens: { input: 5000 } })
+
+    // The store catches up; the terminal get advances and clears dirty.
+    snapshot = { cost: 0.06, input: 6000, output: 600, reasoning: 120, cacheRead: 21_000, cacheWrite: 220 }
+    harness.events.push(terminalEvent(s))
+    await drain(harness)
+    await waitFor(() => budget.stats(s).usage.costUsd === 0.06, "stale snapshot then get")
+    expect(budget.stats(s).usage).toMatchObject({ source: "session", costUsd: 0.06, tokens: { input: 6000 } })
+    await budget.cleanup()
+  })
+
+  test("N5: an empty usage.updated is ignored and never clears dirty", async () => {
+    let snapshot = { cost: 0.05, input: 5000, output: 500, reasoning: 100, cacheRead: 20_000, cacheWrite: 200 }
+    const harness = createBudgetHarness({
+      events: true,
+      sessionGet: async ({ sessionID }) => ({
+        id: sessionID,
+        cost: snapshot.cost,
+        tokens: {
+          input: snapshot.input,
+          output: snapshot.output,
+          reasoning: snapshot.reasoning,
+          cache: { read: snapshot.cacheRead, write: snapshot.cacheWrite },
+        },
+      }),
+    })
+    const budget = await createSessionBudget(harness.ctx, config(), "ru")
+    const s = sessionFor("n5_empty")
+
+    harness.events.push(
+      usageUpdatedEvent(s, {
+        cost: 0.05,
+        input: 5000,
+        output: 500,
+        reasoning: 100,
+        cacheRead: 20_000,
+        cacheWrite: 200,
+      }),
+    )
+    harness.events.push(terminalEvent(s))
+    await drain(harness)
+
+    harness.events.push(stepEvent(s, "msg_late", { cost: 0.06, input: 6000, cacheRead: 21_000 }))
+    await drain(harness)
+    // No numeric fields: the event must be dropped without merging the old snapshot.
+    harness.events.push({ type: "session.usage.updated", data: { sessionID: s } })
+    await drain(harness)
+    expect(budget.stats(s).usage).toMatchObject({ costUsd: 0.05, tokens: { input: 5000 } })
+
+    snapshot = { cost: 0.06, input: 6000, output: 600, reasoning: 120, cacheRead: 21_000, cacheWrite: 220 }
+    harness.events.push(terminalEvent(s))
+    await drain(harness)
+    await waitFor(() => budget.stats(s).usage.costUsd === 0.06, "empty snapshot then get")
+    expect(budget.stats(s).usage).toMatchObject({ costUsd: 0.06, tokens: { input: 6000 } })
+    await budget.cleanup()
+  })
+
+  test("N5: a non-advancing get keeps dirty and the next terminal retries", async () => {
+    let snapshot = { cost: 0.05, input: 5000, output: 500, reasoning: 100, cacheRead: 20_000, cacheWrite: 200 }
+    const harness = createBudgetHarness({
+      events: true,
+      sessionGet: async ({ sessionID }) => ({
+        id: sessionID,
+        cost: snapshot.cost,
+        tokens: {
+          input: snapshot.input,
+          output: snapshot.output,
+          reasoning: snapshot.reasoning,
+          cache: { read: snapshot.cacheRead, write: snapshot.cacheWrite },
+        },
+      }),
+    })
+    const budget = await createSessionBudget(harness.ctx, config(), "ru")
+    const s = sessionFor("n5_non_advancing")
+
+    harness.events.push(
+      usageUpdatedEvent(s, {
+        cost: 0.05,
+        input: 5000,
+        output: 500,
+        reasoning: 100,
+        cacheRead: 20_000,
+        cacheWrite: 200,
+      }),
+    )
+    harness.events.push(terminalEvent(s))
+    await drain(harness)
+    harness.events.push(stepEvent(s, "msg_late", { cost: 0.06, input: 6000, cacheRead: 21_000 }))
+    await drain(harness)
+
+    // The store still returns the old values: not advancing, dirty stays.
+    harness.events.push(terminalEvent(s))
+    await drain(harness)
+    expect(budget.stats(s).usage).toMatchObject({ costUsd: 0.05, tokens: { input: 5000 } })
+
+    snapshot = { cost: 0.06, input: 6000, output: 600, reasoning: 120, cacheRead: 21_000, cacheWrite: 220 }
+    harness.events.push(terminalEvent(s))
+    await drain(harness)
+    await waitFor(() => budget.stats(s).usage.costUsd === 0.06, "non-advancing get retry")
+    expect(budget.stats(s).usage).toMatchObject({ costUsd: 0.06, tokens: { input: 6000 } })
+    await budget.cleanup()
+  })
+
+  test("N5: a fresh advancing usage.updated clears dirty without a get", async () => {
+    let getCalls = 0
+    const harness = createBudgetHarness({
+      events: true,
+      sessionGet: async () => {
+        getCalls += 1
+        return {}
+      },
+    })
+    const budget = await createSessionBudget(harness.ctx, config(), "ru")
+    const s = sessionFor("n5_advancing")
+
+    harness.events.push(
+      usageUpdatedEvent(s, {
+        cost: 0.05,
+        input: 5000,
+        output: 500,
+        reasoning: 100,
+        cacheRead: 20_000,
+        cacheWrite: 200,
+      }),
+    )
+    harness.events.push(terminalEvent(s))
+    await drain(harness)
+    harness.events.push(stepEvent(s, "msg_late", { cost: 0.06, input: 6000, cacheRead: 21_000 }))
+    await drain(harness)
+
+    harness.events.push(
+      usageUpdatedEvent(s, {
+        cost: 0.06,
+        input: 6000,
+        output: 600,
+        reasoning: 120,
+        cacheRead: 21_000,
+        cacheWrite: 220,
+      }),
+    )
+    await drain(harness)
+    expect(budget.stats(s).usage).toMatchObject({ source: "session", costUsd: 0.06, tokens: { input: 6000 } })
+
+    // Dirty was cleared by the advancing snapshot: the terminal applies the
+    // stored snapshot and does not call the store.
+    harness.events.push(terminalEvent(s))
+    await drain(harness)
+    expect(getCalls).toBe(0)
+    expect(budget.stats(s).usage).toMatchObject({ costUsd: 0.06, tokens: { input: 6000 } })
+    await budget.cleanup()
+  })
+
+  test("N5: a partial stored session snapshot does not block session.get", async () => {
+    const harness = createBudgetHarness({
+      events: true,
+      sessionGet: async ({ sessionID }) => ({
+        id: sessionID,
+        cost: 0.03,
+        tokens: { input: 3000, output: 30, reasoning: 15, cache: { read: 200, write: 0 } },
+      }),
+    })
+    const budget = await createSessionBudget(harness.ctx, config(), "ru")
+    const s = sessionFor("n5_partial_stored")
+
+    // Stored session snapshot carries tokens only.
+    harness.events.push(usageUpdatedEvent(s, { cost: null, input: 1000, output: 10, reasoning: 5, cacheRead: 100 }))
+    // A cost-only step makes the per-step aggregate partial.
+    harness.events.push(stepEvent(s, "msg_cost", { cost: 0.02, tokens: null }, "session.step.failed"))
+    await drain(harness)
+    expect(budget.stats(s).usage).toMatchObject({
+      source: "steps",
+      partial: true,
+      costUsd: 0.02,
+      tokens: { input: 0 },
+    })
+
+    // The stored snapshot fills tokens but is still partial: the guard must
+    // continue to session.get instead of returning early.
+    harness.events.push(terminalEvent(s))
+    await drain(harness)
+    await waitFor(() => budget.stats(s).usage.costUsd === 0.03, "partial snapshot then get")
+    expect(budget.stats(s).usage).toMatchObject({
+      source: "session",
+      partial: false,
+      costUsd: 0.03,
+      tokens: { input: 3000, output: 30, reasoning: 15 },
+    })
+    await budget.cleanup()
+  })
+
+  test("D5: partial is conservative — a complete per-message snapshot does not clear it", async () => {
+    const harness = createBudgetHarness({
+      events: true,
+      sessionGet: async ({ sessionID }) => ({
+        id: sessionID,
+        cost: 0.02,
+        tokens: { input: 2000, output: 20, reasoning: 10, cache: { read: 100, write: 0 } },
+      }),
+    })
+    const budget = await createSessionBudget(harness.ctx, config(), "ru")
+    const s = sessionFor("d5_sticky")
+
+    harness.events.push(stepEvent(s, "msg_sticky", { cost: 0.02, tokens: null }, "session.step.failed"))
+    await drain(harness)
+    expect(budget.stats(s).usage.partial).toBe(true)
+
+    // The same message later arrives complete, but partial is historical and
+    // stays until a complete session-level snapshot fills the gap.
+    harness.events.push(
+      stepEvent(s, "msg_sticky", { cost: 0.02, input: 2000, output: 20, reasoning: 10, cacheRead: 100 }),
+    )
+    await drain(harness)
+    expect(budget.stats(s).usage).toMatchObject({ source: "steps", partial: true })
+
+    harness.events.push(terminalEvent(s))
+    await drain(harness)
+    await waitFor(() => budget.stats(s).usage.source === "session", "sticky partial fallback")
+    expect(budget.stats(s).usage).toMatchObject({ partial: false, costUsd: 0.02, tokens: { input: 2000 } })
+    await budget.cleanup()
+  })
+
+  test("N6: cold misses detected on steps are retained after source becomes session", async () => {
+    const harness = createBudgetHarness({
+      events: true,
+      sessionGet: async ({ sessionID }) => ({
+        id: sessionID,
+        cost: 0.04,
+        tokens: { input: 160_000, output: 10, reasoning: 0, cache: { read: 0, write: 0 } },
+      }),
+    })
+    const budget = await createSessionBudget(
+      harness.ctx,
+      config({ costGuard: { ...DEFAULT_COST_GUARD, maxColdMisses: 2, maxColdCostUsd: 0 } }),
+      "ru",
+    )
+    const context = harness.hooks.get("session.context") as HookCallback
+    const s = sessionFor("n6_cold_retained")
+
+    // Tokens-only step (no cost) is cold and partial.
+    harness.events.push(
+      stepEvent(
+        s,
+        "msg_cold",
+        { cost: null, input: 160_000, output: 10, cacheRead: 0, cacheWrite: 0 },
+        "session.step.failed",
+      ),
+    )
+    await drain(harness)
+    expect(budget.stats(s).usage).toMatchObject({
+      source: "steps",
+      partial: true,
+      coldMisses: { count: 1, inputTokens: 160_000, costUsd: 0 },
+    })
+
+    harness.events.push(terminalEvent(s))
+    await drain(harness)
+    await waitFor(() => budget.stats(s).usage.source === "session", "cold step fallback")
+    expect(budget.stats(s).usage).toMatchObject({
+      source: "session",
+      partial: false,
+      coldMisses: { count: 1, inputTokens: 160_000, costUsd: 0 },
+    })
+
+    // A late cold-looking step is ignored: no new cold detection, no new note.
+    harness.events.push(stepEvent(s, "msg_late_cold", { cost: 0.04, input: 160_000, cacheRead: 0 }))
+    await drain(harness)
+    expect(budget.stats(s).usage.coldMisses).toMatchObject({ count: 1, inputTokens: 160_000 })
+    const quiet = contextInput(s, 100)
+    await context(quiet)
+    expect(quiet.system).toHaveLength(0)
     await budget.cleanup()
   })
 

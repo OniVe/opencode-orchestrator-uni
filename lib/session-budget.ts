@@ -983,29 +983,54 @@ function recordStepUsage(state: MutableCounters, data: unknown, config: CostGuar
  */
 function recordSessionSnapshot(state: MutableCounters, data: unknown): void {
   const parsed = parseUsage(asRecord(data))
+  // An empty/stale event is not a snapshot: it must not merge the old values
+  // back in and must not clear a dirty flag.
+  if (!hasUsageNumbers(parsed)) return
   const merged = mergeSnapshot(state.usage.sessionSnapshot, parsed)
-  if (!hasUsageNumbers(merged)) return
   state.usage.sessionSnapshot = merged
   if (state.usage.source === "session") {
-    applySessionSnapshot(state.usage, merged)
-    state.usage.sessionDirty = false
+    const result = applySessionSnapshot(state.usage, merged)
+    // Only a genuine advance proves the aggregate is fresh; an equal/stale
+    // snapshot leaves the dirty flag for the next terminal.
+    if (result.advanced) state.usage.sessionDirty = false
   }
+}
+
+/** Result of applying a cumulative session snapshot: whether it applied and whether it grew the aggregate. */
+interface SnapshotApplyResult {
+  readonly applied: boolean
+  readonly advanced: boolean
 }
 
 /**
  * Apply a cumulative session-level snapshot (replacing, never adding) and mark
  * the source `session`. Per-step events observed afterwards are ignored by
  * `recordCumulativeMessage`; cold-miss detection is unavailable for this
- * source because there is no per-message breakdown.
+ * source because there is no per-message breakdown, while cold misses already
+ * detected on steps are retained. `advanced` is true only when cost or a token
+ * component grew; callers clear the dirty flag only on a genuine advance.
  */
-function applySessionSnapshot(usage: MutableUsage, snapshot: ParsedUsage | undefined): boolean {
-  if (!hasUsageNumbers(snapshot)) return false
-  usage.costUsd = Math.max(usage.costUsd, clampSaturated(snapshot?.costUsd ?? 0))
-  usage.input = Math.max(usage.input, clampSaturated(snapshot?.input ?? 0))
-  usage.output = Math.max(usage.output, clampSaturated(snapshot?.output ?? 0))
-  usage.reasoning = Math.max(usage.reasoning, clampSaturated(snapshot?.reasoning ?? 0))
-  usage.cacheRead = Math.max(usage.cacheRead, clampSaturated(snapshot?.cacheRead ?? 0))
-  usage.cacheWrite = Math.max(usage.cacheWrite, clampSaturated(snapshot?.cacheWrite ?? 0))
+function applySessionSnapshot(usage: MutableUsage, snapshot: ParsedUsage | undefined): SnapshotApplyResult {
+  if (!hasUsageNumbers(snapshot)) return { applied: false, advanced: false }
+  const nextCost = Math.max(usage.costUsd, clampSaturated(snapshot?.costUsd ?? 0))
+  const nextInput = Math.max(usage.input, clampSaturated(snapshot?.input ?? 0))
+  const nextOutput = Math.max(usage.output, clampSaturated(snapshot?.output ?? 0))
+  const nextReasoning = Math.max(usage.reasoning, clampSaturated(snapshot?.reasoning ?? 0))
+  const nextCacheRead = Math.max(usage.cacheRead, clampSaturated(snapshot?.cacheRead ?? 0))
+  const nextCacheWrite = Math.max(usage.cacheWrite, clampSaturated(snapshot?.cacheWrite ?? 0))
+  const advanced =
+    nextCost > usage.costUsd ||
+    nextInput > usage.input ||
+    nextOutput > usage.output ||
+    nextReasoning > usage.reasoning ||
+    nextCacheRead > usage.cacheRead ||
+    nextCacheWrite > usage.cacheWrite
+  usage.costUsd = nextCost
+  usage.input = nextInput
+  usage.output = nextOutput
+  usage.reasoning = nextReasoning
+  usage.cacheRead = nextCacheRead
+  usage.cacheWrite = nextCacheWrite
   if (snapshot?.costUsd !== undefined) usage.hasCost = true
   if (snapshot?.input !== undefined || snapshot?.output !== undefined || snapshot?.reasoning !== undefined) {
     usage.hasTokens = true
@@ -1013,7 +1038,7 @@ function applySessionSnapshot(usage: MutableUsage, snapshot: ParsedUsage | undef
   if (isCompleteUsage(snapshot)) usage.sawIncomplete = false
   usage.source = "session"
   usage.hasNumbers = true
-  return true
+  return { applied: true, advanced }
 }
 
 /** Terminal event names that may finalize session-level usage. */
@@ -1109,8 +1134,12 @@ async function settleTerminalUsage(
   if (usage.source === "steps" && !stepsPartial) return
   // A dirty session aggregate is stale: skip the stored snapshot and ask the
   // store. A clean session or a partial step aggregate may apply the last
-  // stored cumulative snapshot (component-wise max, never add).
-  if (!dirtySession && applySessionSnapshot(usage, usage.sessionSnapshot)) return
+  // stored cumulative snapshot; a snapshot that leaves the aggregate partial
+  // must not block `session.get`.
+  if (!dirtySession) {
+    const stored = applySessionSnapshot(usage, usage.sessionSnapshot)
+    if (stored.applied && !isPartialUsage(usage)) return
+  }
   if (get === undefined) return
   const outcome = await boundedSessionGet(get, sessionID, timeoutMs, signal)
   if (outcome.status === "timeout" || outcome.status === "failed") {
@@ -1118,9 +1147,10 @@ async function settleTerminalUsage(
     return
   }
   if (outcome.status === "resolved") {
-    if (applySessionSnapshot(usage, parseUsage(asRecord(outcome.info)))) {
-      usage.sessionDirty = false
-    }
+    const result = applySessionSnapshot(usage, parseUsage(asRecord(outcome.info)))
+    // An equal/stale store answer does not prove freshness: keep the dirty
+    // flag so the next terminal retries.
+    if (result.advanced) usage.sessionDirty = false
   }
 }
 

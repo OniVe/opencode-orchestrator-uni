@@ -414,19 +414,26 @@ an untracked session is `E_NO_API`, a tracked one is `ok` with `session: null` a
   abort signal; a timeout/failure leaves usage untouched and increments
   `counters.errors`. After `source: "session"` later step events are not added
   but mark the aggregate dirty; the next terminal does a bounded `session.get`
-  (or a fresh `session.usage.updated` applies and clears the dirty flag) and
-  updates via component-wise max. If get is unavailable/times out, values stay
-  stale and dirty is kept for the next terminal. Cold-miss detection is
-  unavailable for this source — there is no per-message breakdown.
+  (or a fresh `session.usage.updated` applies and clears the dirty flag only when
+  it actually advanced cost/tokens) and updates via component-wise max. An empty
+  `session.usage.updated` (no numeric fields) is ignored and does not touch
+  dirty; a stale/equal snapshot and a successful but non-advancing `get` do not
+  clear dirty. When applying the stored snapshot leaves the aggregate partial,
+  the guard continues to `session.get`. If get is unavailable/times out, values
+  stay stale and dirty is kept for the next terminal. Cold-miss detection is
+  unavailable for `source: "session"` — no new misses are detected, while misses
+  already found on steps are retained (historical diagnostics).
 - `none` — no usage observed; `available: false` (an id alone is not usage).
 
 `available = source != "none"` **and** at least one numeric usage field was
 seen. `partial = true` while the aggregate may lack cost or token components:
 some step/message snapshot arrived without one of them and a complete
-session-level snapshot has not filled the gap yet. A missing `cache.read` is
-tracked separately (the cold rule) and is not part of `partial`. The transition
-`source: "steps"` → `"session"` can happen exactly through such a terminal
-completion. It costs no extra LLM calls.
+session-level snapshot has not filled the gap yet. The flag is
+historical/conservative: a later complete per-message snapshot for the same
+message does not clear it — only a complete session-level snapshot does. A
+missing `cache.read` is tracked separately (the cold rule) and is not part of
+`partial`. The transition `source: "steps"` → `"session"` can happen exactly
+through such a terminal completion. It costs no extra LLM calls.
 
 Per-message snapshots are cumulative: the guard keeps a component-wise maximum
 per message key and adds only the growth. A redelivery never double counts, a

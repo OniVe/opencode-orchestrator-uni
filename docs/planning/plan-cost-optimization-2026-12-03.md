@@ -70,10 +70,15 @@
   cost или без tokens-компонентов; на terminal такой `source: "steps"` +
   `partial` не делает early return, а добирается из session-snapshot/get через
   component-wise max (cost не складывается), полный snapshot снимает `partial`.
-  Поздний step после `source: "session"` не добавляется, но ставит внутренний
-  dirty; следующий terminal обновляет через bounded get или свежий
-  `session.usage.updated`, который снимает dirty. **Fallback реализован**; у
-  `source: "session"` нет cold-miss детекции (нет разбивки по сообщениям).
+  `partial` — исторический/консервативный флаг: полный per-message snapshot его
+  не сбрасывает, только полный session-level snapshot. Поздний step после
+  `source: "session"` не добавляется, но ставит внутренний dirty; следующий
+  terminal обновляет через bounded get или свежий `session.usage.updated`,
+  который снимает dirty только при реальном приросте cost/tokens. Пустой/равный
+  snapshot и успешный, но не продвинувший агрегат get dirty не снимают;
+  частичный сохранённый snapshot не блокирует get. **Fallback реализован**; у
+  `source: "session"` новые cold-промахи не детектируются, а уже найденные на
+  `steps` `coldMisses` сохраняются.
   Числовые поля usage клэмпятся до `Number.MAX_SAFE_INTEGER`, поэтому
   `fresh`/`prompt` остаются finite даже на `1e308`.
 - Расширение `session-budget.ts` (отдельный `cost-budget.ts` не понадобился) с
@@ -351,9 +356,22 @@
     сам host-promise не отменяется (API без abort), поэтому зависший store
     оставляет один pending-promise на терминал. Поток событий и cleanup не
     блокируются; тестовый seam — `SessionBudgetRuntime.sessionGetTimeoutMs`.
-11. **`source: "session"` без cold-детекции (accepted).** У кумулятивного
-    session-агрегата нет разбивки по сообщениям, поэтому `coldMisses` для него
-    не считаются; cold-диагностика доступна только на `source: "steps"`.
+11. **`source: "session"`: без новых cold-промахов (accepted).** У кумулятивного
+    session-агрегата нет разбивки по сообщениям, поэтому новые cold-промахи для
+    него не детектируются; `coldMisses`, уже найденные на `source: "steps"`,
+    сохраняются как историческая диагностика.
+
+### Принятые допущения (P0)
+
+1. **Один cumulative snapshot на `assistantMessageID`.** Multi-step сценарий
+   (несколько usage-снимков на один assistant message) live не подтверждён;
+   дедупликация рассчитана на кумулятивный per-message снимок.
+2. **Auxiliary-события вне step aggregate.** Title/compaction/generate и другие
+   вспомогательные вызовы не входят в `session.step.*` usage; их стоимость не
+   приписывается step-агрегату.
+3. **`source: "none"` + сохранённый `session.usage.updated`.** Это валидное
+   состояние: snapshot хранится до terminal и применяется там (или добирается
+   `session.get`).
 
 ## 7. Файловая карта
 
