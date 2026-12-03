@@ -55,14 +55,19 @@
 - Собирать usage из V1 `message.updated` (assistant info: `cost`, `tokens.input`,
   `output`, `reasoning`, `cache.read`, `cache.write`) и V2 `session.step.ended` /
   `session.step.failed` (ключ `assistantMessageID`, без `cost`/`tokens` —
-  игнор). Кумулятивный `session.usage.updated` только сохраняется; terminal
+  игнор). Кумулятивный `session.usage.updated` хранится; terminal
   (`session.idle`, `session.execution.succeeded/failed/interrupted`) применяет его
-  лишь если per-step usage не наблюдался. Если не было ни step-событий, ни
-  `session.usage.updated`, terminal делает fail-open `ctx.session.get()`.
-  Источник — `usage.source: "none" | "steps" | "session"`; `available` истинно
-  только при source != `none` и хотя бы одном числовом usage-поле (id сам по
-  себе — не usage). **Fallback реализован**; у `source: "session"` нет
-  cold-miss детекции (нет разбивки по сообщениям).
+  лишь если per-step usage не наблюдался. Если source уже `session`, новый
+  cumulative snapshot применяется сразу (freshness, component-wise max). Если не
+  было ни step-событий, ни `session.usage.updated`, terminal делает fail-open
+  `ctx.session.get()`, ограниченный 500 ms и сигналом cleanup (тестовый seam
+  `SessionBudgetRuntime.sessionGetTimeoutMs`); таймаут/ошибка не меняют usage и
+  увеличивают `counters.errors`. Источник — `usage.source: "none" | "steps" |
+  "session"`; `available` истинно только при source != `none` и хотя бы одном
+  числовом usage-поле (id сам по себе — не usage). **Fallback реализован**; у
+  `source: "session"` нет cold-miss детекции (нет разбивки по сообщениям).
+  Числовые поля usage клэмпятся до `Number.MAX_SAFE_INTEGER`, поэтому
+  `fresh`/`prompt` остаются finite даже на `1e308`.
 - Расширение `session-budget.ts` (отдельный `cost-budget.ts` не понадобился) с
   per-session агрегатами:
   - `costUsd`, `tokens.*`, `cacheHitRate`, `effectiveUsdPerM`;
@@ -334,6 +339,10 @@
    `info.id`/`assistantMessageID` не ограничена по размеру: bound сломал бы
    гарантию «повторная доставка не двоит счёт». Принято для P0; при росте памяти
    — отдельная задача с lossy-эвикцией и явным предупреждением.
+10. **Hung terminal `session.get`.** Фолбэк ограничен 500 ms и сигналом cleanup;
+    сам host-promise не отменяется (API без abort), поэтому зависший store
+    оставляет один pending-promise на терминал. Поток событий и cleanup не
+    блокируются; тестовый seam — `SessionBudgetRuntime.sessionGetTimeoutMs`.
 
 ## 7. Файловая карта
 

@@ -401,11 +401,15 @@ an untracked session is `E_NO_API`, a tracked one is `ok` with `session: null` a
   only at a terminal event (`session.idle`,
   `session.execution.succeeded/failed/interrupted`), and only when no per-step
   usage was observed; otherwise it is ignored so the two cannot double count.
-  When neither step events nor `session.usage.updated` happened, the terminal
-  handler does a fail-open `ctx.session.get({sessionID})` and takes its
-  cumulative `cost`/`tokens`. After `source: "session"` later step events are
-  ignored (the aggregate already includes them); cold-miss detection is
-  unavailable for this source — there is no per-message breakdown.
+  Once the source is already `session`, a new cumulative snapshot is applied
+  immediately (component-wise max, never added), so `session_stats` does not
+  show a stale value until the next idle. When neither step events nor
+  `session.usage.updated` happened, the terminal handler does a fail-open
+  `ctx.session.get({sessionID})` bounded by a ~500 ms timeout and the cleanup
+  abort signal; a timeout/failure leaves usage untouched and increments
+  `counters.errors`. After `source: "session"` later step events are ignored
+  (the aggregate already includes them); cold-miss detection is unavailable for
+  this source — there is no per-message breakdown.
 - `none` — no usage observed; `available: false` (an id alone is not usage).
 
 `available = source != "none"` **and** at least one numeric usage field was

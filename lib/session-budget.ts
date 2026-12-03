@@ -321,9 +321,18 @@ export interface SessionBudgetRuntime {
   readonly afterSessionDirectoryCreated?: (directory: string) => Promise<void> | void
   /** Persisted protocol journal, written after a real reminder/compaction fact. */
   readonly journal?: EventJournal
+  /**
+   * Test seam for the terminal `session.get` fallback: the bound in ms.
+   * Production keeps `DEFAULT_SESSION_GET_TIMEOUT_MS`; a test shortens it to
+   * witness the fail-open path without waiting.
+   */
+  readonly sessionGetTimeoutMs?: number
 }
 
 const DEFAULT_RUNTIME: SessionBudgetRuntime = {}
+
+/** A hung terminal `session.get` must not block the event stream; the fallback is bounded. */
+export const DEFAULT_SESSION_GET_TIMEOUT_MS = 500
 
 const DEFAULT_CONFIG: SessionBudgetConfig = {
   session: DEFAULT_SESSION_GUARD,
@@ -702,9 +711,10 @@ function clampSaturated(value: number): number {
   return Math.min(value, MAX_SAFE_SUM)
 }
 
-/** A hostile usage number: a finite non-negative number, or `undefined` (absent is not zero). */
+/** A hostile usage number: a finite non-negative number clamped to MAX_SAFE_SUM, or `undefined` (absent ≠ 0). */
 function optionalUsageNumber(value: unknown): number | undefined {
-  return typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : undefined
+  if (typeof value !== "number" || !Number.isFinite(value) || value < 0) return undefined
+  return Math.min(value, MAX_SAFE_SUM)
 }
 
 /** Parse one cumulative usage snapshot (V1 `info`, V2 `data`, or a `session.get` answer). */
@@ -916,14 +926,17 @@ function recordStepUsage(state: MutableCounters, data: unknown, config: CostGuar
 
 /**
  * V2 `session.usage.updated`: a **cumulative session aggregate**. It is stored,
- * never added; the terminal handler applies it only when no per-step usage was
- * observed, so a step event and the session aggregate cannot double count.
+ * never added; the terminal handler applies it when no per-step usage was
+ * observed. Once the source is already `session`, the new snapshot is applied
+ * immediately (component-wise max is safe and late step events are ignored), so
+ * `session_stats` does not show a stale cumulative value until the next idle.
  */
 function recordSessionSnapshot(state: MutableCounters, data: unknown): void {
   const parsed = parseUsage(asRecord(data))
   const merged = mergeSnapshot(state.usage.sessionSnapshot, parsed)
   if (!hasUsageNumbers(merged)) return
   state.usage.sessionSnapshot = merged
+  if (state.usage.source === "session") applySessionSnapshot(state.usage, merged)
 }
 
 /**
@@ -963,26 +976,83 @@ function sessionGetter(ctx: Plugin.Context): SessionGetLike | undefined {
   return typeof get === "function" ? (get.bind(session) as SessionGetLike) : undefined
 }
 
+type SessionGetOutcome =
+  | { readonly status: "resolved"; readonly info: unknown }
+  | { readonly status: "timeout" }
+  | { readonly status: "aborted" }
+  | { readonly status: "failed" }
+
+/**
+ * Race the host `session.get` against a timeout and the guard's abort signal.
+ * The pending host promise keeps its own `.then(…, …)` handlers attached, so a
+ * rejection arriving after the timeout is consumed instead of becoming an
+ * unhandled rejection. The timer is cleared and the abort listener removed on
+ * every exit path.
+ */
+function boundedSessionGet(
+  get: SessionGetLike,
+  sessionID: string,
+  timeoutMs: number,
+  signal: AbortSignal,
+): Promise<SessionGetOutcome> {
+  return new Promise<SessionGetOutcome>((resolve) => {
+    let settled = false
+    function finish(outcome: SessionGetOutcome): void {
+      if (settled) return
+      settled = true
+      clearTimeout(timer)
+      signal.removeEventListener("abort", onAbort)
+      resolve(outcome)
+    }
+    function onAbort(): void {
+      finish({ status: "aborted" })
+    }
+    const timer: ReturnType<typeof setTimeout> = setTimeout(() => finish({ status: "timeout" }), timeoutMs)
+    const handle = timer as { unref?: () => void }
+    handle.unref?.()
+    if (signal.aborted) {
+      onAbort()
+      return
+    }
+    signal.addEventListener("abort", onAbort, { once: true })
+    try {
+      Promise.resolve(get({ sessionID })).then(
+        (info) => finish({ status: "resolved", info }),
+        () => finish({ status: "failed" }),
+      )
+    } catch {
+      finish({ status: "failed" })
+    }
+  })
+}
+
 /**
  * Terminal settlement, fail-open:
  * 1. per-step usage wins — the session aggregate is ignored (it includes steps);
  * 2. otherwise the last `session.usage.updated` snapshot is applied;
- * 3. otherwise `session.get` is asked for the cumulative session usage.
+ * 3. otherwise `session.get` is asked for the cumulative session usage, bounded
+ *    by a timeout and the guard's abort signal so a hung store cannot block the
+ *    event loop. A timeout/failure increments the visible `errors` counter and
+ *    leaves the aggregate untouched.
  * Applying is a component-wise max of a cumulative snapshot, never an add.
  */
 async function settleTerminalUsage(
   state: MutableCounters,
   sessionID: string,
   get: SessionGetLike | undefined,
+  timeoutMs: number,
+  signal: AbortSignal,
 ): Promise<void> {
   if (state.usage.source === "steps") return
   if (applySessionSnapshot(state.usage, state.usage.sessionSnapshot)) return
   if (get === undefined) return
-  try {
-    const info = await get({ sessionID })
-    applySessionSnapshot(state.usage, parseUsage(asRecord(info)))
-  } catch {
-    // fail-open: an unavailable session store leaves the aggregate as it was
+  const outcome = await boundedSessionGet(get, sessionID, timeoutMs, signal)
+  if (outcome.status === "timeout" || outcome.status === "failed") {
+    state.errors += 1
+    return
+  }
+  if (outcome.status === "resolved") {
+    applySessionSnapshot(state.usage, parseUsage(asRecord(outcome.info)))
   }
 }
 
@@ -1438,6 +1508,12 @@ export async function createSessionBudget(
   const journal = runtime.journal
   /** Cumulative session fallback (`ctx.session.get`) used only at a terminal event. */
   const sessionGet = sessionGetter(ctx)
+  /** Bounded so a hung store cannot block the event stream (runtime seam for tests). */
+  const configuredGetTimeout = runtime.sessionGetTimeoutMs
+  const sessionGetTimeoutMs =
+    typeof configuredGetTimeout === "number" && Number.isFinite(configuredGetTimeout) && configuredGetTimeout > 0
+      ? configuredGetTimeout
+      : DEFAULT_SESSION_GET_TIMEOUT_MS
   /** `sessionID → realpath` of its private directory, evicted with `session.deleted`. */
   const sessionDirectories = new Map<string, string>()
   /** Ids whose `session.deleted` was observed: late events/hooks must not resurrect them. */
@@ -1552,7 +1628,13 @@ export async function createSessionBudget(
                 } else if (type === "session.usage.updated") {
                   recordSessionSnapshot(state, record.data)
                 } else if (typeof type === "string" && TERMINAL_EVENTS.has(type)) {
-                  await settleTerminalUsage(state, sessionID, sessionGet)
+                  await settleTerminalUsage(
+                    state,
+                    sessionID,
+                    sessionGet,
+                    sessionGetTimeoutMs,
+                    compactionSubscription.signal,
+                  )
                 } else if (type === "session.compaction.ended") {
                   const key = compactionEventKey(record)
                   if (key !== undefined && !firstSighting(state, key)) continue

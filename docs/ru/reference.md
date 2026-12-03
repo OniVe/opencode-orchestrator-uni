@@ -394,15 +394,17 @@ database`) — `E_INTERNAL`; известная сессия без запрос
 - `steps` — per-message события: V1 `message.updated` (assistant `info`, ключ
   `info.id`) и V2 `session.step.ended` / `session.step.failed` (ключ
   `assistantMessageID`); `step.failed` без `cost`/`tokens` игнорируется.
-- `session` — кумулятивный агрегат сессии: `session.usage.updated` применяется
-  только на terminal-событии (`session.idle`,
-  `session.execution.succeeded/failed/interrupted`) и только если per-step usage
-  не наблюдался; иначе он игнорируется, чтобы не двоить. Если не было ни
-  step-событий, ни `session.usage.updated`, на terminal делается fail-open
-  `ctx.session.get({sessionID})` и берётся его кумулятивный `cost`/`tokens`.
-  После `source: "session"` поздние step-события игнорируются (агрегат их уже
-  содержит); cold-miss детекция для этого источника недоступна — нет разбивки по
-  сообщениям.
+- `session` — кумулятивный агрегат сессии. `session.usage.updated` хранится и
+  применяется на terminal-событии (`session.idle`,
+  `session.execution.succeeded/failed/interrupted`) только если per-step usage не наблюдался;
+  если `source` уже `session`, новый snapshot применяется сразу (component-wise
+  max, без накопления), чтобы `session_stats` не показывал устаревшее значение
+  до следующего idle. Если не было ни step-событий, ни `session.usage.updated`,
+  terminal делает fail-open `ctx.session.get({sessionID})`, ограниченный
+  таймаутом ~500 ms и сигналом cleanup; таймаут/ошибка не меняют usage и
+  увеличивают `counters.errors`. После `source: "session"` поздние step-события
+  игнорируются (агрегат их уже содержит); cold-miss детекция недоступна — нет
+  разбивки по сообщениям.
 - `none` — usage не наблюдался; `available: false` (один id — ещё не usage).
 
 `available = source != "none"` **и** есть хотя бы одно числовое usage-поле.

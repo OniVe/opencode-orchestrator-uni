@@ -1125,7 +1125,8 @@ describe("cost telemetry", () => {
     failing.events.push(terminalEvent(s))
     await drain(failing)
     expect(budget.stats(s).usage).toMatchObject({ source: "none", available: false })
-    expect(budget.stats(s).errors).toBe(0)
+    // A failed fallback is fail-open but visible: the error counter moves.
+    expect(budget.stats(s).errors).toBe(1)
     await budget.cleanup()
 
     const empty = createBudgetHarness({ events: true, sessionGet: async () => ({}) })
@@ -1343,6 +1344,60 @@ describe("cost telemetry", () => {
     expect(usage.tokens.total).toBe(Number.MAX_SAFE_INTEGER)
     expect(Number.isFinite(usage.cacheHitRate)).toBe(true)
     expect(Number.isFinite(usage.effectiveUsdPerM)).toBe(true)
+    await budget.cleanup()
+  })
+
+  test("a hung session.get is bounded: the event stream keeps processing", async () => {
+    const harness = createBudgetHarness({
+      events: true,
+      sessionGet: () => new Promise<unknown>(() => {}),
+    })
+    const budget = await createSessionBudget(harness.ctx, config(), "ru", () => {}, { sessionGetTimeoutMs: 10 })
+    const s1 = sessionFor("bounded_hang")
+    const s2 = sessionFor("bounded_next")
+
+    harness.events.push(terminalEvent(s1))
+    harness.events.push(stepEvent(s2, "msg_next", { cost: 0.01, input: 1000, cacheRead: 0 }))
+
+    await waitFor(() => budget.stats(s2).usage.source === "steps", "step after a hung terminal")
+    await waitFor(() => budget.stats(s1).errors >= 1, "terminal timeout counter")
+    expect(budget.guard().eventLive).toBe(true)
+    expect(budget.stats(s1).usage).toMatchObject({ source: "none", available: false })
+    await budget.cleanup()
+  })
+
+  test("usage.updated after source=session is applied immediately (freshness)", async () => {
+    const harness = createBudgetHarness({ events: true })
+    const budget = await createSessionBudget(harness.ctx, config(), "ru")
+    const s = sessionFor("usage_fresh")
+
+    harness.events.push(usageUpdatedEvent(s, { cost: 0.01, input: 1000, cacheRead: 100 }))
+    harness.events.push(terminalEvent(s))
+    await drain(harness)
+    expect(budget.stats(s).usage).toMatchObject({ source: "session", costUsd: 0.01, tokens: { input: 1000 } })
+
+    // No new terminal: the cumulative snapshot is applied immediately.
+    harness.events.push(usageUpdatedEvent(s, { cost: 0.02, input: 2000, cacheRead: 200 }))
+    await drain(harness)
+    expect(budget.stats(s).usage).toMatchObject({ costUsd: 0.02, tokens: { input: 2000 } })
+
+    harness.events.push(usageUpdatedEvent(s, { cost: 0.03, input: 3000, cacheRead: 300 }))
+    await drain(harness)
+    expect(budget.stats(s).usage).toMatchObject({ costUsd: 0.03, tokens: { input: 3000 } })
+    await budget.cleanup()
+  })
+
+  test("huge input+cache.write with zero cache read is cold and saturates inputTokens", async () => {
+    const harness = createBudgetHarness({ events: true })
+    const budget = await createSessionBudget(harness.ctx, config(), "ru")
+    const s = sessionFor("cold_huge")
+
+    harness.events.push(usageEvent(s, "msg_huge_cold", { cost: 1e308, input: 1e308, cacheRead: 0, cacheWrite: 1e308 }))
+    await drain(harness)
+    const usage = budget.stats(s).usage
+    expect(usage.coldMisses.count).toBe(1)
+    expect(usage.coldMisses.inputTokens).toBe(Number.MAX_SAFE_INTEGER)
+    expect(Number.isFinite(usage.coldMisses.costUsd)).toBe(true)
     await budget.cleanup()
   })
 })
