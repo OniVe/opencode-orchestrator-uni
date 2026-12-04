@@ -512,7 +512,8 @@ the next request: "Hard slice budget reached: stop collecting, write
 handoff/state, return the result; do not start new tool cycles." The note never
 repeats; if the `system` push fails, pending is kept and retried on the next
 context, while `budgetStop` is already `true`. It is a signal only: tools are
-never blocked, the history is not cut and no compaction is triggered.
+never blocked, the history is not cut and no compaction is triggered. With
+`sessionGuard.enabled: false` the hard note and `budgetStop` do not fire.
 
 `maxCompactions: 0` disables the compaction limit. `guard.toolOutputEnabled` is
 `true` only when the private root was created **and** the effective tool list is
