@@ -90,7 +90,23 @@
   "self_check": [
     {"item": 1, "title": "reproduce", "status": "applied", "note": "probes and live SSE"},
     {"item": 2, "title": "measure", "status": "applied", "note": "570 tests; replay exact"},
-    {"item": 3, "title": "rc discipline", "status": "applied", "note": "rc=0 for checks; mutation rc=1 expected"}
+    {"item": 3, "title": "recalculate author measurements", "status": "applied", "note": "564/570 and cold baseline checked"},
+    {"item": 4, "title": "compare with base", "status": "applied", "note": "git archive 65046a7/0239e8a"},
+    {"item": 5, "title": "environment facts", "status": "applied", "note": "bun 1.4.5, OpenCode 2.4.3, SDK 2.0.28"},
+    {"item": 6, "title": "primary sources", "status": "applied", "note": "V2Event schema and live SSE"},
+    {"item": 7, "title": "performance/resources", "status": "applied", "note": "500ms bounded pause, no event loss"},
+    {"item": 8, "title": "extreme options", "status": "applied", "note": "1e308, negative, missing cache, partial"},
+    {"item": 9, "title": "unmeasured estimates", "status": "applied", "note": "cold baseline prior; marked"},
+    {"item": 10, "title": "known facts", "status": "applied", "note": "M1-D6/N1-N8 closed/accepted"},
+    {"item": 11, "title": "reference", "status": "applied", "note": "V2 schema vs code"},
+    {"item": 12, "title": "determinism/boundaries", "status": "applied", "note": "probes repeatable"},
+    {"item": 13, "title": "input parity", "status": "applied", "note": "V1/V2, direct/recursive, partial"},
+    {"item": 14, "title": "end-to-end delivery", "status": "applied", "note": "V2 -> source/partial -> stats"},
+    {"item": 15, "title": "unverifiable", "status": "applied", "note": "live HEAD, multi-step, invoice"},
+    {"item": 16, "title": "rc discipline", "status": "applied", "note": "rc=0; mutation rc=1 expected"},
+    {"item": 17, "title": "differential fuzz", "status": "applied", "note": "prior 3600 events, 0 mismatches"},
+    {"item": 18, "title": "tests as audit object", "status": "applied", "note": "mutations for R1/R2/R7/N5/N6/D5"},
+    {"item": 19, "title": "database without git", "status": "not_applicable", "note": "git available"}
   ],
   "findings": [
     {

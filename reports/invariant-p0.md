@@ -56,11 +56,15 @@
     {"id": "R7", "statement": "component-wise max cost/tokens pinned by witness", "verdict": "held", "counterexample": null}
   ],
   "lines_checked": [
-    {"line": "CANCELLATION/TIMEOUTS", "status": "checked", "note": "bounded get, cleanup abort, late resolve/reject"},
-    {"line": "DATA CONSISTENCY", "status": "checked", "note": "dirty/partial/cold retention"},
-    {"line": "HOSTILE INPUT", "status": "checked", "note": "nullish, huge, negative, missing fields"},
-    {"line": "LIFECYCLE", "status": "checked", "note": "session.deleted/tombstone by design"},
-    {"line": "CONTRACTS", "status": "checked", "note": "source/partial/errors documented"}
+    {"line": "ОТМЕНА/ТАЙМАУТЫ", "status": "checked", "note": "bounded get, cleanup abort, late resolve/reject"},
+    {"line": "СОГЛАСОВАННОСТЬ ПРОИЗВОДНЫХ ДАННЫХ", "status": "checked", "note": "dirty/partial/cold retention"},
+    {"line": "МОНОТОННОСТЬ МЕТОК", "status": "checked", "note": "component-wise max; dirty only on advance"},
+    {"line": "ВРАЖДЕБНЫЙ ВВОД", "status": "checked", "note": "nullish, huge, negative, missing fields"},
+    {"line": "ПОЛНОТА КЛАССА", "status": "checked", "note": "all apply/dirty/partial sites"},
+    {"line": "КОНТРАКТЫ «НЕИЗВЕСТНО»", "status": "checked", "note": "source/partial/errors documented"},
+    {"line": "ЖИЗНЕННЫЙ ЦИКЛ ПРОЦЕССА", "status": "checked", "note": "session.deleted/tombstone by design"},
+    {"line": "ТОЧНОСТЬ ДЕТЕКТОРОВ", "status": "checked", "note": "cold boundaries and cache.write"},
+    {"line": "«ИЗВЕСТНЫЕ ФАКТЫ / УЖЕ УЧТЕНО»", "status": "checked", "note": "M/N/R findings closed or accepted"}
   ],
   "findings": [
     {
