@@ -852,6 +852,7 @@ describe("protocol guard: session_stats protocol field", () => {
       promptTokensMax: 10,
       promptTokensMedian: 10,
       band: 0,
+      budgetStop: false,
       compactions: 0,
       compactionAttempts: 0,
       compactionFailures: 0,
@@ -877,7 +878,7 @@ describe("protocol guard: session_stats protocol field", () => {
     const budget = {
       available: true,
       config: {
-        session: { enabled: true, promptTokensSoft: 150_000, maxCompactions: 1 },
+        session: { enabled: true, promptTokensSoft: 150_000, hardPromptTokens: 200_000, maxCompactions: 1 },
         toolOutput: { enabled: false, maxChars: 20_000, headChars: 4_000, tools: [] as readonly string[] },
         auditBudget: { enabled: false, softToolCalls: 150, agents: [] as readonly string[] },
         costGuard: DEFAULT_COST_GUARD,

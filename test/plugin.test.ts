@@ -7,7 +7,15 @@
  * Real end-to-end loading is verified separately against a live server.
  */
 import { afterEach, describe, expect, test } from "bun:test"
-import plugin, { DOCS_DIRECTORY, type Locale, localeDirectory, PLUGIN_ID, REFERENCE_NAME } from "../index"
+import plugin, {
+  DEFAULT_COST_POLICY,
+  DOCS_DIRECTORY,
+  type Locale,
+  localeDirectory,
+  PLUGIN_ID,
+  REFERENCE_NAME,
+  readCostPolicyOptions,
+} from "../index"
 import { JOURNAL_KEY_PREFIX } from "../lib/event-journal"
 import { WRITE_GUARD_MESSAGE } from "../lib/write-guard"
 import { agentFiles, docFiles } from "./support/locales"
@@ -502,6 +510,96 @@ describe("opencode-orchestrator-uni", () => {
     expect(warnings.some((line) => line.includes(`options.agents["meta"]`))).toBe(true)
     expect(warnings.some((line) => line.includes(`options.agents["no-such-agent"]`))).toBe(true)
     for (const agent of agents.values()) expect(agent.model).toBeUndefined()
+  })
+
+  test("costPolicy defaults are stable", () => {
+    expect(readCostPolicyOptions(undefined)).toEqual(DEFAULT_COST_POLICY)
+  })
+
+  test("costPolicy warns for variant max outside the allowlist", async () => {
+    const { warnings } = await runSetup({ model: "deepseek/deepseek-flash#max" })
+    const policy = warnings.filter((line) => line.includes("options.costPolicy:") && line.includes("uses variant"))
+    expect(policy).toHaveLength(6)
+    for (const id of ["orchestrator", "arbiter", "redteam"]) {
+      expect(
+        policy.some((line) => line.includes(`${id} uses`)),
+        id,
+      ).toBe(false)
+    }
+    for (const id of ["empiric", "invariant", "meta", "factcheck", "fix-runner", "context-lint"]) {
+      expect(
+        policy.some((line) => line.includes(`${id} uses`)),
+        id,
+      ).toBe(true)
+    }
+    expect(policy[0]).toContain('use "default" for mechanical work')
+    expect(policy[0]).toContain("maxVariantAgents")
+  })
+
+  test("costPolicy.enabled=false suppresses the warnings", async () => {
+    const { warnings } = await runSetup({
+      model: "deepseek/deepseek-flash#max",
+      costPolicy: { enabled: false },
+    })
+    expect(warnings.filter((line) => line.includes("uses variant"))).toEqual([])
+  })
+
+  test("a per-agent model override wins over the default for costPolicy", async () => {
+    const { warnings } = await runSetup({
+      model: "deepseek/deepseek-flash#max",
+      agents: { "fix-runner": "deepseek/deepseek-flash" },
+    })
+    const policy = warnings.filter((line) => line.includes("uses variant"))
+    expect(policy.some((line) => line.includes("fix-runner uses"))).toBe(false)
+    expect(policy.some((line) => line.includes("empiric uses"))).toBe(true)
+
+    const overridden = await runSetup({
+      model: "deepseek/deepseek-flash",
+      agents: { empiric: "deepseek/deepseek-flash#max" },
+    })
+    const overriddenPolicy = overridden.warnings.filter((line) => line.includes("uses variant"))
+    expect(overriddenPolicy).toHaveLength(1)
+    expect(overriddenPolicy[0]).toContain("empiric uses")
+  })
+
+  test("an empty maxVariantAgents warns for every max agent", async () => {
+    const { warnings } = await runSetup({
+      model: "deepseek/deepseek-flash#max",
+      costPolicy: { maxVariantAgents: [] },
+    })
+    const policy = warnings.filter((line) => line.includes("uses variant"))
+    expect(policy).toHaveLength(9)
+    expect(policy.some((line) => line.includes("orchestrator uses"))).toBe(true)
+  })
+
+  test("invalid costPolicy fields warn and fall back to the defaults", async () => {
+    const invalid = await runSetup({
+      model: "deepseek/deepseek-flash#max",
+      costPolicy: { enabled: "yes", maxVariantAgents: "nope" },
+    })
+    expect(invalid.warnings.some((line) => line.includes("options.costPolicy.enabled"))).toBe(true)
+    expect(invalid.warnings.some((line) => line.includes("options.costPolicy.maxVariantAgents"))).toBe(true)
+    const policy = invalid.warnings.filter((line) => line.includes("uses variant"))
+    expect(policy).toHaveLength(6)
+    expect(policy.some((line) => line.includes("orchestrator uses"))).toBe(false)
+
+    const nonObject = await runSetup({
+      model: "deepseek/deepseek-flash#max",
+      costPolicy: true,
+    })
+    expect(nonObject.warnings.some((line) => line.includes("options.costPolicy: expected an object"))).toBe(true)
+    expect(nonObject.warnings.filter((line) => line.includes("uses variant"))).toHaveLength(6)
+
+    const unknownKey = await runSetup({
+      model: "deepseek/deepseek-flash#max",
+      costPolicy: { unknownKey: "ignored" },
+    })
+    expect(unknownKey.warnings.filter((line) => line.includes("options.costPolicy:"))).toHaveLength(6)
+  })
+
+  test("a non-max variant and an unset model stay silent", async () => {
+    const nonMax = await runSetup({ model: "deepseek/deepseek-flash#default" })
+    expect(nonMax.warnings.filter((line) => line.includes("uses variant"))).toEqual([])
   })
 
   test("existing definitions are not overridden; configured models still apply", async () => {

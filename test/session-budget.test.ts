@@ -293,6 +293,29 @@ describe("options", () => {
     expect(warnings).toEqual([])
   })
 
+  test("hardPromptTokens defaults to 200k, accepts 0, and invalid values warn", () => {
+    const defaults = readSessionBudgetOptions(undefined, () => {})
+    expect(defaults.session.hardPromptTokens).toBe(200_000)
+
+    const warnings: string[] = []
+    const parsed = readSessionBudgetOptions({ sessionGuard: { hardPromptTokens: 120_000 } }, (message) =>
+      warnings.push(message),
+    )
+    expect(parsed.session.hardPromptTokens).toBe(120_000)
+    expect(warnings).toEqual([])
+
+    const zero = readSessionBudgetOptions({ sessionGuard: { hardPromptTokens: 0 } }, () => {})
+    expect(zero.session.hardPromptTokens).toBe(0)
+
+    const invalid: string[] = []
+    const fallback = readSessionBudgetOptions({ sessionGuard: { hardPromptTokens: -1 } }, (message) =>
+      invalid.push(message),
+    )
+    expect(fallback.session.hardPromptTokens).toBe(200_000)
+    expect(invalid).toHaveLength(1)
+    expect(invalid[0]).toContain("options.sessionGuard.hardPromptTokens")
+  })
+
   test("invalid fields fall back with a warning instead of failing setup", () => {
     const warnings: string[] = []
     const parsed = readSessionBudgetOptions(
@@ -1928,7 +1951,11 @@ describe("cost telemetry", () => {
 describe("hooks", () => {
   test("one reminder per budget band, none below the budget", async () => {
     const harness = createBudgetHarness()
-    const budget = await createSessionBudget(harness.ctx, config(), "ru")
+    const budget = await createSessionBudget(
+      harness.ctx,
+      config({ session: { ...DEFAULT_SESSION_GUARD, hardPromptTokens: 0 } }),
+      "ru",
+    )
     const hook = harness.hooks.get("session.context") as HookCallback
 
     const quiet = contextInput("ses_a", 1000)
@@ -1952,6 +1979,83 @@ describe("hooks", () => {
 
     expect(budget.stats("ses_a").reminders).toBe(2)
     expect(budget.stats("ses_a").band).toBe(2)
+    await budget.cleanup()
+  })
+
+  test("hard budget: one note at the threshold, budgetStop sticky, no repeat", async () => {
+    const harness = createBudgetHarness()
+    const budget = await createSessionBudget(harness.ctx, config(), "ru")
+    const hook = harness.hooks.get("session.context") as HookCallback
+    const s = sessionFor("hard_budget")
+
+    const first = contextInput(s, 700_000)
+    await hook(first)
+    const hardParts = first.system.filter((part) => part.text.includes("Жёсткий бюджет среза"))
+    expect(hardParts).toHaveLength(1)
+    // The soft band is not swallowed by the hard note.
+    expect(first.system.some((part) => part.text.includes("уровень 1×150k"))).toBe(true)
+    expect(budget.stats(s).budgetStop).toBe(true)
+    expect(budget.stats(s).reminders).toBe(2)
+
+    const second = contextInput(s, 700_000)
+    await hook(second)
+    expect(second.system).toHaveLength(0)
+    expect(budget.stats(s).budgetStop).toBe(true)
+    expect(budget.stats(s).reminders).toBe(2)
+    await budget.cleanup()
+  })
+
+  test("hardPromptTokens: 0 disables the hard stop while the soft band still works", async () => {
+    const harness = createBudgetHarness()
+    const budget = await createSessionBudget(
+      harness.ctx,
+      config({ session: { ...DEFAULT_SESSION_GUARD, hardPromptTokens: 0 } }),
+      "ru",
+    )
+    const hook = harness.hooks.get("session.context") as HookCallback
+    const s = sessionFor("hard_disabled")
+
+    const input = contextInput(s, 700_000)
+    await hook(input)
+    expect(input.system.some((part) => part.text.includes("Жёсткий бюджет среза"))).toBe(false)
+    expect(input.system.some((part) => part.text.includes("уровень 1×150k"))).toBe(true)
+    expect(budget.stats(s).budgetStop).toBe(false)
+    await budget.cleanup()
+  })
+
+  test("below the hard threshold the soft band is unchanged", async () => {
+    const harness = createBudgetHarness()
+    const budget = await createSessionBudget(harness.ctx, config(), "ru")
+    const hook = harness.hooks.get("session.context") as HookCallback
+    const s = sessionFor("hard_below")
+
+    // ~181k tokens: above the 150k soft band, below the 200k hard stop.
+    const input = contextInput(s, 600_000)
+    await hook(input)
+    expect(input.system.some((part) => part.text.includes("Жёсткий бюджет среза"))).toBe(false)
+    expect(input.system.some((part) => part.text.includes("уровень 1×150k"))).toBe(true)
+    expect(budget.stats(s).budgetStop).toBe(false)
+    await budget.cleanup()
+  })
+
+  test("a refused hard-stop push keeps the pending note and budgetStop", async () => {
+    const harness = createBudgetHarness()
+    const budget = await createSessionBudget(harness.ctx, config(), "ru")
+    const hook = harness.hooks.get("session.context") as HookCallback
+    const s = sessionFor("hard_frozen")
+
+    const frozen = {
+      ...contextInput(s, 700_000),
+      system: Object.freeze([]) as unknown as { type: "text"; text: string }[],
+    }
+    await hook(frozen)
+    expect(budget.stats(s)).toMatchObject({ errors: 1, budgetStop: true, reminders: 0 })
+
+    const retry = contextInput(s, 700_000)
+    await hook(retry)
+    expect(retry.system.some((part) => part.text.includes("Жёсткий бюджет среза"))).toBe(true)
+    expect(budget.stats(s).budgetStop).toBe(true)
+    expect(budget.stats(s).reminders).toBeGreaterThan(0)
     await budget.cleanup()
   })
 
@@ -3444,7 +3548,13 @@ describe("event journal: guard facts", () => {
   test("one reminder event per delivered reminder, none for a quiet or repeated band", async () => {
     const harness = createBudgetHarness()
     const journal = new EventJournal(harness.ctx.storage)
-    const budget = await createSessionBudget(harness.ctx, config(), "ru", () => {}, { journal })
+    const budget = await createSessionBudget(
+      harness.ctx,
+      config({ session: { ...DEFAULT_SESSION_GUARD, hardPromptTokens: 0 } }),
+      "ru",
+      () => {},
+      { journal },
+    )
     const hook = harness.hooks.get("session.context") as HookCallback
     const s = sessionFor("journal_reminder")
 
@@ -3509,6 +3619,7 @@ describe("orch_uni_session_stats", () => {
     promptTokensMax: 190_000,
     promptTokensMedian: 170_000,
     band: 1,
+    budgetStop: false,
     compactions: 1,
     compactionAttempts: 1,
     compactionFailures: 0,
@@ -3612,10 +3723,23 @@ describe("orch_uni_session_stats", () => {
     })
     expect(body.limits).toMatchObject({
       promptTokensSoft: 150_000,
+      hardPromptTokens: 200_000,
       maxCompactions: 1,
       costGuard: DEFAULT_COST_GUARD,
     })
+    expect(body.budgetStop).toBe(false)
     expect(body.journal).toEqual({ available: false, counts: {}, events: [] })
+    harness.dispose()
+  })
+
+  test("budgetStop is reported when the hard limit is reached", async () => {
+    const stopped = report({
+      stats: (sessionID) => ({ ...counters, sessionID, budgetStop: true }),
+    })
+    const harness = await createHarness({ sessionBudget: stopped })
+    const body = await runTool(harness, "orch_uni_session_stats", { sessionID: "ses_test" })
+    expect(body.budgetStop).toBe(true)
+    expect((body.counters as Record<string, unknown>).budgetStop).toBe(true)
     harness.dispose()
   })
 

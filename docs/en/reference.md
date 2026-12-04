@@ -367,7 +367,9 @@ and the field stays a normal success shape; it is never `E_NOT_FOUND`.
 that is deliberate — the orchestrator uses the report to control every slice it runs.
 Counters are per plugin instance, and `tracked` is `true` once any event or hook
 observed the session; a `session.deleted` event forgets it. `band` is the highest
-budget level reached (`0` below the soft threshold); `promptTokensMedian` is the
+budget level reached (`0` below the soft threshold); `budgetStop` means the hard
+budget (`hardPromptTokens`, default 200k) was reached; it stays `true` after the
+estimate falls and the note is delivered once. `promptTokensMedian` is the
 median over the last 256 requests; `toolCalls` and the per-tool counters include
 nested Code Mode calls; `toolCallsByTool` and `toolOutputsCappedByTool` split calls
 and capped outputs by the normalized tool name (namespace stripped, lower-case);
@@ -457,8 +459,9 @@ The threshold is a heuristic and the metric is diagnostic, not a verdict.
 ## Session Hygiene
 
 The plugin implements the [`session-discipline.md`](./session-discipline.md)
-protocol: a session is one slice, the prompt budget is ≤150k tokens, at most one
-compaction, tool output goes to a file, and a slice ends with a handoff.
+protocol: a session is one slice, the soft prompt budget is ≤150k tokens, the
+hard stop is 200k, at most one compaction, tool output goes to a file, and a
+slice ends with a handoff.
 
 The runtime part is three hooks (`session.context`, `session.compaction`,
 `tool.execute.after`) plus a compaction-event subscription:
@@ -466,7 +469,10 @@ The runtime part is three hooks (`session.context`, `session.compaction`,
 - `session.context` — estimates the prompt (system + messages) and, when it crosses
   a budget level, adds one short reminder. The reminder is injected **once, when a
   new level is crossed**, not on every request; within a level the text is stable,
-  so the prefix cache is not broken.
+  so the prefix cache is not broken. Reaching `hardPromptTokens` (default 200k)
+  sets `budgetStop=true` and adds one hard note: stop collecting, write
+  handoff/state, return the result. Tools are not blocked, history is not cut and
+  no compaction is triggered.
 - compaction events — the `session.compaction` hook is registered on **every** host:
   it counts attempts (`compactionAttempts`) and sends a tentative note to the
   nearest request; the note names no compaction number and claims no limit. Only
@@ -499,6 +505,15 @@ The runtime part is three hooks (`session.context`, `session.compaction`,
   capped, and a kit tool named without its namespace (`session_stats`) is refused
   in the config with a warning.
 
+**Hard slice budget.** `sessionGuard.hardPromptTokens` (default **200k**; `0`
+disables it) sets `counters.budgetStop=true` when
+`estimateTokens(system + messages) >= threshold` and queues one system note for
+the next request: "Hard slice budget reached: stop collecting, write
+handoff/state, return the result; do not start new tool cycles." The note never
+repeats; if the `system` push fails, pending is kept and retried on the next
+context, while `budgetStop` is already `true`. It is a signal only: tools are
+never blocked, the history is not cut and no compaction is triggered.
+
 `maxCompactions: 0` disables the compaction limit. `guard.toolOutputEnabled` is
 `true` only when the private root was created **and** the effective tool list is
 non-empty; `guard.toolOutputTools` is that list, and `guard.unkeyedCalls` counts
@@ -513,7 +528,7 @@ part can be disabled with its `enabled` flag:
     {
       "package": "opencode-orchestrator-uni",
       "options": {
-        "sessionGuard": { "enabled": true, "promptTokensSoft": 150000, "maxCompactions": 1 },
+        "sessionGuard": { "enabled": true, "promptTokensSoft": 150000, "hardPromptTokens": 200000, "maxCompactions": 1 },
         "toolOutputGuard": {
           "enabled": true,
           "maxChars": 20000,
@@ -677,6 +692,14 @@ Agent definitions carry no `model`; models are configured on the plugin entry in
   (as of OpenCode 2.0.28).
 - An `agents` config entry or a local Markdown agent file that defines its own
   model still wins — configuration is applied after package plugins.
+- `costPolicy` — warnings only: `{ "enabled": true, "maxVariantAgents":
+  ["orchestrator", "arbiter", "redteam"] }`. If a kit agent's final model
+  (`agents.<id>` or `model`) uses `variant: "max"` and the agent is not in the
+  list, setup warns once per agent; the configuration is never overridden. An
+  empty list allows `max` for nobody. Recommended matrix: `max` —
+  `orchestrator`/`arbiter`/`redteam`; `default` —
+  `empiric`/`invariant`/`meta`/`factcheck`/`fix-runner`/`explore`/`context-lint`
+  (and the host's `general`).
 
 ## Locale
 

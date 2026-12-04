@@ -219,6 +219,91 @@ function readModelOptions(options: unknown): ModelOptions {
   return { ...(defaultModel === undefined ? {} : { defaultModel }), perAgent }
 }
 
+/** Cost-policy defaults: warn when a mechanical kit agent gets variant "max". */
+export const DEFAULT_COST_POLICY = {
+  enabled: true,
+  maxVariantAgents: ["orchestrator", "arbiter", "redteam"],
+} as const
+
+export interface CostPolicyConfig {
+  readonly enabled: boolean
+  readonly maxVariantAgents: readonly string[]
+}
+
+/**
+ * Parse `options.costPolicy` by the same rule as the other option sections: an
+ * invalid field is reported and replaced by its default; setup never fails.
+ * `maxVariantAgents: []` is valid and means no kit agent may use variant `"max"`.
+ */
+export function readCostPolicyOptions(options: unknown): CostPolicyConfig {
+  const root =
+    typeof options === "object" && options !== null && !Array.isArray(options)
+      ? (options as Record<string, unknown>)
+      : undefined
+  const raw = root?.costPolicy
+  if (raw !== undefined && (typeof raw !== "object" || raw === null || Array.isArray(raw))) {
+    warn("options.costPolicy: expected an object, ignored")
+  }
+  const record =
+    typeof raw === "object" && raw !== null && !Array.isArray(raw) ? (raw as Record<string, unknown>) : undefined
+
+  let enabled: boolean = DEFAULT_COST_POLICY.enabled
+  if (record?.enabled !== undefined) {
+    if (typeof record.enabled === "boolean") {
+      enabled = record.enabled
+    } else {
+      warn(
+        `options.costPolicy.enabled: expected a boolean, got ${safeJson(record.enabled)}, ` +
+          `using ${DEFAULT_COST_POLICY.enabled}`,
+      )
+    }
+  }
+
+  let maxVariantAgents: readonly string[] = DEFAULT_COST_POLICY.maxVariantAgents
+  if (record?.maxVariantAgents !== undefined) {
+    const value = record.maxVariantAgents
+    if (Array.isArray(value) && value.every((item) => typeof item === "string")) {
+      const normalized: string[] = []
+      for (const item of value) {
+        const id = item.trim().toLowerCase()
+        if (id !== "" && !normalized.includes(id)) normalized.push(id)
+      }
+      maxVariantAgents = normalized
+    } else {
+      warn(
+        `options.costPolicy.maxVariantAgents: expected an array of strings, got ${safeJson(value)}, ` +
+          `using ${DEFAULT_COST_POLICY.maxVariantAgents.join("|")}`,
+      )
+    }
+  }
+
+  return { enabled, maxVariantAgents }
+}
+
+/**
+ * Warn once per kit agent whose final configured model uses variant `"max"`
+ * while the agent is outside `maxVariantAgents`. Configuration is never
+ * overridden; an agent without a configured model or with another variant stays
+ * silent.
+ */
+function warnCostPolicy(
+  agents: readonly KitAgent[],
+  overrides: ReadonlyMap<string, Model.Ref>,
+  defaultModel: Model.Ref | undefined,
+  policy: CostPolicyConfig,
+): void {
+  if (!policy.enabled) return
+  const allowed = new Set(policy.maxVariantAgents)
+  for (const agent of agents) {
+    const model = overrides.get(agent.id) ?? defaultModel
+    if (model?.variant !== "max" || allowed.has(agent.id)) continue
+    warn(
+      `options.costPolicy: ${agent.id} uses variant "max"; use "default" for mechanical work ` +
+        "or add it to maxVariantAgents",
+    )
+  }
+}
+
 /** Validate one `permissions` list entry; `undefined` when it is not a rule. */
 function asPermissionRule(raw: unknown): PermissionRule | undefined {
   if (typeof raw !== "object" || raw === null) return undefined
@@ -373,6 +458,7 @@ async function setup(ctx: Plugin.Context): Promise<Plugin.Cleanup | undefined> {
     if (!defined.has(id)) warn(`options.agents["${id}"]: unknown kit agent, override ignored`)
   }
   const overrides = new Map([...models.perAgent].filter(([id]) => defined.has(id)))
+  warnCostPolicy(agents, overrides, models.defaultModel, readCostPolicyOptions(ctx.options))
   if (agents.length === 0) {
     warn(`no agent definitions found for locale "${locale}" under ${AGENTS_DIRECTORY}`)
   } else {

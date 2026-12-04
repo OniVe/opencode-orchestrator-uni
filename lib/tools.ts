@@ -1120,11 +1120,13 @@ export async function registerAuditTools(
       counters,
       limits: {
         promptTokensSoft: sessionConfig.promptTokensSoft,
+        hardPromptTokens: sessionConfig.hardPromptTokens,
         maxCompactions: sessionConfig.maxCompactions,
         maxToolOutputChars: toolOutput.maxChars,
         costGuard: { ...budget.config.costGuard },
       },
       overBudget: counters.promptTokensMax > sessionConfig.promptTokensSoft,
+      budgetStop: counters.budgetStop,
       compactionLimitReached: compactionLimitReached(budget.config, counters.compactions),
       toolsPerTurn: counters.requests > 0 ? Math.round((counters.toolCalls / counters.requests) * 100) / 100 : 0,
       tracked,
@@ -1211,14 +1213,15 @@ export async function registerAuditTools(
         "context, and `usage` — source (none|steps|session), available, partial, cost, tokens {input, output, reasoning, " +
         "cacheRead, cacheWrite, total}, cacheHitRate, effectiveUsdPerM and coldMisses {count, inputTokens, costUsd} " +
         "collected from V1 message.updated / V2 session.step.* events, with a terminal session.usage.updated or " +
-        "session.get fallback (source:none with available:false when no numeric usage was seen), plus the configured limits (including " +
-        "`limits.costGuard`) and toolsPerTurn. The optional `journal` field carries the persisted protocol events " +
+        "session.get fallback (source:none with available:false when no numeric usage was seen), plus `budgetStop` " +
+        "(the hard prompt budget was reached; tools are not blocked) and the configured limits (including " +
+        "`limits.hardPromptTokens` and `limits.costGuard`) and toolsPerTurn. The optional `journal` field carries the persisted protocol events " +
         "({available, counts, events}); it is available:false when journaling is off or storage failed, never an " +
         "E_NOT_FOUND. The `protocol` field carries the loop/artifact snapshot of the protocol guard ({loop, writes, " +
         "audits, pair, fix, handoff, state, reports, ...}), or null when the guard did not classify the session yet. " +
         "Read-only; counters belong to this plugin instance. `sessionID` may name any " +
         "session on this server, not only a child of the caller. Returns JSON {ok, sessionID, counters, limits, overBudget, " +
-        "compactionLimitReached, toolsPerTurn, tracked, guard, journal, protocol, session?, limitations?} or a typed code " +
+        "budgetStop, compactionLimitReached, toolsPerTurn, tracked, guard, journal, protocol, session?, limitations?} or a typed code " +
         "(E_INPUT|E_NOT_FOUND|E_INTERNAL|E_NO_API|E_UNAVAILABLE|E_ABORTED).",
       input: SESSION_STATS_INPUT,
       options: { namespace: TOOL_NAMESPACE, codemode: true },

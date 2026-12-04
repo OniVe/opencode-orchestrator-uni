@@ -175,30 +175,37 @@
 **Риск.** Порог — эвристика. Нельзя обещать «поймать все» промахи; метрика
 должна быть диагностической, а не вердиктом.
 
-### P1. Жёсткий бюджет среза и авто-handoff
+### P1a. Жёсткий бюджет среза и handoff-note (реализовано)
 
 **Проблема.** Текущий `sessionGuard.promptTokensSoft` — мягкое напоминание. Сессии доходят до 800k и живут днями; при промахе кэша это стоит ~$0.12 за вызов.
 
-**Изменение.**
+**Изменение (P1a — note + handoff, без блокировки инструментов).**
 
-- Добавить `hardPromptTokens` (по умолчанию 200k) и опционально `hardCostUsd`.
-- При переходе жёсткого порога:
-  - один раз добавить system-note «останови сбор, запиши handoff/state, верни итог»;
-  - выставить `budgetStop: true` в `session_stats`;
-  - если хост предоставляет pre-tool hook (`tool.execute.before`) или permission API — опционально запретить `read/grep/shell/edit` после стопа, разрешив только запись handoff/state и `session_stats`. Если API нет — только note.
-- Не обрезать историю и не делать автоматическую компакцию: это lossy.
-- В `session_stats` добавить `budgetStop`, `hardPromptTokens`, `hardCostUsd`.
+- `sessionGuard.hardPromptTokens` (по умолчанию **200k**, `0` выключает).
+- При `estimateTokens(system + messages) >= hardPromptTokens`:
+  - один раз добавить system-note «Жёсткий бюджет среза достигнут: останови сбор,
+    запиши handoff/state, верни итог; не начинай новые tool-циклы»;
+  - выставить `budgetStop: true` в `session_stats`; значение остаётся `true`,
+    даже если note не доставлен;
+  - инструменты **не блокируются**, история не обрезается, компакция не
+    запускается. Опциональный pre-tool hard block и `hardCostUsd` — вне P1a.
+- `session_stats.limits` отдаёт `hardPromptTokens`, ответ — `budgetStop`.
 
-**Файлы:** `lib/session-budget.ts`, `index.ts`, `test/session-budget.test.ts`, docs.
+**Файлы:** `lib/session-budget.ts`, `lib/tools.ts`, `test/session-budget.test.ts`,
+`test/protocol-guard.test.ts`, `docs/{ru,en}/reference.md`,
+`docs/{ru,en}/session-discipline.md`.
 
 **Приёмка.**
 
-- Порог срабатывает один раз; note не повторяется каждый запрос.
-- На хосте без pre-tool hook поведение остаётся рабочим.
-- При `enabled: false`/`hardPromptTokens: 0` поведение прежнее.
-- Тест: сессия 150k → 210k получает stop; следующая сессия после handoff — чистый бюджет.
+- Порог срабатывает один раз; note не повторяется каждый запрос; `budgetStop`
+  остаётся `true`.
+- При `enabled: false`/`hardPromptTokens: 0` поведение прежнее, soft-band
+  работает как раньше.
+- Неудачный push сохраняет pending и повторяется на следующем контексте.
 
-**Риск.** Жёсткий стоп может оборвать аудит с неполным покрытием. Поэтому стоп обязан заполнять `not_verified` и handoff; включать по умолчанию только после A/B.
+**Риск.** Жёсткий note — сигнал, а не стоп: аудит может продолжиться с неполным
+покрытием, если агент его проигнорирует. `not_verified`/handoff остаются
+обязанностью агента; жёсткая блокировка — отдельное решение.
 
 ### P1. Аудит v2: бюджет по стоимости и дедупликация evidence
 
@@ -225,35 +232,36 @@
 
 **Риск.** Дедупликация может скрыть полезное повторное чтение после изменения файла. Сигнатура должна включать ревизию/хэш файла или mtime.
 
-### P1. Политика моделей и вариантов
+### P1b. Политика моделей и вариантов (warning only, реализовано)
 
 **Проблема.** В пилоте 99.9% вызовов — один и тот же `variant=max`, включая механические чтения, правки и shell-циклы. Reasoning — заметная доля стоимости.
 
-**Изменение.**
+**Изменение (P1b — только предупреждения).**
 
-- Добавить `options.costPolicy`:
-  ```jsonc
-  {
-    "enabled": true,
-    "maxVariantAgents": ["orchestrator", "arbiter", "redteam"],
-    "warnOnMaxFor": ["explore", "general", "fix-runner", "context-lint"],
-    "warnOnNoVariant": false
-  }
-  ```
-- На setup проверять `options.model`/`options.agents` и предупреждать, если агент вне allowlist получает `variant=max` (или дорогую модель, если появится таблица цен).
-- Не переопределять конфиг; только warning + рекомендация в docs.
-- Рекомендуемая матрица:
-  - `max` — `orchestrator`, `arbiter`, `redteam`, финальные вердикты;
-  - `default` — `empiric`, `invariant`, `meta`, `factcheck`, `general`, `fix-runner`;
-  - `low` — механические `explore`/`context-lint` (после A/B).
+- `options.costPolicy`: `{ enabled?: boolean, maxVariantAgents?: string[] }`.
+  Дефолты: `enabled: true`, `maxVariantAgents: ["orchestrator", "arbiter", "redteam"]`.
+  Невалидные значения → warning + default; неизвестные ключи игнорируются.
+  Пустой массив разрешён — `max` не разрешён никому.
+- На setup проверяется финальная модель каждого **kit-агента**
+  (`options.agents[id]` или `options.model`). Если `variant === "max"` и агент не
+  в allowlist — один warning на агента:
+  `options.costPolicy: <agent> uses variant "max"; use "default" for mechanical work or add it to maxVariantAgents`.
+- Модель не переопределяется; при variant не `max` или отсутствии модели —
+  молчание. `general`/`build`/`plan` — хостовые агенты, не kit; политика их не
+  проверяет.
+- Рекомендуемая матрица: `max` — `orchestrator`, `arbiter`, `redteam`;
+  `default` — `empiric`, `invariant`, `meta`, `factcheck`, `fix-runner`,
+  `explore`, `context-lint` (и `general` у хоста).
 
-**Файлы:** `index.ts`, `lib/session-budget.ts` (read options), docs, tests.
+**Файлы:** `index.ts`, `test/plugin.test.ts`, `docs/{ru,en}/reference.md`,
+`README.md`, `README.ru.md`.
 
 **Приёмка.**
 
 - Warning виден в логе, но запуск не меняется.
-- `maxVariantAgents: []` отключает предупреждения.
-- Eval A/B: recall не ниже, cost ниже.
+- `enabled: false` подавляет предупреждения; пустой `maxVariantAgents` даёт
+  warning на всех max-агентов.
+- Eval A/B: recall не ниже, cost ниже (отдельная фаза, не входит в P1b).
 
 ### P2. Наблюдение за большими `read` и повторными изображениями
 

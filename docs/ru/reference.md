@@ -317,7 +317,7 @@ cache/reasoning-токены, показывает нули, а не ошибк�
 { "ok": true, "sessionID": "ses_…",
   "counters": {
     "requests": 12, "promptTokensLast": 151204, "promptTokensMax": 161002,
-    "promptTokensMedian": 148900, "band": 1, "compactions": 1,
+    "promptTokensMedian": 148900, "band": 1, "budgetStop": false, "compactions": 1,
     "compactionAttempts": 1, "compactionFailures": 0, "compactionSource": "event",
     "reminders": 2, "toolCalls": 31, "outputsCapped": 1,
     "outputCharsSaved": 18422, "errors": 0,
@@ -331,11 +331,11 @@ cache/reasoning-токены, показывает нули, а не ошибк�
       "coldMisses": { "count": 2, "inputTokens": 180000, "costUsd": 0.027 }
     }
   },
-  "limits": { "promptTokensSoft": 150000, "maxCompactions": 1, "maxToolOutputChars": 20000,
+  "limits": { "promptTokensSoft": 150000, "hardPromptTokens": 200000, "maxCompactions": 1, "maxToolOutputChars": 20000,
               "costGuard": { "enabled": true, "coldMissInputTokens": 130000,
                              "coldMissCacheTokens": 20000, "coldMissPromptTokens": 150000,
                              "maxColdMisses": 3, "maxColdCostUsd": 0.05 } },
-  "overBudget": true, "compactionLimitReached": true, "toolsPerTurn": 2.58,
+  "overBudget": true, "budgetStop": false, "compactionLimitReached": true, "toolsPerTurn": 2.58,
   "tracked": true,
   "guard": { "available": true, "hooksRegistered": true, "sessionEnabled": true,
              "toolOutputEnabled": true,
@@ -364,7 +364,9 @@ cache/reasoning-токены, показывает нули, а не ошибк�
 вызывающего; это осознанно — по отчёту оркестратор контролирует все свои срезы.
 Счётчики принадлежат инстансу плагина, а `tracked` равен `true`, как только сессию
 наблюдало любое событие или хук; событие `session.deleted` её забывает. `band` —
-максимум достигнутого уровня бюджета (`0` ниже мягкого порога);
+максимум достигнутого уровня бюджета (`0` ниже мягкого порога); `budgetStop` —
+жёсткий бюджет (`hardPromptTokens`, по умолчанию 200k) достигнут; он остаётся
+`true` и после спада оценки, а note доставляется один раз.
 `promptTokensMedian` — медиана по окну последних 256 запросов; `toolCalls` и
 per-tool счётчики включают вложенные вызовы Code Mode; `toolCallsByTool` и
 `toolOutputsCappedByTool` разносят вызовы и урезанные выводы по нормализованному
@@ -452,8 +454,8 @@ coldMissPromptTokens` (150k). `coldMisses.inputTokens` — сумма `fresh`. �
 ## Гигиена сессии
 
 Плагин реализует протокол [`session-discipline.md`](./session-discipline.md):
-сессия = один срез, бюджет промпта ≤150k токенов, ≤1 компакция, вывод инструментов
-— в файл, в конце среза — handoff.
+сессия = один срез, мягкий бюджет промпта ≤150k токенов, жёсткий стоп 200k,
+≤1 компакция, вывод инструментов — в файл, в конце среза — handoff.
 
 Runtime-часть — три хука (`session.context`, `session.compaction`,
 `tool.execute.after`) и подписка на события компакции:
@@ -461,7 +463,11 @@ Runtime-часть — три хука (`session.context`, `session.compaction`,
 - `session.context` — оценивает промпт (system + messages) и при переходе на
   новый уровень бюджета добавляет одно короткое напоминание. Напоминание
   инжектится **один раз при переходе уровня**, а не в каждом запросе; внутри
-  уровня текст стабилен, поэтому префикс-кэш не рвётся.
+  уровня текст стабилен, поэтому префикс-кэш не рвётся. При достижении
+  `hardPromptTokens` (по умолчанию 200k) ставится `budgetStop=true` и один раз
+  добавляется жёсткое напоминание: остановить сбор, записать handoff/state,
+  вернуть итог. Инструменты не блокируются, история не режется, компакция не
+  вызывается.
 - события компакции — хук `session.compaction` регистрируется **всегда**: он
   считает попытки (`compactionAttempts`) и отдаёт tentative-напоминание ближайшему
   запросу; напоминание не называет номер компакции и не заявляет лимит.
@@ -494,6 +500,15 @@ Runtime-часть — три хука (`session.context`, `session.compaction`,
   `execute` и инструменты комплекта не урезаются; kit-имя без namespace
   (`session_stats`) отбрасывается в конфиге с warning.
 
+**Жёсткий бюджет среза.** `sessionGuard.hardPromptTokens` (по умолчанию
+**200k**; `0` выключает) при `estimateTokens(system + messages) >= порога`
+выставляет `counters.budgetStop=true` и один раз ставит system-note к следующему
+запросу: «Жёсткий бюджет среза достигнут: останови сбор, запиши handoff/state,
+верни итог; не начинай новые tool-циклы». Note не повторяется; если push в
+`system` не удался, pending сохраняется и повторяется на следующем контексте, а
+`budgetStop` уже `true`. Это только сигнал: инструменты не блокируются, история
+не обрезается, компакция не запускается.
+
 `maxCompactions: 0` отключает лимит компакций. `guard.toolOutputEnabled` равен
 `true` только когда приватный корень создан **и** эффективный список инструментов
 непуст; `guard.toolOutputTools` — этот список, `guard.unkeyedCalls` — вызовы
@@ -507,7 +522,7 @@ Runtime-часть — три хука (`session.context`, `session.compaction`,
     {
       "package": "opencode-orchestrator-uni",
       "options": {
-        "sessionGuard": { "enabled": true, "promptTokensSoft": 150000, "maxCompactions": 1 },
+        "sessionGuard": { "enabled": true, "promptTokensSoft": 150000, "hardPromptTokens": 200000, "maxCompactions": 1 },
         "toolOutputGuard": {
           "enabled": true,
           "maxChars": 20000,
@@ -674,6 +689,14 @@ requirePair: true, artifactWarnings: true, maxArtifactEntries: 500 }`.
   для клиентов (на момент OpenCode 2.0.28).
 - Запись `agents` в конфиге или локальный Markdown-файл агента со своей моделью
   всё равно побеждает — конфигурация применяется после пакетных плагинов.
+- `costPolicy` — только предупреждения: `{ "enabled": true, "maxVariantAgents":
+  ["orchestrator", "arbiter", "redteam"] }`. Если финальная модель kit-агента
+  (`agents.<id>` или `model`) имеет `variant: "max"`, а агент не в списке, setup
+  один раз предупреждает на агента; конфиг не переопределяется. Пустой список
+  не разрешает `max` никому. Рекомендуемая матрица: `max` —
+  `orchestrator`/`arbiter`/`redteam`; `default` —
+  `empiric`/`invariant`/`meta`/`factcheck`/`fix-runner`/`explore`/`context-lint`
+  (и `general` у хоста).
 
 ## Локаль
 

@@ -144,7 +144,11 @@ All options are optional and live on the plugin entry:
 - `locale` — `"en"` or `"ru"`; full tags such as `"ru-RU"` are accepted.
 - `model` / `agents` — default and per-agent models in
   `"provider/model[#variant]"` or `{ providerID, model, variant }` form.
-- `sessionGuard` — prompt-budget reminders and the compaction limit.
+- `sessionGuard` — prompt-budget reminders, the 200k hard-stop note (no tool
+  blocking), and the compaction limit.
+- `costPolicy` — warning-only model-variant policy: `max` is expected for
+  `orchestrator`/`arbiter`/`redteam`; mechanical agents should use `default`.
+  Default: `{ enabled: true, maxVariantAgents: ["orchestrator", "arbiter", "redteam"] }`.
 - `toolOutputGuard` — caps large `shell`/`bash`/`webfetch` output.
 - `auditBudget` — one soft reminder to `empiric`/`invariant` at 150 tool calls;
   it never blocks a tool. Default:

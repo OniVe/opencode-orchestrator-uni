@@ -47,10 +47,11 @@ import type { Plugin } from "@opencode/plugin"
 import type { Locale } from "../index"
 import type { EventJournal } from "./event-journal"
 
-/** Session guard defaults: 150k estimated prompt tokens, at most one compaction. */
+/** Session guard defaults: 150k soft prompt tokens, a 200k hard stop, at most one compaction. */
 export const DEFAULT_SESSION_GUARD = {
   enabled: true,
   promptTokensSoft: 150_000,
+  hardPromptTokens: 200_000,
   maxCompactions: 1,
 } as const
 
@@ -88,6 +89,8 @@ export const DEFAULT_COST_GUARD = {
 export interface SessionGuardConfig {
   readonly enabled: boolean
   readonly promptTokensSoft: number
+  /** Hard slice budget in estimated prompt tokens; `0` disables the stop. */
+  readonly hardPromptTokens: number
   readonly maxCompactions: number
 }
 
@@ -179,6 +182,8 @@ export interface SessionBudgetCounters {
   readonly promptTokensMax: number
   readonly promptTokensMedian: number
   readonly band: number
+  /** The hard slice budget (`sessionGuard.hardPromptTokens`) was reached; the note is one-shot. */
+  readonly budgetStop: boolean
   /** Confirmed compactions only: `session.compaction.ended` events on an event host. */
   readonly compactions: number
   /** Compaction attempts observed through the always-registered hook. */
@@ -256,6 +261,12 @@ interface MutableCounters {
   promptTokensMax: number
   samples: number[]
   band: number
+  /** The hard prompt budget was reached; stays true even if the note is not delivered. */
+  budgetStop: boolean
+  /** The hard-stop note already fired for this session (once per session). */
+  hardStopWarned: boolean
+  /** The hard-stop note is waiting for the next context request. */
+  pendingHardStop: boolean
   compactions: number
   compactionAttempts: number
   compactionFailures: number
@@ -511,6 +522,13 @@ export function readSessionBudgetOptions(options: unknown, warn: Warn): SessionB
       DEFAULT_SESSION_GUARD.promptTokensSoft,
       1000,
       "options.sessionGuard.promptTokensSoft",
+      warn,
+    ),
+    hardPromptTokens: finiteNumber(
+      sessionRaw?.hardPromptTokens,
+      DEFAULT_SESSION_GUARD.hardPromptTokens,
+      0,
+      "options.sessionGuard.hardPromptTokens",
       warn,
     ),
     maxCompactions: Math.max(
@@ -1154,6 +1172,21 @@ async function settleTerminalUsage(
   }
 }
 
+/** One hard-stop note per session: stop collecting, hand off, no tool blocking. */
+function hardStopText(locale: Locale, hardPromptTokens: number): string {
+  const threshold = formatThreshold(hardPromptTokens)
+  if (locale === "ru") {
+    return (
+      `[Гигиена сессии] Жёсткий бюджет среза достигнут (${threshold} токенов): ` +
+      "останови сбор, запиши handoff/state, верни итог; не начинай новые tool-циклы."
+    )
+  }
+  return (
+    `[Session hygiene] Hard slice budget reached (${threshold} tokens): ` +
+    "stop collecting, write handoff/state, return the result; do not start new tool cycles."
+  )
+}
+
 /** One cost note per session; count and spend only, no prompt text or paths. */
 function costNoteText(locale: Locale, coldMisses: SessionColdMisses): string {
   const usd = coldMisses.costUsd.toFixed(4)
@@ -1286,6 +1319,7 @@ function emptyCounters(sessionID: string, source: CompactionSource): SessionBudg
     promptTokensMax: 0,
     promptTokensMedian: 0,
     band: 0,
+    budgetStop: false,
     compactions: 0,
     compactionAttempts: 0,
     compactionFailures: 0,
@@ -1631,6 +1665,9 @@ export async function createSessionBudget(
         promptTokensMax: 0,
         samples: [],
         band: 0,
+        budgetStop: false,
+        hardStopWarned: false,
+        pendingHardStop: false,
         compactions: 0,
         compactionAttempts: 0,
         compactionFailures: 0,
@@ -1816,9 +1853,21 @@ export async function createSessionBudget(
           let level = state.band
           let deliveredCompactions = 0
           let sessionNote = false
-          /** A real session-band or compaction part was delivered (cost/audit notes are not this). */
+          /** A real session-band, hard-stop or compaction part was delivered (cost/audit notes are not this). */
           let sessionPart = false
+          let hardPending = false
           if (config.session.enabled) {
+            // Hard slice budget: one note, the counter is sticky even when the
+            // push fails; tools are never blocked and the history is not cut.
+            if (config.session.hardPromptTokens > 0 && tokens >= config.session.hardPromptTokens) {
+              state.budgetStop = true
+              if (!state.hardStopWarned) state.pendingHardStop = true
+            }
+            hardPending = state.pendingHardStop
+            if (hardPending) {
+              parts.push(hardStopText(locale, config.session.hardPromptTokens))
+              sessionPart = true
+            }
             const band = Math.floor((tokens - 1) / config.session.promptTokensSoft)
             if (band > state.band) {
               parts.push(reminderText(locale, band, config))
@@ -1867,6 +1916,10 @@ export async function createSessionBudget(
             state.band = level
             if (deliveredCompactions > 0) state.pendingConfirmed = 0
             if (sessionNote) state.tentative = false
+            if (hardPending) {
+              state.hardStopWarned = true
+              state.pendingHardStop = false
+            }
           }
           if (auditPending) state.pendingAuditBudget = false
           if (costPending) state.pendingCostNote = false
@@ -2113,6 +2166,7 @@ export async function createSessionBudget(
         promptTokensMax: state.promptTokensMax,
         promptTokensMedian: median(state.samples),
         band: state.band,
+        budgetStop: state.budgetStop,
         compactions: state.compactions,
         compactionAttempts: state.compactionAttempts,
         compactionFailures: state.compactionFailures,

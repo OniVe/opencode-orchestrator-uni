@@ -28,12 +28,16 @@ A session is one slice with a measurable DoD, not the whole project.
 | Rule | Value |
 | --- | --- |
 | Estimated prompt budget | ≤ 150k tokens |
+| Hard stop | 200k tokens (note, no tool block) |
 | Compactions per slice | ≤ 1 |
 | Stop signal | the first compaction |
 | Required output | handoff + commit |
 
 - At the first sign of approaching the budget, close the slice instead of pushing
   on: handoff, commit, new session.
+- At the hard threshold (`sessionGuard.hardPromptTokens`, default 200k) the plugin
+  queues one note ("stop collecting, write handoff/state, return the result") and
+  sets `budgetStop`; tools are not blocked and the history is not cut.
 - After the first compaction the slice always closes: the summary has already lost
   details and further work runs on a paraphrase.
 - Cut work by waves, gates or fix batches; a phase change (plan → implementation →

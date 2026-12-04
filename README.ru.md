@@ -147,7 +147,11 @@ opencode service restart
 - `locale` — `"ru"` или `"en"`; полные теги вроде `"ru-RU"` принимаются.
 - `model` / `agents` — модель по умолчанию и переопределения по агентам в форме
   `"provider/model[#variant]"` или `{ providerID, model, variant }`.
-- `sessionGuard` — напоминания о бюджете промпта и лимит компакций.
+- `sessionGuard` — напоминания о бюджете промпта, жёсткий стоп 200k (без
+  блокировки инструментов) и лимит компакций.
+- `costPolicy` — warning-only политика вариантов модели: `max` ожидается у
+  `orchestrator`/`arbiter`/`redteam`; механическим агентам — `default`. По
+  умолчанию: `{ enabled: true, maxVariantAgents: ["orchestrator", "arbiter", "redteam"] }`.
 - `toolOutputGuard` — урезает большие выводы `shell`/`bash`/`webfetch`.
 - `auditBudget` — одно мягкое напоминание `empiric`/`invariant` на 150
   tool-вызовов; инструменты не блокирует. По умолчанию:
