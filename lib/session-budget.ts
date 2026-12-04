@@ -345,7 +345,7 @@ export interface SessionBudgetRuntime {
 
 const DEFAULT_RUNTIME: SessionBudgetRuntime = {}
 
-/** A hung terminal `session.get` must not block the event stream; the fallback is bounded. */
+/** A hung terminal `session.get` pauses the event stream for at most this bound (500 ms). */
 export const DEFAULT_SESSION_GET_TIMEOUT_MS = 500
 
 const DEFAULT_CONFIG: SessionBudgetConfig = {
@@ -1606,7 +1606,7 @@ export async function createSessionBudget(
   const journal = runtime.journal
   /** Cumulative session fallback (`ctx.session.get`) used only at a terminal event. */
   const sessionGet = sessionGetter(ctx)
-  /** Bounded so a hung store cannot block the event stream (runtime seam for tests). */
+  /** Bounded so a hung store pauses each terminal by at most the bound (runtime seam for tests). */
   const configuredGetTimeout = runtime.sessionGetTimeoutMs
   const sessionGetTimeoutMs =
     typeof configuredGetTimeout === "number" && Number.isFinite(configuredGetTimeout) && configuredGetTimeout > 0
@@ -1816,11 +1816,14 @@ export async function createSessionBudget(
           let level = state.band
           let deliveredCompactions = 0
           let sessionNote = false
+          /** A real session-band or compaction part was delivered (cost/audit notes are not this). */
+          let sessionPart = false
           if (config.session.enabled) {
             const band = Math.floor((tokens - 1) / config.session.promptTokensSoft)
             if (band > state.band) {
               parts.push(reminderText(locale, band, config))
               level = band
+              sessionPart = true
             }
             // Confirmed note first: only `session.compaction.ended` raises
             // `pendingConfirmed`, so the number and the limit are facts even if the
@@ -1831,8 +1834,10 @@ export async function createSessionBudget(
             if (confirmedNote) {
               parts.push(compactionText(locale, state.pendingConfirmed, config))
               deliveredCompactions = state.pendingConfirmed
+              sessionPart = true
             } else if (tentativeNote) {
               parts.push(tentativeCompactionText(locale))
+              sessionPart = true
             }
             sessionNote = confirmedNote || tentativeNote
           }
@@ -1868,11 +1873,15 @@ export async function createSessionBudget(
           state.reminders += parts.length
           // One journal event per delivered request, not per part: the fact is
           // "a reminder went out at this level", not "two strings were pushed".
-          void journal?.append(sessionID, {
-            kind: "reminder",
-            band: state.band,
-            ...(deliveredCompactions > 0 ? { compactionCount: deliveredCompactions } : {}),
-          })
+          // Only a real session-band/compaction part is a reminder fact; a
+          // cost-note-only or audit-only delivery is not.
+          if (sessionPart) {
+            void journal?.append(sessionID, {
+              kind: "reminder",
+              band: state.band,
+              ...(deliveredCompactions > 0 ? { compactionCount: deliveredCompactions } : {}),
+            })
+          }
           // The cold-miss fact is journaled separately: counts and spend only,
           // never prompt text or paths.
           if (costPending) {

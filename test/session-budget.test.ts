@@ -864,6 +864,8 @@ describe("cost telemetry", () => {
     await journal.flush()
     const snapshot = await journal.read(s)
     expect(snapshot.counts["cost-note"]).toBe(1)
+    // A cost-note-only delivery is not a session-band/compaction reminder.
+    expect(snapshot.counts.reminder).toBeUndefined()
     expect(snapshot.events.find((event) => event.kind === "cost-note")).toMatchObject({
       kind: "cost-note",
       coldMisses: 1,
@@ -1604,6 +1606,54 @@ describe("cost telemetry", () => {
     await context(quiet)
     expect(quiet.system).toHaveLength(0)
     await budget.cleanup()
+  })
+
+  test("R7: component-wise max keeps higher step cost/tokens over a lower session snapshot", async () => {
+    const costHarness = createBudgetHarness({
+      events: true,
+      sessionGet: async ({ sessionID }) => ({
+        id: sessionID,
+        cost: 0.02,
+        tokens: { input: 2000, output: 20, reasoning: 10, cache: { read: 100, write: 0 } },
+      }),
+    })
+    const costBudget = await createSessionBudget(costHarness.ctx, config(), "ru")
+    const sCost = sessionFor("r7_cost")
+    costHarness.events.push(stepEvent(sCost, "msg_cost", { cost: 0.09, tokens: null }, "session.step.failed"))
+    costHarness.events.push(terminalEvent(sCost))
+    await drain(costHarness)
+    await waitFor(() => costBudget.stats(sCost).usage.source === "session", "r7 cost fallback")
+    expect(costBudget.stats(sCost).usage).toMatchObject({
+      source: "session",
+      partial: false,
+      costUsd: 0.09,
+      tokens: { input: 2000 },
+    })
+    await costBudget.cleanup()
+
+    const tokenHarness = createBudgetHarness({
+      events: true,
+      sessionGet: async ({ sessionID }) => ({
+        id: sessionID,
+        cost: 0.02,
+        tokens: { input: 2000, output: 20, reasoning: 10, cache: { read: 100, write: 0 } },
+      }),
+    })
+    const tokenBudget = await createSessionBudget(tokenHarness.ctx, config(), "ru")
+    const sTokens = sessionFor("r7_tokens")
+    tokenHarness.events.push(
+      stepEvent(sTokens, "msg_tokens", { cost: null, input: 5000, output: 50, cacheRead: 100 }, "session.step.failed"),
+    )
+    tokenHarness.events.push(terminalEvent(sTokens))
+    await drain(tokenHarness)
+    await waitFor(() => tokenBudget.stats(sTokens).usage.source === "session", "r7 token fallback")
+    expect(tokenBudget.stats(sTokens).usage).toMatchObject({
+      source: "session",
+      partial: false,
+      costUsd: 0.02,
+      tokens: { input: 5000, output: 50 },
+    })
+    await tokenBudget.cleanup()
   })
 
   test("V1 message.updated and V2 step.ended for one id do not double count", async () => {
@@ -3586,6 +3636,22 @@ describe("orch_uni_session_stats", () => {
       counts: { validation: 1 },
       events: [{ kind: "validation", schema: "meta/v1", valid: true, warningCount: 2 }],
     })
+    harness.dispose()
+  })
+
+  test("huge session timestamps are null, not RangeError", async () => {
+    const harness = await createHarness({
+      sessions: {
+        get: async ({ sessionID }: { sessionID: string }) => ({
+          id: sessionID,
+          time: { created: 1e20, updated: -1e20 },
+        }),
+      },
+      sessionBudget: report(),
+    })
+    const body = await runTool(harness, "orch_uni_session_stats", { sessionID: "ses_test" })
+    expect(body.ok).toBe(true)
+    expect(body.session).toMatchObject({ sessionID: "ses_test", created: null, updated: null })
     harness.dispose()
   })
 

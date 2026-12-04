@@ -380,7 +380,13 @@ function sessionMethod<T>(session: unknown, name: string): T | undefined {
 }
 
 function isoTime(value: number | null | undefined): string | null {
-  return typeof value === "number" && Number.isFinite(value) ? new Date(value).toISOString() : null
+  // Date's valid range is ±8.64e15 ms; `toISOString()` throws a RangeError outside it.
+  if (typeof value !== "number" || !Number.isFinite(value) || Math.abs(value) > 8.64e15) return null
+  try {
+    return new Date(value).toISOString()
+  } catch {
+    return null
+  }
 }
 
 /** Aggregates saturate at `Number.MAX_SAFE_INTEGER`, so a hostile/huge value stays a finite number. */
@@ -442,22 +448,42 @@ function sessionCacheHitRate(tokens: { readonly input: number; readonly cacheRea
   return Number.isFinite(rate) ? rate : 0
 }
 
-function sessionSummary(info: SessionInfoLike): Record<string, unknown> {
-  const model = info.model
-  const tokens = sessionTokenCounts(info)
+/** Defensive summary of a non-object child: the store answered with nullish/garbage. */
+function emptySessionSummary(): Record<string, unknown> {
+  const tokens = sessionTokenCounts({})
   return {
-    sessionID: info.id ?? null,
-    parentID: info.parentID ?? null,
-    agent: info.agent ?? null,
+    sessionID: null,
+    parentID: null,
+    agent: null,
+    model: null,
+    variant: null,
+    title: null,
+    cost: null,
+    tokens,
+    cacheHitRate: 0,
+    created: null,
+    updated: null,
+  }
+}
+
+function sessionSummary(info: SessionInfoLike): Record<string, unknown> {
+  const value = asRecord(info) as SessionInfoLike | undefined
+  if (value === undefined) return emptySessionSummary()
+  const model = value.model
+  const tokens = sessionTokenCounts(value)
+  return {
+    sessionID: value.id ?? null,
+    parentID: value.parentID ?? null,
+    agent: value.agent ?? null,
     model: typeof model?.id === "string" ? `${model.providerID ?? "?"}/${model.id}` : null,
     variant: model?.variant ?? null,
-    title: info.title ?? null,
-    cost: sessionCost(info.cost),
+    title: value.title ?? null,
+    cost: sessionCost(value.cost),
     tokens,
     cacheHitRate: sessionCacheHitRate(tokens),
-    ...(info.unavailable === true ? { unavailable: true } : {}),
-    created: isoTime(info.time?.created),
-    updated: isoTime(info.time?.updated),
+    ...(value.unavailable === true ? { unavailable: true } : {}),
+    created: isoTime(value.time?.created),
+    updated: isoTime(value.time?.updated),
   }
 }
 
@@ -470,7 +496,12 @@ function sessionTotals(children: readonly SessionInfoLike[]): Record<string, unk
   let cost = 0
   const tokens = { input: 0, output: 0, reasoning: 0, cacheRead: 0, cacheWrite: 0, total: 0 }
   let missing = 0
-  for (const info of children) {
+  for (const entry of children) {
+    const info = asRecord(entry) as SessionInfoLike | undefined
+    if (info === undefined) {
+      missing += 1
+      continue
+    }
     if (info.unavailable === true) missing += 1
     const childCost = sessionCost(info.cost)
     if (childCost !== null) cost = addSaturated(cost, childCost)
@@ -492,11 +523,14 @@ async function listChildren(listFn: SessionListFn, parentID: string, signal: Abo
   for (let page = 0; page < SESSIONS_MAX_PAGES; page += 1) {
     if (signal.aborted) throw new Error("E_ABORTED")
     const result = await listFn({ parentID, limit: SESSIONS_PAGE_SIZE, ...(cursor === undefined ? {} : { cursor }) })
-    const data = result?.data ?? []
+    const data = Array.isArray(result?.data) ? result.data : []
     for (const item of data) {
-      if (typeof item.id !== "string" || seen.has(item.id)) continue
-      seen.add(item.id)
-      collected.push(item)
+      // A host may put a null/garbage entry into the page: it is skipped, not fatal.
+      const candidate = asRecord(item) as SessionInfoLike | undefined
+      const id = candidate?.id
+      if (candidate === undefined || typeof id !== "string" || seen.has(id)) continue
+      seen.add(id)
+      collected.push(candidate)
     }
     const next = result?.cursor?.next
     if (typeof next !== "string" || next === "" || data.length === 0) break
@@ -508,9 +542,9 @@ async function listChildren(listFn: SessionListFn, parentID: string, signal: Abo
 /**
  * Plugin-scoped child-session index: `child sessionID → parentID`.
  *
- * Why it exists: this OpenCode build's plugin session API exposes no session
- * listing (`ctx.session` has get/create/… but no `list`), so children cannot be
- * enumerated from the session store. The only remaining route is the event
+ * Why it exists: builds without a session listing API (for example OpenCode
+ * 2.0.28, whose `ctx.session` has get/create/… but no `list`) cannot enumerate
+ * children from the session store. The only remaining route is the event
  * stream, which reports `session.created` with `parentID` — a durable fact for
  * every session created while this plugin instance is loaded. The index is kept
  * in `ctx.storage` so it survives plugin reloads and server restarts, and the
@@ -924,7 +958,14 @@ export async function registerAuditTools(
       })
     }
     try {
-      if (getFn !== undefined) await getFn({ sessionID: parentID })
+      if (getFn !== undefined) {
+        const parentInfo = await getFn({ sessionID: parentID })
+        // A nullish answer is the store's "no such session" (the same contract
+        // as session_stats); it must not degrade into ok-empty or E_INTERNAL.
+        if (parentInfo === undefined || parentInfo === null) {
+          return failure("E_NOT_FOUND", `session ${parentID} was not found`, { sessionID: parentID })
+        }
+      }
       const children: SessionInfoLike[] = []
       if (listFn !== undefined) {
         if (recursive !== true) {
@@ -966,7 +1007,12 @@ export async function registerAuditTools(
             continue
           }
           try {
-            children.push(await getFn({ sessionID: id }))
+            const child = await getFn({ sessionID: id })
+            if (typeof child !== "object" || child === null) {
+              children.push({ id, unavailable: true })
+            } else {
+              children.push(child)
+            }
           } catch {
             children.push({ id, unavailable: true })
           }

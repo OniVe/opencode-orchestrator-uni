@@ -290,10 +290,11 @@ tokens). Without `recursive` there is no `totals` field.
 
 `source` tells which route produced the answer:
 
-- `session.list` — this build exposes a session listing API; the answer is
+- `session.list` — the current host exposes this API; the answer is
   **authoritative** and complete (`recursive` walks the subtree page by page).
-- `session.index` — the fallback used by OpenCode 2.0.28: `ctx.session` has
-  `get/create/…` but **no `list`**, so children cannot be enumerated from the store. The
+- `session.index` — the fallback for builds where `ctx.session` has no `list`
+  (for example OpenCode 2.0.28: `get/create/…` but **no `list`**), so children
+  cannot be enumerated from the store. The
   plugin subscribes to `session.created` / `session.deleted` events at setup and keeps
   `child → parent` in its plugin-scoped storage; per-child details are read from
   `ctx.session.get()` at call time. The answer is **not authoritative**; the caveats are
@@ -411,7 +412,8 @@ an untracked session is `E_NO_API`, a tracked one is `ok` with `session: null` a
   show a stale value until the next idle. When neither step events nor
   `session.usage.updated` happened, the terminal handler does a fail-open
   `ctx.session.get({sessionID})` bounded by a ~500 ms timeout and the cleanup
-  abort signal; a timeout/failure leaves usage untouched and increments
+  abort signal: the stream pauses for at most that bound per terminal; a
+  timeout/failure leaves usage untouched and increments
   `counters.errors`. After `source: "session"` later step events are not added
   but mark the aggregate dirty; the next terminal does a bounded `session.get`
   (or a fresh `session.usage.updated` applies and clears the dirty flag only when

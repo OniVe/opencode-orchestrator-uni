@@ -354,8 +354,9 @@
    — отдельная задача с lossy-эвикцией и явным предупреждением.
 10. **Hung terminal `session.get`.** Фолбэк ограничен 500 ms и сигналом cleanup;
     сам host-promise не отменяется (API без abort), поэтому зависший store
-    оставляет один pending-promise на терминал. Поток событий и cleanup не
-    блокируются; тестовый seam — `SessionBudgetRuntime.sessionGetTimeoutMs`.
+    оставляет один pending-promise на терминал. Поток событий делает bounded
+    паузу ≤500 ms на terminal и не зависает навсегда; cleanup прерывает
+    ожидание. Тестовый seam — `SessionBudgetRuntime.sessionGetTimeoutMs`.
 11. **`source: "session"`: без новых cold-промахов (accepted).** У кумулятивного
     session-агрегата нет разбивки по сообщениям, поэтому новые cold-промахи для
     него не детектируются; `coldMisses`, уже найденные на `source: "steps"`,

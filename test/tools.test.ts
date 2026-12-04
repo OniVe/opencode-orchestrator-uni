@@ -523,6 +523,90 @@ describe("orch_uni_sessions", () => {
     harness.dispose()
   })
 
+  test("a nullish child session.get is unavailable, not fatal", async () => {
+    const harness = await createHarness({
+      sessions: {
+        get: async ({ sessionID }: { sessionID: string }) => {
+          if (sessionID === "ses_parent") return { id: "ses_parent" }
+          if (sessionID === "ses_child_a") return undefined
+          return null
+        },
+      },
+      index: { ses_child_a: "ses_parent", ses_child_b: "ses_parent" },
+    })
+    const result = await runTool(harness, "orch_uni_sessions", { sessionID: "ses_parent", recursive: true })
+    expect(result.count).toBe(2)
+    for (const row of result.sessions as Record<string, unknown>[]) {
+      expect(row).toMatchObject({ unavailable: true, cost: null, tokens: { total: 0 } })
+    }
+    const totals = result.totals as Record<string, unknown>
+    expect(totals.partial).toBe(true)
+    expect(totals.missing).toBe(2)
+    harness.dispose()
+  })
+
+  test("null or garbage entries in a session.list page are skipped", async () => {
+    const harness = await createHarness({
+      sessions: {
+        list: async () => ({
+          data: [null, child("ses_child", "ses_parent", "meta"), "garbage"],
+          cursor: {},
+        }),
+      },
+    })
+    const result = await runTool(harness, "orch_uni_sessions", { sessionID: "ses_parent" })
+    expect(result.count).toBe(1)
+    expect((result.sessions as Record<string, unknown>[])[0]).toMatchObject({ sessionID: "ses_child" })
+    harness.dispose()
+  })
+
+  test("a nullish parent session.get is E_NOT_FOUND on both routes", async () => {
+    const listRoute = await createHarness({
+      sessions: {
+        get: async () => undefined,
+        list: async () => ({ data: [child("ses_child", "ses_parent", "meta")], cursor: {} }),
+      },
+    })
+    expect(await runTool(listRoute, "orch_uni_sessions", { sessionID: "ses_parent" })).toMatchObject({
+      ok: false,
+      code: "E_NOT_FOUND",
+    })
+    listRoute.dispose()
+
+    const indexRoute = await createHarness({
+      sessions: { get: async () => null },
+      index: { ses_child: "ses_parent" },
+    })
+    expect(await runTool(indexRoute, "orch_uni_sessions", { sessionID: "ses_parent" })).toMatchObject({
+      ok: false,
+      code: "E_NOT_FOUND",
+    })
+    indexRoute.dispose()
+  })
+
+  test("timestamps outside the Date range are null, not a RangeError", async () => {
+    const harness = await createHarness({
+      sessions: {
+        list: async () => ({
+          data: [
+            {
+              ...child("ses_child", "ses_parent", "meta"),
+              time: { created: 1e20, updated: -1e20 },
+            },
+          ],
+          cursor: {},
+        }),
+      },
+    })
+    const result = await runTool(harness, "orch_uni_sessions", { sessionID: "ses_parent" })
+    expect((result.sessions as Record<string, unknown>[])[0]).toMatchObject({
+      sessionID: "ses_child",
+      created: null,
+      updated: null,
+    })
+    harness.dispose()
+  })
+
   test("negative costs are null and huge values saturate in totals", async () => {
     const harness = await createHarness({
       sessions: {
