@@ -16,7 +16,7 @@
 | R3: cost-note-only no journal `reminder` | confirmed | journal counts `{cost-note:1}`; mutation fails |
 | R4: terminal `session.get` bounded pause ≤500 ms, no event loss | confirmed | probe6: next event at 501 ms |
 | R5: docs `session.list` authoritative on current host; index fallback | confirmed | live `source:session.list`, authoritative:true, count 6 |
-| R6: reports/risks committed; worktree clean | confirmed | `git status` empty, ahead 7 |
+| R6: reports/risks committed; worktree clean | confirmed | report package commit `3a47808`; final report-record commit follows; no code changes |
 | Core V2/cold/dirty/partial/saturation/no double count | confirmed | 48-step live replay exact: cost `0.044384394`, tokens `68763/11259/31866/2731648` |
 | Canonical checks | confirmed | 570 pass / 1 skip; typecheck/lint/locales/kit 4/4 |
 | P1/P2 untouched | confirmed | diff has no hardPromptTokens/costPolicy/budgetStop/cost_stats |

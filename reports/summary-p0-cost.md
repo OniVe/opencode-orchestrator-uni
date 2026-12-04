@@ -1,6 +1,7 @@
 # P0 cost telemetry — audit summary
 
-- Revision: `0239e8a5dc5eb5bdd2299113a92c19ead7d000dc` (tree `a8825ea68e91c655f3a56a6437ae41accddb7661`)
+- Code revision: `0239e8a5dc5eb5bdd2299113a92c19ead7d000dc` (tree `a8825ea68e91c655f3a56a6437ae41accddb7661`)
+- Report package commit: `3a47808bc8bfa1dbfd26eb593802923c2aa55a67`; final report-record commit follows (docs only)
 - Scope: P0 only — V1/V2 usage telemetry, cold-miss detector, `sessions`/`session_stats` contract, docs/tests
 - Base: `43278e1` (`v0.7.0-2-g43278e1`)
 - Commits: `af5baaa`, `4154394`, `1e0f893`, `f88eb38`, `7f02312`, `65046a7`, `0239e8a`
