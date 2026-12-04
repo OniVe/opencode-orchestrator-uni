@@ -296,7 +296,8 @@ function warnCostPolicy(
   const allowed = new Set(policy.maxVariantAgents)
   for (const agent of agents) {
     const model = overrides.get(agent.id) ?? defaultModel
-    if (model?.variant !== "max" || allowed.has(agent.id)) continue
+    const variant = typeof model?.variant === "string" ? model.variant.trim().toLowerCase() : undefined
+    if (variant !== "max" || allowed.has(agent.id)) continue
     warn(
       `options.costPolicy: ${agent.id} uses variant "max"; use "default" for mechanical work ` +
         "or add it to maxVariantAgents",

@@ -15,6 +15,46 @@ const OTHER_LOCALES = SUPPORTED_LOCALES.filter((locale) => locale !== REFERENCE_
 
 const KIT_ROOT = path.resolve(AGENTS_DIRECTORY, "..")
 
+/** The JSON object that starts at `marker` (the reference examples are plain JSON). */
+function jsonExampleAt(markdown: string, marker: string): unknown {
+  const start = markdown.indexOf(marker)
+  if (start === -1) throw new Error(`marker not found: ${marker}`)
+  let depth = 0
+  let inString = false
+  let escaped = false
+  for (let index = start; index < markdown.length; index += 1) {
+    const character = markdown[index]
+    if (inString) {
+      if (escaped) escaped = false
+      else if (character === "\\") escaped = true
+      else if (character === '"') inString = false
+      continue
+    }
+    if (character === '"') {
+      inString = true
+      continue
+    }
+    if (character === "{") depth += 1
+    else if (character === "}") {
+      depth -= 1
+      if (depth === 0) return JSON.parse(markdown.slice(start, index + 1))
+    }
+  }
+  throw new Error("unterminated JSON example")
+}
+
+/** Sorted dotted key paths of a JSON value (arrays include their index). */
+function keyPaths(value: unknown, prefix = ""): string[] {
+  if (Array.isArray(value)) return value.flatMap((item, index) => keyPaths(item, `${prefix}[${index}]`))
+  if (typeof value !== "object" || value === null) return []
+  return Object.keys(value)
+    .sort()
+    .flatMap((key) => {
+      const current = prefix === "" ? key : `${prefix}.${key}`
+      return [current, ...keyPaths((value as Record<string, unknown>)[key], current)]
+    })
+}
+
 async function fileIssues(root: string, locale: Locale, name: string): Promise<string[]> {
   const reference = await readLocaleFile(root, REFERENCE_LOCALE, name)
   const translated = await readLocaleFile(root, locale, name)
@@ -47,6 +87,13 @@ describe("locale content parity", () => {
       }
     })
   }
+
+  test("reference session_stats JSON example exposes the same keys in RU and EN", async () => {
+    const marker = '{ "ok": true, "sessionID": "ses_…"'
+    const russian = await readLocaleFile(DOCS_DIRECTORY, REFERENCE_LOCALE, "reference.md")
+    const english = await readLocaleFile(DOCS_DIRECTORY, "en", "reference.md")
+    expect(keyPaths(jsonExampleAt(english, marker))).toEqual(keyPaths(jsonExampleAt(russian, marker)))
+  })
 
   test("README.ru.md mirrors README.md in structure", async () => {
     const english = await readFile(path.join(KIT_ROOT, "README.md"), "utf8")

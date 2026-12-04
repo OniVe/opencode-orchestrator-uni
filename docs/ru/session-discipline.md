@@ -161,6 +161,7 @@ Guard — это хуки плагина и подписка на события
   "sessionGuard": {
     "enabled": true,
     "promptTokensSoft": 150000,
+    "hardPromptTokens": 200000,
     "maxCompactions": 1
   },
   "toolOutputGuard": {

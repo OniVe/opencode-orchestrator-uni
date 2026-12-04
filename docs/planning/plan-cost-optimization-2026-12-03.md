@@ -321,7 +321,7 @@
 | Фаза | Что | Поведение | Замер |
 |---|---|---|---|
 | 0 | Телеметрия `usage`/`coldMisses` | без изменений | 1 неделя, 2–3 семейства задач |
-| 1 | Cold-miss note + hard budget (по умолчанию soft/hard=off) | подсказка/стоп по конфигу | A/B на тех же задачах |
+| 1 | Cold-miss note + hard budget (**hard default on, 200k, `0` off**) | note/подсказка; tools not blocked | A/B на тех же задачах |
 | 2 | Audit v2 (cost/token budget, dedupe) | стоп по бюджету | eval + пилот |
 | 3 | Model policy + read/image guard | warning/note | eval + пилот |
 | 4 | Eval cost gate | CI/regression | baseline |
@@ -348,7 +348,10 @@
    наблюдаемые сборки; контракт «нет данных — не ошибка» реализован. Новая
    сборка может добавить поле — парсер игнорирует неизвестное.
 2. **Pre-tool hook.** Если host не даёт `tool.execute.before`/permission API, жёсткий стоп остаётся промптовым; это слабее. Нужен spike по API перед обещанием блокировки.
-3. **Качество handoff.** Жёсткий стоп может оборвать аудит. Смягчение: шаблон handoff, `not_verified`, A/B, по умолчанию не включать hard stop.
+3. **Качество handoff.** Жёсткий бюджет — это note, а не блокировка: инструменты
+   не блокируются, история не режется. Пока агент его игнорирует, аудит может
+   продолжиться с неполным покрытием; `not_verified` и handoff остаются
+   обязанностью агента. Дефолт **on, 200k**; `hardPromptTokens: 0` выключает.
 4. **Эвристика cold miss.** Порог 130k/20k/150k — отправная точка; калибровать на 2–3 семействах, не на одном прогоне. 130k — эффективный пол при 150k prompt и 20k cache read.
 5. **Провайдерский кэш.** Поведение кэша может меняться; метрика относительная, не гарантия.
 6. **Приватность.** В event journal и отчёты не писать текст промптов, пути и тела файлов; только счётчики и флаги.
@@ -386,15 +389,16 @@
 
 | Файл | Изменение |
 |---|---|
-| `lib/session-budget.ts` | V1/V2 usage, terminal-фолбэк `session.get`, `costGuard`, `source`/`available`, cold miss, saturating-агрегаты |
+| `lib/session-budget.ts` | V1/V2 usage, terminal-фолбэк `session.get`, `costGuard`, `source`/`available`, cold miss, hard budget (`hardPromptTokens`/`budgetStop`), saturating-агрегаты |
 | `lib/event-journal.ts` | whitelisted kind `cost-note` (целые счётчики и micro-USD, без текста/путей) |
-| `lib/tools.ts` | `session_stats.counters.usage` + `limits.costGuard`; `sessions` token/cache поля, `totals` с `partial`/`missing`, `unavailable`, нормализация cost |
-| `index.ts` | без изменений: подписка на события и парсинг options уже подключены |
-| `test/session-budget.test.ts` | V1/V2 порядок, fallback, dedup, cold/warm, note, saturating, fail-open |
+| `lib/tools.ts` | `session_stats.counters.usage` + `limits.costGuard` + `limits.hardPromptTokens`/`budgetStop`; `sessions` token/cache поля, `totals` с `partial`/`missing`, `unavailable`, нормализация cost |
+| `index.ts` | P1b: парсинг `options.costPolicy` и setup-warning; подписка на события и остальные options уже подключены |
+| `test/session-budget.test.ts` | V1/V2 порядок, fallback, dedup, cold/warm, note, hard budget, saturating, fail-open |
 | `test/tools.test.ts` | `sessions`/`session_stats` контракт, totals partial/unavailable, saturation |
+| `test/plugin.test.ts` | costPolicy warnings/override/normalization |
 | `test/protocol-guard.test.ts` | фикстура расширенного SessionBudgetReport |
-| `docs/{ru,en}/reference.md` | usage/source, cold rule, totals, конфиг |
-| `README.md`, `README.ru.md` | список journal kinds + `costGuard` |
+| `docs/{ru,en}/reference.md` | usage/source, cold rule, hard budget, costPolicy, totals, конфиг |
+| `README.md`, `README.ru.md` | список journal kinds, `costGuard`, `costPolicy`, hard stop |
 
 ## 8. Не делать сейчас
 

@@ -508,7 +508,8 @@ Runtime-часть — три хука (`session.context`, `session.compaction`,
 `system` не удался, pending сохраняется и повторяется на следующем контексте, а
 `budgetStop` уже `true`. Это только сигнал: инструменты не блокируются, история
 не обрезается, компакция не запускается. При `sessionGuard.enabled: false`
-жёсткий note и `budgetStop` не срабатывают.
+жёсткий note и `budgetStop` не срабатывают. `hardPromptTokens < promptTokensSoft`
+допустим: жёсткий note может прийти раньше мягкого.
 
 `maxCompactions: 0` отключает лимит компакций. `guard.toolOutputEnabled` равен
 `true` только когда приватный корень создан **и** эффективный список инструментов
@@ -696,8 +697,9 @@ requirePair: true, artifactWarnings: true, maxArtifactEntries: 500 }`.
   один раз предупреждает на агента; конфиг не переопределяется. Пустой список
   не разрешает `max` никому. Рекомендуемая матрица: `max` —
   `orchestrator`/`arbiter`/`redteam`; `default` —
-  `empiric`/`invariant`/`meta`/`factcheck`/`fix-runner`/`explore`/`context-lint`
-  (и `general` у хоста).
+  `empiric`/`invariant`/`meta`/`factcheck`/`fix-runner`/`context-lint`.
+  `general`/`explore` — хостовые агенты, вне kit `costPolicy`: их модель
+  настраивается у хоста и warning'ом не проверяется.
 
 ## Локаль
 

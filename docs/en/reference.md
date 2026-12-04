@@ -320,7 +320,7 @@ tokens). Without `recursive` there is no `totals` field.
 { "ok": true, "sessionID": "ses_…",
   "counters": {
     "requests": 12, "promptTokensLast": 151204, "promptTokensMax": 161002,
-    "promptTokensMedian": 148900, "band": 1, "compactions": 1,
+    "promptTokensMedian": 148900, "band": 1, "budgetStop": false, "compactions": 1,
     "compactionAttempts": 1, "compactionFailures": 0, "compactionSource": "event",
     "reminders": 2, "toolCalls": 31, "outputsCapped": 1,
     "outputCharsSaved": 18422, "errors": 0,
@@ -334,11 +334,11 @@ tokens). Without `recursive` there is no `totals` field.
       "coldMisses": { "count": 2, "inputTokens": 180000, "costUsd": 0.027 }
     }
   },
-  "limits": { "promptTokensSoft": 150000, "maxCompactions": 1, "maxToolOutputChars": 20000,
+  "limits": { "promptTokensSoft": 150000, "hardPromptTokens": 200000, "maxCompactions": 1, "maxToolOutputChars": 20000,
               "costGuard": { "enabled": true, "coldMissInputTokens": 130000,
                              "coldMissCacheTokens": 20000, "coldMissPromptTokens": 150000,
                              "maxColdMisses": 3, "maxColdCostUsd": 0.05 } },
-  "overBudget": true, "compactionLimitReached": true, "toolsPerTurn": 2.58,
+  "overBudget": true, "budgetStop": false, "compactionLimitReached": true, "toolsPerTurn": 2.58,
   "tracked": true,
   "guard": { "available": true, "hooksRegistered": true, "sessionEnabled": true,
              "toolOutputEnabled": true,
@@ -514,6 +514,8 @@ repeats; if the `system` push fails, pending is kept and retried on the next
 context, while `budgetStop` is already `true`. It is a signal only: tools are
 never blocked, the history is not cut and no compaction is triggered. With
 `sessionGuard.enabled: false` the hard note and `budgetStop` do not fire.
+`hardPromptTokens < promptTokensSoft` is allowed: the hard note may arrive
+before the soft one.
 
 `maxCompactions: 0` disables the compaction limit. `guard.toolOutputEnabled` is
 `true` only when the private root was created **and** the effective tool list is
@@ -699,8 +701,9 @@ Agent definitions carry no `model`; models are configured on the plugin entry in
   list, setup warns once per agent; the configuration is never overridden. An
   empty list allows `max` for nobody. Recommended matrix: `max` —
   `orchestrator`/`arbiter`/`redteam`; `default` —
-  `empiric`/`invariant`/`meta`/`factcheck`/`fix-runner`/`explore`/`context-lint`
-  (and the host's `general`).
+  `empiric`/`invariant`/`meta`/`factcheck`/`fix-runner`/`context-lint`.
+  `general`/`explore` are host agents outside the kit `costPolicy`: their model
+  is configured on the host and is not checked by the warning.
 
 ## Locale
 

@@ -517,7 +517,7 @@ describe("opencode-orchestrator-uni", () => {
   })
 
   test("costPolicy warns for variant max outside the allowlist", async () => {
-    const { warnings } = await runSetup({ model: "deepseek/deepseek-flash#max" })
+    const { agents, warnings } = await runSetup({ model: "deepseek/deepseek-flash#max" })
     const policy = warnings.filter((line) => line.includes("options.costPolicy:") && line.includes("uses variant"))
     expect(policy).toHaveLength(6)
     for (const id of ["orchestrator", "arbiter", "redteam"]) {
@@ -534,6 +534,8 @@ describe("opencode-orchestrator-uni", () => {
     }
     expect(policy[0]).toContain('use "default" for mechanical work')
     expect(policy[0]).toContain("maxVariantAgents")
+    // Warning-only: the configured model (and its variant) is not overridden.
+    expect(agents.get("empiric")!.model).toEqual({ providerID: "deepseek", id: "deepseek-flash", variant: "max" })
   })
 
   test("costPolicy.enabled=false suppresses the warnings", async () => {
@@ -595,6 +597,29 @@ describe("opencode-orchestrator-uni", () => {
       costPolicy: { unknownKey: "ignored" },
     })
     expect(unknownKey.warnings.filter((line) => line.includes("options.costPolicy:"))).toHaveLength(6)
+  })
+
+  test("max variant matching is case-insensitive and never rewrites the model", async () => {
+    for (const variant of ["MAX", "Max", "max"]) {
+      const { agents, warnings } = await runSetup({ model: `deepseek/deepseek-flash#${variant}` })
+      expect(
+        warnings.filter((line) => line.includes("uses variant")),
+        variant,
+      ).toHaveLength(6)
+      expect(agents.get("empiric")!.model, variant).toEqual({
+        providerID: "deepseek",
+        id: "deepseek-flash",
+        variant,
+      })
+    }
+  })
+
+  test("options.agents.general is unknown and does not trigger costPolicy", async () => {
+    const { warnings } = await runSetup({ agents: { general: "deepseek/deepseek-flash#max" } })
+    expect(
+      warnings.some((line) => line.includes(`options.agents["general"]`) && line.includes("unknown kit agent")),
+    ).toBe(true)
+    expect(warnings.filter((line) => line.includes("options.costPolicy"))).toEqual([])
   })
 
   test("a non-max variant and an unset model stay silent", async () => {

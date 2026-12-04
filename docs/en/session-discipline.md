@@ -165,6 +165,7 @@ Configuration (defaults):
   "sessionGuard": {
     "enabled": true,
     "promptTokensSoft": 150000,
+    "hardPromptTokens": 200000,
     "maxCompactions": 1
   },
   "toolOutputGuard": {

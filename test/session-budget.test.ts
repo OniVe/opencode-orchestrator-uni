@@ -2051,11 +2051,95 @@ describe("hooks", () => {
     await hook(frozen)
     expect(budget.stats(s)).toMatchObject({ errors: 1, budgetStop: true, reminders: 0 })
 
-    const retry = contextInput(s, 700_000)
+    // The retry is below the hard threshold on purpose: the pending one-shot
+    // must be delivered even though this context no longer crosses 200k.
+    const retry = contextInput(s, 1000)
     await hook(retry)
     expect(retry.system.some((part) => part.text.includes("Жёсткий бюджет среза"))).toBe(true)
     expect(budget.stats(s).budgetStop).toBe(true)
     expect(budget.stats(s).reminders).toBeGreaterThan(0)
+
+    // One-shot: a third context stays silent.
+    const third = contextInput(s, 1000)
+    await hook(third)
+    expect(third.system).toHaveLength(0)
+    await budget.cleanup()
+  })
+
+  test("sessionGuard.enabled=false disables the hard stop and the band", async () => {
+    const harness = createBudgetHarness()
+    const budget = await createSessionBudget(
+      harness.ctx,
+      config({ session: { ...DEFAULT_SESSION_GUARD, enabled: false } }),
+      "ru",
+    )
+    const hook = harness.hooks.get("session.context") as HookCallback
+    const s = sessionFor("hard_guard_off")
+
+    const input = contextInput(s, 700_000)
+    await hook(input)
+    expect(input.system.some((part) => part.text.includes("Жёсткий бюджет среза"))).toBe(false)
+    expect(budget.stats(s)).toMatchObject({ budgetStop: false, band: 0 })
+    await budget.cleanup()
+  })
+
+  test("hard budget boundaries: 199999 tokens no stop, exactly 200000 stops", async () => {
+    const harness = createBudgetHarness()
+    const budget = await createSessionBudget(harness.ctx, config(), "ru")
+    const hook = harness.hooks.get("session.context") as HookCallback
+    const s = sessionFor("hard_boundary")
+
+    // 659990 chars estimate 199999 tokens; 659991 estimate exactly 200000.
+    const below = contextInput(s, 659_990)
+    await hook(below)
+    expect(below.system.some((part) => part.text.includes("Жёсткий бюджет среза"))).toBe(false)
+    expect(budget.stats(s).budgetStop).toBe(false)
+
+    const exact = contextInput(s, 659_991)
+    await hook(exact)
+    expect(exact.system.some((part) => part.text.includes("Жёсткий бюджет среза"))).toBe(true)
+    expect(budget.stats(s).budgetStop).toBe(true)
+    await budget.cleanup()
+  })
+
+  test("budgetStop stays sticky after the estimate drops", async () => {
+    const harness = createBudgetHarness()
+    const budget = await createSessionBudget(harness.ctx, config(), "ru")
+    const hook = harness.hooks.get("session.context") as HookCallback
+    const s = sessionFor("hard_sticky")
+
+    const high = contextInput(s, 700_000)
+    await hook(high)
+    expect(budget.stats(s).budgetStop).toBe(true)
+
+    const low = contextInput(s, 1000)
+    await hook(low)
+    expect(low.system).toHaveLength(0)
+    expect(budget.stats(s).budgetStop).toBe(true)
+    await budget.cleanup()
+  })
+
+  test("a custom hardPromptTokens threshold is honoured", async () => {
+    const harness = createBudgetHarness()
+    const budget = await createSessionBudget(
+      harness.ctx,
+      config({ session: { ...DEFAULT_SESSION_GUARD, hardPromptTokens: 120_000 } }),
+      "ru",
+    )
+    const hook = harness.hooks.get("session.context") as HookCallback
+    const s = sessionFor("hard_custom")
+
+    // ~118184 tokens: below 120k.
+    const below = contextInput(s, 390_000)
+    await hook(below)
+    expect(below.system.some((part) => part.text.includes("Жёсткий бюджет среза"))).toBe(false)
+    expect(budget.stats(s).budgetStop).toBe(false)
+
+    // ~121215 tokens: above 120k.
+    const above = contextInput(s, 400_000)
+    await hook(above)
+    expect(above.system.some((part) => part.text.includes("Жёсткий бюджет среза"))).toBe(true)
+    expect(budget.stats(s).budgetStop).toBe(true)
     await budget.cleanup()
   })
 
@@ -3740,6 +3824,16 @@ describe("orch_uni_session_stats", () => {
     const body = await runTool(harness, "orch_uni_session_stats", { sessionID: "ses_test" })
     expect(body.budgetStop).toBe(true)
     expect((body.counters as Record<string, unknown>).budgetStop).toBe(true)
+    harness.dispose()
+  })
+
+  test("limits report a custom hardPromptTokens", async () => {
+    const custom = report({
+      config: config({ session: { ...DEFAULT_SESSION_GUARD, hardPromptTokens: 120_000 } }),
+    })
+    const harness = await createHarness({ sessionBudget: custom })
+    const body = await runTool(harness, "orch_uni_session_stats", { sessionID: "ses_test" })
+    expect((body.limits as Record<string, unknown>).hardPromptTokens).toBe(120_000)
     harness.dispose()
   })
 
