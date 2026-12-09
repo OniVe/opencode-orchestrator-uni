@@ -38,162 +38,25 @@
 import { realpath } from "node:fs/promises"
 import path from "node:path"
 import type { Plugin } from "@opencode/plugin"
+import {
+  AMBIGUOUS_PARENT_SEGMENT,
+  artifactRootSegments,
+  decideArtifactSegments,
+  type EditDecision,
+  fold,
+  foldsCase,
+  isAbsoluteArtifactPath,
+  relativeSegments,
+} from "./artifact-path"
 
-/** Source roots that hold project code or kit content; `docs` has its own branch in `decideSegments`. */
-export const SOURCE_ROOTS: ReadonlySet<string> = new Set([
-  "src",
-  "lib",
-  "test",
-  "tests",
-  "agents",
-  "tools",
-  "schemas",
-  "eval",
-  ".github",
-])
-
-/** Reserved artifact subtree: everything below it is an audit/state artifact. */
-const ARTIFACT_DIR = "reports"
-
-/** Artifact files allowed only in an artifact location (see `artifactLocation`). */
-export const ARTIFACT_FILE = /^(?:case-.*|risks-.*|handoff-.*|decisions-.*|state)\.md$/
-
-/** Ad-hoc audit workspace directory; any depth below it is an artifact location. */
-const AUDIT_DIR = /^audit-/
-
-const MARKDOWN_FILE = /\.md$/
+export type { EditDecision } from "./artifact-path"
+export { ARTIFACT_FILE, SOURCE_ROOTS } from "./artifact-path"
 
 /** Message attached to a denied evaluation; also shown to the model. */
 export const WRITE_GUARD_MESSAGE = "root orchestrator may edit only audit/session-state artifacts"
 
 /** Upper bound on the per-event session lookup; a hung store must not hold the edit open. */
 const SESSION_LOOKUP_TIMEOUT_MS = 250
-
-/**
- * A segment made of `..` plus only dots/spaces (`.. `, `...`, `..  .`). Windows
- * may resolve it as a parent link or drop it entirely, so the segment is
- * ambiguous by contract and is denied on win32 (`decideEdit`).
- */
-const AMBIGUOUS_PARENT_SEGMENT = /^\.\.[. ]+$/
-
-export type EditDecision = "allow" | "deny"
-
-/**
- * Platforms whose filesystems resolve names case-insensitively by default:
- * NTFS on Windows and APFS/HFS+ on macOS.
- */
-function foldsCase(platform: string): boolean {
-  return platform === "win32" || platform === "darwin"
-}
-
-/** Case-fold one segment the way the host resolves paths on `platform`. */
-function fold(segment: string, platform: string): string {
-  return foldsCase(platform) ? segment.toLowerCase() : segment
-}
-
-/**
- * Windows drops trailing dots and spaces from every path component before the
- * filesystem sees it (`lib.` and `lib ` both resolve to `lib`). Dropping them
- * here keeps the guard on the same path the host actually writes; POSIX keeps
- * such names verbatim. `.`/`..` are handled before this call and never trimmed.
- */
-function trimWindowsTrailing(part: string): string {
-  return part.replace(/[. ]+$/, "")
-}
-
-/** Split a path into segments, collapsing `.`/`..` and unifying separators. */
-function normalizeSegments(input: string, platform: string): string[] {
-  const segments: string[] = []
-  for (const raw of input.replaceAll("\\", "/").split("/")) {
-    // Exact `.`/`..` are handled before trimming: stripping the dots of `..`
-    // would turn the parent link into an empty (skipped) segment.
-    if (raw === "" || raw === ".") continue
-    if (raw === "..") {
-      segments.pop()
-      continue
-    }
-    const part = platform === "win32" ? trimWindowsTrailing(raw) : raw
-    // `decideEdit` refuses `.. `-style segments on win32 before normalization;
-    // this branch stays as a definition-level fallback for callers of the helper.
-    if (part === "..") {
-      segments.pop()
-      continue
-    }
-    // A component made only of trailing dots/spaces (`...`, `. .`) resolves to
-    // nothing on Windows; it must not become a segment of its own.
-    if (part === "" || part === ".") continue
-    segments.push(part)
-  }
-  return segments
-}
-
-/** Whether a resource names an absolute path (POSIX root or a Windows drive). */
-function isAbsolute(resource: string): boolean {
-  const normalized = resource.replaceAll("\\", "/")
-  return normalized.startsWith("/") || /^[A-Za-z]:\//.test(normalized)
-}
-
-/** Drop the location prefix when `absolute` is inside it; `undefined` otherwise. */
-function stripLocation(
-  absolute: readonly string[],
-  location: readonly string[],
-  platform: string,
-): string[] | undefined {
-  if (location.length === 0 || location.length > absolute.length) return undefined
-  for (let index = 0; index < location.length; index += 1) {
-    if (fold(absolute[index]!, platform) !== fold(location[index]!, platform)) return undefined
-  }
-  return absolute.slice(location.length)
-}
-
-/** `reports/` and `docs/planning/` already allow earlier; roots and files are checked here. */
-function artifactLocation(segments: readonly string[], platform: string): boolean {
-  if (segments.length === 1) return true
-  return segments.slice(0, -1).some((segment) => AUDIT_DIR.test(fold(segment, platform)))
-}
-
-function decideSegments(segments: readonly string[], platform: string): EditDecision {
-  for (let index = 0; index < segments.length; index += 1) {
-    const segment = segments[index]!
-    const key = fold(segment, platform)
-    if (key === ARTIFACT_DIR) return "allow"
-    // `docs` is not part of SOURCE_ROOTS: this branch allows nested planning
-    // Markdown and denies every other `docs/` path.
-    if (key === "docs") {
-      const next = segments[index + 1]
-      const last = segments.at(-1)
-      if (
-        next !== undefined &&
-        fold(next, platform) === "planning" &&
-        last !== undefined &&
-        MARKDOWN_FILE.test(fold(last, platform))
-      ) {
-        return "allow"
-      }
-      return "deny"
-    }
-    if (SOURCE_ROOTS.has(key)) return "deny"
-  }
-  const last = segments.at(-1)
-  if (last !== undefined && ARTIFACT_FILE.test(fold(last, platform)) && artifactLocation(segments, platform)) {
-    return "allow"
-  }
-  return "deny"
-}
-
-/** Resource reduced to segments relative to the location; `undefined` when it escapes it. */
-function relativeSegments(
-  resource: string,
-  locationDirectory: string,
-  platform: string,
-): readonly string[] | undefined {
-  const location = normalizeSegments(locationDirectory, platform)
-  const raw = resource.replaceAll("\\", "/")
-  const resolved = isAbsolute(raw)
-    ? normalizeSegments(raw, platform)
-    : normalizeSegments(`${location.join("/")}/${raw}`, platform)
-  return stripLocation(resolved, location, platform)
-}
 
 /**
  * Decide whether the root orchestrator may write `resource` in `locationDirectory`.
@@ -220,34 +83,7 @@ export function decideEdit(
   if (ambiguous) return "deny"
   const relative = relativeSegments(resource, locationDirectory, platform)
   if (relative === undefined) return "deny"
-  return decideSegments(relative, platform)
-}
-
-/**
- * Artifact root of an allowed relative path: the segments whose real path bounds
- * the write (`reports` at its first occurrence, `docs/planning`, the `audit-*`
- * directory holding an artifact file, or the location itself for a root artifact
- * file). `undefined` when the path has no such root — an allow without a root
- * would mean the lexical contract drifted.
- */
-function artifactRootSegments(relative: readonly string[], platform: string): readonly string[] | undefined {
-  for (let index = 0; index < relative.length; index += 1) {
-    const key = fold(relative[index]!, platform)
-    if (key === ARTIFACT_DIR) return relative.slice(0, index + 1)
-    if (key === "docs") {
-      const next = relative[index + 1]
-      if (next !== undefined && fold(next, platform) === "planning") return relative.slice(0, index + 2)
-      return undefined
-    }
-    if (SOURCE_ROOTS.has(key)) return undefined
-  }
-  const last = relative.at(-1)
-  if (last === undefined || !ARTIFACT_FILE.test(fold(last, platform))) return undefined
-  if (relative.length === 1) return []
-  for (let index = 0; index < relative.length - 1; index += 1) {
-    if (AUDIT_DIR.test(fold(relative[index]!, platform))) return relative.slice(0, index + 1)
-  }
-  return undefined
+  return decideArtifactSegments(relative, platform)
 }
 
 /** Windows filesystem errors are plain objects with a string `code`. */
@@ -330,7 +166,7 @@ export async function decideEditOnDisk(
   const rootSegments = artifactRootSegments(relative, platform)
   if (rootSegments === undefined) return "deny"
   const raw = resource.replaceAll("\\", "/")
-  const target = isAbsolute(raw) ? path.resolve(resource) : path.resolve(locationDirectory, resource)
+  const target = isAbsoluteArtifactPath(raw) ? path.resolve(resource) : path.resolve(locationDirectory, resource)
 
   let locationReal: string
   try {

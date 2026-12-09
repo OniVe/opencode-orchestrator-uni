@@ -70,10 +70,12 @@ import { tmpdir } from "node:os"
 import path from "node:path"
 import type { Plugin } from "@opencode/plugin"
 import type { Locale } from "../index"
+import { decideArtifactShape } from "./artifact-path"
 import type { EventJournal } from "./event-journal"
 import { encodeStorageKeySegment } from "./storage-keys"
 import { withStorageLock } from "./storage-lock"
-import { ARTIFACT_FILE, decideEdit, SOURCE_ROOTS } from "./write-guard"
+import { addSaturated, asRecord, errorMessage } from "./util"
+import { decideEdit } from "./write-guard"
 
 /**
  * How a reached hard slice budget is handled: `note` keeps the v0.9 behaviour
@@ -698,16 +700,6 @@ const DEFAULT_CONFIG: SessionBudgetConfig = {
   costGuard: DEFAULT_COST_GUARD,
 }
 
-function asRecord(value: unknown): Record<string, unknown> | undefined {
-  return typeof value === "object" && value !== null && !Array.isArray(value)
-    ? (value as Record<string, unknown>)
-    : undefined
-}
-
-function errorMessage(error: unknown): string {
-  return error instanceof Error ? error.message : String(error)
-}
-
 /**
  * `JSON.stringify` throws on BigInt and cyclic values; `String` throws on a
  * hostile `toString`/`toJSON`. A warning formatter must never be the reason a
@@ -1184,15 +1176,6 @@ export function coldMissLimitReached(
 
 /** Aggregate counters saturate at `Number.MAX_SAFE_INTEGER` instead of drifting into imprecise floats. */
 const MAX_SAFE_SUM = Number.MAX_SAFE_INTEGER
-
-/** Saturating non-negative add: a hostile huge value can neither overflow nor make the aggregate negative. */
-function addSaturated(current: number, delta: number): number {
-  if (!Number.isFinite(current)) return MAX_SAFE_SUM
-  if (!Number.isFinite(delta)) return current
-  const next = current + delta
-  if (!Number.isFinite(next) || next > MAX_SAFE_SUM) return MAX_SAFE_SUM
-  return next < 0 ? 0 : next
-}
 
 /** A finite non-negative value clamped to the safe integer range, or `0`. */
 function clampSaturated(value: number): number {
@@ -2000,59 +1983,6 @@ function isAbsoluteToolPath(candidate: string): boolean {
   return normalized.startsWith("/") || /^[A-Za-z]:\//.test(normalized)
 }
 
-/** Windows drops trailing dots/spaces from a path component before the filesystem resolves it. */
-function trimToolSegment(segment: string): string {
-  return process.platform === "win32" ? segment.replace(/[. ]+$/, "") : segment
-}
-
-/**
- * Windows may resolve a `.. `-like segment (`.. `, `...`, `..  .`) as a parent
- * link or drop it; the write guard refuses it, and the hard stop refuses it too.
- */
-const AMBIGUOUS_PARENT_SEGMENT = /^\.\.[. ]+$/
-
-/** `true` when a raw segment is an ambiguous parent link on this host. */
-function isAmbiguousParentSegment(segment: string): boolean {
-  return process.platform === "win32" && AMBIGUOUS_PARENT_SEGMENT.test(segment)
-}
-
-/**
- * Artifact shape of an absolute path outside the fallback location (a moved or
- * otherwise untrusted session). The decision follows the write guard's
- * precedence, because the hard stop and the edit contract must not disagree:
- * the first root decides — `reports/` allows the whole subtree, `docs` +
- * `planning` + a final `.md` allows, and any source root refuses even when an
- * artifact directory follows (`src/reports/x`). Below no root, only an artifact
- * file name (`case-*`, `risks-*`, `handoff-*`, `decisions-*`, `state.md`) inside
- * an `audit-*` **directory** qualifies: `audit-notes.md`, `audit-secret.ts` and
- * `audit-1/x.md` are not artifacts. An exact `..` segment and an ambiguous
- * `.. `-style segment (`.. `, `...`) are refused outright: the host may treat
- * them as a parent link, so their location cannot be proven. Windows trailing
- * dots/spaces are folded before the scan (`src./reports/x` is a source path).
- */
-function artifactShapeDecision(normalized: string): boolean {
-  const segments: string[] = []
-  for (const raw of normalized.split("/")) {
-    if (raw === "" || raw === ".") continue
-    if (isAmbiguousParentSegment(raw)) return false
-    const part = trimToolSegment(raw)
-    if (part === "" || part === ".") continue
-    segments.push(part)
-  }
-  const last = segments.at(-1)
-  if (last === undefined) return false
-  for (let index = 0; index < segments.length; index += 1) {
-    const segment = segments[index]!.toLowerCase()
-    if (segment === "reports") return true
-    if (segment === "docs") {
-      return segments[index + 1]?.toLowerCase() === "planning" && last.toLowerCase().endsWith(".md")
-    }
-    if (SOURCE_ROOTS.has(segment)) return false
-  }
-  const inAuditDirectory = segments.slice(0, -1).some((segment) => segment.toLowerCase().startsWith("audit-"))
-  return inAuditDirectory && ARTIFACT_FILE.test(last.toLowerCase())
-}
-
 /**
  * Artifact shape of an absolute path without a trusted session location (the
  * lookup failed and the setup location is the fallback).
@@ -2063,7 +1993,7 @@ function artifactShapeDecision(normalized: string): boolean {
  * (`D:/src/myproject/reports/handoff.md`), while `src/reports/x` is refused. An
  * artifact file at the root of the fallback location (`state.md`) is allowed by
  * the same contract. A path outside it (a moved session) is checked by shape
- * only (`artifactShapeDecision`). A `..` segment is refused outright:
+ * only (`decideArtifactShape`). A `..` segment is refused outright:
  * `reports/../src/x.ts` names a source file while carrying an artifact
  * directory in front; a `.. `-style segment is refused for the same reason
  * (the host may resolve it as a parent link). This is the fail-open branch for a moved session: the
@@ -2076,7 +2006,7 @@ function isArtifactShapedAbsolutePath(candidate: string, locationDirectory: stri
   // The fallback location is the trusted boundary: inside it the write guard's
   // exact contract applies (`reports/**` allowed, `src/reports/**` refused).
   if (isInside(locationDirectory, candidate)) return isHardStopArtifactPath(candidate, locationDirectory)
-  if (artifactShapeDecision(normalized)) return true
+  if (decideArtifactShape(normalized, process.platform)) return true
   // No artifact shape: a bare artifact file elsewhere (`src/state.md`, an
   // external `state.md`) says nothing about its directory; the write guard's
   // boundary decides and denies a path outside the fallback location.

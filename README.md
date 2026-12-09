@@ -292,7 +292,7 @@ npm run smoke:live
 npm run eval -- --gate --baseline eval/baselines/head-2026-12-09.json
 ```
 
-- `npm test` scans only `./test/` and runs **788 tests in 18 files** — 787 pass
+- `npm test` scans only `./test/` and runs **825 tests in 21 files** — 824 pass
   and 1 skip. A bare `bun test` from the root is red by design: it also picks up
   intentionally failing fixtures under `eval/cases/` and drafts under `lab/`;
   use `npm test`.

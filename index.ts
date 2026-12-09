@@ -54,6 +54,7 @@ import type { Agent, Model, Plugin, Reference } from "@opencode/plugin"
 import matter from "gray-matter"
 import { registerKitCommands } from "./lib/commands"
 import { EventJournal, readSessionJournalOptions } from "./lib/event-journal"
+import { warnUnknownPluginOptions } from "./lib/plugin-options"
 import { createProtocolGuard, readProtocolGuardOptions } from "./lib/protocol-guard"
 import { createSessionBudget, readSessionBudgetOptions, safeJson } from "./lib/session-budget"
 import { registerAuditTools, SessionIndex } from "./lib/tools"
@@ -546,6 +547,7 @@ async function setup(ctx: Plugin.Context): Promise<Plugin.Cleanup> {
 }
 
 async function createInstance(ctx: Plugin.Context): Promise<Plugin.Cleanup> {
+  warnUnknownPluginOptions(ctx.options, warn)
   const models = readModelOptions(ctx.options)
   const locale = readLocaleOptions(ctx.options) ?? pickLocale(localeCandidates())
   const agents = await loadKitAgents(locale)

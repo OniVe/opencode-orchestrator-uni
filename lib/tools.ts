@@ -53,6 +53,7 @@ import {
 } from "./session-budget"
 import { DEFAULT_EXCLUDE, DEFAULT_LIMITS, isSnapshotFailure, snapshotTree } from "./snapshot"
 import { withStorageLock } from "./storage-lock"
+import { addSaturated, asRecord, errorMessage } from "./util"
 
 /** Tool namespace; canonical calls are `tools.orch_uni.<name>`. */
 export const TOOL_NAMESPACE = "orch_uni"
@@ -105,10 +106,6 @@ interface SchemaDocument {
 export interface SchemaEntry {
   readonly schema: JsonSchemaNode
   readonly example?: unknown
-}
-
-function errorMessage(error: unknown): string {
-  return error instanceof Error ? error.message : String(error)
 }
 
 /** Bound on the optional counter load before `session_stats` reports (fail-open). */
@@ -227,12 +224,6 @@ function json(value: unknown): { content: string } {
 
 function failure(code: string, message: string, extra: Record<string, unknown> = {}): { content: string } {
   return json({ ok: false, code, message, ...extra })
-}
-
-function asRecord(input: unknown): Record<string, unknown> | undefined {
-  return typeof input === "object" && input !== null && !Array.isArray(input)
-    ? (input as Record<string, unknown>)
-    : undefined
 }
 
 /**
@@ -458,14 +449,6 @@ function isoTime(value: number | null | undefined): string | null {
 
 /** Aggregates saturate at `Number.MAX_SAFE_INTEGER`, so a hostile/huge value stays a finite number. */
 const MAX_SAFE_SUM = Number.MAX_SAFE_INTEGER
-
-function addSaturated(current: number, delta: number): number {
-  if (!Number.isFinite(current)) return MAX_SAFE_SUM
-  if (!Number.isFinite(delta)) return current
-  const next = current + delta
-  if (!Number.isFinite(next) || next > MAX_SAFE_SUM) return MAX_SAFE_SUM
-  return next < 0 ? 0 : next
-}
 
 /** A usage number from the session store: a finite non-negative number capped at MAX_SAFE_SUM, or `0`. */
 function usageNumber(value: unknown): number {

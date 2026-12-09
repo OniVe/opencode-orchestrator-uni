@@ -37,6 +37,7 @@ import type { Plugin } from "@opencode/plugin"
 import { boundedWait, isTimeoutError } from "./bounded"
 import { encodeStorageKeySegment } from "./storage-keys"
 import { withStorageLock } from "./storage-lock"
+import { asRecord, errorMessage } from "./util"
 
 /**
  * Storage key prefix; the session id is stored percent-encoded as one path-safe
@@ -169,16 +170,6 @@ export interface JournalSnapshot {
 }
 
 type Warn = (message: string) => void
-
-function asRecord(value: unknown): Record<string, unknown> | undefined {
-  return typeof value === "object" && value !== null && !Array.isArray(value)
-    ? (value as Record<string, unknown>)
-    : undefined
-}
-
-function errorMessage(error: unknown): string {
-  return error instanceof Error ? error.message : String(error)
-}
 
 function isCount(value: unknown): value is number {
   return typeof value === "number" && Number.isFinite(value) && value >= 0 && Number.isInteger(value)
