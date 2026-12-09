@@ -128,11 +128,16 @@ the number of small steps.
 with the persisted `session-state` record (`persisted`, `instanceCount`,
 `partial`), the hard-stop policy (`hardStopMode`, `blockedTools`) and the
 configured limits; historical runs are counted from the session database on the
-project side. Its optional `journal` field keeps the protocol facts
+project side. A read-merge-write cycle of one record is serialized across the
+plugin instances of one process and re-merged on a conflict; a second OS process
+is best-effort (no compare-and-swap in the storage API), so cross-process
+counters are diagnostic unless `partial:false`. Its optional `journal` field keeps the protocol facts
 (reminders, compactions, commands, validations) across plugin reloads: `counts`
 is all-time, `events` is the newest 200 (pruned by age/size; a pruned list sets
 `partial: true`), and a missing or failed journal is `available: false`, not an
-error. The in-memory maps are bounded (2000 sessions, 10 000 messages per
+error; a journal read that does not answer within 1 s returns `available: false`
+with `timeout: true` and the report adds `partial: true` plus a `timeouts` list.
+The in-memory maps are bounded (2000 sessions, 10 000 messages per
 session, 10 000 tombstones); an eviction marks the session/usage `partial`
 instead of pretending the counters are exact.
 
@@ -171,8 +176,10 @@ set of bans:
   guard disables itself with a warning (fail-open: the result is untouched). The
   setup sweep removes other `opencode-tool-output-*` roots older than
   `toolOutputGuard.tempRootMaxAgeHours` (default **24**; `0` disables) while
-  keeping the current root, roots of live PIDs, fresh roots and symlinks/junctions
-  (`lstat`, never followed); sweep/cleanup errors are warnings. Session
+  keeping the current root, roots of another live PID, fresh roots and
+  symlinks/junctions (`lstat`, never followed); a root carrying this process's
+  PID but not the current root is a leftover of an earlier instance and follows
+  the age rule. Sweep/cleanup errors are warnings. Session
   directories (`s-<uuid>`) and files (`c-<uuid>.txt`, written with `wx`) are
   random, and each `realpath` is proven inside the root; the root is removed when
   the plugin unloads (best effort). A string with a lone surrogate is normalized

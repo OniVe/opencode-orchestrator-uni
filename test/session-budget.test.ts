@@ -3699,14 +3699,17 @@ describe("private output root", () => {
     const old = new Date(Date.now() - DEFAULT_OUTPUT_ROOT_MAX_AGE_MS - 60 * 60 * 1000)
     const stale = path.join(base, `${OUTPUT_ROOT_PREFIX}legacy-stale`)
     const fresh = path.join(base, `${OUTPUT_ROOT_PREFIX}legacy-fresh`)
-    const live = path.join(base, `${OUTPUT_ROOT_PREFIX}${process.pid}-live`)
+    const live = path.join(base, `${OUTPUT_ROOT_PREFIX}${process.ppid}-live`)
+    const samePidStale = path.join(base, `${OUTPUT_ROOT_PREFIX}${process.pid}-stale`)
     const previous = { TMPDIR: process.env.TMPDIR, TMP: process.env.TMP, TEMP: process.env.TEMP }
     try {
       await mkdir(stale, { recursive: true })
       await mkdir(fresh, { recursive: true })
       await mkdir(live, { recursive: true })
+      await mkdir(samePidStale, { recursive: true })
       await utimes(stale, old, old)
       await utimes(live, old, old)
+      await utimes(samePidStale, old, old)
       process.env.TMPDIR = base
       process.env.TMP = base
       process.env.TEMP = base
@@ -3715,6 +3718,9 @@ describe("private output root", () => {
       const harness = createBudgetHarness()
       const budget = await createSessionBudget(harness.ctx, capConfig, "en")
       await expect(stat(stale)).rejects.toThrow()
+      // A stale root of this PID that is not the current instance's root is a
+      // leftover of an earlier instance: the sweep removes it.
+      await expect(stat(samePidStale)).rejects.toThrow()
       await expect(stat(fresh)).resolves.toBeDefined()
       await expect(stat(live)).resolves.toBeDefined()
       expect(budget.guard().toolOutputEnabled).toBe(true)

@@ -7,6 +7,7 @@
  * `docs/<locale>/context-efficiency.md` and `docs/<locale>/session-discipline.md`.
  */
 import type { Plugin } from "@opencode/plugin"
+import { boundedWait, DEFAULT_BOUNDED_WAIT_MS, isTimeoutError } from "./bounded"
 import type { EventJournal } from "./event-journal"
 
 type CommandLocale = "ru" | "en"
@@ -119,11 +120,18 @@ function handoffPrompt(locale: CommandLocale, goal: string): string {
   ].join("\n")
 }
 
+/** Registration options; `timeoutMs` is a test seam for the bounded `command.list` probe. */
+export interface KitCommandsOptions {
+  /** Bound on `command.list()`; defaults to `DEFAULT_BOUNDED_WAIT_MS`. */
+  readonly timeoutMs?: number
+}
+
 /** Register `/agents-md`, `/spec` and `/handoff`; the cleanup disposes the transform registration. */
 export async function registerKitCommands(
   ctx: Plugin.Context,
   locale: CommandLocale,
   journal?: EventJournal,
+  options: KitCommandsOptions = {},
 ): Promise<Plugin.Cleanup> {
   // The command API is optional in a host build. A missing `list` was already
   // tolerated; a missing `transform` used to throw out of `setup` and take every
@@ -134,10 +142,22 @@ export async function registerKitCommands(
     return async () => {}
   }
   let existing = new Set<string>()
+  const configuredTimeout = options.timeoutMs
+  const timeoutMs =
+    typeof configuredTimeout === "number" && Number.isFinite(configuredTimeout) && configuredTimeout > 0
+      ? Math.floor(configuredTimeout)
+      : DEFAULT_BOUNDED_WAIT_MS
   try {
-    const listed = await command.list()
+    // A hung command listing must not hang plugin setup: the registration is
+    // fail-open and the host resolves a duplicate name on its side.
+    const listed = await boundedWait(command.list(), timeoutMs, "command.list")
     existing = new Set(listed.data.map((item) => item.name))
-  } catch {
+  } catch (error) {
+    if (isTimeoutError(error)) {
+      console.warn(
+        `orch-uni: command.list did not answer within ${timeoutMs} ms; registering without the collision check`,
+      )
+    }
     // No listing API: register; the host resolves a collision on its side.
   }
   const registration = await command.transform((editor) => {
