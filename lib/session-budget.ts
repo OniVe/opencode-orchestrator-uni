@@ -77,8 +77,8 @@ export const DEFAULT_SESSION_GUARD = {
   hardPromptTokens: 200_000,
   maxCompactions: 1,
   hardStopMode: "note",
-  /** Request one host compaction when the soft band is first crossed (no API → note only). */
-  autoCompact: true,
+  /** Request one host compaction when the soft band is first crossed; opt-in (no API → note only). */
+  autoCompact: false,
 } as const
 
 /** Tool-output guard defaults: read-only text tools, 20k chars, 4k head kept. */
@@ -1525,6 +1525,11 @@ function isMcpOrBrowseTool(raw: string, normalized: string, mcpServers: readonly
   return mcpServers.some((server) => server !== "" && raw.startsWith(`${server}_`))
 }
 
+/** `true` for write-like tools whose destination decides allow vs block under a hard stop. */
+export function isHardStopWriterTool(tool: string): boolean {
+  return HARD_STOP_WRITERS.has(normalizeToolName(tool.trim().toLowerCase()))
+}
+
 /**
  * Classify one tool call for the hard-stop policy. Kit tools, `question` and
  * artifact writes stay available so the agent can close the slice; expensive
@@ -2402,6 +2407,52 @@ export async function createSessionBudget(
     typeof configuredGetTimeout === "number" && Number.isFinite(configuredGetTimeout) && configuredGetTimeout > 0
       ? configuredGetTimeout
       : DEFAULT_SESSION_GET_TIMEOUT_MS
+  /** Setup location: fail-open fallback when the session directory cannot be read. */
+  const setupLocation = String((ctx as { location?: { directory?: unknown } }).location?.directory ?? "")
+  /** One warning per instance for a missing/failing `session.get` location lookup. */
+  let hardStopLocationWarned = false
+  const warnHardStopLocationOnce = (message: string): void => {
+    if (hardStopLocationWarned) return
+    hardStopLocationWarned = true
+    warn(message)
+  }
+  /**
+   * Current session directory for hard-stop artifact checks. A moved session
+   * would otherwise deny a handoff in its new location. The lookup runs only
+   * after the stop is active (rare), is bounded, and falls back to the setup
+   * location with one warning — the write guard's fail-open contract.
+   */
+  const hardStopLocationFor = async (sessionID: string): Promise<string> => {
+    if (sessionGet === undefined) {
+      warnHardStopLocationOnce("hard stop: ctx.session.get is unavailable, using the setup location")
+      return setupLocation
+    }
+    let timer: ReturnType<typeof setTimeout> | undefined
+    try {
+      const lookup = sessionGet({ sessionID })
+      const timeout = new Promise<never>((_, reject) => {
+        timer = setTimeout(() => {
+          reject(new Error(`timed out after ${sessionGetTimeoutMs} ms`))
+        }, sessionGetTimeoutMs) as unknown as ReturnType<typeof setTimeout>
+        ;(timer as { unref?: () => void }).unref?.()
+      })
+      const info = (await Promise.race([lookup, timeout])) as
+        | { readonly location?: { readonly directory?: unknown } }
+        | undefined
+      const directory = info?.location?.directory
+      if (typeof directory === "string" && directory !== "") return directory
+      warnHardStopLocationOnce("hard stop: the session reports no location directory, using the setup location")
+      return setupLocation
+    } catch (error) {
+      // Fail-open: a moved/unreadable session must not block the handoff.
+      warnHardStopLocationOnce(
+        `hard stop: cannot read the session directory, using the setup location: ${errorMessage(error)}`,
+      )
+      return setupLocation
+    } finally {
+      if (timer !== undefined) clearTimeout(timer)
+    }
+  }
   /** `sessionID → realpath` of its private directory, evicted with `session.deleted`. */
   const sessionDirectories = new Map<string, string>()
   /** Ids whose `session.deleted` was observed: late events/hooks must not resurrect them. */
@@ -2989,12 +3040,14 @@ export async function createSessionBudget(
                   costUsd: state.usage.coldMissCostUsd,
                 })
               if (!state.budgetStop && !coldLimit) return
-              const decision = classifyHardStopTool(
-                String(payload.tool ?? ""),
-                payload.input,
-                String((ctx as { location?: { directory?: unknown } }).location?.directory ?? ""),
-                mcpServers,
-              )
+              const tool = String(payload.tool ?? "")
+              // Only write-like tools need the current directory; kit/question/
+              // expensive calls are decided by name alone. A moved session must
+              // allow a handoff in its new location, not the setup one.
+              const locationDirectory = isHardStopWriterTool(tool)
+                ? await hardStopLocationFor(sessionID)
+                : setupLocation
+              const decision = classifyHardStopTool(tool, payload.input, locationDirectory, mcpServers)
               if (decision.action === "allow") {
                 // Fail-open by contract: a write whose destination cannot be
                 // determined is allowed, but the unknown shape is counted.

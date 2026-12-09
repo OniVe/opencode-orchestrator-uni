@@ -365,7 +365,7 @@ cache/reasoning-токены, показывает нули, а не ошибк�
                              "maxColdMisses": 3, "maxColdCostUsd": 0.05 },
               "auditBudget": { "enabled": true, "softToolCalls": 150,
                                "agents": ["empiric", "invariant"], "includeHostAgents": false },
-              "autoCompact": { "enabled": true, "available": true },
+              "autoCompact": { "enabled": false, "available": true },
               "persistence": { "available": true },
               "costPolicy": { "enabled": true,
                               "maxVariantAgents": ["orchestrator", "arbiter", "redteam"] } },
@@ -538,8 +538,9 @@ Runtime-часть — четыре хука (`session.context`, `session.compac
   остановить сбор, записать handoff/state, вернуть итог.
   `sessionGuard.hardStopMode` решает, остаются ли инструменты доступны (см.
   ниже). На первом переходе мягкого порога guard также просит у хоста одну
-  компакцию, если включён `autoCompact` и есть `ctx.session.compact`;
-  напоминание всё равно доставляется, потому что компакция асинхронна и lossy.
+  компакцию, если включён `autoCompact` (по умолчанию выключен) и есть
+  `ctx.session.compact`; напоминание всё равно доставляется, потому что
+  компакция асинхронна и lossy.
   Без API остаётся только note — плагин не эмулирует компакцию и не делает
   собственных LLM-вызовов.
 - события компакции — хук `session.compaction` регистрируется **всегда**: он
@@ -592,8 +593,12 @@ Runtime-часть — четыре хука (`session.context`, `session.compac
   `reports/**`, `docs/planning/**/*.md`, artifact-файлы внутри каталога `audit-*`
   и корневые `case-*`, `risks-*`, `handoff-*`, `decisions-*`, `state.md`.
   Решение о пути переиспользует правила write guard, поэтому hard stop и
-  контракт правок не расходятся. Write-вызов с неопределённым путём
-  **разрешается fail-open** и считается в `hardStopUnknown` — молчаливой
+  контракт правок не расходятся. Локация — **текущий** каталог сессии,
+  прочитанный bounded `session.get` при проверке write-вызова после стопа
+  (правило write guard для перемещённой сессии), поэтому перемещённая сессия
+  может сделать handoff в новом каталоге. Отсутствующий или зависший lookup
+  откатывается на setup-локацию с одним warning. Write-вызов с неопределённым
+  путём **разрешается fail-open** и считается в `hardStopUnknown` — молчаливой
   блокировки нет.
 - `"handoff"` — `block` с более жёстким note («закрой срез сейчас: handoff/state,
   зафиксируй решения и риски; не начинай новые циклы»). Текст отказа называет
@@ -610,12 +615,13 @@ note и отдаёт `limits.hardStopEnforced: false` с одним warning: р�
 прерывает хост; guard при этом пишет счётчики блокировок и остаётся fail-open
 для собственных ошибок.
 
-**Авто-компакция.** `sessionGuard.autoCompact` (по умолчанию `true`) просит у
-хоста одну компакцию через `ctx.session.compact({ sessionID })` при первом
-переходе мягкого порога, если `maxCompactions` ещё не исчерпан. Запрос
+**Авто-компакция.** `sessionGuard.autoCompact` (по умолчанию `false`, opt-in)
+просит у хоста одну компакцию через `ctx.session.compact({ sessionID })` при
+первом переходе мягкого порога, если `maxCompactions` ещё не исчерпан. Запрос
 асинхронный: напоминание всё равно уходит, `compactionRequests` его считает, а
-`limits.autoCompact.available` говорит, был ли API. `false` выключает запрос,
-оставляя напоминание. Упавший запрос увеличивает `errors` и даёт warning; хук
+`limits.autoCompact.available` говорит, был ли API. Дефолт сохраняет поведение
+v0.9: напоминание — единственное действие. `true` включает запрос; без API
+остаётся только note. Упавший запрос увеличивает `errors` и даёт warning; хук
 контекста от этого не падает.
 
 **Персист счётчиков.** `budgetStop`, `hardStopWarned`, `pendingHardStop`,
@@ -648,7 +654,7 @@ note и отдаёт `limits.hardStopEnforced: false` с одним warning: р�
           "hardPromptTokens": 200000,
           "maxCompactions": 1,
           "hardStopMode": "note",
-          "autoCompact": true
+          "autoCompact": false
         },
         "toolOutputGuard": {
           "enabled": true,
