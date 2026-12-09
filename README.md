@@ -276,7 +276,7 @@ npm run lint:fix
 npm run smoke:live
 ```
 
-`npm test` scans only `./test/` and now runs **784 tests in 17 files** — 783 pass
+`npm test` scans only `./test/` and now runs **788 tests in 18 files** — 787 pass
 and 1 skip. A bare `bun test` from the root is red by design: it also picks up
 intentionally failing fixtures under `eval/cases/` and drafts under `lab/`; use
 `npm test`.

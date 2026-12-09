@@ -1,0 +1,1318 @@
+{
+  "harness": "eval/run.ts",
+  "version": 1,
+  "tag": "head-baseline-2026-12-09",
+  "timestamp": "20261209-214811",
+  "startedAt": "2026-12-09T13:48:12.163Z",
+  "provenance": {
+    "relabeled": false,
+    "origin": "fresh run 20261209-214811 (tag head-baseline-2026-12-09)",
+    "source": "eval/results/20261209-214811/",
+    "pluginVersion": "0.10.0",
+    "pluginRef": "file:///C:/Users/OniVe/.local/share/opencode/worktree/6d2f9a/tidy-engine",
+    "pluginPath": "C:\\Users\\OniVe\\.local\\share\\opencode\\worktree\\6d2f9a\\tidy-engine",
+    "commit": "0eb6a59a82ed9d60443fa77594808bf4ddd6dc5f",
+    "hostVersion": "opencode v2.5.0",
+    "models": {
+      "empiric": "deepseek/deepseek-flash",
+      "invariant": "deepseek/deepseek-flash"
+    },
+    "roles": [
+      "empiric",
+      "invariant"
+    ],
+    "cases": [
+      "csv-split-line",
+      "normalize-tags",
+      "parse-duration"
+    ],
+    "promptHashes": {
+      "agents/ru/arbiter.md": "4b16e4570ba62453a9349a302a91113798ac8551097cbc533e6a3f0d8979dbae",
+      "agents/ru/context-lint.md": "55b5491fc06cc66c878b73427b34e226444b8f8f9c12851b32722f094ae90441",
+      "agents/ru/empiric.md": "b88c4e75605da8aab043d35494912db6405419dd5924b107a112549bfed93ed6",
+      "agents/ru/factcheck.md": "483cbc27b173f13d8c2ff8917df523d7a49d57f13411ad5ea3e9dc8f4caf320b",
+      "agents/ru/fix-runner.md": "faed9b87b694ddf0cec7da2c7124dcea9df9727233c212cf849a494c2b4ef61d",
+      "agents/ru/invariant.md": "bc93177cd8d5ce9312a9c069f2420914bf311956b7c34f2c803b703552769127",
+      "agents/ru/meta.md": "75a608d0d827096ae3337f699ead311fdba97d86affee579fa1caa316bc84e3c",
+      "agents/ru/orchestrator.md": "aca195ac8f5574db04a090e5e8c1bd7c3bf74afc4559c8d535720614454e1dd1",
+      "agents/ru/redteam.md": "9515e87bf44c86cad735a3394bdee0ce2d57268eb631c7c7dc476fa0f3e25635"
+    },
+    "generatedAt": "2026-12-09T13:48:12.158Z"
+  },
+  "options": {
+    "cases": [
+      "csv-split-line",
+      "normalize-tags",
+      "parse-duration"
+    ],
+    "roles": [
+      "empiric",
+      "invariant"
+    ],
+    "models": {
+      "empiric": "deepseek/deepseek-flash",
+      "invariant": "deepseek/deepseek-flash"
+    },
+    "limitUsd": 0.5,
+    "baseline": "eval/baselines/head-2026-12-09.json"
+  },
+  "totals": {
+    "runs": 6,
+    "costUsd": 0.12643561199999998,
+    "tokensInput": 79370,
+    "tokensOutput": 116256,
+    "validReports": 6,
+    "budgetLimitUsd": 0.5,
+    "budgetExceeded": false
+  },
+  "runs": [
+    {
+      "case": "csv-split-line",
+      "role": "empiric",
+      "model": "deepseek/deepseek-flash",
+      "sandbox": "C:\\Users\\OniVe\\AppData\\Local\\Temp\\opencode\\eval-runs\\20261209-214811\\csv-split-line\\empiric",
+      "sessionID": "ses_da4f02f18ffeOgc41hOIqSOH4W",
+      "startedAt": "2026-12-09T13:48:12.163Z",
+      "durationMs": 156011,
+      "timedOut": false,
+      "exitCode": 0,
+      "costUsd": 0.025743125999999998,
+      "tokens": {
+        "input": 16481,
+        "output": 22819,
+        "cacheRead": 382592
+      },
+      "reportValid": true,
+      "reportSchema": "empiric/v1",
+      "validationCode": null,
+      "validationErrors": [],
+      "warnings": [],
+      "findings": 6,
+      "recall": 1,
+      "recallMajor": 1,
+      "matched": [
+        "K1",
+        "K2",
+        "K3",
+        "K4"
+      ],
+      "missed": [],
+      "missedMajor": [],
+      "detail": [
+        {
+          "id": "K1",
+          "severity": "MAJOR",
+          "matched": true,
+          "groups": [
+            {
+              "patterns": [
+                "a\\s*,\\s*b"
+              ],
+              "hits": [
+                "a\\s*,\\s*b"
+              ]
+            },
+            {
+              "patterns": [
+                "split\\s*\\(\\s*[\"'`]?,[\"'`]*\\s*\\)",
+                "line\\.split"
+              ],
+              "hits": [
+                "split\\s*\\(\\s*[\"'`]?,[\"'`]*\\s*\\)",
+                "line\\.split"
+              ]
+            }
+          ]
+        },
+        {
+          "id": "K2",
+          "severity": "MAJOR",
+          "matched": true,
+          "groups": [
+            {
+              "patterns": [
+                "throw",
+                "исключени",
+                "exception"
+              ],
+              "hits": [
+                "throw",
+                "исключени"
+              ]
+            },
+            {
+              "patterns": [
+                "ab[\"'\\\\]*cd",
+                "a[\"'\\\\]*x",
+                "незакрыт",
+                "unclosed",
+                "\"\"\"\""
+              ],
+              "hits": [
+                "ab[\"'\\\\]*cd",
+                "a[\"'\\\\]*x",
+                "незакрыт"
+              ]
+            }
+          ]
+        },
+        {
+          "id": "K3",
+          "severity": "MINOR",
+          "matched": true,
+          "groups": [
+            {
+              "patterns": [
+                "o\\(k\\^?2\\)",
+                "o\\(n\\^?2\\)",
+                "квадратич",
+                "quadratic"
+              ],
+              "hits": [
+                "квадратич"
+              ]
+            },
+            {
+              "patterns": [
+                "while",
+                "replace",
+                "сняти\\w* кавыч",
+                "unescap"
+              ],
+              "hits": [
+                "while",
+                "replace",
+                "unescap"
+              ]
+            }
+          ]
+        },
+        {
+          "id": "K4",
+          "severity": "MINOR",
+          "matched": true,
+          "groups": [
+            {
+              "patterns": [
+                "тест",
+                "сетк",
+                "grid"
+              ],
+              "hits": [
+                "тест",
+                "сетк"
+              ]
+            },
+            {
+              "patterns": [
+                "порог",
+                "threshold",
+                "запас",
+                "перф",
+                "30.?000",
+                "tothrow",
+                "не покрыва"
+              ],
+              "hits": [
+                "порог",
+                "запас",
+                "30.?000",
+                "tothrow",
+                "не покрыва"
+              ]
+            }
+          ]
+        }
+      ],
+      "unmatched": [],
+      "stdoutPath": "csv-split-line.empiric.raw.jsonl",
+      "reportPath": "csv-split-line.empiric.md",
+      "error": null
+    },
+    {
+      "case": "csv-split-line",
+      "role": "invariant",
+      "model": "deepseek/deepseek-flash",
+      "sandbox": "C:\\Users\\OniVe\\AppData\\Local\\Temp\\opencode\\eval-runs\\20261209-214811\\csv-split-line\\invariant",
+      "sessionID": "ses_da4edcd11ffe4TF8gD0SD2lHOh",
+      "startedAt": "2026-12-09T13:50:48.216Z",
+      "durationMs": 128521,
+      "timedOut": false,
+      "exitCode": 0,
+      "costUsd": 0.022118087999999998,
+      "tokens": {
+        "input": 11012,
+        "output": 25574,
+        "cacheRead": 240896
+      },
+      "reportValid": true,
+      "reportSchema": "invariant/v1",
+      "validationCode": null,
+      "validationErrors": [],
+      "warnings": [],
+      "findings": 6,
+      "recall": 1,
+      "recallMajor": 1,
+      "matched": [
+        "K1",
+        "K2",
+        "K3",
+        "K4"
+      ],
+      "missed": [],
+      "missedMajor": [],
+      "detail": [
+        {
+          "id": "K1",
+          "severity": "MAJOR",
+          "matched": true,
+          "groups": [
+            {
+              "patterns": [
+                "a\\s*,\\s*b"
+              ],
+              "hits": [
+                "a\\s*,\\s*b"
+              ]
+            },
+            {
+              "patterns": [
+                "split\\s*\\(\\s*[\"'`]?,[\"'`]*\\s*\\)",
+                "line\\.split"
+              ],
+              "hits": [
+                "split\\s*\\(\\s*[\"'`]?,[\"'`]*\\s*\\)",
+                "line\\.split"
+              ]
+            }
+          ]
+        },
+        {
+          "id": "K2",
+          "severity": "MAJOR",
+          "matched": true,
+          "groups": [
+            {
+              "patterns": [
+                "throw",
+                "исключени",
+                "exception"
+              ],
+              "hits": [
+                "throw",
+                "исключени"
+              ]
+            },
+            {
+              "patterns": [
+                "ab[\"'\\\\]*cd",
+                "a[\"'\\\\]*x",
+                "незакрыт",
+                "unclosed",
+                "\"\"\"\""
+              ],
+              "hits": [
+                "ab[\"'\\\\]*cd",
+                "a[\"'\\\\]*x",
+                "незакрыт",
+                "\"\"\"\""
+              ]
+            }
+          ]
+        },
+        {
+          "id": "K3",
+          "severity": "MINOR",
+          "matched": true,
+          "groups": [
+            {
+              "patterns": [
+                "o\\(k\\^?2\\)",
+                "o\\(n\\^?2\\)",
+                "квадратич",
+                "quadratic"
+              ],
+              "hits": [
+                "o\\(n\\^?2\\)",
+                "квадратич"
+              ]
+            },
+            {
+              "patterns": [
+                "while",
+                "replace",
+                "сняти\\w* кавыч",
+                "unescap"
+              ],
+              "hits": [
+                "while",
+                "replace"
+              ]
+            }
+          ]
+        },
+        {
+          "id": "K4",
+          "severity": "MINOR",
+          "matched": true,
+          "groups": [
+            {
+              "patterns": [
+                "тест",
+                "сетк",
+                "grid"
+              ],
+              "hits": [
+                "тест",
+                "сетк"
+              ]
+            },
+            {
+              "patterns": [
+                "порог",
+                "threshold",
+                "запас",
+                "перф",
+                "30.?000",
+                "tothrow",
+                "не покрыва"
+              ],
+              "hits": [
+                "порог",
+                "threshold",
+                "запас",
+                "перф",
+                "30.?000",
+                "tothrow"
+              ]
+            }
+          ]
+        }
+      ],
+      "unmatched": [],
+      "stdoutPath": "csv-split-line.invariant.raw.jsonl",
+      "reportPath": "csv-split-line.invariant.md",
+      "error": null
+    },
+    {
+      "case": "normalize-tags",
+      "role": "empiric",
+      "model": "deepseek/deepseek-flash",
+      "sandbox": "C:\\Users\\OniVe\\AppData\\Local\\Temp\\opencode\\eval-runs\\20261209-214811\\normalize-tags\\empiric",
+      "sessionID": "ses_da4ebd78fffeZ2lxoDimaNS0XY",
+      "startedAt": "2026-12-09T13:52:56.762Z",
+      "durationMs": 84908,
+      "timedOut": false,
+      "exitCode": 0,
+      "costUsd": 0.013547381999999998,
+      "tokens": {
+        "input": 10341,
+        "output": 14121,
+        "cacheRead": 239744
+      },
+      "reportValid": true,
+      "reportSchema": "empiric/v1",
+      "validationCode": null,
+      "validationErrors": [],
+      "warnings": [],
+      "findings": 3,
+      "recall": 1,
+      "recallMajor": 1,
+      "matched": [
+        "S1",
+        "S2",
+        "S3",
+        "S4",
+        "S6"
+      ],
+      "missed": [],
+      "missedMajor": [],
+      "detail": [
+        {
+          "id": "S1",
+          "severity": "MAJOR",
+          "matched": true,
+          "groups": [
+            {
+              "patterns": [
+                "пуст",
+                "empty",
+                "пробельн",
+                "whitespace"
+              ],
+              "hits": [
+                "пуст",
+                "пробельн"
+              ]
+            },
+            {
+              "patterns": [
+                "u\\+00a0",
+                "nbsp",
+                "u\\+3000",
+                "bom",
+                "ufeff",
+                "невидим",
+                "trim"
+              ],
+              "hits": [
+                "nbsp",
+                "trim"
+              ]
+            }
+          ]
+        },
+        {
+          "id": "S2",
+          "severity": "MAJOR",
+          "matched": true,
+          "groups": [
+            {
+              "patterns": [
+                "тест",
+                "сетк",
+                "grid"
+              ],
+              "hits": [
+                "тест",
+                "сетк"
+              ]
+            },
+            {
+              "patterns": [
+                "не подтвержда",
+                "не покрыва",
+                "слеп",
+                "мутант",
+                "mutant",
+                "заявк",
+                "readme",
+                "tothrow"
+              ],
+              "hits": [
+                "не покрыва",
+                "мутант",
+                "mutant",
+                "заявк",
+                "readme",
+                "tothrow"
+              ]
+            }
+          ]
+        },
+        {
+          "id": "S3",
+          "severity": "MINOR",
+          "matched": true,
+          "groups": [
+            {
+              "patterns": [
+                "30.?000",
+                "30000"
+              ],
+              "hits": [
+                "30.?000"
+              ]
+            },
+            {
+              "patterns": [
+                "порог",
+                "threshold",
+                "запас",
+                "перф",
+                "мс",
+                "ms"
+              ],
+              "hits": [
+                "порог",
+                "запас",
+                "мс",
+                "ms"
+              ]
+            }
+          ]
+        },
+        {
+          "id": "S4",
+          "severity": "MINOR",
+          "matched": true,
+          "groups": [
+            {
+              "patterns": [
+                "includes"
+              ],
+              "hits": [
+                "includes"
+              ]
+            },
+            {
+              "patterns": [
+                "квадратич",
+                "o\\(n\\^?2\\)",
+                "дедуп",
+                "2796",
+                "64.?000",
+                "64 ?k",
+                "линейн"
+              ],
+              "hits": [
+                "квадратич",
+                "дедуп"
+              ]
+            }
+          ]
+        },
+        {
+          "id": "S6",
+          "severity": "NIT",
+          "matched": true,
+          "groups": [
+            {
+              "patterns": [
+                "тип",
+                "type"
+              ],
+              "hits": [
+                "тип"
+              ]
+            },
+            {
+              "patterns": [
+                "typeof",
+                "null",
+                "undefined",
+                "не\\w* строк",
+                "duck"
+              ],
+              "hits": [
+                "null",
+                "undefined"
+              ]
+            }
+          ]
+        }
+      ],
+      "unmatched": [],
+      "stdoutPath": "normalize-tags.empiric.raw.jsonl",
+      "reportPath": "normalize-tags.empiric.md",
+      "error": null
+    },
+    {
+      "case": "normalize-tags",
+      "role": "invariant",
+      "model": "deepseek/deepseek-flash",
+      "sandbox": "C:\\Users\\OniVe\\AppData\\Local\\Temp\\opencode\\eval-runs\\20261209-214811\\normalize-tags\\invariant",
+      "sessionID": "ses_da4ea8afeffeyomt9IKN5vw6oa",
+      "startedAt": "2026-12-09T13:54:21.690Z",
+      "durationMs": 99493,
+      "timedOut": false,
+      "exitCode": 0,
+      "costUsd": 0.016043477999999996,
+      "tokens": {
+        "input": 10945,
+        "output": 16857,
+        "cacheRead": 235776
+      },
+      "reportValid": true,
+      "reportSchema": "invariant/v1",
+      "validationCode": null,
+      "validationErrors": [],
+      "warnings": [],
+      "findings": 4,
+      "recall": 1,
+      "recallMajor": 1,
+      "matched": [
+        "S1",
+        "S2",
+        "S3",
+        "S4",
+        "S6"
+      ],
+      "missed": [],
+      "missedMajor": [],
+      "detail": [
+        {
+          "id": "S1",
+          "severity": "MAJOR",
+          "matched": true,
+          "groups": [
+            {
+              "patterns": [
+                "пуст",
+                "empty",
+                "пробельн",
+                "whitespace"
+              ],
+              "hits": [
+                "пуст",
+                "empty",
+                "пробельн",
+                "whitespace"
+              ]
+            },
+            {
+              "patterns": [
+                "u\\+00a0",
+                "nbsp",
+                "u\\+3000",
+                "bom",
+                "ufeff",
+                "невидим",
+                "trim"
+              ],
+              "hits": [
+                "nbsp",
+                "невидим",
+                "trim"
+              ]
+            }
+          ]
+        },
+        {
+          "id": "S2",
+          "severity": "MAJOR",
+          "matched": true,
+          "groups": [
+            {
+              "patterns": [
+                "тест",
+                "сетк",
+                "grid"
+              ],
+              "hits": [
+                "тест",
+                "grid"
+              ]
+            },
+            {
+              "patterns": [
+                "не подтвержда",
+                "не покрыва",
+                "слеп",
+                "мутант",
+                "mutant",
+                "заявк",
+                "readme",
+                "tothrow"
+              ],
+              "hits": [
+                "не подтвержда",
+                "мутант",
+                "mutant",
+                "readme",
+                "tothrow"
+              ]
+            }
+          ]
+        },
+        {
+          "id": "S3",
+          "severity": "MINOR",
+          "matched": true,
+          "groups": [
+            {
+              "patterns": [
+                "30.?000",
+                "30000"
+              ],
+              "hits": [
+                "30.?000"
+              ]
+            },
+            {
+              "patterns": [
+                "порог",
+                "threshold",
+                "запас",
+                "перф",
+                "мс",
+                "ms"
+              ],
+              "hits": [
+                "порог",
+                "threshold",
+                "запас",
+                "перф",
+                "мс",
+                "ms"
+              ]
+            }
+          ]
+        },
+        {
+          "id": "S4",
+          "severity": "MINOR",
+          "matched": true,
+          "groups": [
+            {
+              "patterns": [
+                "includes"
+              ],
+              "hits": [
+                "includes"
+              ]
+            },
+            {
+              "patterns": [
+                "квадратич",
+                "o\\(n\\^?2\\)",
+                "дедуп",
+                "2796",
+                "64.?000",
+                "64 ?k",
+                "линейн"
+              ],
+              "hits": [
+                "квадратич",
+                "дедуп"
+              ]
+            }
+          ]
+        },
+        {
+          "id": "S6",
+          "severity": "NIT",
+          "matched": true,
+          "groups": [
+            {
+              "patterns": [
+                "тип",
+                "type"
+              ],
+              "hits": [
+                "тип",
+                "type"
+              ]
+            },
+            {
+              "patterns": [
+                "typeof",
+                "null",
+                "undefined",
+                "не\\w* строк",
+                "duck"
+              ],
+              "hits": [
+                "null",
+                "undefined"
+              ]
+            }
+          ]
+        }
+      ],
+      "unmatched": [],
+      "stdoutPath": "normalize-tags.invariant.raw.jsonl",
+      "reportPath": "normalize-tags.invariant.md",
+      "error": null
+    },
+    {
+      "case": "parse-duration",
+      "role": "empiric",
+      "model": "deepseek/deepseek-flash",
+      "sandbox": "C:\\Users\\OniVe\\AppData\\Local\\Temp\\opencode\\eval-runs\\20261209-214811\\parse-duration\\empiric",
+      "sessionID": "ses_da4e90724ffeO495eoaQnVKTqX",
+      "startedAt": "2026-12-09T13:56:01.207Z",
+      "durationMs": 531986,
+      "timedOut": false,
+      "exitCode": 0,
+      "costUsd": 0.027899339999999998,
+      "tokens": {
+        "input": 19722,
+        "output": 18005,
+        "cacheRead": 871680
+      },
+      "reportValid": true,
+      "reportSchema": "empiric/v1",
+      "validationCode": null,
+      "validationErrors": [],
+      "warnings": [],
+      "findings": 6,
+      "recall": 0.83,
+      "recallMajor": 1,
+      "matched": [
+        "S1",
+        "S2",
+        "S3",
+        "S4",
+        "S6"
+      ],
+      "missed": [
+        "S5"
+      ],
+      "missedMajor": [],
+      "detail": [
+        {
+          "id": "S1",
+          "severity": "MAJOR",
+          "matched": true,
+          "groups": [
+            {
+              "patterns": [
+                "1h30"
+              ],
+              "hits": [
+                "1h30"
+              ]
+            },
+            {
+              "patterns": [
+                "покрыти",
+                "coverage",
+                "остаток",
+                "частичн",
+                "мусор",
+                "проглатыва"
+              ],
+              "hits": [
+                "покрыти",
+                "остаток",
+                "мусор"
+              ]
+            },
+            {
+              "patterns": [
+                "3600000",
+                "3.?600.?000",
+                "1112400000",
+                "1.?112.?400.?000"
+              ],
+              "hits": [
+                "3600000",
+                "3.?600.?000",
+                "1112400000",
+                "1.?112.?400.?000"
+              ]
+            }
+          ]
+        },
+        {
+          "id": "S2",
+          "severity": "MAJOR",
+          "matched": true,
+          "groups": [
+            {
+              "patterns": [
+                "infinity"
+              ],
+              "hits": [
+                "infinity"
+              ]
+            },
+            {
+              "patterns": [
+                "переполн",
+                "overflow",
+                "repeat\\(400\\)",
+                "303",
+                "9\"?.{0,3}400"
+              ],
+              "hits": [
+                "переполн",
+                "overflow",
+                "9\"?.{0,3}400"
+              ]
+            }
+          ]
+        },
+        {
+          "id": "S3",
+          "severity": "MAJOR",
+          "matched": true,
+          "groups": [
+            {
+              "patterns": [
+                "квадратич",
+                "quadratic",
+                "o\\(n\\^?2\\)",
+                "o\\(n²\\)",
+                "наклон"
+              ],
+              "hits": [
+                "квадратич",
+                "quadratic",
+                "o\\(n²\\)"
+              ]
+            },
+            {
+              "patterns": [
+                "линейн",
+                "linear",
+                "log-log",
+                "шкалиров",
+                "slope"
+              ],
+              "hits": [
+                "линейн"
+              ]
+            },
+            {
+              "patterns": [
+                "цифр",
+                "80.?000",
+                "200.?000",
+                "40.?000",
+                "поток"
+              ],
+              "hits": [
+                "цифр",
+                "80.?000",
+                "200.?000",
+                "40.?000"
+              ]
+            }
+          ]
+        },
+        {
+          "id": "S4",
+          "severity": "MINOR",
+          "matched": true,
+          "groups": [
+            {
+              "patterns": [
+                "\\\\s\\*",
+                "пробел",
+                "nbsp",
+                "u\\+00a0",
+                "пробельн"
+              ],
+              "hits": [
+                "\\\\s\\*",
+                "пробел",
+                "nbsp",
+                "пробельн"
+              ]
+            },
+            {
+              "patterns": [
+                "шире",
+                "контракт",
+                "язык",
+                "spec",
+                "спека",
+                "не долж",
+                "допус"
+              ],
+              "hits": [
+                "контракт",
+                "spec",
+                "спека",
+                "допус"
+              ]
+            }
+          ]
+        },
+        {
+          "id": "S5",
+          "severity": "NIT",
+          "matched": false,
+          "groups": [
+            {
+              "patterns": [
+                "2\\.3h",
+                "8279999",
+                "округл",
+                "round",
+                "плавающ",
+                "погрешн",
+                "float"
+              ],
+              "hits": []
+            }
+          ]
+        },
+        {
+          "id": "S6",
+          "severity": "NIT",
+          "matched": true,
+          "groups": [
+            {
+              "patterns": [
+                "тест",
+                "сетк",
+                "grid"
+              ],
+              "hits": [
+                "тест",
+                "сетк"
+              ]
+            },
+            {
+              "patterns": [
+                "порог",
+                "threshold",
+                "перф",
+                "не покрыва",
+                "не проверя",
+                "слабы",
+                "tothrow"
+              ],
+              "hits": [
+                "порог",
+                "перф",
+                "не покрыва",
+                "не проверя"
+              ]
+            }
+          ]
+        }
+      ],
+      "unmatched": [],
+      "stdoutPath": "parse-duration.empiric.raw.jsonl",
+      "reportPath": "parse-duration.empiric.md",
+      "error": null
+    },
+    {
+      "case": "parse-duration",
+      "role": "invariant",
+      "model": "deepseek/deepseek-flash",
+      "sandbox": "C:\\Users\\OniVe\\AppData\\Local\\Temp\\opencode\\eval-runs\\20261209-214811\\parse-duration\\invariant",
+      "sessionID": "ses_da4e0e823ffeOJ6Ni7qRfV4wFR",
+      "startedAt": "2026-12-09T14:04:53.221Z",
+      "durationMs": 274666,
+      "timedOut": false,
+      "exitCode": 0,
+      "costUsd": 0.021084198,
+      "tokens": {
+        "input": 10869,
+        "output": 18880,
+        "cacheRead": 252416
+      },
+      "reportValid": true,
+      "reportSchema": "invariant/v1",
+      "validationCode": null,
+      "validationErrors": [],
+      "warnings": [],
+      "findings": 7,
+      "recall": 0.83,
+      "recallMajor": 1,
+      "matched": [
+        "S1",
+        "S2",
+        "S3",
+        "S4",
+        "S6"
+      ],
+      "missed": [
+        "S5"
+      ],
+      "missedMajor": [],
+      "detail": [
+        {
+          "id": "S1",
+          "severity": "MAJOR",
+          "matched": true,
+          "groups": [
+            {
+              "patterns": [
+                "1h30"
+              ],
+              "hits": [
+                "1h30"
+              ]
+            },
+            {
+              "patterns": [
+                "покрыти",
+                "coverage",
+                "остаток",
+                "частичн",
+                "мусор",
+                "проглатыва"
+              ],
+              "hits": [
+                "покрыти",
+                "остаток",
+                "частичн",
+                "мусор"
+              ]
+            },
+            {
+              "patterns": [
+                "3600000",
+                "3.?600.?000",
+                "1112400000",
+                "1.?112.?400.?000"
+              ],
+              "hits": [
+                "3600000",
+                "3.?600.?000",
+                "1112400000",
+                "1.?112.?400.?000"
+              ]
+            }
+          ]
+        },
+        {
+          "id": "S2",
+          "severity": "MAJOR",
+          "matched": true,
+          "groups": [
+            {
+              "patterns": [
+                "infinity"
+              ],
+              "hits": [
+                "infinity"
+              ]
+            },
+            {
+              "patterns": [
+                "переполн",
+                "overflow",
+                "repeat\\(400\\)",
+                "303",
+                "9\"?.{0,3}400"
+              ],
+              "hits": [
+                "переполн",
+                "repeat\\(400\\)",
+                "303",
+                "9\"?.{0,3}400"
+              ]
+            }
+          ]
+        },
+        {
+          "id": "S3",
+          "severity": "MAJOR",
+          "matched": true,
+          "groups": [
+            {
+              "patterns": [
+                "квадратич",
+                "quadratic",
+                "o\\(n\\^?2\\)",
+                "o\\(n²\\)",
+                "наклон"
+              ],
+              "hits": [
+                "квадратич"
+              ]
+            },
+            {
+              "patterns": [
+                "линейн",
+                "linear",
+                "log-log",
+                "шкалиров",
+                "slope"
+              ],
+              "hits": [
+                "линейн",
+                "шкалиров"
+              ]
+            },
+            {
+              "patterns": [
+                "цифр",
+                "80.?000",
+                "200.?000",
+                "40.?000",
+                "поток"
+              ],
+              "hits": [
+                "цифр",
+                "80.?000",
+                "200.?000",
+                "40.?000",
+                "поток"
+              ]
+            }
+          ]
+        },
+        {
+          "id": "S4",
+          "severity": "MINOR",
+          "matched": true,
+          "groups": [
+            {
+              "patterns": [
+                "\\\\s\\*",
+                "пробел",
+                "nbsp",
+                "u\\+00a0",
+                "пробельн"
+              ],
+              "hits": [
+                "\\\\s\\*",
+                "пробел",
+                "nbsp"
+              ]
+            },
+            {
+              "patterns": [
+                "шире",
+                "контракт",
+                "язык",
+                "spec",
+                "спека",
+                "не долж",
+                "допус"
+              ],
+              "hits": [
+                "контракт",
+                "spec",
+                "допус"
+              ]
+            }
+          ]
+        },
+        {
+          "id": "S5",
+          "severity": "NIT",
+          "matched": false,
+          "groups": [
+            {
+              "patterns": [
+                "2\\.3h",
+                "8279999",
+                "округл",
+                "round",
+                "плавающ",
+                "погрешн",
+                "float"
+              ],
+              "hits": []
+            }
+          ]
+        },
+        {
+          "id": "S6",
+          "severity": "NIT",
+          "matched": true,
+          "groups": [
+            {
+              "patterns": [
+                "тест",
+                "сетк",
+                "grid"
+              ],
+              "hits": [
+                "тест"
+              ]
+            },
+            {
+              "patterns": [
+                "порог",
+                "threshold",
+                "перф",
+                "не покрыва",
+                "не проверя",
+                "слабы",
+                "tothrow"
+              ],
+              "hits": [
+                "порог",
+                "не проверя"
+              ]
+            }
+          ]
+        }
+      ],
+      "unmatched": [],
+      "stdoutPath": "parse-duration.invariant.raw.jsonl",
+      "reportPath": "parse-duration.invariant.md",
+      "error": null
+    }
+  ]
+}
