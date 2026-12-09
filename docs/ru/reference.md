@@ -760,12 +760,20 @@ Runtime-часть — четыре хука (`session.context`, `session.compac
   прочитанный bounded `session.get` при проверке абсолютного пути после стопа
   (правило write guard для перемещённой сессии), поэтому перемещённая сессия
   может сделать handoff в новом каталоге. Отсутствующий или зависший lookup
-  откатывается на setup-локацию с одним warning; абсолютный путь тогда
-  принимается по форме artifact-**локации** (`reports/`, `audit-*`,
-  `docs/planning/*.md`) или как artifact-файл в корне fallback-локации и
-  считается в `hardStopUnknown` (fail-open), а не-artifact абсолютный путь,
-  голое имя artifact-файла вне этого корня (`src/state.md`) и любой сегмент
-  `..` остаются отклонёнными. Write-вызов с неопределённым путём
+  откатывается на setup-локацию с одним warning; абсолютный путь внутри
+  fallback-локации решается контрактом write guard (`reports/**` и корневой
+  `state.md` остаются доступны, даже если сама fallback-локация лежит под
+  `src`, а `src/reports/x` отклоняется), а путь вне её — по форме артефакта:
+  первый корень решает, как в `decideEdit` (`reports/` разрешает,
+  `docs/planning/*.md` разрешает, любой source root отклоняет, даже если
+  `reports` идёт позже), а без корня допускается только
+  `case-*`/`risks-*`/`handoff-*`/`decisions-*`/`state.md` внутри каталога
+  `audit-*` (`audit-notes.md` и `audit-1/x.md` — не артефакты). Win32
+  хвостовые точки/пробелы сворачиваются (`src./reports/x` — это source-путь),
+  а `.. ` не является parent-ссылкой. Разрешённые degraded-пути считаются в
+  `hardStopUnknown` (fail-open), а не-artifact абсолютный путь, голое имя
+  artifact-файла вне корня fallback-локации (`src/state.md`) и любой точный
+  сегмент `..` остаются отклонёнными. Write-вызов с неопределённым путём
   **разрешается fail-open** и считается в `hardStopUnknown` — молчаливой
   блокировки нет.
 - `"handoff"` — `block` с более жёстким note («закрой срез сейчас: handoff/state,

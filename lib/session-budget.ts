@@ -1821,6 +1821,26 @@ const HARD_STOP_WRITERS: ReadonlySet<string> = new Set(["write", "edit", "patch"
 /** `apply_patch` carries the destination inside the patch text: never inspectable, always refused. */
 const HARD_STOP_PATCH_TOOL = "apply_patch"
 
+/**
+ * Source roots that win over a later artifact directory in the degraded shape;
+ * mirrors the write guard's `SOURCE_ROOTS` (`lib/write-guard.ts`), because the
+ * hard stop and the edit contract must not disagree.
+ */
+const HARD_STOP_SOURCE_ROOTS: ReadonlySet<string> = new Set([
+  "src",
+  "lib",
+  "test",
+  "tests",
+  "agents",
+  "tools",
+  "schemas",
+  "eval",
+  ".github",
+])
+
+/** Artifact file names allowed inside an `audit-*` directory; mirrors the write guard's `ARTIFACT_FILE`. */
+const HARD_STOP_ARTIFACT_FILE = /^(?:case-.*|risks-.*|handoff-.*|decisions-.*|state)\.md$/
+
 /** Input keys that carry a write destination in the host builds seen so far. */
 const TOOL_PATH_KEYS = [
   "filePath",
@@ -1937,32 +1957,73 @@ function isAbsoluteToolPath(candidate: string): boolean {
   return normalized.startsWith("/") || /^[A-Za-z]:\//.test(normalized)
 }
 
+/** Windows drops trailing dots/spaces from a path component before the filesystem resolves it. */
+function trimToolSegment(segment: string): string {
+  return process.platform === "win32" ? segment.replace(/[. ]+$/, "") : segment
+}
+
 /**
- * Artifact shape of an absolute path without a trusted session location (the
- * lookup failed and the setup location is the fallback). An artifact **location**
- * always passes: `reports/`, `audit-*` or `docs/planning/*.md`. A bare artifact
- * file name passes only at the root of the known fallback location — elsewhere
- * (`src/state.md`) it says nothing about its directory. A `..` segment is
- * refused outright: `reports/../src/x.ts` names a source file while carrying an
- * artifact directory in front. This is the fail-open branch for a moved session:
- * the write guard still applies its own boundary, and the degraded allow is
- * counted in `hardStopUnknown`.
+ * Artifact shape of an absolute path outside the fallback location (a moved or
+ * otherwise untrusted session). The decision follows the write guard's
+ * precedence, because the hard stop and the edit contract must not disagree:
+ * the first root decides — `reports/` allows the whole subtree, `docs` +
+ * `planning` + a final `.md` allows, and any source root refuses even when an
+ * artifact directory follows (`src/reports/x`). Below no root, only an artifact
+ * file name (`case-*`, `risks-*`, `handoff-*`, `decisions-*`, `state.md`) inside
+ * an `audit-*` **directory** qualifies: `audit-notes.md`, `audit-secret.ts` and
+ * `audit-1/x.md` are not artifacts. An exact `..` segment is refused outright.
+ * Windows trailing dots/spaces are folded before the scan (`src./reports/x` is
+ * a source path); a `.. `-style segment is dropped, not treated as a parent
+ * link, because the host does not resolve it into one.
  */
-function isArtifactShapedAbsolutePath(candidate: string, locationDirectory: string): boolean {
-  const normalized = candidate.replaceAll("\\", "/")
-  if (normalized.split("/").includes("..")) return false
-  const segments = normalized.split("/").filter((segment) => segment !== "" && segment !== ".")
+function artifactShapeDecision(normalized: string): boolean {
+  const segments: string[] = []
+  for (const raw of normalized.split("/")) {
+    if (raw === "" || raw === ".") continue
+    const part = trimToolSegment(raw)
+    if (part === "" || part === ".") continue
+    segments.push(part)
+  }
   const last = segments.at(-1)
   if (last === undefined) return false
   for (let index = 0; index < segments.length; index += 1) {
     const segment = segments[index]!.toLowerCase()
-    if (segment === "reports" || segment.startsWith("audit-")) return true
-    if (segment === "docs" && segments[index + 1]?.toLowerCase() === "planning" && last.toLowerCase().endsWith(".md")) {
-      return true
+    if (segment === "reports") return true
+    if (segment === "docs") {
+      return segments[index + 1]?.toLowerCase() === "planning" && last.toLowerCase().endsWith(".md")
     }
+    if (HARD_STOP_SOURCE_ROOTS.has(segment)) return false
   }
-  // Artifact file at the root of the fallback location (`state.md`,
-  // `handoff-*.md`): the write guard knows this location, so its own rules apply.
+  const inAuditDirectory = segments.slice(0, -1).some((segment) => segment.toLowerCase().startsWith("audit-"))
+  return inAuditDirectory && HARD_STOP_ARTIFACT_FILE.test(last.toLowerCase())
+}
+
+/**
+ * Artifact shape of an absolute path without a trusted session location (the
+ * lookup failed and the setup location is the fallback).
+ *
+ * A candidate inside the fallback location is the write guard's own boundary:
+ * the exact `decideEdit` contract decides there, so `reports/handoff.md` stays
+ * writable even when the fallback path itself contains `src`
+ * (`D:/src/myproject/reports/handoff.md`), while `src/reports/x` is refused. An
+ * artifact file at the root of the fallback location (`state.md`) is allowed by
+ * the same contract. A path outside it (a moved session) is checked by shape
+ * only (`artifactShapeDecision`). A `..` segment is refused outright:
+ * `reports/../src/x.ts` names a source file while carrying an artifact
+ * directory in front. This is the fail-open branch for a moved session: the
+ * write guard still applies its own boundary, and the degraded allow is counted
+ * in `hardStopUnknown`.
+ */
+function isArtifactShapedAbsolutePath(candidate: string, locationDirectory: string): boolean {
+  const normalized = candidate.replaceAll("\\", "/")
+  if (normalized.split("/").includes("..")) return false
+  // The fallback location is the trusted boundary: inside it the write guard's
+  // exact contract applies (`reports/**` allowed, `src/reports/**` refused).
+  if (isInside(locationDirectory, candidate)) return isHardStopArtifactPath(candidate, locationDirectory)
+  if (artifactShapeDecision(normalized)) return true
+  // No artifact shape: a bare artifact file elsewhere (`src/state.md`, an
+  // external `state.md`) says nothing about its directory; the write guard's
+  // boundary decides and denies a path outside the fallback location.
   return isHardStopArtifactPath(candidate, locationDirectory)
 }
 
