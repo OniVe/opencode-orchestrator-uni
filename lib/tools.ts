@@ -116,16 +116,21 @@ const SESSION_STATE_LOAD_TIMEOUT_MS = 500
 /**
  * Ask the session guard to load stored counters before reporting. A missing
  * method or a hung storage read leaves the in-memory view; it never fails the
- * tool.
+ * tool. A bound that expires answers `false`, so `session_stats` can add
+ * `partial: true` + `timeouts: ["session.load"]` instead of presenting zero
+ * counters as a complete answer.
  */
-async function ensureSessionLoaded(budget: SessionBudgetReport, sessionID: string): Promise<void> {
-  if (budget.ensureLoaded === undefined) return
+async function ensureSessionLoaded(budget: SessionBudgetReport, sessionID: string): Promise<boolean> {
+  if (budget.ensureLoaded === undefined) return true
   let timer: ReturnType<typeof setTimeout> | undefined
   try {
-    await Promise.race([
-      budget.ensureLoaded(sessionID).catch(() => undefined),
-      new Promise<void>((resolve) => {
-        timer = setTimeout(resolve, SESSION_STATE_LOAD_TIMEOUT_MS)
+    return await Promise.race([
+      budget.ensureLoaded(sessionID).then(
+        () => true,
+        () => true,
+      ),
+      new Promise<boolean>((resolve) => {
+        timer = setTimeout(() => resolve(false), SESSION_STATE_LOAD_TIMEOUT_MS)
         ;(timer as { unref?: () => void }).unref?.()
       }),
     ])
@@ -267,7 +272,7 @@ const VALIDATE_REPORT_INPUT = {
     },
     max_bytes: {
       type: "number",
-      description: "Largest report file that may be read, in bytes. Default: 2000000.",
+      description: "Largest report (file read or inline text) in bytes. Default: 2000000.",
     },
   },
 } as const
@@ -334,6 +339,12 @@ const SESSIONS_INPUT = {
   properties: {
     sessionID: { type: "string", description: "Parent session id. Default: the calling session." },
     recursive: { type: "boolean", description: "Walk the whole subtree instead of direct children only." },
+    cursor: {
+      type: "string",
+      description:
+        "Opaque `session.list` cursor to resume from (a `next[].cursor` of a truncated non-recursive answer); " +
+        "not valid with recursive:true.",
+    },
   },
 } as const
 
@@ -584,10 +595,11 @@ async function listChildren(
   parentID: string,
   signal: AbortSignal,
   timeoutMs: number,
+  startCursor?: string,
 ): Promise<SessionPage> {
   const collected: SessionInfoLike[] = []
   const seen = new Set<string>()
-  let cursor: string | undefined
+  let cursor: string | undefined = startCursor
   for (let page = 0; page < SESSIONS_MAX_PAGES; page += 1) {
     if (signal.aborted) throw new Error("E_ABORTED")
     const result = await boundedWait(
@@ -1186,14 +1198,23 @@ export async function registerAuditTools(
       }
     }
     let source = text as string
+    const maxBytes = (max_bytes as number | undefined) ?? DEFAULT_REPORT_MAX_BYTES
     if (reportPath !== undefined) {
       const absolute = resolveRoot(directory, reportPath)
       if (allowOutside !== true && (await escapesRoot(directory, absolute))) {
         return outOfRoot(reportPath, absolute, directory)
       }
-      const read = await readReportFile(absolute, (max_bytes as number | undefined) ?? DEFAULT_REPORT_MAX_BYTES)
+      const read = await readReportFile(absolute, maxBytes)
       if (!read.ok) return read.refusal
       source = read.source
+    } else {
+      // The byte cap applies to inline text too, not only to a file: an agent can
+      // paste an arbitrarily large report body and the validator must refuse it
+      // with the same typed code instead of parsing it.
+      const bytes = Buffer.byteLength(source, "utf8")
+      if (bytes > maxBytes) {
+        return failure("E_LIMIT_BYTES", `report text is ${bytes} bytes; limit ${maxBytes}`, { bytes, max: maxBytes })
+      }
     }
     if (toolContext.signal.aborted) return failure("E_ABORTED", "validation aborted")
     if (schemas === undefined) {
@@ -1384,14 +1405,21 @@ export async function registerAuditTools(
     toolContext: { readonly signal: AbortSignal; readonly sessionID: string },
   ): Promise<{ content: string }> => {
     const record = input === undefined ? {} : asRecord(input)
-    if (record === undefined) return failure("E_INPUT", "input must be an object ({sessionID?, recursive?})")
-    const { sessionID, recursive } = record
+    if (record === undefined) return failure("E_INPUT", "input must be an object ({sessionID?, recursive?, cursor?})")
+    const { sessionID, recursive, cursor } = record
     if (sessionID !== undefined && (typeof sessionID !== "string" || sessionID === "")) {
       return failure("E_INPUT", '"sessionID" must be a non-empty string')
     }
     if (recursive !== undefined && typeof recursive !== "boolean") {
       return failure("E_INPUT", '"recursive" must be a boolean')
     }
+    if (cursor !== undefined && (typeof cursor !== "string" || cursor === "")) {
+      return failure("E_INPUT", '"cursor" must be a non-empty string')
+    }
+    if (cursor !== undefined && recursive === true) {
+      return failure("E_INPUT", '"cursor" resumes one non-recursive page; it is not valid with recursive:true')
+    }
+    const startCursor = cursor as string | undefined
     const parentID = (sessionID as string | undefined) ?? toolContext.sessionID
     if (toolContext.signal.aborted) return failure("E_ABORTED", "listing aborted")
     // Persist any pending index writes before enumerating, so a just-created
@@ -1403,6 +1431,13 @@ export async function registerAuditTools(
     const listFn = sessionMethod<SessionListFn>(session, "list")
     const getFn = sessionMethod<SessionGetFn>(session, "get")
     const source = listFn !== undefined ? "session.list" : "session.index"
+    if (startCursor !== undefined && listFn === undefined) {
+      return failure(
+        "E_INPUT",
+        '"cursor" requires the session listing API; this build discovers children from the event index only',
+        { sessionID: parentID, hint: "call sessions without cursor to list the current index page" },
+      )
+    }
     if (listFn === undefined && !indexed && index.size === 0) {
       return failure("E_NO_API", "this OpenCode build exposes neither a session listing API nor an event stream", {
         sessionID: parentID,
@@ -1432,7 +1467,7 @@ export async function registerAuditTools(
       const truncatedPages: { parentID: string; cursor: string }[] = []
       if (listFn !== undefined) {
         if (recursive !== true) {
-          const direct = await listChildren(listFn, parentID, toolContext.signal, timeoutMs)
+          const direct = await listChildren(listFn, parentID, toolContext.signal, timeoutMs, startCursor)
           children.push(...direct.children)
           if (direct.truncated && direct.next !== undefined) {
             truncatedPages.push({ parentID, cursor: direct.next })
@@ -1568,7 +1603,8 @@ export async function registerAuditTools(
         sessionID: target,
       })
     }
-    await ensureSessionLoaded(budget, target)
+    const loaded = await ensureSessionLoaded(budget, target)
+    if (!loaded) timeouts.push("session.load")
     const tracked = budget.tracked(target)
     const counters = budget.stats(target)
     const { session: sessionConfig, toolOutput } = budget.config

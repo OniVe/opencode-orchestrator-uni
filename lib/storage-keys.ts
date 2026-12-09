@@ -1,0 +1,49 @@
+/**
+ * storage-keys — path-safe encoding of a host-provided session id inside a
+ * plugin storage key.
+ *
+ * `ctx.storage` is a host API: some builds back it with a filesystem path, so a
+ * session id that contains `/`, `\` or `..` must not be concatenated into a key
+ * verbatim (it could address a document outside the plugin's namespace). The
+ * encoder keeps the ids seen from real hosts (`ses_…`, alphanumerics, `_`, `-`)
+ * byte-identical and percent-encodes everything else, `%` included, so the
+ * mapping is injective: two different ids can never produce the same key.
+ *
+ * A very long id is bounded: the encoded head plus a short SHA-256 digest keeps
+ * the key under the cap without losing collision resistance for realistic ids.
+ */
+
+import { createHash } from "node:crypto"
+
+/** Characters kept verbatim: real session ids use these; `.` and `/` are not safe in a path segment. */
+const SAFE = /^[A-Za-z0-9_-]$/
+
+/** Longest encoded id kept as-is (characters); longer ids are truncated plus a digest. */
+export const MAX_ENCODED_SESSION_ID = 400
+
+/**
+ * Encode one session id as a single path-safe key segment.
+ *
+ * - safe ASCII characters (`A-Z a-z 0-9 _ -`) stay as they are;
+ * - every other character (including `.`, `/`, `\`, `%`, Unicode) is UTF-8
+ *   percent-encoded byte by byte;
+ * - an encoded value above `MAX_ENCODED_SESSION_ID` is cut to fit and suffixed
+ *   with `-<16 hex chars of sha256(id)>`, which distinguishes two long ids and a
+ *   long id from a short one that happens to share the prefix.
+ */
+export function encodeStorageKeySegment(value: string): string {
+  let encoded = ""
+  for (const character of value) {
+    if (SAFE.test(character)) {
+      encoded += character
+      continue
+    }
+    for (const byte of Buffer.from(character, "utf8")) {
+      encoded += `%${byte.toString(16).toUpperCase().padStart(2, "0")}`
+    }
+  }
+  if (encoded.length <= MAX_ENCODED_SESSION_ID) return encoded
+  const digest = createHash("sha256").update(value, "utf8").digest("hex").slice(0, 16)
+  const head = encoded.slice(0, MAX_ENCODED_SESSION_ID - digest.length - 1)
+  return `${head}-${digest}`
+}

@@ -31,6 +31,25 @@ function memoryStorage(map: Map<string, unknown> = new Map()): Plugin.Context["s
 }
 
 describe("event journal persistence", () => {
+  test("R2: a hostile session id cannot escape the storage key prefix", async () => {
+    const map = new Map<string, unknown>()
+    const journal = new EventJournal(memoryStorage(map))
+    const hostile = "../../escape/v1"
+    await journal.append(hostile, { kind: "reminder", band: 1 })
+    await journal.flush()
+    const keys = [...map.keys()]
+    expect(keys).toHaveLength(1)
+    const key = keys[0]!
+    expect(key.startsWith(JOURNAL_KEY_PREFIX)).toBe(true)
+    const suffix = key.slice(JOURNAL_KEY_PREFIX.length)
+    expect(suffix).not.toContain("/")
+    expect(suffix).not.toContain("\\")
+    expect(suffix).not.toContain("..")
+    expect(suffix).not.toBe(hostile)
+    // The same id still reads its own document (the encoding is stable).
+    expect((await journal.read(hostile)).available).toBe(true)
+  })
+
   test("a second instance with the same storage reads the persisted events", async () => {
     const storage = memoryStorage()
     const first = new EventJournal(storage)

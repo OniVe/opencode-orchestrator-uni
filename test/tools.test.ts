@@ -79,6 +79,7 @@ describe("audit tool registration", () => {
     expect((inputs["orch_uni.sessions"] as { properties: Record<string, unknown> }).properties).toEqual({
       sessionID: { type: "string", description: expect.any(String) },
       recursive: { type: "boolean", description: expect.any(String) },
+      cursor: { type: "string", description: expect.any(String) },
     })
     expect((inputs["orch_uni.list_tools"] as { properties: Record<string, unknown> }).properties).toEqual({
       tool: { type: "string", description: expect.any(String) },
@@ -204,6 +205,19 @@ describe("orch_uni_validate_report", () => {
       ok: false,
       code: "E_INPUT",
     })
+    harness.dispose()
+  })
+
+  test("R2: max_bytes also caps inline text, not only a file", async () => {
+    const harness = await createHarness()
+    const text =
+      '```json\n{"schema":"meta/v1","verdict":"pass","gate":"pass","closing_list":[],"coverage_gaps":[],"reports":[]}\n```'
+    const refused = await runTool(harness, "orch_uni_validate_report", { text, max_bytes: 32 })
+    expect(refused).toMatchObject({ ok: false, code: "E_LIMIT_BYTES", max: 32 })
+    expect(refused.bytes).toBe(Buffer.byteLength(text))
+    // Under the cap the same text is validated normally.
+    const accepted = await runTool(harness, "orch_uni_validate_report", { text, max_bytes: 10_000 })
+    expect(accepted.valid).toBe(true)
     harness.dispose()
   })
 
@@ -525,6 +539,25 @@ describe("orch_uni_snapshot", () => {
       max_total_bytes: 1024 * 1024 * 1024,
     })
     expect(timedOut).toMatchObject({ ok: false, code: "E_ABORTED" })
+    harness.dispose()
+  })
+
+  test("R2: an oversized timeout_ms is clamped, not treated as an immediate abort", async () => {
+    const harness = await createHarness()
+    const root = path.join(harness.directory, "huge-timeout")
+    await mkdir(root, { recursive: true })
+    for (let index = 0; index < 300; index += 1) {
+      await writeFile(path.join(root, `f${index}.txt`), "x", "utf8")
+    }
+    const body = await runTool(harness, "orch_uni_snapshot", {
+      path: "huge-timeout",
+      timeout_ms: 1e300,
+      max_total_bytes: 1024 * 1024 * 1024,
+    })
+    // setTimeout clamps a delay above 2^31-1 to 1 ms; without the clamp this walk
+    // would answer E_ABORTED almost immediately.
+    expect(body.code).toBeUndefined()
+    expect((body.files as unknown[]).length).toBe(300)
     harness.dispose()
   })
 })
@@ -853,6 +886,34 @@ describe("orch_uni_sessions", () => {
     expect(await runTool(harness, "orch_uni_sessions", { sessionID: "ses_missing_tagged" })).toMatchObject({
       ok: false,
       code: "E_NOT_FOUND",
+    })
+    harness.dispose()
+  })
+
+  test("R2: an optional cursor resumes a non-recursive page; recursive+cursor is E_INPUT", async () => {
+    const calls: Array<{ readonly cursor?: string }> = []
+    const harness = await createHarness({
+      sessions: {
+        get: async ({ sessionID }: { sessionID: string }) => ({ id: sessionID }),
+        list: async (input: { cursor?: string }) => {
+          calls.push(input)
+          return input.cursor === "page-2"
+            ? { data: [child("ses_page_b", "ses_parent", "empiric")], cursor: {} }
+            : { data: [child("ses_page_a", "ses_parent", "empiric")], cursor: {} }
+        },
+      },
+    })
+    const first = await runTool(harness, "orch_uni_sessions", { sessionID: "ses_parent" })
+    expect((first.sessions as { sessionID: string }[]).map((session) => session.sessionID)).toEqual(["ses_page_a"])
+    const resumed = await runTool(harness, "orch_uni_sessions", { sessionID: "ses_parent", cursor: "page-2" })
+    expect((resumed.sessions as { sessionID: string }[]).map((session) => session.sessionID)).toEqual(["ses_page_b"])
+    expect(calls.at(-1)?.cursor).toBe("page-2")
+    expect(
+      await runTool(harness, "orch_uni_sessions", { sessionID: "ses_parent", recursive: true, cursor: "page-2" }),
+    ).toMatchObject({ ok: false, code: "E_INPUT" })
+    expect(await runTool(harness, "orch_uni_sessions", { sessionID: "ses_parent", cursor: "" })).toMatchObject({
+      ok: false,
+      code: "E_INPUT",
     })
     harness.dispose()
   })

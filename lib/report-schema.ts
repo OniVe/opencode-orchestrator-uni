@@ -370,6 +370,41 @@ export function selectReportJson(
   }
 }
 
+/** Lower-case with `ё` folded to `е`: one Cyrillic spelling for prompts and detectors. */
+function foldKbText(text: string): string {
+  return text.toLowerCase().replaceAll("ё", "е")
+}
+
+/** `true` when `text[index]` starts a word: the preceding character is not a letter or digit. */
+function startsWord(text: string, index: number): boolean {
+  if (index === 0) return true
+  return !/[\p{L}\p{N}]/u.test(text[index - 1]!)
+}
+
+/**
+ * `true` when `line` covers `keyword` as a word prefix, not as an arbitrary
+ * substring. The keyword itself is a stem ("отмен" covers "отмена"), so a
+ * following letter is allowed — but the match must start at a word boundary and
+ * a short keyword (≤3 chars, e.g. "лок") must also end on one, so "блокировок"
+ * cannot cover "ЖИЗНЕННЫЙ ЦИКЛ ПРОЦЕССА" and "верси" cannot hide inside another
+ * word. Exact labels are matched separately by the caller.
+ */
+function coversKeyword(line: string, keyword: string): boolean {
+  const needle = foldKbText(keyword)
+  if (needle === "") return false
+  let from = 0
+  while (from <= line.length - needle.length) {
+    const index = line.indexOf(needle, from)
+    if (index < 0) return false
+    if (startsWord(line, index)) {
+      const after = line[index + needle.length]
+      if (needle.length > 3 || after === undefined || !/[\p{L}\p{N}]/u.test(after)) return true
+    }
+    from = index + 1
+  }
+  return false
+}
+
 /** Mandatory lines of the `invariant` report (prompt wording → match keywords). */
 const INVARIANT_LINES: readonly { readonly label: string; readonly keywords: readonly string[] }[] = [
   { label: "ОТМЕНА/ТАЙМАУТЫ", keywords: ["отмен", "таймаут", "timeout", "cancel"] },
@@ -436,9 +471,13 @@ export function reportWarnings(schemaId: string, value: unknown): string[] {
     })
     const lines = list("lines_checked")
       .filter(isPlainObject)
-      .map((item) => (typeof item.line === "string" ? item.line.toLowerCase() : ""))
+      .map((item) => (typeof item.line === "string" ? foldKbText(item.line) : ""))
     for (const required of INVARIANT_LINES) {
-      const covered = lines.some((line) => required.keywords.some((keyword) => line.includes(keyword)))
+      const label = foldKbText(required.label)
+      const covered = lines.some(
+        (line) =>
+          (label !== "" && line.includes(label)) || required.keywords.some((keyword) => coversKeyword(line, keyword)),
+      )
       if (!covered) warnings.push(`lines_checked: mandatory line "${required.label}" is not covered`)
     }
   }

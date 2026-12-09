@@ -274,6 +274,22 @@ describe("prompt-level warnings", () => {
     expect(covered).toEqual([])
   })
 
+  test("R2: mandatory lines need an exact label or a word-boundary keyword, not a substring", () => {
+    const warnings = reportWarnings("invariant/v1", {
+      lines_checked: [{ line: "блокировок нет" }, { line: "version" }],
+    })
+    expect(warnings).toContain('lines_checked: mandatory line "ЖИЗНЕННЫЙ ЦИКЛ ПРОЦЕССА" is not covered')
+    expect(warnings).toContain('lines_checked: mandatory line "МОНОТОННОСТЬ МЕТОК" is not covered')
+    // A stem keyword still matches a word form ("отмена" starts at a boundary),
+    // and an exact label is accepted verbatim.
+    const covered = reportWarnings("invariant/v1", {
+      lines_checked: [{ line: "отмена по таймауту" }, { line: "версия 3" }, { line: "ЖИЗНЕННЫЙ ЦИКЛ ПРОЦЕССА" }],
+    })
+    expect(covered.some((line) => line.includes("ОТМЕНА/ТАЙМАУТЫ"))).toBe(false)
+    expect(covered.some((line) => line.includes("МОНОТОННОСТЬ МЕТОК"))).toBe(false)
+    expect(covered.some((line) => line.includes("ЖИЗНЕННЫЙ ЦИКЛ ПРОЦЕССА"))).toBe(false)
+  })
+
   test("meta: verdict is a synonym of gate", () => {
     expect(reportWarnings("meta/v1", { gate: "pass", verdict: "fail" })[0]).toContain("differs from gate")
     expect(reportWarnings("meta/v1", { gate: "fail", verdict: "fail" })).toEqual([])

@@ -68,6 +68,9 @@ export const DEFAULT_LIMITS: SnapshotLimits = {
 /** Default wall-clock bound for one snapshot; `0` disables the bound. */
 export const DEFAULT_SNAPSHOT_TIMEOUT_MS = 30_000
 
+/** Largest delay `setTimeout` honours; a bigger value would clamp to 1 ms and abort instantly. */
+export const MAX_SNAPSHOT_TIMEOUT_MS = 2_147_483_647
+
 function abortError(): Error {
   const error = new Error("snapshot aborted")
   error.name = "AbortError"
@@ -167,9 +170,12 @@ export async function snapshotTree(options: SnapshotOptions): Promise<SnapshotOu
   const limits = options.limits ?? DEFAULT_LIMITS
   const maxTotalBytes = limits.maxTotalBytes ?? DEFAULT_LIMITS.maxTotalBytes ?? Number.MAX_SAFE_INTEGER
   const configuredTimeout = options.timeoutMs ?? DEFAULT_SNAPSHOT_TIMEOUT_MS
+  // `setTimeout` clamps delays above 2^31-1 to 1 ms: a huge `timeout_ms` from a
+  // caller would otherwise abort the walk immediately instead of disabling the
+  // bound. Clamp to the largest timer Node can honour.
   const timeoutMs =
     typeof configuredTimeout === "number" && Number.isFinite(configuredTimeout) && configuredTimeout > 0
-      ? configuredTimeout
+      ? Math.min(configuredTimeout, MAX_SNAPSHOT_TIMEOUT_MS)
       : 0
   const controller = new AbortController()
   let timedOut = false
