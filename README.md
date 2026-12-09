@@ -150,7 +150,7 @@ All options are optional and live on the plugin entry:
 - `sessionGuard` — prompt-budget reminders, the 200k hard-stop note, and the
   compaction limit. `hardStopMode: "note" | "block" | "handoff"` (default
   `"note"`) opts into refusing expensive tools after the stop; `autoCompact`
-  (default `true`) requests one host compaction at the soft threshold when the
+  (default `false`) requests one host compaction at the soft threshold when the
   host exposes `ctx.session.compact`. Counters are persisted per session and
   merged on reload.
 - `costPolicy` — warning-only model-variant policy: `max` is expected for

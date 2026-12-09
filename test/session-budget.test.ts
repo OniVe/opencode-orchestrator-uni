@@ -3926,6 +3926,7 @@ describe("orch_uni_session_stats", () => {
       hardPromptTokens: 200_000,
       maxCompactions: 1,
       costGuard: DEFAULT_COST_GUARD,
+      autoCompact: { enabled: false, available: false },
     })
     expect(body.budgetStop).toBe(false)
     expect(body.journal).toEqual({ available: false, counts: {}, events: [] })
@@ -4473,6 +4474,80 @@ describe("v0.10 hardening: A1 hard-stop modes", () => {
     expect(unknown.action).toBe("allow")
     expect(unknown.unknownPath).toBe(true)
   })
+
+  test("A1: a moved session uses its current location for artifact writes", async () => {
+    const setup = path.join(tmpdir(), `hardstop-setup-${randomUUID()}`)
+    const moved = path.join(tmpdir(), `hardstop-moved-${randomUUID()}`)
+    const harness = createBudgetHarness({
+      workspace: setup,
+      sessionGet: async () => ({ location: { directory: moved } }),
+    })
+    const budget = await createSessionBudget(
+      harness.ctx,
+      config({ session: { ...DEFAULT_SESSION_GUARD, hardPromptTokens: 1000, hardStopMode: "block" } }),
+      "en",
+    )
+    const s = sessionFor("hardstop_moved")
+    await (harness.hooks.get("session.context") as HookCallback)(contextInput(s, 10_000))
+    const before = harness.hooks.get("tool.execute.before") as HookCallback
+
+    await expect(
+      before({ sessionID: s, tool: "write", input: { filePath: path.join(moved, "reports", "handoff.md") } }),
+    ).resolves.toBeUndefined()
+    await expect(
+      before({ sessionID: s, tool: "write", input: { filePath: path.join(moved, "src", "x.ts") } }),
+    ).rejects.toThrow(/blocked/)
+    // The setup location is no longer the session's location: its reports path
+    // must not be accepted just because it was the setup directory.
+    await expect(
+      before({ sessionID: s, tool: "write", input: { filePath: path.join(setup, "reports", "handoff.md") } }),
+    ).rejects.toThrow(/blocked/)
+    await budget.cleanup()
+  })
+
+  test("A1: a timed-out session lookup falls back to the setup location and warns once", async () => {
+    const setup = path.join(tmpdir(), `hardstop-timeout-${randomUUID()}`)
+    const harness = createBudgetHarness({
+      workspace: setup,
+      sessionGet: () => new Promise(() => {}),
+    })
+    const warnings: string[] = []
+    const budget = await createSessionBudget(
+      harness.ctx,
+      config({ session: { ...DEFAULT_SESSION_GUARD, hardPromptTokens: 1000, hardStopMode: "block" } }),
+      "en",
+      (message) => warnings.push(message),
+      { sessionGetTimeoutMs: 25 },
+    )
+    const s = sessionFor("hardstop_timeout")
+    await (harness.hooks.get("session.context") as HookCallback)(contextInput(s, 10_000))
+    const before = harness.hooks.get("tool.execute.before") as HookCallback
+    await expect(
+      before({ sessionID: s, tool: "write", input: { filePath: path.join(setup, "reports", "handoff.md") } }),
+    ).resolves.toBeUndefined()
+    expect(warnings.filter((line) => line.includes("cannot read the session directory"))).toHaveLength(1)
+    await budget.cleanup()
+  })
+
+  test("A1: without session.get the hard stop uses the setup location and warns", async () => {
+    const setup = path.join(tmpdir(), `hardstop-noget-${randomUUID()}`)
+    const harness = createBudgetHarness({ workspace: setup })
+    const warnings: string[] = []
+    const budget = await createSessionBudget(
+      harness.ctx,
+      config({ session: { ...DEFAULT_SESSION_GUARD, hardPromptTokens: 1000, hardStopMode: "block" } }),
+      "en",
+      (message) => warnings.push(message),
+    )
+    const s = sessionFor("hardstop_noget")
+    await (harness.hooks.get("session.context") as HookCallback)(contextInput(s, 10_000))
+    const before = harness.hooks.get("tool.execute.before") as HookCallback
+    await expect(
+      before({ sessionID: s, tool: "write", input: { filePath: path.join(setup, "state.md") } }),
+    ).resolves.toBeUndefined()
+    expect(warnings.some((line) => line.includes("ctx.session.get is unavailable"))).toBe(true)
+    await budget.cleanup()
+  })
 })
 
 describe("v0.10 hardening: A2 tools estimate", () => {
@@ -4514,7 +4589,41 @@ describe("v0.10 hardening: A2 tools estimate", () => {
 })
 
 describe("v0.10 hardening: A3 auto-compaction", () => {
-  test("A3: the soft threshold requests one host compaction and still emits the reminder", async () => {
+  test("A3: default autoCompact=false never requests compaction and reports it disabled", async () => {
+    const requested: string[] = []
+    const harness = createBudgetHarness({
+      sessionCompact: async (input) => {
+        requested.push(input.sessionID)
+        return {}
+      },
+    })
+    const s = sessionFor("autocompact_default")
+    const budget = await createSessionBudget(
+      harness.ctx,
+      config({ session: { ...DEFAULT_SESSION_GUARD, promptTokensSoft: 1000, hardPromptTokens: 0 } }),
+      "en",
+    )
+    const input = contextInput(s, 5000)
+    await (harness.hooks.get("session.context") as HookCallback)(input)
+    await Promise.resolve()
+    expect(requested).toEqual([])
+    expect(input.system.some((part) => part.text.includes("level 1×1k"))).toBe(true)
+    expect(budget.stats(s).compactionRequests).toBe(0)
+    expect(budget.autoCompact?.()).toEqual({ enabled: false, available: true })
+    await budget.cleanup()
+  })
+
+  test("A3: default limits.autoCompact.enabled=false in session_stats", async () => {
+    const harness = createBudgetHarness({ sessionCompact: async () => ({}) })
+    const budget = await createSessionBudget(harness.ctx, config(), "en")
+    const tools = await createHarness({ sessionBudget: budget })
+    const body = await runTool(tools, "orch_uni_session_stats", { sessionID: "ses_auto_default" })
+    expect((body.limits as Record<string, unknown>).autoCompact).toEqual({ enabled: false, available: true })
+    tools.dispose()
+    await budget.cleanup()
+  })
+
+  test("A3: autoCompact=true requests one host compaction and still emits the reminder", async () => {
     const requested: string[] = []
     const harness = createBudgetHarness({
       sessionCompact: async (input) => {
@@ -4524,7 +4633,9 @@ describe("v0.10 hardening: A3 auto-compaction", () => {
     })
     const budget = await createSessionBudget(
       harness.ctx,
-      config({ session: { ...DEFAULT_SESSION_GUARD, promptTokensSoft: 1000, hardPromptTokens: 0 } }),
+      config({
+        session: { ...DEFAULT_SESSION_GUARD, promptTokensSoft: 1000, hardPromptTokens: 0, autoCompact: true },
+      }),
       "en",
     )
     const hook = harness.hooks.get("session.context") as HookCallback
@@ -4550,7 +4661,9 @@ describe("v0.10 hardening: A3 auto-compaction", () => {
     const s = sessionFor("autocompact_missing")
     const budget = await createSessionBudget(
       harness.ctx,
-      config({ session: { ...DEFAULT_SESSION_GUARD, promptTokensSoft: 1000, hardPromptTokens: 0 } }),
+      config({
+        session: { ...DEFAULT_SESSION_GUARD, promptTokensSoft: 1000, hardPromptTokens: 0, autoCompact: true },
+      }),
       "en",
     )
     const input = contextInput(s, 5000)
@@ -4583,7 +4696,9 @@ describe("v0.10 hardening: A3 auto-compaction", () => {
     })
     const failing = await createSessionBudget(
       failingHarness.ctx,
-      config({ session: { ...DEFAULT_SESSION_GUARD, promptTokensSoft: 1000, hardPromptTokens: 0 } }),
+      config({
+        session: { ...DEFAULT_SESSION_GUARD, promptTokensSoft: 1000, hardPromptTokens: 0, autoCompact: true },
+      }),
       "en",
       (message) => warnings.push(message),
     )

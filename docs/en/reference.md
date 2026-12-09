@@ -369,7 +369,7 @@ tokens). Without `recursive` there is no `totals` field.
                              "maxColdMisses": 3, "maxColdCostUsd": 0.05 },
               "auditBudget": { "enabled": true, "softToolCalls": 150,
                                "agents": ["empiric", "invariant"], "includeHostAgents": false },
-              "autoCompact": { "enabled": true, "available": true },
+              "autoCompact": { "enabled": false, "available": true },
               "persistence": { "available": true },
               "costPolicy": { "enabled": true,
                               "maxVariantAgents": ["orchestrator", "arbiter", "redteam"] } },
@@ -544,8 +544,9 @@ plus a compaction-event subscription:
   and adds one hard note: stop collecting, write handoff/state, return the
   result. `sessionGuard.hardStopMode` decides whether tools stay usable (see
   below). At the first soft-band crossing the guard also asks the host for one
-  compaction when `autoCompact` is on and `ctx.session.compact` exists; the
-  reminder is still delivered because compaction is asynchronous and lossy. A
+  compaction when `autoCompact` is on (off by default) and
+  `ctx.session.compact` exists; the reminder is still delivered because
+  compaction is asynchronous and lossy. A
   missing API leaves the note path only — the plugin never emulates compaction
   and makes no LLM call of its own.
 - compaction events — the `session.compaction` hook is registered on **every** host:
@@ -597,9 +598,13 @@ note for the next request. `sessionGuard.hardStopMode` picks the behaviour:
   artifact paths — `reports/**`, `docs/planning/**/*.md`, artifact files inside an
   `audit-*` directory, and root-level `case-*`, `risks-*`, `handoff-*`,
   `decisions-*`, `state.md`. The path decision reuses the write guard's rules, so
-  the hard stop and the edit contract cannot disagree. A write-like call whose
-  destination cannot be determined is **allowed fail-open** and counted in
-  `hardStopUnknown` — never silently blocked.
+  the hard stop and the edit contract cannot disagree. The location is the
+  session's **current** directory, read through a bounded `session.get` when a
+  write-like call is checked after the stop (the write guard's moved-session
+  rule), so a moved session can hand off in its new location. A missing or
+  timed-out lookup falls back to the setup location with one warning. A write-like
+  call whose destination cannot be determined is **allowed fail-open** and
+  counted in `hardStopUnknown` — never silently blocked.
 - `"handoff"` — `block` with a stronger note ("close the slice now: handoff/state,
   pin decisions and risks; do not start new cycles"). The refusal text names the
   mode.
@@ -615,13 +620,15 @@ silently pretends to block. The refusal is an ordinary hook error, so it is the
 host that aborts the call; the guard still writes the block/unknown counters and
 stays fail-open on its own errors.
 
-**Auto-compaction.** `sessionGuard.autoCompact` (default `true`) requests one host
-compaction via `ctx.session.compact({ sessionID })` when the first soft band is
-crossed, unless `maxCompactions` is already reached. The request is asynchronous:
-the reminder still goes out, `compactionRequests` records it, and
-`limits.autoCompact.available` says whether the host API existed. `false`
-disables the request but keeps the reminder. A failing request increments
-`errors` and emits a warning; it never fails the context hook.
+**Auto-compaction.** `sessionGuard.autoCompact` (default `false`, opt-in)
+requests one host compaction via `ctx.session.compact({ sessionID })` when the
+first soft band is crossed, unless `maxCompactions` is already reached. The
+request is asynchronous: the reminder still goes out, `compactionRequests`
+records it, and `limits.autoCompact.available` says whether the host API
+existed. The default keeps the v0.9 behaviour: the reminder is the only action.
+`true` enables the request; a missing API still leaves the note path. A failing
+request increments `errors` and emits a warning; it never fails the context
+hook.
 
 **Persisted counters.** `budgetStop`, `hardStopWarned`, `pendingHardStop`,
 `compactions`, `compactionAttempts`, `compactionRequests`, the auto-compaction
@@ -655,7 +662,7 @@ part can be disabled with its `enabled` flag:
           "hardPromptTokens": 200000,
           "maxCompactions": 1,
           "hardStopMode": "note",
-          "autoCompact": true
+          "autoCompact": false
         },
         "toolOutputGuard": {
           "enabled": true,
