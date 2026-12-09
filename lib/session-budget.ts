@@ -311,6 +311,16 @@ export interface SessionBudgetCounters {
   readonly persisted: boolean
   readonly instanceCount: number
   readonly partial: boolean
+  /**
+   * This session's in-memory state was evicted from the bounded map and later
+   * re-created: counters that are not persisted (requests, band, tool calls)
+   * start from zero, so the report is partial.
+   */
+  readonly evicted: boolean
+  /** Assistant message snapshots dropped from the bounded per-session dedup window. */
+  readonly evictedMessages: number
+  /** Assistant message snapshots currently tracked (bounded by `limits.memory`). */
+  readonly messagesTracked: number
   /** Runtime cost-policy warnings emitted for host/kit agents (`#max` outside the allowlist). */
   readonly costPolicyWarnings: number
   /** Hook errors plus bounded terminal `session.get` timeouts/failures; a dead event stream is in `guard.streamFailures`. */
@@ -371,6 +381,10 @@ interface MutableUsage {
   sessionSnapshot?: ParsedUsage
   /** Message id → its last cumulative snapshot (repeated events add only the growth). */
   messages: Map<string, MutableMessageUsage>
+  /** Message ids whose snapshot was evicted from the bounded window (late events are ignored). */
+  retiredMessages: Set<string>
+  /** Number of message snapshots dropped by the bound. */
+  evictedMessages: number
 }
 
 interface MutableCounters {
@@ -452,6 +466,10 @@ interface MutableCounters {
   pendingCostNote: boolean
   /** Deduplication window for compaction events (`event.id` / durable position). */
   seenCompactionEvents: Set<string>
+  /** Last time any hook/event touched this state (LRU order for the map bound). */
+  lastUsed: number
+  /** This state was evicted and re-created: counters before the eviction are gone. */
+  evicted: boolean
 }
 
 /** The guard's live wiring state, as exposed by `tools.orch_uni.session_stats`. */
@@ -514,6 +532,8 @@ export interface SessionBudgetReport {
   /** `true` once any event or hook observed this session; `session.deleted` forgets it. */
   readonly tracked: (sessionID: string) => boolean
   readonly guard: () => SessionBudgetGuard
+  /** Bounded-map accounting; newer instances always provide it. */
+  readonly memory?: () => SessionBudgetMemory
 }
 
 export interface SessionBudget extends SessionBudgetReport {
@@ -547,9 +567,45 @@ export interface SessionBudgetRuntime {
    * request model uses variant `#max`; the model is never changed.
    */
   readonly costPolicy?: CostPolicyView
+  /**
+   * Test seam for the in-memory map bounds. Production keeps
+   * `DEFAULT_MEMORY_BOUNDS`; a small cap lets a test witness eviction and the
+   * partial/evicted flags without creating thousands of sessions.
+   */
+  readonly bounds?: Partial<SessionBudgetMemoryBounds>
 }
 
 const DEFAULT_RUNTIME: SessionBudgetRuntime = {}
+
+/**
+ * Bounds of the guard's in-memory maps. Generous by default: a long-lived
+ * server must not grow without bound, but 2000 sessions / 10 000 message
+ * snapshots per session / 10 000 delete tombstones are far above a normal run.
+ * A smaller value is a test seam (`runtime.bounds`); production uses these.
+ */
+export interface SessionBudgetMemoryBounds {
+  readonly maxSessions: number
+  readonly maxMessagesPerSession: number
+  readonly maxDeletedSessions: number
+}
+
+export const DEFAULT_MEMORY_BOUNDS: SessionBudgetMemoryBounds = {
+  maxSessions: 2000,
+  maxMessagesPerSession: 10_000,
+  maxDeletedSessions: 10_000,
+}
+
+/** Read-only memory accounting for `session_stats.limits.memory`. */
+export interface SessionBudgetMemory {
+  readonly maxSessions: number
+  readonly trackedSessions: number
+  /** Sessions dropped from the map since setup (their next event starts a partial state). */
+  readonly evictedSessions: number
+  readonly maxMessagesPerSession: number
+  readonly maxDeletedSessions: number
+  /** Tombstones currently held against late events for deleted sessions. */
+  readonly deletedSessions: number
+}
 
 /** A hung terminal `session.get` pauses the event stream for at most this bound (500 ms). */
 export const DEFAULT_SESSION_GET_TIMEOUT_MS = 500
@@ -1155,12 +1211,14 @@ function emptyMutableUsage(): MutableUsage {
     sawIncomplete: false,
     sessionDirty: false,
     messages: new Map<string, MutableMessageUsage>(),
+    retiredMessages: new Set<string>(),
+    evictedMessages: 0,
   }
 }
 
 /** The aggregate may still lack cost or token totals. */
 function isPartialUsage(usage: MutableUsage): boolean {
-  return usage.sawIncomplete || !usage.hasCost || !usage.hasTokens
+  return usage.sawIncomplete || !usage.hasCost || !usage.hasTokens || usage.evictedMessages > 0
 }
 
 /** Read-only view of the mutable aggregate, with derived rates recomputed per call. */
@@ -1231,6 +1289,7 @@ function recordCumulativeMessage(
   id: string,
   parsed: ParsedUsage,
   config: CostGuardConfig,
+  maxMessages: number,
 ): boolean {
   const usage = state.usage
   const parsedHasNumbers = hasUsageNumbers(parsed)
@@ -1241,12 +1300,31 @@ function recordCumulativeMessage(
     return false
   }
   if (!parsedHasNumbers) return false
+  // A snapshot evicted from the bounded window cannot be re-added: the delta
+  // against its old value is unknown, and adding the full amount would double
+  // count. The fact is already reported through `usage.evictedMessages`/partial.
+  if (usage.retiredMessages.has(id)) return false
   const eventHasCost = parsed.costUsd !== undefined
   const eventHasTokens = parsed.input !== undefined || parsed.output !== undefined || parsed.reasoning !== undefined
   if (eventHasCost) usage.hasCost = true
   if (eventHasTokens) usage.hasTokens = true
   if (!eventHasCost || !eventHasTokens) usage.sawIncomplete = true
   const previous = usage.messages.get(id)
+  if (previous === undefined && usage.messages.size >= maxMessages) {
+    // Drop the oldest snapshot and remember its id: a late redelivery must be
+    // ignored rather than counted from zero.
+    const oldest = usage.messages.keys().next().value
+    if (oldest !== undefined) {
+      usage.messages.delete(oldest)
+      usage.retiredMessages.add(oldest)
+      usage.evictedMessages += 1
+      while (usage.retiredMessages.size > maxMessages) {
+        const retired = usage.retiredMessages.values().next().value
+        if (retired === undefined) break
+        usage.retiredMessages.delete(retired)
+      }
+    }
+  }
   const snapshot: MutableMessageUsage = {
     costUsd: Math.max(previous?.costUsd ?? 0, parsed.costUsd ?? 0),
     input: Math.max(previous?.input ?? 0, parsed.input ?? 0),
@@ -1287,20 +1365,20 @@ function recordCumulativeMessage(
 }
 
 /** V1 `message.updated`: assistant info keyed by `info.id`; a user message or a missing id is ignored. */
-function recordMessageUsage(state: MutableCounters, info: unknown, config: CostGuardConfig): void {
+function recordMessageUsage(state: MutableCounters, info: unknown, config: CostGuardConfig, maxMessages: number): void {
   const record = asRecord(info)
   if (record?.role !== "assistant") return
   const id = record.id
   if (typeof id !== "string" || id === "") return
-  recordCumulativeMessage(state, id, parseUsage(record), config)
+  recordCumulativeMessage(state, id, parseUsage(record), config, maxMessages)
 }
 
 /** V2 `session.step.ended/failed`: a per-message snapshot keyed by `assistantMessageID`. */
-function recordStepUsage(state: MutableCounters, data: unknown, config: CostGuardConfig): void {
+function recordStepUsage(state: MutableCounters, data: unknown, config: CostGuardConfig, maxMessages: number): void {
   const record = asRecord(data)
   const id = record?.assistantMessageID
   if (typeof id !== "string" || id === "") return
-  recordCumulativeMessage(state, id, parseUsage(record), config)
+  recordCumulativeMessage(state, id, parseUsage(record), config, maxMessages)
 }
 
 /**
@@ -2151,6 +2229,9 @@ function emptyCounters(sessionID: string, source: CompactionSource): SessionBudg
     persisted: false,
     instanceCount: 0,
     partial: false,
+    evicted: false,
+    evictedMessages: 0,
+    messagesTracked: 0,
     costPolicyWarnings: 0,
     errors: 0,
     toolCallsByTool: {},
@@ -2301,7 +2382,7 @@ function parsePersistedState(raw: unknown): PersistedSessionState | undefined {
 }
 
 /** Merge a loaded document into live counters; max/OR only, so no counter can move backwards. */
-function mergePersistedIntoState(state: MutableCounters, doc: PersistedSessionState): void {
+function mergePersistedIntoState(state: MutableCounters, doc: PersistedSessionState, maxMessages: number): void {
   state.budgetStop = state.budgetStop || doc.budgetStop
   state.hardStopWarned = state.hardStopWarned || doc.hardStopWarned
   state.pendingHardStop = state.pendingHardStop || doc.pendingHardStop
@@ -2336,6 +2417,14 @@ function mergePersistedIntoState(state: MutableCounters, doc: PersistedSessionSt
   }
   for (const [id, snapshot] of stored.messages) {
     if (usage.messages.has(id)) continue
+    if (usage.messages.size >= maxMessages) {
+      const oldest = usage.messages.keys().next().value
+      if (oldest !== undefined) {
+        usage.messages.delete(oldest)
+        usage.retiredMessages.add(oldest)
+        usage.evictedMessages += 1
+      }
+    }
     usage.messages.set(id, {
       costUsd: snapshot.costUsd,
       input: snapshot.input,
@@ -2827,6 +2916,18 @@ export async function createSessionBudget(
   const outputGuardEnabled = toolHooksAvailable && outputRoot !== undefined && config.toolOutput.tools.length > 0
 
   const instanceID = randomUUID()
+  /** Sanitized map bounds (`runtime.bounds` is a test seam; production uses the generous defaults). */
+  const configuredBounds = runtime.bounds ?? {}
+  const boundValue = (value: unknown, fallback: number): number =>
+    typeof value === "number" && Number.isFinite(value) && value >= 1 ? Math.floor(value) : fallback
+  const memoryBounds: SessionBudgetMemoryBounds = {
+    maxSessions: boundValue(configuredBounds.maxSessions, DEFAULT_MEMORY_BOUNDS.maxSessions),
+    maxMessagesPerSession: boundValue(
+      configuredBounds.maxMessagesPerSession,
+      DEFAULT_MEMORY_BOUNDS.maxMessagesPerSession,
+    ),
+    maxDeletedSessions: boundValue(configuredBounds.maxDeletedSessions, DEFAULT_MEMORY_BOUNDS.maxDeletedSessions),
+  }
   const states = new Map<string, MutableCounters>()
   /** Sessions whose stored counters were already loaded (or looked up). */
   const loadedSessions = new Set<string>()
@@ -2834,6 +2935,38 @@ export async function createSessionBudget(
   const stateLoads = new Map<string, Promise<void>>()
   /** Serialized counter writes per session. */
   const stateWrites = new Map<string, Promise<void>>()
+  /** LRU bookkeeping for the bounded `states` map. */
+  let evictedSessions = 0
+  const evictedSessionIDs = new Set<string>()
+  const evictedSessionOrder: string[] = []
+  const rememberEvictedSession = (sessionID: string): void => {
+    if (evictedSessionIDs.has(sessionID)) return
+    evictedSessionIDs.add(sessionID)
+    evictedSessionOrder.push(sessionID)
+    while (evictedSessionOrder.length > memoryBounds.maxSessions) {
+      const oldest = evictedSessionOrder.shift()
+      if (oldest !== undefined) evictedSessionIDs.delete(oldest)
+    }
+  }
+  /** Drop the least recently used state (never `protectedID`, i.e. the session of the current hook). */
+  const evictStatesIfNeeded = (protectedID: string): void => {
+    while (states.size > memoryBounds.maxSessions) {
+      let victimID: string | undefined
+      for (const id of states.keys()) {
+        if (id !== protectedID) {
+          victimID = id
+          break
+        }
+      }
+      if (victimID === undefined) return
+      states.delete(victimID)
+      // A later event must reload the persisted counters instead of starting at
+      // zero silently; the re-created state also carries `partial: true`.
+      loadedSessions.delete(victimID)
+      evictedSessions += 1
+      rememberEvictedSession(victimID)
+    }
+  }
   const storage = counterStorage(ctx)
   let persistenceAvailable = storage !== undefined
   let persistenceWarned = false
@@ -2952,6 +3085,16 @@ export async function createSessionBudget(
   const sessionDirectories = new Map<string, string>()
   /** Ids whose `session.deleted` was observed: late events/hooks must not resurrect them. */
   const deletedSessions = new Set<string>()
+  const deletedOrder: string[] = []
+  const rememberDeleted = (sessionID: string): void => {
+    if (deletedSessions.has(sessionID)) return
+    deletedSessions.add(sessionID)
+    deletedOrder.push(sessionID)
+    while (deletedOrder.length > memoryBounds.maxDeletedSessions) {
+      const oldest = deletedOrder.shift()
+      if (oldest !== undefined) deletedSessions.delete(oldest)
+    }
+  }
   let compactionSource: CompactionSource = "hook"
   let eventLive = false
   let streamFailures = 0
@@ -2959,66 +3102,77 @@ export async function createSessionBudget(
   let unkeyedCalls = 0
   const stateFor = (sessionID: string): MutableCounters => {
     let state = states.get(sessionID)
-    if (state === undefined) {
-      state = {
-        sessionID,
-        requests: 0,
-        promptTokensLast: 0,
-        promptTokensMax: 0,
-        samples: [],
-        band: 0,
-        budgetStop: false,
-        hardStopWarned: false,
-        pendingHardStop: false,
-        compactions: 0,
-        compactionAttempts: 0,
-        compactionFailures: 0,
-        pendingConfirmed: 0,
-        tentative: false,
-        reminders: 0,
-        toolCalls: 0,
-        auditBudgetWarned: false,
-        pendingAuditBudget: false,
-        outputsCapped: 0,
-        outputCharsSaved: 0,
-        toolOutputChars: 0,
-        toolOutputCharsByTool: Object.create(null) as Record<string, number>,
-        toolInputCharsByTool: Object.create(null) as Record<string, number>,
-        toolOutputAdvisories: 0,
-        toolOutputAdvisoryByTool: Object.create(null) as Record<string, number>,
-        stubReads: 0,
-        stubReadByTool: Object.create(null) as Record<string, number>,
-        cappedOutputPaths: new Map<string, string>(),
-        sessionOutputStop: false,
-        sessionOutputBlocked: 0,
-        sessionOutputNoteWarned: false,
-        pendingSessionOutputNote: false,
-        pendingAdvisoryTools: new Set<string>(),
-        stubReadNoteWarned: false,
-        pendingStubReadNote: false,
-        blockedTools: 0,
-        hardStopUnknown: 0,
-        compactionRequests: 0,
-        autoCompactionRequested: false,
-        estimatePartial: false,
-        persisted: false,
-        partial: !persistenceAvailable,
-        persistQueued: false,
-        instances: new Set([instanceID]),
-        costPolicyWarnedAgents: new Set<string>(),
-        costPolicyWarnings: 0,
-        errors: 0,
-        // Null-prototype maps: a tool literally named `constructor` or `__proto__`
-        // must not collide with `Object.prototype`.
-        toolCallsByTool: Object.create(null) as Record<string, number>,
-        toolOutputsCappedByTool: Object.create(null) as Record<string, number>,
-        usage: emptyMutableUsage(),
-        costNoteWarned: false,
-        pendingCostNote: false,
-        seenCompactionEvents: new Set<string>(),
-      }
+    if (state !== undefined) {
+      // Re-insert to keep the map's insertion order as an LRU list.
+      states.delete(sessionID)
       states.set(sessionID, state)
+      state.lastUsed = Date.now()
+      return state
     }
+    const wasEvicted = evictedSessionIDs.has(sessionID)
+    state = {
+      sessionID,
+      requests: 0,
+      promptTokensLast: 0,
+      promptTokensMax: 0,
+      samples: [],
+      band: 0,
+      budgetStop: false,
+      hardStopWarned: false,
+      pendingHardStop: false,
+      compactions: 0,
+      compactionAttempts: 0,
+      compactionFailures: 0,
+      pendingConfirmed: 0,
+      tentative: false,
+      reminders: 0,
+      toolCalls: 0,
+      auditBudgetWarned: false,
+      pendingAuditBudget: false,
+      outputsCapped: 0,
+      outputCharsSaved: 0,
+      toolOutputChars: 0,
+      toolOutputCharsByTool: Object.create(null) as Record<string, number>,
+      toolInputCharsByTool: Object.create(null) as Record<string, number>,
+      toolOutputAdvisories: 0,
+      toolOutputAdvisoryByTool: Object.create(null) as Record<string, number>,
+      stubReads: 0,
+      stubReadByTool: Object.create(null) as Record<string, number>,
+      cappedOutputPaths: new Map<string, string>(),
+      sessionOutputStop: false,
+      sessionOutputBlocked: 0,
+      sessionOutputNoteWarned: false,
+      pendingSessionOutputNote: false,
+      pendingAdvisoryTools: new Set<string>(),
+      stubReadNoteWarned: false,
+      pendingStubReadNote: false,
+      blockedTools: 0,
+      hardStopUnknown: 0,
+      compactionRequests: 0,
+      autoCompactionRequested: false,
+      estimatePartial: false,
+      persisted: false,
+      // An evicted session's in-memory counters (requests, band, tool calls)
+      // are gone; the stored document restores only the persisted subset.
+      partial: !persistenceAvailable || wasEvicted,
+      persistQueued: false,
+      instances: new Set([instanceID]),
+      costPolicyWarnedAgents: new Set<string>(),
+      costPolicyWarnings: 0,
+      errors: 0,
+      // Null-prototype maps: a tool literally named `constructor` or `__proto__`
+      // must not collide with `Object.prototype`.
+      toolCallsByTool: Object.create(null) as Record<string, number>,
+      toolOutputsCappedByTool: Object.create(null) as Record<string, number>,
+      usage: emptyMutableUsage(),
+      costNoteWarned: false,
+      pendingCostNote: false,
+      seenCompactionEvents: new Set<string>(),
+      lastUsed: Date.now(),
+      evicted: wasEvicted,
+    }
+    states.set(sessionID, state)
+    evictStatesIfNeeded(sessionID)
     return state
   }
 
@@ -3039,7 +3193,8 @@ export async function createSessionBudget(
       try {
         const raw = await storage.get(`${SESSION_STATE_KEY_PREFIX}${sessionID}`)
         const document = parsePersistedState(raw)
-        if (document !== undefined) mergePersistedIntoState(stateFor(sessionID), document)
+        if (document !== undefined)
+          mergePersistedIntoState(stateFor(sessionID), document, memoryBounds.maxMessagesPerSession)
         loadedSessions.add(sessionID)
       } catch (error) {
         stateFor(sessionID).partial = true
@@ -3207,14 +3362,19 @@ export async function createSessionBudget(
                 states.delete(sessionID)
                 sessionDirectories.delete(sessionID)
                 loadedSessions.delete(sessionID)
-                deletedSessions.add(sessionID)
+                rememberDeleted(sessionID)
                 await Promise.all([journal?.clear(sessionID), removePersistedState(sessionID)])
                 continue
               }
               if (deletedSessions.has(sessionID)) {
                 if (type !== "session.created") continue
                 deletedSessions.delete(sessionID)
+                const deletedIndex = deletedOrder.indexOf(sessionID)
+                if (deletedIndex >= 0) deletedOrder.splice(deletedIndex, 1)
                 loadedSessions.delete(sessionID)
+                evictedSessionIDs.delete(sessionID)
+                const evictedIndex = evictedSessionOrder.indexOf(sessionID)
+                if (evictedIndex >= 0) evictedSessionOrder.splice(evictedIndex, 1)
               }
               // A user message or a build whose event carries no assistant info
               // has no usage: it must not create a tracked session bucket.
@@ -3225,10 +3385,10 @@ export async function createSessionBudget(
               const state = stateFor(sessionID)
               try {
                 if (type === "message.updated") {
-                  recordMessageUsage(state, record.data?.info, config.costGuard)
+                  recordMessageUsage(state, record.data?.info, config.costGuard, memoryBounds.maxMessagesPerSession)
                   requestPersist(sessionID)
                 } else if (type === "session.step.ended" || type === "session.step.failed") {
-                  recordStepUsage(state, record.data, config.costGuard)
+                  recordStepUsage(state, record.data, config.costGuard, memoryBounds.maxMessagesPerSession)
                   requestPersist(sessionID)
                 } else if (type === "session.usage.updated") {
                   recordSessionSnapshot(state, record.data)
@@ -3829,6 +3989,12 @@ export async function createSessionBudget(
     // hold unload open.
     await flushStates()
     sessionDirectories.clear()
+    states.clear()
+    loadedSessions.clear()
+    deletedSessions.clear()
+    deletedOrder.length = 0
+    evictedSessionIDs.clear()
+    evictedSessionOrder.length = 0
     if (outputRoot !== undefined) {
       try {
         await rm(outputRoot, { recursive: true, force: true })
@@ -3868,6 +4034,14 @@ export async function createSessionBudget(
     persistence: () => ({ available: persistenceAvailable }),
     ...(costPolicy === undefined ? {} : { costPolicy }),
     tracked: (sessionID) => states.has(sessionID),
+    memory: () => ({
+      maxSessions: memoryBounds.maxSessions,
+      trackedSessions: states.size,
+      evictedSessions,
+      maxMessagesPerSession: memoryBounds.maxMessagesPerSession,
+      maxDeletedSessions: memoryBounds.maxDeletedSessions,
+      deletedSessions: deletedSessions.size,
+    }),
     stats: (sessionID: string): SessionBudgetCounters => {
       const state = states.get(sessionID)
       if (state === undefined) {
@@ -3906,6 +4080,9 @@ export async function createSessionBudget(
         persisted: state.persisted,
         instanceCount: state.instances.size,
         partial: !persistenceAvailable || state.partial,
+        evicted: state.evicted,
+        evictedMessages: state.usage.evictedMessages,
+        messagesTracked: state.usage.messages.size,
         costPolicyWarnings: state.costPolicyWarnings,
         errors: state.errors,
         toolCallsByTool: { ...state.toolCallsByTool },

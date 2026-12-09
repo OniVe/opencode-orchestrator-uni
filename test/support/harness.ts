@@ -13,7 +13,13 @@ import type { Plugin } from "@opencode/plugin"
 import type { EventJournal } from "../../lib/event-journal"
 import type { ProtocolGuardReport } from "../../lib/protocol-guard"
 import type { SessionBudgetReport } from "../../lib/session-budget"
-import { COMPATIBILITY_VALIDATE_REPORT, registerAuditTools, SESSION_INDEX_KEY, TOOL_NAMESPACE } from "../../lib/tools"
+import {
+  COMPATIBILITY_VALIDATE_REPORT,
+  registerAuditTools,
+  SESSION_INDEX_KEY,
+  SessionIndex,
+  TOOL_NAMESPACE,
+} from "../../lib/tools"
 
 export interface ToolRecord {
   readonly name: string
@@ -43,6 +49,8 @@ export interface HarnessOptions {
   readonly journal?: EventJournal
   /** Reject every namespace-less `editor.add` (the compatibility alias). */
   readonly rejectFlatTool?: boolean
+  /** Cap of the session index (default 5000); a small value witnesses partial/truncated. */
+  readonly maxIndexEntries?: number
   /** Warning sink for the tool registration. */
   readonly warn?: (message: string) => void
 }
@@ -54,6 +62,7 @@ export interface Harness {
   readonly namespaces: { readonly name: string; readonly description: string }[]
   readonly storage: Map<string, unknown>
   readonly journal: EventJournal | undefined
+  readonly index: SessionIndex
   pushEvent(event: unknown): void
   drain(): Promise<void>
   indexEntries(): Record<string, string>
@@ -158,6 +167,10 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
     storage.set(SESSION_INDEX_KEY, { version: 1, children: { ...options.index } })
   }
   const stream = new EventStream()
+  const index = new SessionIndex(memoryStorage(storage), {
+    ...(options.maxIndexEntries === undefined ? {} : { maxEntries: options.maxIndexEntries }),
+    flushDelayMs: 0,
+  })
   let subscriptionSignal: AbortSignal | undefined
 
   const context = {
@@ -208,6 +221,7 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
   } as unknown as Plugin.Context
 
   const cleanup = await registerAuditTools(context, {
+    sessionIndex: index,
     ...(options.schemasDirectory === undefined ? {} : { schemasDirectory: options.schemasDirectory }),
     ...(options.sessionBudget === undefined ? {} : { sessionBudget: options.sessionBudget }),
     ...(options.protocolGuard === undefined ? {} : { protocolGuard: options.protocolGuard }),
@@ -222,11 +236,14 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
     namespaces,
     storage,
     journal: options.journal,
+    index,
     pushEvent: (event: unknown) => stream.push(event),
     drain: async () => {
       for (let attempt = 0; attempt < 200; attempt += 1) {
         if (stream.consumed === stream.pushed && stream.pushed > 0) {
           for (let tick = 0; tick < 4; tick += 1) await Promise.resolve()
+          // Index writes are coalesced; drain waits for the pending flush too.
+          await index.flush()
           return
         }
         await new Promise((resolve) => setTimeout(resolve, 0))

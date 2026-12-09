@@ -276,7 +276,7 @@ picks up fixture trees such as `eval/`; pass an explicit path for the canonical 
 ### `tools.orch_uni.snapshot`
 
 ```jsonc
-{ "path": "lab/stack-test", "exclude": ["tmp"] }   // exclude is optional and additive
+{ "path": "lab/stack-test", "exclude": ["tmp"], "max_total_bytes": 268435456, "timeout_ms": 30000 }
 ```
 
 ```jsonc
@@ -293,9 +293,12 @@ picks up fixture trees such as `eval/`; pass an explicit path for the canonical 
 - Path boundary: `path` must stay inside the location directory; an absolute
   path or a `..` escape outside is refused with `E_OUT_OF_ROOT` without scanning.
   `allowOutside: true` opts out for one explicit call.
-- Limits: ≤ 5000 files, ≤ 50 MiB per file — `E_LIMIT_FILES` / `E_LIMIT_BYTES` (fail the
-  whole snapshot; a truncated snapshot would be a wrong aggregate). `E_NOT_FOUND` for a
-  missing path or a non-directory, `E_ABORTED` when the session is stopped.
+- Limits: ≤ 5000 files, ≤ 50 MiB per file, ≤ 256 MiB in total (`max_total_bytes`),
+  and a 30 s wall-clock bound (`timeout_ms`; `0` disables it). A reached limit or
+  timeout fails the whole snapshot — `E_LIMIT_FILES`, `E_LIMIT_BYTES` or
+  `E_ABORTED` — because a truncated snapshot would be a wrong aggregate.
+  `E_NOT_FOUND` for a missing path or a non-directory, `E_ABORTED` when the
+  session is stopped or the timeout expires.
 
 ### `tools.orch_uni.sessions`
 
@@ -340,6 +343,14 @@ tokens). Without `recursive` there is no `totals` field.
   `ctx.session.get()` at call time. The answer is **not authoritative**; the caveats are
   returned in `limitations` (sessions created before the plugin instance started are
   invisible, and an event gap hides children created while the plugin was unloaded).
+  The index is bounded at **5000 entries**: recording a new child drops the oldest
+  entry, and the answer then adds `partial: true`, `truncated: true`,
+  `limits: { indexMaxEntries, indexEvicted }` and a limitation line. The same
+  `sessionIndex` block (`{size, maxEntries, evicted, partial, truncated}`) is
+  returned by every `sessions` answer and by `session_stats`. Writes are
+  coalesced (one
+  storage write per burst, flushed before a listing and on unload), so a long
+  child burst does not rewrite the whole map per event.
 - `E_NO_API` — neither route exists. The context-scan fallback (looking for the
   `subagent` tool parts in `ctx.session.context`) was evaluated and rejected: in-flight
   children carry no session id in their tool part and compaction drops the history.
@@ -382,6 +393,7 @@ truncated recursive answer.
     "blockedTools": 0, "hardStopUnknown": 0,
     "compactionRequests": 0, "estimatePartial": false,
     "persisted": false, "instanceCount": 1, "partial": false,
+    "evicted": false, "evictedMessages": 0, "messagesTracked": 0,
     "costPolicyWarnings": 0, "errors": 0,
     "toolCallsByTool": { "shell": 18, "bash": 6, "webfetch": 2, "read": 5 },
     "toolOutputsCappedByTool": { "shell": 1, "bash": 0, "webfetch": 0, "read": 0 },
@@ -405,12 +417,16 @@ truncated recursive answer.
                                "agents": ["empiric", "invariant"], "includeHostAgents": false },
               "autoCompact": { "enabled": false, "available": true },
               "persistence": { "available": true },
+              "memory": { "maxSessions": 2000, "trackedSessions": 3, "evictedSessions": 0,
+                          "maxMessagesPerSession": 10000, "maxDeletedSessions": 10000,
+                          "deletedSessions": 0 },
               "costPolicy": { "enabled": true,
                               "maxVariantAgents": ["orchestrator", "arbiter", "redteam"] } },
   "overBudget": true, "budgetStop": false, "hardStopMode": "note", "blockedTools": 0,
   "sessionOutputStop": false, "sessionOutputBlocked": 0, "toolOutputChars": 412000,
   "compactionLimitReached": true, "toolsPerTurn": 2.58,
   "tracked": true,
+  "sessionIndex": { "size": 3, "maxEntries": 5000, "evicted": 0, "partial": false, "truncated": false },
   "guard": { "available": true, "hooksRegistered": true, "sessionEnabled": true,
              "toolOutputEnabled": true,
              "toolOutputTools": ["shell", "bash", "webfetch", "grep", "websearch"],
@@ -431,6 +447,12 @@ truncated recursive answer.
 `counts` is an all-time aggregate per kind (`reminder`, `compaction`, `command`,
 `validation`, `cost-note`); `events` keeps the newest `options.sessionJournal.maxEvents`
 (default 200) entries, so a capped journal still reports every fact in `counts`.
+Two more bounds apply to the event list: events older than
+`options.sessionJournal.maxAgeMs` (default 30 days) are pruned, and the serialized
+document is capped at `maxBytes` (default 256 KiB) per session. The cumulative
+`pruned` counter stays in the document, and `events` dropping anything sets
+`partial: true` on the read (counts are unaffected). A read applies the current
+bounds to the view without writing; the next append persists the pruned document.
 The journal lives in plugin storage under
 `orchestrator.uni/session-journal/v1/<sessionID>`; it contains only whitelisted
 primitives — never prompt text, tool arguments, paths or report bodies — and
@@ -452,7 +474,18 @@ counters are then instance-local only.
 The document holds numbers and message ids only: no prompt text, tool arguments
 or paths. `session.deleted` removes it; a re-created session starts clean.
 `tracked` is `true` once any event or hook observed the session (or a stored
-record was loaded); a `session.deleted` event forgets it. `band` is the highest
+record was loaded); a `session.deleted` event forgets it.
+**In-memory bounds.** The guard keeps at most 2000 session states
+(`limits.memory.maxSessions`), 10 000 assistant message snapshots per session and
+10 000 delete tombstones. Recording a new session evicts the least recently used
+idle state — never the session of the current hook — and its next event re-loads
+the persisted subset; `counters.evicted` marks such a re-created state and
+`partial` becomes `true` because non-persisted counters (requests, band, tool
+calls) restarted from zero. Message snapshots are evicted oldest-first;
+`evictedMessages`/`messagesTracked` report it, `usage.partial` turns `true`, and a
+late redelivery of an evicted message id is ignored rather than counted from zero.
+`limits.memory` carries the effective caps plus `trackedSessions`,
+`evictedSessions` and `deletedSessions`. `band` is the highest
 budget level reached (`0` below the soft threshold); `budgetStop` means the hard
 budget (`hardPromptTokens`, default 200k) was reached; it stays `true` after the
 estimate falls and the note is delivered once. `estimatePartial` is `true` when
@@ -794,7 +827,7 @@ part can be disabled with its `enabled` flag:
           "maxColdMisses": 3,
           "maxColdCostUsd": 0.05
         },
-        "sessionJournal": { "enabled": true, "maxEvents": 200 }
+        "sessionJournal": { "enabled": true, "maxEvents": 200, "maxAgeMs": 2592000000, "maxBytes": 262144 }
       }
     }
   ]
@@ -808,13 +841,17 @@ ran), `validation` (the validator returned) and `cost-note` (the one-shot
 cold-cache note: `coldMisses`, `coldMissInputTokens`, `coldMissCostMicroUsd`). It
 stores no prompt text, tool
 arguments, paths or report bodies, keeps the newest `maxEvents` per session
-(default 200) while `counts` survives eviction, and is removed on `session.deleted`.
-The protocol guard clears the journal on `session.deleted` as well, so the
+(default 200) while `counts` survives eviction, prunes events older than
+`maxAgeMs` (default 30 days) and documents above `maxBytes` (default 256 KiB),
+and is removed on `session.deleted`. A read whose event list was pruned reports
+`partial: true`; `counts` stays the all-time aggregate. The protocol guard clears
+the journal on `session.deleted` as well, so the
 cleanup does not depend on the session guard being enabled. A storage failure
 produces one warning and turns journaling off for the instance; `flush()` on
 unload is bounded (~2 s), so a storage whose promise never settles cannot hang
 the unload. `session_stats.journal.available` then reads `false`. Set
-`"sessionJournal": { "enabled": false }` to switch it off entirely.
+`"sessionJournal": { "enabled": false }` to switch it off entirely; `maxAgeMs: 0`
+or `maxBytes: 0` disables that bound.
 
 Slice metrics — `tools.orch_uni.session_stats`; closing a slice — the `/handoff` command.
 
@@ -925,6 +962,17 @@ maxArtifactEntries: 500 }`.
   subscription that is not async-iterable is reported and turns the guard
   unavailable instead of leaving a fake live state. Cleanup aborts the stream
   and waits (bounded ~1 s) for a handler already in flight.
+- Both scans are incremental. A `parentID → children` index fed by
+  `session.created` (and by a later `session.get` that learns a parent) makes
+  every loop classification visit only the root's children, not all known
+  sessions. The artifact scan is cached per directory for 1 s with a directory
+  mtime signature; an edit, a move or `session.deleted` invalidates the entry,
+  and an out-of-band write changes the signature, so a cached "no artifacts"
+  answer cannot hide a handoff that appeared before delivery. The cache also
+  short-circuits the `audit-*` listing when the root already has both
+  handoff/state files (three listings instead of 3 + N). `guard.diagnostics()`
+  exposes `loopVisits`, `artifactScans`, `artifactCacheHits` and
+  `childLinks` for tests; `session_stats` does not expose paths.
 - `tools.orch_uni.session_stats` returns the latest snapshot as `protocol` (or
   `null` before the first root idle); the event journal keeps `loop` and
   `artifact` events.

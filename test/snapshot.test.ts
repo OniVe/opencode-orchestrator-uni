@@ -172,6 +172,47 @@ describe("snapshotTree", () => {
     }
   })
 
+  test("the total byte cap fails the whole snapshot before hashing over the budget", async () => {
+    const root = await makeTree({ "a.txt": "0123456789", "b.txt": "0123456789", "c.txt": "0123456789" })
+    try {
+      const outcome = await snapshotTree({ root, limits: { maxFiles: 10, maxFileBytes: 1024, maxTotalBytes: 15 } })
+      expect(isSnapshotFailure(outcome) && outcome.code).toBe("E_LIMIT_BYTES")
+      expect(isSnapshotFailure(outcome) && outcome.message).toContain("total limit is 15")
+      // The same tree succeeds once the budget fits.
+      const ok = filesOf(await snapshotTree({ root, limits: { maxFiles: 10, maxFileBytes: 1024, maxTotalBytes: 30 } }))
+      expect(ok).toHaveLength(3)
+    } finally {
+      await rm(root, { recursive: true, force: true })
+    }
+  })
+
+  test("E_ABORTED when the wall-clock timeout expires", async () => {
+    const files: Record<string, string> = {}
+    for (let index = 0; index < 400; index += 1) files[`d${index % 10}/f${index}.txt`] = "x".repeat(1024)
+    const root = await makeTree(files)
+    try {
+      const outcome = await snapshotTree({
+        root,
+        limits: { maxFiles: 5000, maxFileBytes: 1024 * 1024, maxTotalBytes: 1024 * 1024 * 1024 },
+        timeoutMs: 1,
+      })
+      expect(isSnapshotFailure(outcome) && outcome.code).toBe("E_ABORTED")
+      expect(isSnapshotFailure(outcome) && outcome.message).toContain("timed out")
+    } finally {
+      await rm(root, { recursive: true, force: true })
+    }
+  })
+
+  test("timeoutMs: 0 disables the bound and the snapshot succeeds", async () => {
+    const root = await makeTree({ "a.txt": "a" })
+    try {
+      const files = filesOf(await snapshotTree({ root, timeoutMs: 0 }))
+      expect(files.map((file) => file.path)).toEqual(["a.txt"])
+    } finally {
+      await rm(root, { recursive: true, force: true })
+    }
+  })
+
   test("E_ABORTED when the signal is already aborted", async () => {
     const root = await makeTree({ "a.txt": "a" })
     try {

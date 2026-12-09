@@ -270,7 +270,7 @@ Commands, HTML-комментарий вроде `<!-- npm install -->` кома
 ### `tools.orch_uni.snapshot`
 
 ```jsonc
-{ "path": "lab/stack-test", "exclude": ["tmp"] }   // exclude опционален и аддитивен
+{ "path": "lab/stack-test", "exclude": ["tmp"], "max_total_bytes": 268435456, "timeout_ms": 30000 }
 ```
 
 ```jsonc
@@ -288,9 +288,12 @@ Commands, HTML-комментарий вроде `<!-- npm install -->` кома
 - Граница пути: `path` обязан оставаться внутри каталога локации; абсолютный
   путь или выход через `..` наружу отклоняется кодом `E_OUT_OF_ROOT` без скана.
   `allowOutside: true` снимает границу на один явный вызов.
-- Лимиты: ≤ 5000 файлов, ≤ 50 МиБ на файл — `E_LIMIT_FILES` / `E_LIMIT_BYTES`
-  (падает весь снапшот; усечённый снапшот дал бы неверный агрегат). `E_NOT_FOUND`
-  для отсутствующего пути или не-каталога, `E_ABORTED`, когда сессия остановлена.
+- Лимиты: ≤ 5000 файлов, ≤ 50 МиБ на файл, ≤ 256 МиБ всего (`max_total_bytes`) и
+  30 с на весь проход (`timeout_ms`; `0` выключает границу). Достигнутый лимит
+  или таймаут валит весь снапшот — `E_LIMIT_FILES`, `E_LIMIT_BYTES` или
+  `E_ABORTED` — потому что усечённый снапшот дал бы неверный агрегат.
+  `E_NOT_FOUND` для отсутствующего пути или не-каталога, `E_ABORTED`, когда
+  сессия остановлена или истёк таймаут.
 
 ### `tools.orch_uni.sessions`
 
@@ -335,7 +338,14 @@ cache/reasoning-токены, показывает нули, а не ошибк�
   детали по каждому ребёнку читаются из `ctx.session.get()` в момент вызова.
   Ответ **не авторитетный**; оговорки возвращаются в `limitations` (сессии,
   созданные до старта инстанса плагина, не видны; пропуск событий скрывает
-  детей, созданных пока плагин был выгружен).
+  детей, созданных пока плагин был выгружен). Индекс ограничен **5000 записями**:
+  запись нового ребёнка вытесняет самую старую запись, и ответ тогда добавляет
+  `partial: true`, `truncated: true`, `limits: { indexMaxEntries, indexEvicted }`
+  и строку в `limitations`. Блок `sessionIndex` (`{size, maxEntries, evicted,
+  partial, truncated}`) возвращается каждым ответом `sessions` и `session_stats`. Записи
+  коалесцируются (одна запись в хранилище на бурст, со сбросом перед листингом
+  и при выгрузке), поэтому долгий поток детей не переписывает всю карту на
+  каждое событие.
 - `E_NO_API` — нет ни одного маршрута. Фолбэк через сканирование контекста
   (поиск частей инструмента `subagent` в `ctx.session.context`) был оценён и
   отклонён: у летящих детей нет id сессии в их tool-части, а компакция стирает
@@ -379,6 +389,7 @@ cache/reasoning-токены, показывает нули, а не ошибк�
     "blockedTools": 0, "hardStopUnknown": 0,
     "compactionRequests": 0, "estimatePartial": false,
     "persisted": false, "instanceCount": 1, "partial": false,
+    "evicted": false, "evictedMessages": 0, "messagesTracked": 0,
     "costPolicyWarnings": 0, "errors": 0,
     "toolCallsByTool": { "shell": 18, "bash": 6, "webfetch": 2, "read": 5 },
     "toolOutputsCappedByTool": { "shell": 1, "bash": 0, "webfetch": 0, "read": 0 },
@@ -402,12 +413,16 @@ cache/reasoning-токены, показывает нули, а не ошибк�
                                "agents": ["empiric", "invariant"], "includeHostAgents": false },
               "autoCompact": { "enabled": false, "available": true },
               "persistence": { "available": true },
+              "memory": { "maxSessions": 2000, "trackedSessions": 3, "evictedSessions": 0,
+                          "maxMessagesPerSession": 10000, "maxDeletedSessions": 10000,
+                          "deletedSessions": 0 },
               "costPolicy": { "enabled": true,
                               "maxVariantAgents": ["orchestrator", "arbiter", "redteam"] } },
   "overBudget": true, "budgetStop": false, "hardStopMode": "note", "blockedTools": 0,
   "sessionOutputStop": false, "sessionOutputBlocked": 0, "toolOutputChars": 412000,
   "compactionLimitReached": true, "toolsPerTurn": 2.58,
   "tracked": true,
+  "sessionIndex": { "size": 3, "maxEntries": 5000, "evicted": 0, "partial": false, "truncated": false },
   "guard": { "available": true, "hooksRegistered": true, "sessionEnabled": true,
              "toolOutputEnabled": true,
              "toolOutputTools": ["shell", "bash", "webfetch", "grep", "websearch"],
@@ -428,7 +443,13 @@ cache/reasoning-токены, показывает нули, а не ошибк�
 `counts` — агрегат за всё время по видам (`reminder`, `compaction`, `command`,
 `validation`, `cost-note`); `events` хранит последние `options.sessionJournal.maxEvents`
 (по умолчанию 200) записей, поэтому усечённый журнал всё равно отдаёт все факты в
-`counts`. Журнал лежит в хранилище плагина по ключу
+`counts`. Список событий ограничен ещё двумя рамками: события старше
+`options.sessionJournal.maxAgeMs` (по умолчанию 30 дней) вычищаются, а
+сериализованный документ ограничен `maxBytes` (по умолчанию 256 КиБ) на сессию.
+Накопительный счётчик `pruned` остаётся в документе, а если из `events` что-то
+выпало, чтение отдаёт `partial: true` (`counts` не страдает). Чтение применяет
+текущие рамки к представлению без записи; следующий append сохраняет уже
+вычищенный документ. Журнал лежит в хранилище плагина по ключу
 `orchestrator.uni/session-journal/v1/<sessionID>`; в нём только whitelisted
 примитивы — никогда текст промпта, аргументы инструментов, пути или тела отчётов;
 `session.deleted` удаляет его вместе со счётчиками. Если журнал выключен,
@@ -448,6 +469,18 @@ cache/reasoning-токены, показывает нули, а не ошибк�
 инстанса. Документ хранит только
 числа и id сообщений: без текста промпта, аргументов и путей. `session.deleted`
 удаляет его; пересозданная сессия начинает с чистого листа.
+**Рамки карт в памяти.** Guard держит не более 2000 состояний сессий
+(`limits.memory.maxSessions`), 10 000 снимков assistant-сообщений на сессию и
+10 000 tombstone-записей удаления. Запись новой сессии вытесняет самое давно
+неиспользованное состояние — но никогда состояние текущего хука, — и её
+следующее событие перезагружает сохранённое подмножество; `counters.evicted`
+помечает пересозданное состояние, а `partial` становится `true`, потому что
+неперсистентные счётчики (requests, band, tool calls) начались с нуля. Снимки
+сообщений вытесняются от старых к новым; `evictedMessages`/`messagesTracked`
+это показывают, `usage.partial` становится `true`, а поздняя переотправка
+вытесненного id игнорируется, а не считается с нуля. `limits.memory` отдаёт
+эффективные лимиты плюс `trackedSessions`, `evictedSessions` и
+`deletedSessions`.
 `tracked` равен `true`, как только сессию наблюдало любое событие или хук (или
 загружена сохранённая запись); событие `session.deleted` её забывает. `band` —
 максимум достигнутого уровня бюджета (`0` ниже мягкого порога); `budgetStop` —
@@ -786,7 +819,7 @@ v0.9: напоминание — единственное действие. `tru
           "maxColdMisses": 3,
           "maxColdCostUsd": 0.05
         },
-        "sessionJournal": { "enabled": true, "maxEvents": 200 }
+        "sessionJournal": { "enabled": true, "maxEvents": 200, "maxAgeMs": 2592000000, "maxBytes": 262144 }
       }
     }
   ]
@@ -801,12 +834,17 @@ v0.9: напоминание — единственное действие. `tru
 `coldMissInputTokens`, `coldMissCostMicroUsd`). Он
 не хранит текст промпта, аргументы инструментов, пути или тела отчётов, держит
 последние `maxEvents` на сессию (по умолчанию 200), при этом `counts` переживает
-вытеснение, и удаляется на `session.deleted`. Protocol guard тоже очищает журнал
+вытеснение, вычищает события старше `maxAgeMs` (по умолчанию 30 дней) и
+документы больше `maxBytes` (по умолчанию 256 КиБ), и удаляется на
+`session.deleted`. Чтение, у которого список событий был усечён, отдаёт
+`partial: true`; `counts` остаётся агрегатом за всё время. Protocol guard тоже
+очищает журнал
 на `session.deleted`, поэтому очистка не зависит от включённости session guard.
 Ошибка хранилища даёт один warning и выключает журнал для инстанса; `flush()` при
 выгрузке ограничен (~2 s), поэтому хранилище с никогда не завершающимся promise
 не вешает unload. `session_stats.journal.available` тогда `false`.
-Полностью выключается через `"sessionJournal": { "enabled": false }`.
+Полностью выключается через `"sessionJournal": { "enabled": false }`; `maxAgeMs: 0`
+или `maxBytes: 0` выключает соответствующую рамку.
 
 Метрики среза — `tools.orch_uni.session_stats`; закрытие среза — команда `/handoff`.
 
@@ -919,6 +957,17 @@ requirePair: true, artifactWarnings: true, maxArtifactEntries: 500 }`.
   async-iterable, репортится и переводит guard в недоступное состояние вместо
   ложного «живого». Cleanup отменяет поток и ждёт (bounded ~1 s) уже начатый
   обработчик.
+- Оба скана инкрементальны. Индекс `parentID → children`, питаемый
+  `session.created` (и поздним `session.get`, узнавшим parent), заставляет
+  каждую классификацию цикла обходить только детей root'а, а не все известные
+  сессии. Скан артефактов кэшируется по каталогу на 1 с с подписью mtime
+  каталогов; правка, move или `session.deleted` инвалидируют запись, а запись
+  мимо хука меняет подпись, поэтому закэшированный ответ «артефактов нет» не
+  скроет handoff, появившийся до доставки. Кэш также сокращает листинг
+  `audit-*`, когда в корне уже есть handoff и state (три листинга вместо 3 + N).
+  `guard.diagnostics()` отдаёт `loopVisits`, `artifactScans`,
+  `artifactCacheHits` и `childLinks` для тестов; `session_stats` путей не
+  раскрывает.
 - `tools.orch_uni.session_stats` возвращает последний снимок как `protocol` (или
   `null` до первого idle root'а); журнал событий хранит `loop` и `artifact`.
 - Ограничения: сессии, созданные до запуска этого инстанса плагина, не видны;

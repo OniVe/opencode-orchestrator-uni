@@ -7,10 +7,14 @@ import { describe, expect, test } from "bun:test"
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import path from "node:path"
+import type { Plugin } from "@opencode/plugin"
 import { EventJournal } from "../lib/event-journal"
 import {
   COMPATIBILITY_VALIDATE_REPORT,
   DEFAULT_REPORT_MAX_BYTES,
+  MAX_SESSION_INDEX_ENTRIES,
+  SESSION_INDEX_KEY,
+  SessionIndex,
   TOOL_EFFECTIVE_IDS,
   TOOL_IDS,
   TOOL_NAMESPACE,
@@ -487,10 +491,40 @@ describe("orch_uni_snapshot", () => {
       ok: false,
       code: "E_INPUT",
     })
+    expect(await runTool(harness, "orch_uni_snapshot", { path: "x", max_total_bytes: 0 })).toMatchObject({
+      ok: false,
+      code: "E_INPUT",
+    })
+    expect(await runTool(harness, "orch_uni_snapshot", { path: "x", timeout_ms: -1 })).toMatchObject({
+      ok: false,
+      code: "E_INPUT",
+    })
     expect(await runTool(harness, "orch_uni_snapshot", { path: "no-such-dir" })).toMatchObject({
       ok: false,
       code: "E_NOT_FOUND",
     })
+    harness.dispose()
+  })
+
+  test("E4: the total byte cap and timeout fail the whole snapshot", async () => {
+    const harness = await createHarness()
+    const root = path.join(harness.directory, "state")
+    await mkdir(root, { recursive: true })
+    await writeFile(path.join(root, "a.txt"), "0123456789", "utf8")
+    await writeFile(path.join(root, "b.txt"), "0123456789", "utf8")
+    const capped = await runTool(harness, "orch_uni_snapshot", { path: "state", max_total_bytes: 10 })
+    expect(capped).toMatchObject({ ok: false, code: "E_LIMIT_BYTES" })
+    expect(capped).not.toHaveProperty("files")
+
+    const files: Record<string, string> = {}
+    for (let index = 0; index < 300; index += 1) files[`f${index}.txt`] = "x".repeat(1024)
+    for (const [name, content] of Object.entries(files)) await writeFile(path.join(root, name), content, "utf8")
+    const timedOut = await runTool(harness, "orch_uni_snapshot", {
+      path: "state",
+      timeout_ms: 1,
+      max_total_bytes: 1024 * 1024 * 1024,
+    })
+    expect(timedOut).toMatchObject({ ok: false, code: "E_ABORTED" })
     harness.dispose()
   })
 })
@@ -844,6 +878,111 @@ describe("session index", () => {
     const result = await runTool(reloaded, "orch_uni_sessions", { sessionID: "ses_parent" })
     expect((result.sessions as { sessionID: string }[]).map((session) => session.sessionID)).toEqual(["ses_child2"])
     reloaded.dispose()
+    harness.dispose()
+  })
+
+  test("2990 records coalesce into one storage write and reload intact", async () => {
+    const map = new Map<string, unknown>()
+    let sets = 0
+    const storage = {
+      get: async (key: string) => map.get(key),
+      set: async (key: string, value: unknown) => {
+        sets += 1
+        map.set(key, value)
+      },
+      remove: async (key: string) => {
+        map.delete(key)
+      },
+      scan: async () => ({ entries: [] }),
+    } as unknown as Plugin.Context["storage"]
+    const index = new SessionIndex(storage, { flushDelayMs: 10_000 })
+    for (let entry = 0; entry < 2990; entry += 1) await index.record(`ses_child_${entry}`, "ses_parent")
+    expect(index.size).toBe(2990)
+    // The burst is still in memory: no O(n) write per record.
+    expect(sets).toBe(0)
+    await index.flush()
+    expect(sets).toBe(1)
+    const document = map.get(SESSION_INDEX_KEY) as { children: Record<string, string>; version: number }
+    expect(Object.keys(document.children)).toHaveLength(2990)
+    expect(document.version).toBe(2)
+
+    // A second instance loads the same document.
+    const reloaded = new SessionIndex(storage, { flushDelayMs: 10_000 })
+    await reloaded.ensureLoaded()
+    expect(reloaded.size).toBe(2990)
+    expect(reloaded.state).toEqual({
+      size: 2990,
+      maxEntries: MAX_SESSION_INDEX_ENTRIES,
+      evicted: 0,
+      partial: false,
+      truncated: false,
+    })
+  })
+
+  test("the cap evicts the oldest entries and reports partial", async () => {
+    const map = new Map<string, unknown>()
+    const storage = {
+      get: async (key: string) => map.get(key),
+      set: async (key: string, value: unknown) => {
+        map.set(key, value)
+      },
+      remove: async (key: string) => {
+        map.delete(key)
+      },
+      scan: async () => ({ entries: [] }),
+    } as unknown as Plugin.Context["storage"]
+    const index = new SessionIndex(storage, { maxEntries: 10, flushDelayMs: 10_000 })
+    for (let entry = 0; entry < 25; entry += 1) await index.record(`ses_child_${entry}`, "ses_parent")
+    expect(index.size).toBe(10)
+    expect(index.state).toEqual({ size: 10, maxEntries: 10, evicted: 15, partial: true, truncated: true })
+    // Newest children stay addressable; the oldest seven are gone.
+    expect(index.childrenOf("ses_parent")).toEqual(Array.from({ length: 10 }, (_, i) => `ses_child_${15 + i}`))
+    await index.flush()
+    const reloaded = new SessionIndex(storage, { maxEntries: 10, flushDelayMs: 10_000 })
+    await reloaded.ensureLoaded()
+    expect(reloaded.state).toEqual({ size: 10, maxEntries: 10, evicted: 15, partial: true, truncated: true })
+    expect(reloaded.childrenOf("ses_parent")).toHaveLength(10)
+  })
+
+  test("a legacy v1 document larger than the cap reloads trimmed, not broken", async () => {
+    const map = new Map<string, unknown>()
+    const children: Record<string, string> = {}
+    for (let entry = 0; entry < 15; entry += 1) children[`ses_old_${entry}`] = "ses_parent"
+    map.set(SESSION_INDEX_KEY, { version: 1, children })
+    const storage = {
+      get: async (key: string) => map.get(key),
+      set: async (key: string, value: unknown) => {
+        map.set(key, value)
+      },
+      remove: async (key: string) => {
+        map.delete(key)
+      },
+      scan: async () => ({ entries: [] }),
+    } as unknown as Plugin.Context["storage"]
+    const index = new SessionIndex(storage, { maxEntries: 10, flushDelayMs: 10_000 })
+    await index.ensureLoaded()
+    expect(index.size).toBe(10)
+    expect(index.state.evicted).toBe(5)
+    expect(index.childrenOf("ses_parent")).toEqual(Array.from({ length: 10 }, (_, i) => `ses_old_${5 + i}`))
+  })
+
+  test("the sessions tool flags a capped index with partial/truncated", async () => {
+    const harness = await createHarness({ index: {}, maxIndexEntries: 2 })
+    for (const name of ["a", "b", "c"]) {
+      harness.pushEvent({ type: "session.created", data: { sessionID: `ses_${name}`, parentID: "ses_parent" } })
+    }
+    await harness.drain()
+    const result = await runTool(harness, "orch_uni_sessions", { sessionID: "ses_parent" })
+    expect(result).toMatchObject({
+      source: "session.index",
+      partial: true,
+      truncated: true,
+      indexSize: 2,
+      sessionIndex: { size: 2, maxEntries: 2, evicted: 1, partial: true },
+      limits: { indexMaxEntries: 2, indexEvicted: 1 },
+    })
+    expect((result.sessions as { sessionID: string }[]).map((session) => session.sessionID)).toEqual(["ses_b", "ses_c"])
+    expect((result.limitations as string[]).some((line) => line.includes("capped at 2"))).toBe(true)
     harness.dispose()
   })
 })

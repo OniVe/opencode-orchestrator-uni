@@ -39,7 +39,7 @@
  */
 
 import type { Dirent } from "node:fs"
-import { readdir } from "node:fs/promises"
+import { readdir, stat } from "node:fs/promises"
 import path from "node:path"
 import type { Plugin } from "@opencode/plugin"
 import type { EventJournal } from "./event-journal"
@@ -111,11 +111,35 @@ export interface ProtocolGuard extends ProtocolGuardReport {
     readonly resources: readonly string[]
     readonly effect: "allow" | "deny" | "ask"
   }) => void
+  /** Internal counters of the incremental scan (tests and diagnostics; no paths). */
+  readonly diagnostics: () => ProtocolGuardDiagnostics
+}
+
+/** Counters that show the guard avoids full scans (`loopVisits` is child records per classification). */
+export interface ProtocolGuardDiagnostics {
+  readonly sessions: number
+  /** Child links kept by the incremental parent→children index. */
+  readonly childLinks: number
+  /** Child records examined by `updateLoop` since setup. */
+  readonly loopVisits: number
+  /** Full artifact directory scans run since setup. */
+  readonly artifactScans: number
+  /** Artifact scans answered from the short-TTL cache. */
+  readonly artifactCacheHits: number
+  /** Directories currently cached. */
+  readonly artifactCacheSize: number
 }
 
 export interface ProtocolGuardRuntime {
   /** Persisted protocol journal; absent in isolation and in older tests. */
   readonly journal?: EventJournal
+  /**
+   * Test seam: TTL of the artifact scan cache. Production keeps
+   * `DEFAULT_ARTIFACT_CACHE_TTL_MS` (1 s); `0` disables caching.
+   */
+  readonly artifactCacheTtlMs?: number
+  /** Test seam for the cache clock; production uses `Date.now`. */
+  readonly now?: () => number
 }
 
 type Warn = (message: string) => void
@@ -185,6 +209,9 @@ const AUDIT_DIR = /^audit-/i
 
 /** Upper bound on waiting for the subscription task to finish on cleanup. */
 const STREAM_DRAIN_TIMEOUT_MS = 1000
+
+/** Short TTL of the artifact scan cache (one root terminal → its next context reuse). */
+export const DEFAULT_ARTIFACT_CACHE_TTL_MS = 1000
 
 function asRecord(value: unknown): Record<string, unknown> | undefined {
   return typeof value === "object" && value !== null && !Array.isArray(value)
@@ -369,6 +396,43 @@ async function listFiles(
   return { names: names.slice(0, cap), truncated: names.length > cap }
 }
 
+/** Directory mtimes that change when a root/planning/report/audit artifact is added or removed. */
+async function artifactScanSignature(directory: string): Promise<string> {
+  const targets = [directory, path.join(directory, "docs", "planning"), path.join(directory, "reports")]
+  const parts = await Promise.all(
+    targets.map(async (target) => {
+      try {
+        const info = await stat(target)
+        return `${info.mtimeMs}:${info.size}`
+      } catch {
+        return "-"
+      }
+    }),
+  )
+  // A file added inside an existing `audit-*` directory changes that directory's
+  // mtime, not the root's: include the first bounded set of audit dirs too.
+  let entries: Dirent[] = []
+  try {
+    entries = await readdir(directory, { withFileTypes: true })
+  } catch {
+    // absent directory: the scan itself will report "no artifacts"
+  }
+  const audits = entries
+    .filter((entry) => entry.isDirectory() && AUDIT_DIR.test(entry.name))
+    .map((entry) => entry.name)
+    .sort()
+    .slice(0, AUDIT_DIR_LIMIT)
+  for (const name of audits) {
+    try {
+      const info = await stat(path.join(directory, name))
+      parts.push(`${name}:${info.mtimeMs}:${info.size}`)
+    } catch {
+      parts.push(`${name}:-`)
+    }
+  }
+  return parts.join("|")
+}
+
 function matchesRootArtifact(names: readonly string[], pattern: RegExp): boolean {
   return names.some((name) => pattern.test(name))
 }
@@ -408,16 +472,16 @@ async function scanArtifacts(directory: string, cap: number): Promise<ArtifactSc
   const root = await listFiles(directory, cap)
   const planning = await listFiles(path.join(directory, "docs", "planning"), cap)
   const reports = await listFiles(path.join(directory, "reports"), cap)
-  const audit = await listAuditFiles(directory, cap)
+  const rootHandoff = matchesRootArtifact(root.names, HANDOFF_FILE) || matchesRootArtifact(planning.names, HANDOFF_FILE)
+  const rootState = matchesRootArtifact(root.names, STATE_FILE) || matchesRootArtifact(planning.names, STATE_FILE)
+  // The audit-* subtree can only add the same two booleans and never the report
+  // count: skip its readdir calls when both are already found. The common case
+  // (handoff + state at the root) then costs three listings instead of 3 + N.
+  const audit =
+    rootHandoff && rootState ? { names: [] as string[], truncated: false } : await listAuditFiles(directory, cap)
   return {
-    handoff:
-      matchesRootArtifact(root.names, HANDOFF_FILE) ||
-      matchesRootArtifact(planning.names, HANDOFF_FILE) ||
-      matchesRootArtifact(audit.names, HANDOFF_FILE),
-    state:
-      matchesRootArtifact(root.names, STATE_FILE) ||
-      matchesRootArtifact(planning.names, STATE_FILE) ||
-      matchesRootArtifact(audit.names, STATE_FILE),
+    handoff: rootHandoff || matchesRootArtifact(audit.names, HANDOFF_FILE),
+    state: rootState || matchesRootArtifact(audit.names, STATE_FILE),
     reports: reports.names.filter((name) => MARKDOWN_FILE.test(name)).length,
     truncated: root.truncated || planning.truncated || reports.truncated || audit.truncated,
   }
@@ -452,15 +516,37 @@ export async function createProtocolGuard(
 ): Promise<ProtocolGuard> {
   const noop = async () => {}
   const noSnapshot = async () => undefined
+  const noDiagnostics = () => ({
+    sessions: 0,
+    childLinks: 0,
+    loopVisits: 0,
+    artifactScans: 0,
+    artifactCacheHits: 0,
+    artifactCacheSize: 0,
+  })
   if (!config.enabled) {
-    return { available: false, config, snapshot: noSnapshot, recordWrite: () => {}, cleanup: noop }
+    return {
+      available: false,
+      config,
+      snapshot: noSnapshot,
+      recordWrite: () => {},
+      cleanup: noop,
+      diagnostics: noDiagnostics,
+    }
   }
   const subscribe = eventSubscriber(ctx)
   const session = (ctx as { session?: { hook?: unknown; get?: unknown; update?: unknown } }).session
   const sessionHook = session?.hook
   if (subscribe === undefined || typeof sessionHook !== "function") {
     warn("protocol guard disabled: this OpenCode build exposes no event stream or no session context hook API")
-    return { available: false, config, snapshot: noSnapshot, recordWrite: () => {}, cleanup: noop }
+    return {
+      available: false,
+      config,
+      snapshot: noSnapshot,
+      recordWrite: () => {},
+      cleanup: noop,
+      diagnostics: noDiagnostics,
+    }
   }
 
   const location = (ctx as { location?: { directory?: unknown } }).location?.directory
@@ -473,6 +559,20 @@ export async function createProtocolGuard(
   /** `sessionID → allowed source writes`; summed by parent chain at root idle. */
   const writes = new Map<string, number>()
   const roots = new Map<string, RootState>()
+  /** Incremental `parentID → child sessionIDs` index (avoids a full sessions scan per terminal). */
+  const childIndex = new Map<string, Set<string>>()
+  const artifactCache = new Map<
+    string,
+    { readonly scan: ArtifactScan; readonly at: number; readonly cap: number; readonly signature: string }
+  >()
+  let loopVisits = 0
+  let artifactScans = 0
+  let artifactCacheHits = 0
+  const cacheTtlMs =
+    typeof runtime.artifactCacheTtlMs === "number" && Number.isFinite(runtime.artifactCacheTtlMs)
+      ? Math.max(0, runtime.artifactCacheTtlMs)
+      : DEFAULT_ARTIFACT_CACHE_TTL_MS
+  const now = runtime.now ?? Date.now
   const seenTerminal = new Set<string>()
   const seenTerminalOrder: string[] = []
   /** `sessionID → tombstone`; late events for a deleted id are ignored until `session.created`. */
@@ -507,6 +607,37 @@ export async function createProtocolGuard(
     return current
   }
 
+  /** Keep the parent→children index in step with one session record. */
+  const linkChild = (sessionID: string, parentID: string): void => {
+    let children = childIndex.get(parentID)
+    if (children === undefined) {
+      children = new Set<string>()
+      childIndex.set(parentID, children)
+    }
+    children.add(sessionID)
+  }
+
+  const unlinkChild = (sessionID: string, parentID: string | undefined): void => {
+    if (parentID === undefined || parentID === "") return
+    const children = childIndex.get(parentID)
+    if (children === undefined) return
+    children.delete(sessionID)
+    if (children.size === 0) childIndex.delete(parentID)
+  }
+
+  /** Apply a parent link change (creation, later `session.get`, move). */
+  const applyParent = (sessionID: string, previous: string | undefined, next: string | undefined): void => {
+    if (previous === next) return
+    unlinkChild(sessionID, previous)
+    if (next !== undefined && next !== "") linkChild(sessionID, next)
+  }
+
+  /** Forget a directory's cached artifact scan (any edit may add or remove an artifact). */
+  const invalidateArtifacts = (directory: string | undefined): void => {
+    if (directory === undefined || directory === "") return
+    artifactCache.delete(directory)
+  }
+
   const directoryOf = (sessionID: string): string => sessions.get(sessionID)?.directory ?? fallbackDirectory
 
   /**
@@ -530,11 +661,18 @@ export async function createProtocolGuard(
       if (info === null || info === undefined) return sessions.get(sessionID)
       const record = sessions.get(sessionID) ?? { created: Date.now() }
       sessions.set(sessionID, record)
-      if (typeof info.parentID === "string" && info.parentID !== "") record.parentID = info.parentID
+      if (typeof info.parentID === "string" && info.parentID !== "") {
+        const previous = record.parentID
+        record.parentID = info.parentID
+        applyParent(sessionID, previous, record.parentID)
+      }
       const agent = normalizeAgent(info.agent)
       if (agent !== undefined) record.agent = agent
       const directory = info.location?.directory
-      if (typeof directory === "string" && directory !== "") record.directory = directory
+      if (typeof directory === "string" && directory !== "") {
+        if (record.directory !== undefined && record.directory !== directory) invalidateArtifacts(record.directory)
+        record.directory = directory
+      }
       return record
     } catch {
       // Fail-open: a timed-out or failing lookup leaves the known record as is.
@@ -559,6 +697,12 @@ export async function createProtocolGuard(
 
   /** Forget a deleted session and plant a bounded tombstone against late events. */
   const forgetSession = (sessionID: string): void => {
+    const record = sessions.get(sessionID)
+    if (record !== undefined) {
+      unlinkChild(sessionID, record.parentID)
+      invalidateArtifacts(record.directory)
+    }
+    childIndex.delete(sessionID)
     sessions.delete(sessionID)
     writes.delete(sessionID)
     roots.delete(sessionID)
@@ -685,16 +829,23 @@ export async function createProtocolGuard(
     let audits = 0
     let fix = false
     let firstAudit = Number.POSITIVE_INFINITY
-    for (const record of sessions.values()) {
-      if (record.parentID !== rootID) continue
+    // Only direct children of this root: the incremental index keeps this O(children)
+    // instead of O(all sessions) on every terminal/context request.
+    const children = childIndex.get(rootID)
+    const childIDs = children === undefined ? [] : [...children]
+    loopVisits += childIDs.length
+    for (const childID of childIDs) {
+      const record = sessions.get(childID)
+      if (record === undefined) continue
       const agent = normalizeAgent(record.agent)
       if (agent === undefined || !AUDIT_AGENTS.has(agent)) continue
       auditAgents.add(agent)
       audits += 1
       if (record.created < firstAudit) firstAudit = record.created
     }
-    for (const record of sessions.values()) {
-      if (record.parentID !== rootID) continue
+    for (const childID of childIDs) {
+      const record = sessions.get(childID)
+      if (record === undefined) continue
       if (normalizeAgent(record.agent) !== FIX_AGENT) continue
       if (record.created >= firstAudit) fix = true
     }
@@ -713,8 +864,31 @@ export async function createProtocolGuard(
     await appendLoop(rootID, state)
   }
 
+  /** Short-TTL artifact scan cache; an edit/move or a directory mtime change invalidates it. */
+  const scanArtifactsCached = async (directory: string, cap: number): Promise<ArtifactScan> => {
+    if (cacheTtlMs > 0) {
+      const cached = artifactCache.get(directory)
+      if (cached !== undefined && cached.cap === cap && now() - cached.at <= cacheTtlMs) {
+        // Out-of-band writes (shell, an external editor) bypass `recordWrite`:
+        // the directories' mtimes catch those, so a cached "no artifacts" truth
+        // cannot outlive an artifact that appeared before delivery.
+        if ((await artifactScanSignature(directory)) === cached.signature) {
+          artifactCacheHits += 1
+          return cached.scan
+        }
+      }
+      artifactCache.delete(directory)
+    }
+    const scan = await scanArtifacts(directory, cap)
+    artifactScans += 1
+    if (cacheTtlMs > 0) {
+      artifactCache.set(directory, { scan, at: now(), cap, signature: await artifactScanSignature(directory) })
+    }
+    return scan
+  }
+
   /** Shallow artifact gate for a root terminal; silent on truncation. */
-  const updateArtifacts = async (rootID: string, state: RootState): Promise<void> => {
+  const updateArtifacts = async (rootID: string, state: RootState, fresh = false): Promise<void> => {
     if (!config.artifactWarnings) {
       state.pendingArtifacts = false
       return
@@ -724,7 +898,8 @@ export async function createProtocolGuard(
       return
     }
     const directory = await resolveDirectory(rootID)
-    const scan = await scanArtifacts(directory, config.maxArtifactEntries)
+    if (fresh) invalidateArtifacts(directory)
+    const scan = await scanArtifactsCached(directory, config.maxArtifactEntries)
     const before = artifactSignature(state)
     state.handoff = scan.handoff
     state.state = scan.state
@@ -743,7 +918,7 @@ export async function createProtocolGuard(
   const classifyRoot = async (rootID: string): Promise<void> => {
     const state = stateFor(rootID)
     await updateLoop(rootID, state)
-    await updateArtifacts(rootID, state)
+    await updateArtifacts(rootID, state, true)
     scheduleMetadata(rootID, state)
   }
 
@@ -785,13 +960,16 @@ export async function createProtocolGuard(
       const record = sessions.get(sessionID) ?? { created }
       const agent = normalizeAgent(data.agent)
       // Upsert: a repeated creation event must not lose a learned location.
-      sessions.set(sessionID, {
+      const next: SessionRecord = {
         ...record,
         ...(parentID === undefined ? {} : { parentID }),
         ...(agent === undefined ? {} : { agent }),
         created,
         ...(directory === undefined ? {} : { directory }),
-      })
+      }
+      sessions.set(sessionID, next)
+      applyParent(sessionID, record.parentID, next.parentID)
+      if (record.directory !== undefined && record.directory !== next.directory) invalidateArtifacts(record.directory)
       return
     }
     // A late event for a deleted session must not recreate its state.
@@ -882,7 +1060,14 @@ export async function createProtocolGuard(
     registration = await sessionHook.call(session, "context", onContext)
   } catch (error) {
     warn(`protocol guard disabled: cannot register the context hook: ${errorMessage(error)}`)
-    return { available: false, config, snapshot: noSnapshot, recordWrite: () => {}, cleanup: noop }
+    return {
+      available: false,
+      config,
+      snapshot: noSnapshot,
+      recordWrite: () => {},
+      cleanup: noop,
+      diagnostics: noDiagnostics,
+    }
   }
 
   let stream: unknown
@@ -895,7 +1080,14 @@ export async function createProtocolGuard(
     } catch {
       // best effort
     }
-    return { available: false, config, snapshot: noSnapshot, recordWrite: () => {}, cleanup: noop }
+    return {
+      available: false,
+      config,
+      snapshot: noSnapshot,
+      recordWrite: () => {},
+      cleanup: noop,
+      diagnostics: noDiagnostics,
+    }
   }
   // A non-iterable return used to fail inside the fire-and-forget task below,
   // where the catch was silent and `available` stayed true. Validate the shape
@@ -911,7 +1103,14 @@ export async function createProtocolGuard(
     } catch {
       // best effort
     }
-    return { available: false, config, snapshot: noSnapshot, recordWrite: () => {}, cleanup: noop }
+    return {
+      available: false,
+      config,
+      snapshot: noSnapshot,
+      recordWrite: () => {},
+      cleanup: noop,
+      diagnostics: noDiagnostics,
+    }
   }
 
   const streamTask = (async () => {
@@ -951,6 +1150,9 @@ export async function createProtocolGuard(
       const sessionID = event.sessionID
       if (typeof sessionID !== "string" || sessionID === "") return
       const directory = directoryOf(sessionID)
+      // Any edit can add/remove an artifact (including an artifact write this
+      // counter does not classify): the gate must rescan that directory.
+      invalidateArtifacts(directory)
       let count = 0
       for (const resource of event.resources) {
         // `deny` here means a source path for the write guard; `allow` is an
@@ -973,6 +1175,18 @@ export async function createProtocolGuard(
       const state = roots.get(rootOf(sessionID))
       return state === undefined ? undefined : snapshotOf(state)
     },
+    diagnostics: () => {
+      let childLinks = 0
+      for (const children of childIndex.values()) childLinks += children.size
+      return {
+        sessions: sessions.size,
+        childLinks,
+        loopVisits,
+        artifactScans,
+        artifactCacheHits,
+        artifactCacheSize: artifactCache.size,
+      }
+    },
     cleanup: async () => {
       // Idempotent: a repeated cleanup must not dispose twice.
       if (disposed) return
@@ -994,6 +1208,8 @@ export async function createProtocolGuard(
       sessions.clear()
       writes.clear()
       roots.clear()
+      childIndex.clear()
+      artifactCache.clear()
       seenTerminal.clear()
       seenTerminalOrder.length = 0
       deletedSessions.clear()

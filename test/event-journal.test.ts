@@ -204,20 +204,148 @@ describe("event journal fail-open", () => {
   })
 })
 
+describe("event journal TTL and size bounds", () => {
+  test("events older than maxAgeMs are pruned while counts stay all-time", async () => {
+    const storage = memoryStorage()
+    let clock = 1_000_000_000_000
+    const journal = new EventJournal(
+      storage,
+      { enabled: true, maxEvents: 10, maxAgeMs: 1000, maxBytes: 0 },
+      () => {},
+      () => clock,
+    )
+    await journal.append("ses_ttl", { kind: "reminder", band: 1 })
+    clock += 2000
+    await journal.append("ses_ttl", { kind: "compaction", count: 1 })
+    const snapshot = await journal.read("ses_ttl")
+    expect(snapshot.available).toBe(true)
+    expect(snapshot.counts).toEqual({ reminder: 1, compaction: 1 })
+    expect(snapshot.events.map((event) => event.kind)).toEqual(["compaction"])
+    expect(snapshot.partial).toBe(true)
+  })
+
+  test("fresh events are kept and a young journal is not partial", async () => {
+    let clock = 1_000_000_000_000
+    const journal = new EventJournal(
+      memoryStorage(),
+      { enabled: true, maxEvents: 10, maxAgeMs: 60_000, maxBytes: 0 },
+      () => {},
+      () => clock,
+    )
+    await journal.append("ses_fresh", { kind: "reminder", band: 1 })
+    clock += 1000
+    await journal.append("ses_fresh", { kind: "reminder", band: 2 })
+    const snapshot = await journal.read("ses_fresh")
+    expect(snapshot.events).toHaveLength(2)
+    expect(snapshot.partial).toBeUndefined()
+  })
+
+  test("maxBytes caps the stored document and keeps the newest events", async () => {
+    const storage = memoryStorage()
+    let clock = 1_000_000_000_000
+    const journal = new EventJournal(
+      storage,
+      { enabled: true, maxEvents: 200, maxAgeMs: 0, maxBytes: 320 },
+      () => {},
+      () => clock,
+    )
+    for (let index = 0; index < 30; index += 1) {
+      clock += 1
+      await journal.append("ses_bytes", { kind: "reminder", band: index })
+    }
+    const document = (await (storage.get as (key: string) => Promise<unknown>)(
+      "orchestrator.uni/session-journal/v1/ses_bytes",
+    )) as {
+      events: readonly { band?: number }[]
+      pruned?: number
+    }
+    expect(document.events.length).toBeGreaterThan(0)
+    expect(document.events.length).toBeLessThan(30)
+    expect(document.pruned).toBeGreaterThan(0)
+    expect(JSON.stringify(document).length).toBeLessThanOrEqual(320)
+    // Newest band survives; the oldest is dropped.
+    expect(document.events.at(-1)?.band).toBe(29)
+    const snapshot = await journal.read("ses_bytes")
+    expect(snapshot.counts.reminder).toBe(30)
+    expect(snapshot.partial).toBe(true)
+  })
+
+  test("read applies the age bound without writing and the next append prunes storage", async () => {
+    const map = new Map<string, unknown>()
+    const storage = memoryStorage(map)
+    const seeded = new EventJournal(
+      storage,
+      { enabled: true, maxEvents: 10, maxAgeMs: 0, maxBytes: 0 },
+      () => {},
+      () => 1_000_000_000_000,
+    )
+    await seeded.append("ses_view", { kind: "reminder", band: 1 })
+    const now = new EventJournal(
+      storage,
+      { enabled: true, maxEvents: 10, maxAgeMs: 1000, maxBytes: 0 },
+      () => {},
+      () => 1_000_000_000_000 + 5000,
+    )
+    const view = await now.read("ses_view")
+    expect(view.available).toBe(true)
+    expect(view.events).toEqual([])
+    expect(view.counts).toEqual({ reminder: 1 })
+    expect(view.partial).toBe(true)
+    // Reading is a view: the stored document still contains the old event.
+    const untouched = map.get("orchestrator.uni/session-journal/v1/ses_view") as { events: unknown[] }
+    expect(untouched.events).toHaveLength(1)
+    // The next append prunes the stored document and records the drop.
+    await now.append("ses_view", { kind: "compaction", count: 1 })
+    const pruned = map.get("orchestrator.uni/session-journal/v1/ses_view") as { events: unknown[]; pruned: number }
+    expect(pruned.events).toHaveLength(1)
+    expect(pruned.pruned).toBe(1)
+  })
+
+  test("a storage failure on the pruned path stays fail-open", async () => {
+    const warnings: string[] = []
+    const storage = {
+      get: async () => undefined,
+      set: async () => {
+        throw new Error("disk full")
+      },
+      remove: async () => {},
+      scan: async () => ({ entries: [] }),
+    } as unknown as Plugin.Context["storage"]
+    const journal = new EventJournal(
+      storage,
+      { enabled: true, maxEvents: 2, maxAgeMs: 1000, maxBytes: 100 },
+      (message) => warnings.push(message),
+    )
+    await expect(journal.append("ses_fail_ttl", { kind: "reminder", band: 1 })).resolves.toBeUndefined()
+    expect(journal.available).toBe(false)
+    expect(warnings).toHaveLength(1)
+    expect(await journal.read("ses_fail_ttl")).toEqual({ available: false, counts: {}, events: [] })
+  })
+})
+
 describe("event journal options", () => {
   test("defaults are used when no options are given", () => {
     const warnings: string[] = []
     expect(readSessionJournalOptions(undefined, (message) => warnings.push(message))).toEqual({
       enabled: true,
       maxEvents: 200,
+      maxAgeMs: 30 * 24 * 60 * 60 * 1000,
+      maxBytes: 256 * 1024,
     })
     expect(warnings).toEqual([])
   })
 
   test("valid overrides are applied and maxEvents is floored and capped", () => {
-    expect(readSessionJournalOptions({ sessionJournal: { enabled: false, maxEvents: 5.9 } }, () => {})).toEqual({
+    expect(
+      readSessionJournalOptions(
+        { sessionJournal: { enabled: false, maxEvents: 5.9, maxAgeMs: 1000, maxBytes: 8000 } },
+        () => {},
+      ),
+    ).toEqual({
       enabled: false,
       maxEvents: 5,
+      maxAgeMs: 1000,
+      maxBytes: 8000,
     })
     expect(
       readSessionJournalOptions({ sessionJournal: { maxEvents: MAX_JOURNAL_EVENTS + 1 } }, () => {}).maxEvents,
@@ -226,13 +354,21 @@ describe("event journal options", () => {
 
   test("invalid fields fall back with a warning", () => {
     const warnings: string[] = []
-    const config = readSessionJournalOptions({ sessionJournal: { enabled: "yes", maxEvents: 0 } }, (message) =>
-      warnings.push(message),
+    const config = readSessionJournalOptions(
+      { sessionJournal: { enabled: "yes", maxEvents: 0, maxAgeMs: -1, maxBytes: "big" } },
+      (message) => warnings.push(message),
     )
-    expect(config).toEqual({ enabled: true, maxEvents: DEFAULT_SESSION_JOURNAL.maxEvents })
-    expect(warnings).toHaveLength(2)
+    expect(config).toEqual({
+      enabled: true,
+      maxEvents: DEFAULT_SESSION_JOURNAL.maxEvents,
+      maxAgeMs: DEFAULT_SESSION_JOURNAL.maxAgeMs,
+      maxBytes: DEFAULT_SESSION_JOURNAL.maxBytes,
+    })
+    expect(warnings).toHaveLength(4)
     expect(warnings[0]).toContain("options.sessionJournal.enabled")
     expect(warnings[1]).toContain("options.sessionJournal.maxEvents")
+    expect(warnings[2]).toContain("options.sessionJournal.maxAgeMs")
+    expect(warnings[3]).toContain("options.sessionJournal.maxBytes")
   })
 
   test("a non-object section is reported and replaced by defaults", () => {
@@ -240,6 +376,8 @@ describe("event journal options", () => {
     expect(readSessionJournalOptions({ sessionJournal: "on" }, (message) => warnings.push(message))).toEqual({
       enabled: true,
       maxEvents: 200,
+      maxAgeMs: DEFAULT_SESSION_JOURNAL.maxAgeMs,
+      maxBytes: DEFAULT_SESSION_JOURNAL.maxBytes,
     })
     expect(warnings[0]).toContain("expected an object")
   })
