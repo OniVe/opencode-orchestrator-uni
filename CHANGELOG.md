@@ -9,7 +9,9 @@ repository's pre-1.0 rule (a breaking change bumps the minor version).
 The plugin-hardening series (v0.9.1, v0.10.0, v0.11.0) is implemented in the
 working tree and has **not been published**: npm, tags and GitHub Releases still
 point at v0.9.0. Live OpenCode smoke is outstanding (see the migration notes).
-Rounds 1–2 of the plugin-hardening review are included.
+Rounds 1–5 of the plugin-hardening review are included; R3–R5 cover
+session-index, scan and degraded-artifact hardening plus the acceptance
+cleanups.
 
 ### Added
 
@@ -75,6 +77,9 @@ Rounds 1–2 of the plugin-hardening review are included.
   per-root write counters replace the O(N) scan.
 - Stale same-PID temp roots are removed by the setup sweep; the write guard
   handles Windows trailing-dot names and macOS case folding.
+- A session id with an unpaired surrogate code unit is encoded as `%uXXXX`
+  instead of the shared U+FFFD replacement byte, so such ids no longer address
+  the same persisted state/journal key.
 
 ### Not verified
 

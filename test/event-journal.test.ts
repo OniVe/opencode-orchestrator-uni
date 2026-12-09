@@ -16,6 +16,7 @@ import {
   MAX_JOURNAL_EVENTS,
   readSessionJournalOptions,
 } from "../lib/event-journal"
+import { encodeStorageKeySegment, MAX_ENCODED_SESSION_ID } from "../lib/storage-keys"
 
 function memoryStorage(map: Map<string, unknown> = new Map()): Plugin.Context["storage"] {
   return {
@@ -406,5 +407,35 @@ describe("event journal options", () => {
     const journal = new EventJournal(memoryStorage(map))
     await journal.append("ses_key", { kind: "reminder", band: 1 })
     expect([...map.keys()]).toEqual([`${JOURNAL_KEY_PREFIX}ses_key`])
+  })
+})
+
+describe("storage key encoding", () => {
+  test("R2: lone surrogates stay distinct instead of collapsing to U+FFFD", () => {
+    expect(encodeStorageKeySegment("\uD800")).toBe("%uD800")
+    expect(encodeStorageKeySegment("\uD801")).toBe("%uD801")
+    expect(encodeStorageKeySegment("\uD800")).not.toBe(encodeStorageKeySegment("\uD801"))
+    expect(encodeStorageKeySegment("\uD800")).not.toBe(encodeStorageKeySegment("\uFFFD"))
+    // A literal "%uD800" text keeps its percent sign escaped, so it cannot alias the marker.
+    expect(encodeStorageKeySegment("%uD800")).toBe("%25uD800")
+  })
+
+  test("R2: real ids are byte-identical and hostile ids stay path-safe", () => {
+    expect(encodeStorageKeySegment("ses_01JABCDEfg_h-123")).toBe("ses_01JABCDEfg_h-123")
+    expect(encodeStorageKeySegment("/../")).toBe("%2F%2E%2E%2F")
+    expect(encodeStorageKeySegment("a/../b")).toBe("a%2F%2E%2E%2Fb")
+  })
+
+  test("R2: long ids stay bounded and distinct, including past the cut", () => {
+    const first = encodeStorageKeySegment("a".repeat(500))
+    const second = encodeStorageKeySegment(`${"a".repeat(499)}b`)
+    expect(first.length).toBe(MAX_ENCODED_SESSION_ID)
+    expect(second.length).toBe(MAX_ENCODED_SESSION_ID)
+    expect(first).not.toBe(second)
+    // The digest covers the whole encoded value, so a difference past the head
+    // cut still yields a different key.
+    const surrogatesA = encodeStorageKeySegment(`${"a".repeat(400)}\uD800`)
+    const surrogatesB = encodeStorageKeySegment(`${"a".repeat(400)}\uD801`)
+    expect(surrogatesA).not.toBe(surrogatesB)
   })
 })
