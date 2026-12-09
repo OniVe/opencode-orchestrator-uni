@@ -12,18 +12,22 @@
  *   bun eval/run.ts --dry
  *   bun eval/run.ts --cases all --tag deepseek-baseline-2026-10-15 --baseline eval/baselines/deepseek-2026-10-15.json
  *   bun eval/run.ts --cases parse-duration --roles empiric --model empiric=deepseek/deepseek-flash
+ *   bun eval/run.ts --cases all --gate --baseline eval/baselines/deepseek-2026-10-15.json
  *
  * База `opencode.db` открывается ТОЛЬКО на чтение (стоимость/токены сессии).
  */
 
 import { Database } from "bun:sqlite"
-import { existsSync, readFileSync } from "node:fs"
-import { cp, mkdir, readFile, rm, writeFile } from "node:fs/promises"
+import { createHash } from "node:crypto"
+import { existsSync } from "node:fs"
+import { cp, mkdir, readdir, readFile, rm, writeFile } from "node:fs/promises"
 import { homedir } from "node:os"
 import path from "node:path"
 import type { JsonSchemaNode } from "../lib/report-schema"
 import { loadSchemas } from "../lib/tools"
+import { resolveOpencodeBin } from "../tools/opencode-bin"
 import { deriveMetrics } from "./derive"
+import { type GateRun, gateFailures } from "./gate"
 import type { CaseManifest, MatchResult } from "./matcher"
 import { mdTable, type ReportComparison, type ReportSummary, renderRunReport, runTableRows } from "./report"
 
@@ -36,54 +40,16 @@ const DEFAULT_LIMIT_USD = 0.3
 const RUN_TIMEOUT_MS = 12 * 60 * 1000
 
 /**
- * Бинарь `opencode` для спавна.
+ * Бинарь `opencode` для спавна (общий резолвер `tools/opencode-bin.ts`).
  *
  * На Windows `Bun.spawn` отказывается передавать аргумент с символами cmd.exe
- * (`, (`, `)`, `"`, переводы строк — а бриф многострочный) в `.cmd`-обёртку npm.
- * Поэтому ищем настоящий `opencode.exe`; `EVAL_OPENCODE_BIN` — переопределение
- * (используется в тестах стенда и на нестандартных установках).
+ * (`, (`, `)`, `"`, переводы строк — а бриф многострочный) в `.cmd`-обёртку npm,
+ * поэтому резолвер спускается к настоящему `opencode.exe`. Переопределения:
+ * `OPENCODE_BIN` (общий) и исторический `EVAL_OPENCODE_BIN`.
  */
-function resolveOpencodeBin(): string {
-  const override = process.env.EVAL_OPENCODE_BIN
-  if (override) return override
-
-  const isExe = (candidate: string): boolean => candidate.toLowerCase().endsWith(".exe") && existsSync(candidate)
-
-  const fromShim = (shim: string): string | undefined => {
-    const dir = path.dirname(shim)
-    const bundled = path.join(dir, "node_modules", "@opencode", "cli", "bin", "opencode.exe")
-    if (isExe(bundled)) return bundled
-    if (/\.(cmd|bat)$/i.test(shim)) {
-      try {
-        const text = readFileSync(shim, "utf8").replace(/%dp0%/gi, dir)
-        for (const match of text.matchAll(/"?([^"\r\n]*?\.exe)"?/g)) {
-          const candidate = match[1]?.trim()
-          if (candidate && isExe(candidate)) return candidate
-        }
-      } catch {
-        // обёртку прочитать не удалось — пробуем путь по умолчанию ниже
-      }
-    }
-    return undefined
-  }
-
-  const found = Bun.which("opencode")
-  if (found) {
-    if (isExe(found)) return found
-    const resolved = fromShim(found)
-    if (resolved) return resolved
-  }
-  for (const dir of (process.env.PATH ?? "").split(path.delimiter)) {
-    if (!dir) continue
-    const direct = path.join(dir, "opencode.exe")
-    if (isExe(direct)) return direct
-    const nested = path.join(dir, "node_modules", "@opencode", "cli", "bin", "opencode.exe")
-    if (isExe(nested)) return nested
-  }
-  return found ?? "opencode"
-}
-
-const OPENCODE_BIN = resolveOpencodeBin()
+const OPENCODE_BIN = resolveOpencodeBin() ?? "opencode"
+const KIT_ROOT = path.resolve(EVAL_DIR, "..")
+const HOST_VERSION_TIMEOUT_MS = 10_000
 
 interface Options {
   cases: string[]
@@ -92,6 +58,7 @@ interface Options {
   limitUsd: number
   tag: string
   dry: boolean
+  gate: boolean
   baseline?: string
 }
 
@@ -105,6 +72,7 @@ function usage(): never {
       "  --limit-usd <n>                стоп-предохранитель по суммарной стоимости (по умолчанию 0.30)",
       "  --tag <name>                   метка прогона",
       "  --baseline <path>              сохранить (файла нет) или сравнить (файл есть) JSON-итог",
+      "  --gate                         после прогона сравнить с baseline и выйти с rc=1 при регрессии",
       "  --dry                          напечатать план и выйти",
     ].join("\n"),
   )
@@ -120,6 +88,7 @@ function parseArgs(argv: string[]): Options {
     limitUsd: DEFAULT_LIMIT_USD,
     tag: "",
     dry: false,
+    gate: false,
   }
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i]!
@@ -170,6 +139,9 @@ function parseArgs(argv: string[]): Options {
       case "--baseline":
         options.baseline = next()
         break
+      case "--gate":
+        options.gate = true
+        break
       case "--dry":
         options.dry = true
         break
@@ -206,6 +178,114 @@ async function loadManifests(): Promise<Map<string, CaseManifest>> {
 
 function modelFor(options: Options, role: string): string {
   return options.models.get(role) ?? options.models.get("*") ?? DEFAULT_MODEL
+}
+
+/** Baseline path as written in `--baseline`: absolute stays, relative resolves from the kit root. */
+function resolveBaselinePath(value: string): string {
+  return path.isAbsolute(value) ? value : path.join(EVAL_DIR, "..", value)
+}
+
+/** `package.json` version of the kit under test. */
+async function readPluginVersion(): Promise<string | null> {
+  try {
+    const manifest = JSON.parse(await readFile(path.join(KIT_ROOT, "package.json"), "utf8")) as {
+      version?: unknown
+    }
+    return typeof manifest.version === "string" ? manifest.version : null
+  } catch {
+    return null
+  }
+}
+
+/** HEAD commit of the checkout, `null` outside a git checkout. */
+function readGitCommit(): string | null {
+  try {
+    const proc = Bun.spawnSync(["git", "rev-parse", "HEAD"], {
+      cwd: KIT_ROOT,
+      stdout: "pipe",
+      stderr: "ignore",
+    })
+    if (proc.exitCode !== 0) return null
+    const sha = new TextDecoder().decode(proc.stdout).trim()
+    return /^[0-9a-f]{40}$/i.test(sha) ? sha : null
+  } catch {
+    return null
+  }
+}
+
+/** `opencode --version` of the resolved binary; `null` when absent or over the timeout. */
+async function readHostVersion(): Promise<string | null> {
+  try {
+    const proc = Bun.spawn([OPENCODE_BIN, "--version"], { stdout: "pipe", stderr: "pipe" })
+    let timedOut = false
+    const timer = setTimeout(() => {
+      timedOut = true
+      try {
+        proc.kill()
+      } catch {
+        // already exited
+      }
+    }, HOST_VERSION_TIMEOUT_MS)
+    const [stdout] = await Promise.all([
+      new Response(proc.stdout as ReadableStream).text(),
+      new Response(proc.stderr as ReadableStream).text(),
+    ])
+    const exitCode = await proc.exited
+    clearTimeout(timer)
+    if (timedOut || exitCode !== 0) return null
+    return (
+      stdout
+        .split(/\r?\n/)
+        .map((line) => line.trim())
+        .find((line) => line.length > 0) ?? null
+    )
+  } catch {
+    return null
+  }
+}
+
+/** SHA-256 of every `agents/ru/*.md` prompt, sorted `path → hash`. */
+async function promptHashes(): Promise<Record<string, string>> {
+  const directory = path.join(KIT_ROOT, "agents", "ru")
+  const names = (await readdir(directory)).filter((name) => name.endsWith(".md")).sort()
+  const hashes: Record<string, string> = {}
+  for (const name of names) {
+    hashes[`agents/ru/${name}`] = createHash("sha256")
+      .update(await readFile(path.join(directory, name)))
+      .digest("hex")
+  }
+  return hashes
+}
+
+/**
+ * Provenance block of `run.json` and a fresh baseline: what code, host and prompts
+ * produced these metrics. `relabeled: false` keeps the historical baseline contract;
+ * every network-free fact is collected locally (only `opencode --version` is spawned).
+ */
+async function buildProvenance(
+  options: Options,
+  caseIds: readonly string[],
+  tag: string,
+  ts: string,
+): Promise<Record<string, unknown>> {
+  const [pluginVersion, hostVersion, hashes] = await Promise.all([
+    readPluginVersion(),
+    readHostVersion(),
+    promptHashes(),
+  ])
+  return {
+    relabeled: false,
+    origin: `fresh run ${ts} (tag ${tag})`,
+    source: `eval/results/${ts}/`,
+    pluginVersion,
+    commit: readGitCommit(),
+    hostVersion,
+    models: Object.fromEntries(options.roles.map((role) => [role, modelFor(options, role)])),
+    roles: options.roles,
+    cases: caseIds,
+    promptHashes: hashes,
+    generatedAt: new Date().toISOString(),
+  }
 }
 
 interface RunRecord {
@@ -376,6 +456,21 @@ function withProvenance(summary: ReportSummary, provenance: Record<string, unkno
 
 async function main(): Promise<void> {
   const options = parseArgs(Bun.argv.slice(2))
+  if (options.gate) {
+    if (options.dry) {
+      console.error("eval/run.ts: --gate несовместим с --dry: сравнивать нечего, прогон не выполняется")
+      process.exit(1)
+    }
+    if (!options.baseline) {
+      console.error("eval/run.ts: --gate требует --baseline с существующим файлом")
+      process.exit(1)
+    }
+    const baselinePath = resolveBaselinePath(options.baseline)
+    if (!existsSync(baselinePath)) {
+      console.error(`eval/run.ts: --gate: baseline не найден: ${baselinePath}`)
+      process.exit(1)
+    }
+  }
   const manifests = await loadManifests()
   const caseIds = options.cases.includes("all") ? [...manifests.keys()] : options.cases
   for (const id of caseIds) {
@@ -414,6 +509,10 @@ async function main(): Promise<void> {
     return
   }
 
+  // Provenance собирается один раз до прогона: `run.json` и baseline несут одну
+  // и ту же пометку происхождения (ревизия кода, хост, модели, хэши промптов).
+  const provenance = await buildProvenance(options, caseIds, tag, ts)
+
   const resultsDir = path.join(RESULTS_DIR, ts)
   await mkdir(resultsDir, { recursive: true })
 
@@ -438,22 +537,26 @@ async function main(): Promise<void> {
     budgetExceeded: false,
   }
 
-  const buildSummary = (): Record<string, unknown> => ({
-    harness: "eval/run.ts",
-    version: 1,
-    tag,
-    timestamp: ts,
-    startedAt: records[0]?.startedAt ?? new Date().toISOString(),
-    options: {
-      cases: caseIds,
-      roles: options.roles,
-      models: Object.fromEntries(options.roles.map((r) => [r, modelFor(options, r)])),
-      limitUsd: options.limitUsd,
-      baseline: options.baseline ?? null,
-    },
-    totals,
-    runs: records,
-  })
+  const buildSummary = (): Record<string, unknown> =>
+    withProvenance(
+      {
+        harness: "eval/run.ts",
+        version: 1,
+        tag,
+        timestamp: ts,
+        startedAt: records[0]?.startedAt ?? new Date().toISOString(),
+        options: {
+          cases: caseIds,
+          roles: options.roles,
+          models: Object.fromEntries(options.roles.map((r) => [r, modelFor(options, r)])),
+          limitUsd: options.limitUsd,
+          baseline: options.baseline ?? null,
+        },
+        totals,
+        runs: records,
+      } as unknown as ReportSummary,
+      provenance,
+    )
 
   const runJsonPath = path.join(resultsDir, "run.json")
   /** Промежуточная запись после каждой ячейки: прогон переживает обрыв стенда. */
@@ -565,9 +668,7 @@ async function main(): Promise<void> {
   // Сравнение с базой
   let comparison: ReportComparison | null = null
   if (options.baseline) {
-    const baselinePath = path.isAbsolute(options.baseline)
-      ? options.baseline
-      : path.join(EVAL_DIR, "..", options.baseline)
+    const baselinePath = resolveBaselinePath(options.baseline)
     if (existsSync(baselinePath)) {
       const previous = JSON.parse(await readFile(baselinePath, "utf8")) as ReportSummary
       const index = new Map(previous.runs.map((run) => [`${run.case}::${run.role}`, run]))
@@ -592,12 +693,8 @@ async function main(): Promise<void> {
       }
     } else {
       await mkdir(path.dirname(baselinePath), { recursive: true })
-      const provenance = {
-        relabeled: false,
-        origin: `fresh run ${ts} (tag ${tag})`,
-        source: `eval/results/${ts}/`,
-      }
-      await writeFile(baselinePath, JSON.stringify(withProvenance(summary, provenance), null, 2), "utf8")
+      // `summary` уже несёт `provenance` (buildSummary → withProvenance).
+      await writeFile(baselinePath, JSON.stringify(summary, null, 2), "utf8")
       console.log(`baseline сохранён: ${baselinePath}`)
     }
   }
@@ -620,6 +717,38 @@ async function main(): Promise<void> {
     `\nсуммарно: $${totals.costUsd.toFixed(4)} / лимит $${options.limitUsd}; токены in=${totals.tokensInput} out=${totals.tokensOutput}`,
   )
   console.log(`результаты: ${resultsDir}`)
+
+  // Gate (`--gate`): baseline уже проверен на существование до прогона; здесь
+  // сравниваем фактические метрики и выходим rc=1 при любой регрессии.
+  if (options.gate && options.baseline) {
+    interface GateRunSource {
+      readonly case?: unknown
+      readonly role?: unknown
+      readonly reportValid?: unknown
+      readonly recall?: unknown
+      readonly recallMajor?: unknown
+      readonly costUsd?: unknown
+    }
+    const baseline = JSON.parse(await readFile(resolveBaselinePath(options.baseline), "utf8")) as {
+      runs?: GateRunSource[]
+    }
+    const toGateRun = (run: GateRunSource): GateRun => ({
+      case: String(run.case),
+      role: String(run.role),
+      reportValid: run.reportValid === true,
+      recall: typeof run.recall === "number" ? run.recall : 0,
+      recallMajor: typeof run.recallMajor === "number" ? run.recallMajor : 0,
+      costUsd: typeof run.costUsd === "number" ? run.costUsd : undefined,
+    })
+    const failures = gateFailures(records.map(toGateRun), (baseline.runs ?? []).map(toGateRun))
+    if (failures.length === 0) {
+      console.log("gate: PASS")
+    } else {
+      console.log(`gate: FAIL (${failures.length})`)
+      for (const failure of failures) console.log(`  - ${failure}`)
+      process.exitCode = 1
+    }
+  }
 
   db?.close()
 }

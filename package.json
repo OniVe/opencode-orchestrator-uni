@@ -47,6 +47,7 @@
     "check:locales": "bun tools/locale-check.ts",
     "check:release": "bun tools/release-truth.ts",
     "verify:kit": "bun tools/kit-verify.ts",
+    "smoke:live": "bun tools/live-smoke.ts",
     "eval": "bun eval/run.ts",
     "eval:selfcheck": "bun eval/selfcheck.ts",
     "eval:recompute": "bun eval/recompute.ts"

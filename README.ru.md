@@ -276,11 +276,18 @@ npm run check:release
 npm run verify:kit
 npm run lint
 npm run lint:fix
+npm run smoke:live
 ```
 
-`npm test` сканирует только `./test/` и сейчас насчитывает **764 теста в 15 файлах** — 763 pass и 1 skip. Голый `bun test` из корня красный по замыслу: он
+`npm test` сканирует только `./test/` и сейчас насчитывает **777 тестов в 16 файлах** — 776 pass и 1 skip. Голый `bun test` из корня красный по замыслу: он
 подхватывает и специально падающие фикстуры в `eval/cases/`, и черновики в
 `lab/`; используйте `npm test`.
+
+`npm run smoke:live` поднимает настоящий OpenCode CLI на этом чекауте как
+`file://`-плагин (нужен авторизованный CLI). Код 2 означает, что бинарь не
+найден и смоук пропущен, а не пройден; `--keep` оставляет временный проект.
+`npm run eval -- --gate --baseline <path>` падает с rc=1 при регрессии
+относительно baseline (пороги — в `eval/README.md`).
 
 `check:locales` и `verify:kit` требуют git-чекаута — в npm-пакете каталог
 `tools/` не поставляется (`stand: unavailable`). [Biome](https://biomejs.org)

@@ -273,12 +273,19 @@ npm run check:release
 npm run verify:kit
 npm run lint
 npm run lint:fix
+npm run smoke:live
 ```
 
-`npm test` scans only `./test/` and now runs **764 tests in 15 files** — 763 pass
+`npm test` scans only `./test/` and now runs **777 tests in 16 files** — 776 pass
 and 1 skip. A bare `bun test` from the root is red by design: it also picks up
 intentionally failing fixtures under `eval/cases/` and drafts under `lab/`; use
 `npm test`.
+
+`npm run smoke:live` boots the real OpenCode CLI against this checkout as a
+`file://` plugin (an authenticated CLI is required). Exit code 2 means the
+binary was not found and the smoke was skipped, not passed; `--keep` keeps the
+temp project. `npm run eval -- --gate --baseline <path>` fails with rc=1 on a
+regression against the baseline (thresholds in `eval/README.md`).
 
 `check:locales` and `verify:kit` need a git checkout — the npm package ships no
 `tools/` (`stand: unavailable`). [Biome](https://biomejs.org)

@@ -1,0 +1,31 @@
+name: Live smoke
+
+# Opt-in live smoke: boots the real OpenCode CLI with this checkout as a
+# `file://` plugin. Kept out of PR CI so forks without the CLI/auth stay green.
+# The workflow does not provision auth: enable it only on a runner where
+# `opencode` is already authenticated (set repository variable
+# OPENCODE_LIVE_SMOKE=true). Exit code 2 from the script means "CLI not found"
+# and is a skip, not a success.
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: "0 3 * * *"
+
+jobs:
+  live-smoke:
+    if: vars.OPENCODE_LIVE_SMOKE == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Set up Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.4.5
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - name: Install OpenCode CLI
+        run: npm i -g @opencode/cli@2.5.0
+      - name: Live smoke against this checkout
+        run: bun tools/live-smoke.ts

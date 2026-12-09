@@ -14,6 +14,7 @@
 ```
 eval/
   run.ts                     стенд: песочницы, запуск ролей, разбор, отчёт
+  gate.ts                    чистые правила регрессионного gate (--gate), без IO
   derive.ts                  валидация SGR + матчинг для одного отчёта (общий код)
   matcher.ts                 нормализация отчёта + матчинг находок с ключом
   report.ts                  рендер report.md (общий код run/recompute)
@@ -57,6 +58,9 @@ bun eval/run.ts --cases all --tag deepseek-baseline-2026-10-15 \
 # сравнение с уже снятым baseline (файл существует → режим сравнения)
 bun eval/run.ts --cases all --baseline eval/baselines/deepseek-2026-10-15.json
 
+# gate: тот же прогон, но rc=1 при регрессии относительно baseline
+bun eval/run.ts --cases all --gate --baseline eval/baselines/deepseek-2026-10-15.json
+
 # другая модель для роли (например, резервный провайдер)
 bun eval/run.ts --cases all --model invariant=deepseek/deepseek-flash
 
@@ -71,13 +75,18 @@ bun eval/recompute.ts eval/results/20261015-122730
 
 Флаги: `--cases <ids|all>`, `--roles <r1,r2>`, `--model <role>=<provider/model>`
 (можно повторять; `*` — модель для всех ролей), `--limit-usd <n>` (по умолчанию `0.30`),
-`--tag <name>`, `--baseline <path>`, `--dry`.
+`--tag <name>`, `--baseline <path>`, `--gate`, `--dry`.
+
+`--gate` требует `--baseline` с **существующим** файлом (проверяется до живого
+прогона) и несовместим с `--dry`: после прогона он печатает `gate: PASS` или
+`gate: FAIL` с причинами и завершает процесс с rc=1 при регрессии. Без `--gate`
+поведение прежнее.
 
 Переменные окружения:
 
-- `EVAL_OPENCODE_BIN` — путь к бинарю `opencode` (по умолчанию стенд сам ищет
-  `opencode.exe`; `.cmd`-обёртка npm на Windows не подходит — она не принимает
-  многострочный бриф).
+- `OPENCODE_BIN` (приоритет) / `EVAL_OPENCODE_BIN` — путь к бинарю `opencode`
+  (по умолчанию стенд сам ищет `opencode.exe`; `.cmd`-обёртка npm на Windows не
+  подходит — она не принимает многострочный бриф).
 
 Windows-детали запуска (обе воспроизведены на смоуках и важны для корректности):
 
@@ -143,10 +152,36 @@ all-invalid (`E_UNKNOWN_SCHEMA`). Команда явно сообщает об 
 `relabeled: false`. Поле `provenance` — часть контракта базлайна: его наличие и
 boolean `relabeled` сторожит `test/consistency.test.ts` (блок базлайнов).
 
-`provenance` — поле **уровня baseline**: в `run.json` его нет (исторические прогоны
-хранят только базлайны). При согласованной синхронизации `recompute` переносит
-`provenance` из прежнего файла baseline (см. выше), поэтому `run.json` и baseline того
-же прогона отличаются наличием поля — это норма контракта, а не расхождение.
+Свежий `eval/run.ts` пишет `provenance` и в `run.json`, и в новый baseline:
+`relabeled` (`false` у свежего прогона), `origin`, `source`, `pluginVersion`
+(`package.json`), `commit` (`git rev-parse HEAD`, `null` вне git), `hostVersion`
+(`opencode --version` через резолвер, `null` при недоступности), `models`, `roles`,
+`cases`, `promptHashes` (sha256 `agents/ru/*.md`) и `generatedAt` (ISO). `relabeled` —
+часть контракта базлайна: его наличие и boolean сторожит `test/consistency.test.ts`
+(блок базлайнов).
+
+Исторические `run.json` поля не несут. При согласованной синхронизации `recompute`
+переносит `provenance` из прежнего baseline, если в пересчитанном `run.json` его нет
+(см. выше); поэтому старые `run.json` и baseline того же прогона могут отличаться
+наличием поля — это норма контракта, а не расхождение.
+
+## Gate
+
+`--gate` — консервативная проверка регрессии относительно baseline. Каждая ячейка
+текущего прогона (`<кейс>::<роль>`) обязана иметь пару в baseline; иначе gate падает.
+Пороги:
+
+| правило | порог |
+| --- | --- |
+| отчёт текущей ячейки | `reportValid = true` |
+| recall MAJOR | не ниже baseline (любое падение — fail) |
+| recall | не ниже `baseline.recall − 0.10` |
+| стоимость | не выше `baseline.costUsd × 1.25 + $0.05` (если оба числа известны) |
+| пустой baseline / пустой текущий прогон | fail |
+
+Пороги живут в чистой функции `gateFailures` (`eval/gate.ts`) и покрыты
+`test/eval-gate.test.ts` без живых моделей. `--gate --dry` отклоняется: сравнивать
+нечего.
 
 `reportPath`/`stdoutPath` — исторические имена артефактов: их локальное
 существование не требуется и сеткой не проверяется (файлы остались под исходными
