@@ -28,6 +28,11 @@ export interface SnapshotFile {
 export interface SnapshotLimits {
   readonly maxFiles: number
   readonly maxFileBytes: number
+  /**
+   * Total bytes that may be hashed across the whole snapshot (default 256 MiB).
+   * Optional for backward compatibility; absent means `DEFAULT_LIMITS.maxTotalBytes`.
+   */
+  readonly maxTotalBytes?: number
 }
 
 export interface SnapshotSuccess {
@@ -54,7 +59,14 @@ export type SnapshotOutcome = SnapshotSuccess | SnapshotFailure
 /** Directory names excluded unless the caller passes its own list. */
 export const DEFAULT_EXCLUDE: readonly string[] = ["node_modules", ".git", ".ae"]
 
-export const DEFAULT_LIMITS: SnapshotLimits = { maxFiles: 5000, maxFileBytes: 50 * 1024 * 1024 }
+export const DEFAULT_LIMITS: SnapshotLimits = {
+  maxFiles: 5000,
+  maxFileBytes: 50 * 1024 * 1024,
+  maxTotalBytes: 256 * 1024 * 1024,
+}
+
+/** Default wall-clock bound for one snapshot; `0` disables the bound. */
+export const DEFAULT_SNAPSHOT_TIMEOUT_MS = 30_000
 
 function abortError(): Error {
   const error = new Error("snapshot aborted")
@@ -134,19 +146,46 @@ export interface SnapshotOptions {
   readonly exclude?: readonly string[]
   readonly limits?: SnapshotLimits
   readonly signal?: AbortSignal
+  /**
+   * Wall-clock bound for the whole walk, in ms. When it expires the snapshot
+   * fails with `E_ABORTED` (a partial aggregate is never returned). Default
+   * `DEFAULT_SNAPSHOT_TIMEOUT_MS` (30 s); `0` disables the bound.
+   */
+  readonly timeoutMs?: number
 }
 
 /**
  * Walk `root` and hash every regular file. Symlinks (to files or directories)
  * are skipped: they would make the aggregate depend on the environment. The
  * walk aborts as soon as any limit is exceeded — a truncated snapshot would
- * silently produce a wrong aggregate.
+ * silently produce a wrong aggregate. An external `signal` and the internal
+ * `timeoutMs` both end the walk with `E_ABORTED`.
  */
 export async function snapshotTree(options: SnapshotOptions): Promise<SnapshotOutcome> {
   const root = options.root
   const exclude = options.exclude ?? DEFAULT_EXCLUDE
   const limits = options.limits ?? DEFAULT_LIMITS
-  const signal = options.signal
+  const maxTotalBytes = limits.maxTotalBytes ?? DEFAULT_LIMITS.maxTotalBytes ?? Number.MAX_SAFE_INTEGER
+  const configuredTimeout = options.timeoutMs ?? DEFAULT_SNAPSHOT_TIMEOUT_MS
+  const timeoutMs =
+    typeof configuredTimeout === "number" && Number.isFinite(configuredTimeout) && configuredTimeout > 0
+      ? configuredTimeout
+      : 0
+  const controller = new AbortController()
+  let timedOut = false
+  let timer: ReturnType<typeof setTimeout> | undefined
+  const external = options.signal
+  const onExternalAbort = (): void => controller.abort()
+  if (external?.aborted === true) controller.abort()
+  else external?.addEventListener("abort", onExternalAbort, { once: true })
+  if (timeoutMs > 0) {
+    timer = setTimeout(() => {
+      timedOut = true
+      controller.abort()
+    }, timeoutMs)
+    ;(timer as { unref?: () => void }).unref?.()
+  }
+  const signal = controller.signal
   try {
     throwIfAborted(signal)
     const rootStat = await stat(root).catch(() => undefined)
@@ -154,6 +193,7 @@ export async function snapshotTree(options: SnapshotOptions): Promise<SnapshotOu
     if (!rootStat.isDirectory()) return { code: "E_NOT_FOUND", message: `path is not a directory: ${root}` }
 
     const files: SnapshotFile[] = []
+    let totalBytes = 0
     const visit = async (directory: string, prefix: string): Promise<void> => {
       throwIfAborted(signal)
       const entries = await readdir(directory, { withFileTypes: true })
@@ -172,10 +212,20 @@ export async function snapshotTree(options: SnapshotOptions): Promise<SnapshotOu
         if (size > limits.maxFileBytes) {
           throw new LimitError("E_LIMIT_BYTES", `${relativePath} is ${size} bytes, limit is ${limits.maxFileBytes}`)
         }
+        if (totalBytes + size > maxTotalBytes) {
+          throw new LimitError(
+            "E_LIMIT_BYTES",
+            `snapshot would hash ${totalBytes + size} bytes, total limit is ${maxTotalBytes}`,
+          )
+        }
         if (files.length >= limits.maxFiles) {
           throw new LimitError("E_LIMIT_FILES", `more than ${limits.maxFiles} files under ${root}`)
         }
         const { sha256, bytes } = await hashFile(absolutePath, signal)
+        totalBytes += bytes
+        if (totalBytes > maxTotalBytes) {
+          throw new LimitError("E_LIMIT_BYTES", `snapshot hashed ${totalBytes} bytes, total limit is ${maxTotalBytes}`)
+        }
         files.push({ path: relativePath, sha256, bytes })
       }
     }
@@ -185,7 +235,15 @@ export async function snapshotTree(options: SnapshotOptions): Promise<SnapshotOu
     return { root, files, aggregate: aggregateOf(files) }
   } catch (error) {
     if (error instanceof LimitError) return { code: error.code, message: error.message }
-    if (error instanceof Error && error.name === "AbortError") return { code: "E_ABORTED", message: "snapshot aborted" }
+    if (error instanceof Error && error.name === "AbortError") {
+      return {
+        code: "E_ABORTED",
+        message: timedOut ? `snapshot timed out after ${timeoutMs} ms` : "snapshot aborted",
+      }
+    }
     return { code: "E_INTERNAL", message: error instanceof Error ? error.message : String(error) }
+  } finally {
+    if (timer !== undefined) clearTimeout(timer)
+    external?.removeEventListener("abort", onExternalAbort)
   }
 }

@@ -44,7 +44,7 @@ import type { EventJournal } from "./event-journal"
 import type { ProtocolGuardReport } from "./protocol-guard"
 import { checkReport, type JsonSchemaNode, type ValidationCode } from "./report-schema"
 import { compactionLimitReached, type SessionBudgetReport } from "./session-budget"
-import { DEFAULT_EXCLUDE, isSnapshotFailure, snapshotTree } from "./snapshot"
+import { DEFAULT_EXCLUDE, DEFAULT_LIMITS, isSnapshotFailure, snapshotTree } from "./snapshot"
 
 /** Tool namespace; canonical calls are `tools.orch_uni.<name>`. */
 export const TOOL_NAMESPACE = "orch_uni"
@@ -309,6 +309,14 @@ const SNAPSHOT_INPUT = {
     allowOutside: {
       type: "boolean",
       description: "Opt-in: allow a path outside the location directory. Default false (typed E_OUT_OF_ROOT, no scan).",
+    },
+    max_total_bytes: {
+      type: "number",
+      description: "Total bytes that may be hashed across the snapshot. Default: 268435456 (256 MiB).",
+    },
+    timeout_ms: {
+      type: "number",
+      description: "Wall-clock bound for the whole snapshot in ms. Default: 30000; 0 disables the bound.",
     },
   },
 } as const
@@ -593,6 +601,31 @@ async function listChildren(listFn: SessionListFn, parentID: string, signal: Abo
     : { children: collected, truncated: true, next: cursor }
 }
 
+/** Default cap of the plugin-scoped session index. */
+export const MAX_SESSION_INDEX_ENTRIES = 5000
+
+/** Default coalescing delay for index writes (one storage write per burst). */
+export const DEFAULT_SESSION_INDEX_FLUSH_MS = 50
+
+export interface SessionIndexOptions {
+  /** Cap of known child entries; the oldest entry is evicted first. Default 5000. */
+  readonly maxEntries?: number
+  /** Write coalescing delay in ms; `0` still batches within the current timer tick. */
+  readonly flushDelayMs?: number
+}
+
+/** Read-only diagnostics of the index, exposed by `sessions` and `session_stats`. */
+export interface SessionIndexState {
+  readonly size: number
+  readonly maxEntries: number
+  /** Entries dropped by the cap (newest entries are kept). */
+  readonly evicted: number
+  /** `true` when some indexed children were dropped; listings are then incomplete. */
+  readonly partial: boolean
+  /** Alias of `partial` with the listing vocabulary (`sessions` uses `truncated`). */
+  readonly truncated: boolean
+}
+
 /**
  * Plugin-scoped child-session index: `child sessionID → parentID`.
  *
@@ -605,27 +638,62 @@ async function listChildren(listFn: SessionListFn, parentID: string, signal: Abo
  * per-child details (agent/model/cost/tokens/title/time) are read from
  * `ctx.session.get()` at query time.
  *
+ * The index is bounded (`maxEntries`, default 5000): recording a new child when
+ * the cap is reached drops the oldest entry and increments `evicted`, so the
+ * newest (active) children stay addressable. Writes are coalesced — one storage
+ * write per burst instead of one full-map write per `record` — and `flush()`
+ * awaits the pending write (the `sessions` tool flushes before answering, and
+ * cleanup flushes on unload).
+ *
  * Limits are reported by the tool (`authoritative: false` + `limitations`):
- * sessions created before the plugin started are not indexed, and the index is
- * not a substitute for a real listing API.
+ * sessions created before the plugin started are not indexed, the index is not
+ * a substitute for a real listing API, and `partial: true`/`truncated: true`
+ * warn that the cap dropped entries.
  */
 export class SessionIndex {
   private readonly entries = new Map<string, string>()
+  private readonly maxEntries: number
+  private readonly flushDelayMs: number
   private loaded = false
   private loading: Promise<void> | undefined
+  private dirty = false
+  private evicted = 0
+  private timer: ReturnType<typeof setTimeout> | undefined
+  private writing: Promise<void> | undefined
 
-  constructor(private readonly storage: Plugin.Context["storage"]) {}
+  constructor(
+    private readonly storage: Plugin.Context["storage"],
+    options: SessionIndexOptions = {},
+  ) {
+    const cap = options.maxEntries
+    this.maxEntries =
+      typeof cap === "number" && Number.isFinite(cap) && cap >= 1 ? Math.floor(cap) : MAX_SESSION_INDEX_ENTRIES
+    const delay = options.flushDelayMs
+    this.flushDelayMs =
+      typeof delay === "number" && Number.isFinite(delay) && delay >= 0
+        ? Math.floor(delay)
+        : DEFAULT_SESSION_INDEX_FLUSH_MS
+  }
 
   async ensureLoaded(): Promise<void> {
     if (this.loaded) return
     this.loading ??= (async () => {
       const raw = await this.storage.get(SESSION_INDEX_KEY).catch(() => undefined)
       if (typeof raw === "object" && raw !== null && !Array.isArray(raw)) {
-        const children = (raw as { children?: unknown }).children
+        const document = raw as { children?: unknown; evicted?: unknown }
+        const children = document.children
         if (typeof children === "object" && children !== null && !Array.isArray(children)) {
+          const valid: Array<readonly [string, string]> = []
           for (const [child, parent] of Object.entries(children as Record<string, unknown>)) {
-            if (typeof parent === "string" && parent !== "") this.entries.set(child, parent)
+            if (typeof parent === "string" && parent !== "") valid.push([child, parent])
           }
+          const storedEvicted =
+            typeof document.evicted === "number" && Number.isFinite(document.evicted) && document.evicted >= 0
+              ? Math.floor(document.evicted)
+              : 0
+          const overflow = Math.max(0, valid.length - this.maxEntries)
+          for (const [child, parent] of valid.slice(overflow)) this.entries.set(child, parent)
+          this.evicted = storedEvicted + overflow
         }
       }
       this.loaded = true
@@ -633,20 +701,66 @@ export class SessionIndex {
     await this.loading
   }
 
-  private persist(): Promise<void> {
-    return this.storage
-      .set(SESSION_INDEX_KEY, { version: 1, children: { ...Object.fromEntries(this.entries) } })
-      .catch(() => undefined)
+  /** Coalesce writes: a burst of records produces one storage write. */
+  private schedule(): void {
+    this.dirty = true
+    if (this.timer !== undefined) return
+    this.timer = setTimeout(() => {
+      this.timer = undefined
+      void this.flush()
+    }, this.flushDelayMs)
+    ;(this.timer as { unref?: () => void }).unref?.()
+  }
+
+  /** Persist the current index once; awaits an in-flight write. Never throws. */
+  async flush(): Promise<void> {
+    if (this.timer !== undefined) {
+      clearTimeout(this.timer)
+      this.timer = undefined
+    }
+    if (this.writing !== undefined) {
+      await this.writing.catch(() => undefined)
+    }
+    if (!this.dirty) return
+    this.dirty = false
+    const write = this.storage
+      .set(SESSION_INDEX_KEY, {
+        version: 2,
+        children: { ...Object.fromEntries(this.entries) },
+        evicted: this.evicted,
+      })
+      .catch(() => {
+        // Fail-open: a storage failure keeps the in-memory index; the next
+        // record/flush retries.
+        this.dirty = true
+      })
+    this.writing = write
+    try {
+      await write
+    } finally {
+      if (this.writing === write) this.writing = undefined
+    }
   }
 
   async record(childID: string, parentID: string): Promise<void> {
     if (this.entries.get(childID) === parentID) return
+    if (!this.entries.has(childID) && this.entries.size >= this.maxEntries) {
+      // Newest wins: the oldest child is evicted, which keeps the children of
+      // the current run addressable on a long-lived server.
+      const oldest = this.entries.keys().next().value
+      if (oldest !== undefined) {
+        this.entries.delete(oldest)
+        this.evicted += 1
+      }
+    }
     this.entries.set(childID, parentID)
-    await this.persist()
+    this.schedule()
+    await Promise.resolve()
   }
 
   async forget(sessionID: string): Promise<void> {
-    if (this.entries.delete(sessionID)) await this.persist()
+    if (this.entries.delete(sessionID)) this.schedule()
+    await Promise.resolve()
   }
 
   /** Known direct children of `parentID`, in insertion order. */
@@ -658,6 +772,21 @@ export class SessionIndex {
 
   get size(): number {
     return this.entries.size
+  }
+
+  get state(): SessionIndexState {
+    return {
+      size: this.entries.size,
+      maxEntries: this.maxEntries,
+      evicted: this.evicted,
+      partial: this.evicted > 0,
+      truncated: this.evicted > 0,
+    }
+  }
+
+  /** Drop the pending timer and wait for the current write (used on cleanup). */
+  async close(): Promise<void> {
+    await this.flush()
   }
 }
 
@@ -816,6 +945,8 @@ export interface RegisterAuditToolsOptions {
   readonly journal?: EventJournal
   /** Warning channel of the plugin entry; a rejected compatibility alias is reported here. */
   readonly warn?: (message: string) => void
+  /** Test seam: an existing session index (the plugin always creates its own). */
+  readonly sessionIndex?: SessionIndex
 }
 
 /**
@@ -833,7 +964,7 @@ export async function registerAuditTools(
   const directory = context.location.directory
   const session = context.session
   const warn = options.warn ?? (() => {})
-  const index = new SessionIndex(context.storage)
+  const index = options.sessionIndex ?? new SessionIndex(context.storage)
   await index.ensureLoaded()
   const subscription = new AbortController()
   const indexed = startSessionIndexSubscription(context, index, subscription.signal)
@@ -945,13 +1076,25 @@ export async function registerAuditTools(
   ): Promise<{ content: string }> => {
     const record = asRecord(input)
     if (record === undefined) return failure("E_INPUT", 'input must be an object with a "path" field')
-    const { path: target, exclude, allowOutside } = record
+    const { path: target, exclude, allowOutside, max_total_bytes, timeout_ms } = record
     if (typeof target !== "string" || target === "") return failure("E_INPUT", '"path" must be a non-empty string')
     if (exclude !== undefined && (!Array.isArray(exclude) || exclude.some((item) => typeof item !== "string"))) {
       return failure("E_INPUT", '"exclude" must be an array of strings')
     }
     if (allowOutside !== undefined && typeof allowOutside !== "boolean") {
       return failure("E_INPUT", '"allowOutside" must be a boolean')
+    }
+    if (
+      max_total_bytes !== undefined &&
+      (typeof max_total_bytes !== "number" || !Number.isFinite(max_total_bytes) || max_total_bytes <= 0)
+    ) {
+      return failure("E_INPUT", '"max_total_bytes" must be a positive number')
+    }
+    if (
+      timeout_ms !== undefined &&
+      (typeof timeout_ms !== "number" || !Number.isFinite(timeout_ms) || timeout_ms < 0)
+    ) {
+      return failure("E_INPUT", '"timeout_ms" must be a non-negative number')
     }
     const root = resolveRoot(directory, target)
     if (allowOutside !== true && (await escapesRoot(directory, root))) {
@@ -960,6 +1103,8 @@ export async function registerAuditTools(
     const outcome = await snapshotTree({
       root,
       exclude: [...new Set([...DEFAULT_EXCLUDE, ...((exclude as string[] | undefined) ?? [])])],
+      ...(max_total_bytes === undefined ? {} : { limits: { ...DEFAULT_LIMITS, maxTotalBytes: max_total_bytes } }),
+      ...(timeout_ms === undefined ? {} : { timeoutMs: timeout_ms }),
       signal: toolContext.signal,
     })
     if (isSnapshotFailure(outcome)) return failure(outcome.code, outcome.message)
@@ -1107,6 +1252,9 @@ export async function registerAuditTools(
     }
     const parentID = (sessionID as string | undefined) ?? toolContext.sessionID
     if (toolContext.signal.aborted) return failure("E_ABORTED", "listing aborted")
+    // Persist any pending index writes before enumerating, so a just-created
+    // child is both listed and durable. Clean index → no storage write.
+    await index.flush()
 
     const listFn = sessionMethod<SessionListFn>(session, "list")
     const getFn = sessionMethod<SessionGetFn>(session, "get")
@@ -1194,32 +1342,42 @@ export async function registerAuditTools(
       }
       const truncated = truncatedPages.length > 0
       const totals = recursive === true ? sessionTotals(children) : undefined
+      const indexState = index.state
+      const indexTruncated = listFn === undefined && indexState.partial
       return json({
         sessionID: parentID,
         recursive: recursive === true,
         source,
         authoritative: listFn !== undefined && !truncated,
         indexSize: index.size,
+        sessionIndex: indexState,
         ...(listFn === undefined
           ? {
               limitations: [
                 "children are indexed from `session.created` events: sessions created before this plugin instance started are not listed",
                 "an event gap (plugin unloaded/reloaded during a run) hides children created in that window",
                 "agent/model/cost/tokens/title/time are read from session.get() at call time",
+                ...(indexTruncated
+                  ? [
+                      `the session index is capped at ${indexState.maxEntries} entries; ` +
+                        `${indexState.evicted} oldest entries were evicted and are not listed`,
+                    ]
+                  : []),
               ],
             }
           : {}),
         count: children.length,
         ...(totals === undefined ? {} : { totals: truncated ? { ...totals, partial: true } : totals }),
-        ...(truncated
+        ...(truncated || indexTruncated
           ? {
               partial: true,
               truncated: true,
-              next: truncatedPages,
+              ...(truncated ? { next: truncatedPages } : {}),
               limits: {
                 pageSize: SESSIONS_PAGE_SIZE,
                 maxPages: SESSIONS_MAX_PAGES,
                 maxSessions: SESSIONS_PAGE_SIZE * SESSIONS_MAX_PAGES,
+                ...(indexTruncated ? { indexMaxEntries: indexState.maxEntries, indexEvicted: indexState.evicted } : {}),
               },
             }
           : {}),
@@ -1269,6 +1427,7 @@ export async function registerAuditTools(
       available: false,
     }
     const persistence = budget.persistence?.() ?? { available: false }
+    const memory = budget.memory?.()
     const getFn = sessionMethod<SessionGetFn>(session, "get")
     if (getFn === undefined && !tracked) {
       return failure(
@@ -1328,6 +1487,7 @@ export async function registerAuditTools(
         auditBudget: { ...budget.config.auditBudget },
         autoCompact: { enabled: autoCompact.enabled, available: autoCompact.available },
         persistence: { available: persistence.available },
+        ...(memory === undefined ? {} : { memory }),
         ...(budget.costPolicy === undefined ? {} : { costPolicy: { ...budget.costPolicy } }),
       },
       overBudget: counters.promptTokensMax > sessionConfig.promptTokensSoft,
@@ -1343,6 +1503,7 @@ export async function registerAuditTools(
       guard,
       journal,
       protocol: protocol ?? null,
+      sessionIndex: index.state,
       ...(getFn === undefined
         ? { session: null, limitations: ["session.get is unavailable in this build"] }
         : info === undefined
@@ -1398,7 +1559,9 @@ export async function registerAuditTools(
         description:
           'Canonical call: tools.orch_uni.snapshot({ path: "." }). ' +
           "Deterministic revision of a directory tree: per-file sha256 + aggregate hash of sorted `<path>\\0<sha256>\\n` lines. " +
-          "Read-only, excludes node_modules/.git/.ae by default, limits 5000 files and 50 MiB per file.",
+          "Read-only, excludes node_modules/.git/.ae by default, limits 5000 files, 50 MiB per file, 256 MiB in total " +
+          "and 30 s wall-clock; a limit or timeout fails the whole snapshot (E_LIMIT_FILES|E_LIMIT_BYTES|E_ABORTED), " +
+          "never returning a partial aggregate.",
         input: SNAPSHOT_INPUT,
         options: { namespace: TOOL_NAMESPACE, codemode: true },
         execute: snapshotTool,
@@ -1410,7 +1573,10 @@ export async function registerAuditTools(
           "List child sessions of a session (sessionID, parentID, agent, model, title, cost, tokens {input, output, " +
           "reasoning, cacheRead, cacheWrite, total}, cacheHitRate, created, updated). A child whose session.get failed " +
           "carries unavailable:true and zero tokens. Defaults to the calling session; `recursive: true` walks the whole " +
-          "subtree and adds `totals` (cost, tokens, cacheHitRate, partial, missing) summed over the children. Read-only.",
+          "subtree and adds `totals` (cost, tokens, cacheHitRate, partial, missing) summed over the children. " +
+          "`sessionIndex` reports the bounded child index ({size, maxEntries, evicted, partial, truncated}); the index keeps the " +
+          "newest 5000 entries and flags a capped listing with partial:true/truncated:true plus `limits.indexMaxEntries`. " +
+          "Read-only.",
         input: SESSIONS_INPUT,
         options: { namespace: TOOL_NAMESPACE, codemode: true },
         execute: sessionsTool,
@@ -1433,9 +1599,13 @@ export async function registerAuditTools(
           "calls under block/handoff), `sessionOutputStop`/`sessionOutputBlocked` (the session output budget and " +
           "refused calls under it), `estimatePartial` (input.tools had an unknown shape and was left out), " +
           "`persisted`/`instanceCount`/`partial` (stored counters merged across plugin instances), " +
+          "`evicted`/`evictedMessages`/`messagesTracked` (bounded in-memory maps; eviction makes the report partial), " +
           "`costPolicyWarnings`, and the configured limits (including `limits.hardPromptTokens`, " +
           "`limits.maxCharsPerSession`, `limits.sessionMode`, `limits.advisoryChars`, " +
-          "`limits.costGuard`, `limits.auditBudget`, `limits.autoCompact`, `limits.persistence`) and toolsPerTurn. " +
+          "`limits.costGuard`, `limits.auditBudget`, `limits.autoCompact`, `limits.persistence`, " +
+          "`limits.memory` {maxSessions, trackedSessions, evictedSessions, maxMessagesPerSession, maxDeletedSessions, " +
+          "deletedSessions}) and toolsPerTurn. `sessionIndex` reports the bounded child index " +
+          "({size, maxEntries, evicted, partial, truncated}). " +
           "The optional `journal` field carries the persisted protocol events " +
           "({available, counts, events}); it is available:false when journaling is off or storage failed, never an " +
           "E_NOT_FOUND. The `protocol` field carries the loop/artifact snapshot of the protocol guard ({loop, writes, " +
@@ -1499,6 +1669,9 @@ export async function registerAuditTools(
     if (disposed) return
     disposed = true
     subscription.abort()
+    // Persist the last recorded children before releasing the instance; the
+    // write is coalesced and fail-open, so a dead storage cannot hang unload.
+    await index.flush()
     await toolsRegistration.dispose()
   }
 }

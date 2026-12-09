@@ -130,8 +130,11 @@ with the persisted `session-state` record (`persisted`, `instanceCount`,
 configured limits; historical runs are counted from the session database on the
 project side. Its optional `journal` field keeps the protocol facts
 (reminders, compactions, commands, validations) across plugin reloads: `counts`
-is all-time, `events` is the newest 200, and a missing or failed journal is
-`available: false`, not an error.
+is all-time, `events` is the newest 200 (pruned by age/size; a pruned list sets
+`partial: true`), and a missing or failed journal is `available: false`, not an
+error. The in-memory maps are bounded (2000 sessions, 10 000 messages per
+session, 10 000 tombstones); an eviction marks the session/usage `partial`
+instead of pretending the counters are exact.
 
 ## 8. Guard
 

@@ -21,6 +21,7 @@ import {
   normalizeAgent,
   type ProtocolGuard,
   type ProtocolGuardConfig,
+  type ProtocolGuardRuntime,
   readProtocolGuardOptions,
 } from "../lib/protocol-guard"
 import { DEFAULT_COST_GUARD } from "../lib/session-budget"
@@ -100,6 +101,8 @@ interface HarnessOptions {
   readonly subscribeStream?: unknown
   /** Extra `session.get` fields by session id (parentID/agent). */
   readonly sessionInfo?: Record<string, { readonly parentID?: string; readonly agent?: string }>
+  /** Test seams for the guard (artifact cache TTL/clock). */
+  readonly runtime?: ProtocolGuardRuntime
 }
 
 interface SessionHarness {
@@ -223,7 +226,7 @@ async function setup(options: HarnessOptions = {}): Promise<SessionHarness> {
     { ...DEFAULT_PROTOCOL_GUARD, ...options.config },
     options.locale ?? "en",
     (message) => warnings.push(message),
-    journal === undefined ? {} : { journal },
+    { ...(journal === undefined ? {} : { journal }), ...options.runtime },
   )
   guards.push(guard)
 
@@ -951,6 +954,9 @@ describe("protocol guard: session_stats protocol field", () => {
       persisted: false,
       instanceCount: 1,
       partial: false,
+      evicted: false,
+      evictedMessages: 0,
+      messagesTracked: 0,
       costPolicyWarnings: 0,
       errors: 0,
       toolCallsByTool: {},
@@ -1040,5 +1046,86 @@ describe("protocol guard: session_stats protocol field", () => {
     const plain = await runTool(without, "orch_uni_session_stats", { sessionID: "ses_test" })
     expect(plain).toHaveProperty("protocol", null)
     without.dispose()
+  })
+})
+
+describe("protocol guard: incremental scans", () => {
+  test("a root classification visits only its children, not every known session", async () => {
+    const harness = await setup()
+    await createAuditLoop(harness)
+    for (let index = 0; index < 50; index += 1) {
+      await harness.push(
+        created(`ses_other_${index}`, {
+          parentID: "ses_other_root",
+          agent: "empiric",
+          created: 100 + index,
+        }),
+      )
+    }
+    const before = harness.guard.diagnostics()
+    await harness.push(terminal(harness.sessionID))
+    const after = harness.guard.diagnostics()
+    // Exactly the root's three children were examined; the 50 unrelated
+    // sessions were never walked by updateLoop.
+    expect(after.loopVisits - before.loopVisits).toBe(3)
+    expect(after.sessions).toBe(54)
+    expect(after.childLinks).toBe(53)
+    expect(after.childLinks).toBeLessThan(after.sessions)
+  })
+
+  test("the artifact scan is cached for the next context and invalidated by an edit", async () => {
+    let clock = 1_000_000
+    const harness = await setup({ runtime: { artifactCacheTtlMs: 1000, now: () => clock } })
+    await createAuditLoop(harness)
+    harness.guard.recordWrite({
+      sessionID: `${harness.sessionID}_fix`,
+      agent: "fix-runner",
+      action: "edit",
+      resources: ["src/x.ts"],
+      effect: "allow",
+    })
+    await harness.push(terminal(harness.sessionID))
+    const scanned = harness.guard.diagnostics()
+    expect(scanned.artifactScans).toBe(1)
+    expect(scanned.artifactCacheSize).toBe(1)
+
+    // The next context re-validates the pending artifact warning within the TTL:
+    // the directory signature is unchanged, so the cached scan is reused.
+    clock += 100
+    await harness.context(harness.sessionID)
+    const cached = harness.guard.diagnostics()
+    expect(cached.artifactScans).toBe(1)
+    expect(cached.artifactCacheHits).toBeGreaterThanOrEqual(1)
+
+    // Any edit invalidates the cached truth for that directory.
+    harness.guard.recordWrite({
+      sessionID: `${harness.sessionID}_fix`,
+      agent: "fix-runner",
+      action: "edit",
+      resources: ["reports/metadata.md"],
+      effect: "allow",
+    })
+    expect(harness.guard.diagnostics().artifactCacheSize).toBe(0)
+  })
+
+  test("session.deleted drops the session's cache entry and child links", async () => {
+    const harness = await setup()
+    await createAuditLoop(harness)
+    harness.guard.recordWrite({
+      sessionID: `${harness.sessionID}_fix`,
+      agent: "fix-runner",
+      action: "edit",
+      resources: ["src/x.ts"],
+      effect: "allow",
+    })
+    await harness.push(terminal(harness.sessionID))
+    expect(harness.guard.diagnostics().artifactCacheSize).toBe(1)
+    await harness.push({ id: "ev-delete-root", type: "session.deleted", data: { sessionID: harness.sessionID } })
+    const after = harness.guard.diagnostics()
+    expect(after.artifactCacheSize).toBe(0)
+    // The deleted root's child bucket is gone; children records remain until
+    // their own delete events, but the loop index no longer points at them.
+    expect(after.childLinks).toBe(0)
+    expect(await harness.guard.snapshot(harness.sessionID)).toBeUndefined()
   })
 })

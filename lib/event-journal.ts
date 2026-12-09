@@ -34,14 +34,22 @@ import type { Plugin } from "@opencode/plugin"
 /** Storage key prefix; the session id is appended verbatim. */
 export const JOURNAL_KEY_PREFIX = "orchestrator.uni/session-journal/v1/"
 
-/** Journal defaults: on, newest 200 events per session. */
+/** Journal defaults: on, newest 200 events per session, 30 days, 256 KiB per document. */
 export const DEFAULT_SESSION_JOURNAL = {
   enabled: true,
   maxEvents: 200,
+  /** Events older than this are pruned; `0` disables the age bound. */
+  maxAgeMs: 30 * 24 * 60 * 60 * 1000,
+  /** Serialized size bound of one session document; `0` disables the size bound. */
+  maxBytes: 256 * 1024,
 } as const
 
 /** Hard ceiling for `options.sessionJournal.maxEvents`; a typo must not grow storage without bound. */
 export const MAX_JOURNAL_EVENTS = 10_000
+
+/** Hard ceiling for `options.sessionJournal.maxAgeMs` (365 days) and `maxBytes` (1 MiB). */
+export const MAX_JOURNAL_AGE_MS = 365 * 24 * 60 * 60 * 1000
+export const MAX_JOURNAL_BYTES = 1024 * 1024
 
 /** Default bound on `flush()`: plugin unload must not hang on a dead storage. */
 export const DEFAULT_JOURNAL_FLUSH_TIMEOUT_MS = 2000
@@ -49,6 +57,10 @@ export const DEFAULT_JOURNAL_FLUSH_TIMEOUT_MS = 2000
 export interface SessionJournalConfig {
   readonly enabled: boolean
   readonly maxEvents: number
+  /** Optional for backward compatibility; defaults to `DEFAULT_SESSION_JOURNAL.maxAgeMs`. */
+  readonly maxAgeMs?: number
+  /** Optional for backward compatibility; defaults to `DEFAULT_SESSION_JOURNAL.maxBytes`. */
+  readonly maxBytes?: number
 }
 
 /** Protocol facts the journal understands; anything else is refused. */
@@ -125,6 +137,8 @@ export interface JournalDocument {
   readonly v: 1
   readonly counts: Readonly<Record<string, number>>
   readonly events: readonly JournalEvent[]
+  /** Cumulative number of events dropped by the age/size/ring bounds. */
+  readonly pruned?: number
 }
 
 /** What `read()` returns; `available: false` means journaling is off or storage failed. */
@@ -132,6 +146,11 @@ export interface JournalSnapshot {
   readonly available: boolean
   readonly counts: Readonly<Record<string, number>>
   readonly events: readonly JournalEvent[]
+  /**
+   * `true` when some events were dropped by the age/size/ring bounds: `counts`
+   * is still the all-time aggregate, but `events` is not the full history.
+   */
+  readonly partial?: boolean
 }
 
 type Warn = (message: string) => void
@@ -278,6 +297,57 @@ function emptyDocument(): JournalDocument {
   return { v: 1, counts: {}, events: [] }
 }
 
+/** UTF-8 byte length without Buffer: the journal must stay platform-neutral. */
+function utf8Bytes(value: string): number {
+  return new TextEncoder().encode(value).length
+}
+
+interface PruneResult {
+  readonly events: JournalEvent[]
+  /** Events dropped by this pass (age, ring or byte bound). */
+  readonly dropped: number
+}
+
+/**
+ * Apply the age, ring and byte bounds to an event list. The counts are never
+ * touched: they stay the all-time aggregate even when every event is pruned.
+ */
+function pruneEvents(
+  events: readonly JournalEvent[],
+  counts: Readonly<Record<string, number>>,
+  config: SessionJournalConfig,
+  now: number,
+): PruneResult {
+  const maxEvents = config.maxEvents
+  const maxAgeMs = config.maxAgeMs ?? DEFAULT_SESSION_JOURNAL.maxAgeMs
+  const maxBytes = config.maxBytes ?? DEFAULT_SESSION_JOURNAL.maxBytes
+  const cutoff = maxAgeMs > 0 ? now - maxAgeMs : undefined
+  let kept: JournalEvent[] = []
+  let dropped = 0
+  for (const event of events) {
+    if (cutoff !== undefined && event.at < cutoff) {
+      dropped += 1
+      continue
+    }
+    kept.push(event)
+  }
+  if (kept.length > maxEvents) {
+    dropped += kept.length - maxEvents
+    kept = kept.slice(-maxEvents)
+  }
+  if (maxBytes > 0) {
+    // Drop the oldest events first; each pass re-measures the serialized
+    // document, so a many-event document is reduced to a size that fits.
+    while (kept.length > 0) {
+      const bytes = utf8Bytes(JSON.stringify({ v: 1, counts, events: kept }))
+      if (bytes <= maxBytes) break
+      kept.shift()
+      dropped += 1
+    }
+  }
+  return { events: kept, dropped }
+}
+
 /** Parse a stored value, dropping anything that is not a valid event/count. */
 function parseDocument(raw: unknown): JournalDocument | undefined {
   const record = asRecord(raw)
@@ -300,7 +370,8 @@ function parseDocument(raw: unknown): JournalDocument | undefined {
       if (event !== undefined) events.push(event)
     }
   }
-  return { v: 1, counts, events }
+  const pruned = isCount(record.pruned) ? record.pruned : 0
+  return { v: 1, counts, events, pruned }
 }
 
 function journalKey(sessionID: string): string {
@@ -316,6 +387,7 @@ export class EventJournal {
   readonly enabled: boolean
   private readonly storage: Plugin.Context["storage"]
   private readonly warn: Warn
+  private readonly now: () => number
   /** One promise chain per session; keeps read-modify-write ordered. */
   private readonly chains = new Map<string, Promise<void>>()
   private failed = false
@@ -325,11 +397,18 @@ export class EventJournal {
     storage: Plugin.Context["storage"],
     config: SessionJournalConfig = DEFAULT_SESSION_JOURNAL,
     warn: Warn = () => {},
+    now: () => number = Date.now,
   ) {
     this.storage = storage
-    this.config = config
+    this.config = {
+      enabled: config.enabled,
+      maxEvents: config.maxEvents,
+      maxAgeMs: config.maxAgeMs ?? DEFAULT_SESSION_JOURNAL.maxAgeMs,
+      maxBytes: config.maxBytes ?? DEFAULT_SESSION_JOURNAL.maxBytes,
+    }
     this.enabled = config.enabled
     this.warn = warn
+    this.now = now
   }
 
   /** `false` after the first storage failure: the journal fails open and stays off. */
@@ -363,10 +442,14 @@ export class EventJournal {
       const document = parseDocument(raw) ?? emptyDocument()
       const counts = { ...document.counts }
       counts[event.kind] = (counts[event.kind] ?? 0) + 1
-      const events = [...document.events, event]
-      const maxEvents = this.config.maxEvents
-      while (events.length > maxEvents) events.shift()
-      await this.storage.set(journalKey(sessionID), { v: 1, counts, events })
+      const appended = [...document.events, event]
+      const pruned = pruneEvents(appended, counts, this.config, this.now())
+      await this.storage.set(journalKey(sessionID), {
+        v: 1,
+        counts,
+        events: pruned.events,
+        pruned: (document.pruned ?? 0) + pruned.dropped,
+      })
     } catch (error) {
       this.fail(error)
     }
@@ -379,7 +462,7 @@ export class EventJournal {
   append(sessionID: string, event: JournalEventInput): Promise<void> {
     if (!this.enabled || this.failed) return Promise.resolve()
     if (typeof sessionID !== "string" || sessionID === "") return Promise.resolve()
-    const sanitized = sanitizeEvent(event)
+    const sanitized = sanitizeEvent(event, this.now())
     if (sanitized === undefined) return Promise.resolve()
     return this.enqueue(sessionID, () => this.commit(sessionID, sanitized))
   }
@@ -396,7 +479,17 @@ export class EventJournal {
       if (raw === undefined) return empty
       const document = parseDocument(raw)
       if (document === undefined) return empty
-      return { available: true, counts: document.counts, events: document.events }
+      // Apply the current bounds to the view as well: a journal written under a
+      // larger budget must not hand old events to a caller. The stored document
+      // is pruned on the next append; reading never writes.
+      const view = pruneEvents(document.events, document.counts, this.config, this.now())
+      const partial = view.dropped > 0 || (document.pruned ?? 0) > 0
+      return {
+        available: true,
+        counts: document.counts,
+        events: view.events,
+        ...(partial ? { partial: true } : {}),
+      }
     } catch (error) {
       this.fail(error)
       return empty
@@ -458,6 +551,24 @@ function maxEventsOption(value: unknown, warn: Warn): number {
   return Math.min(MAX_JOURNAL_EVENTS, Math.floor(value))
 }
 
+function maxAgeOption(value: unknown, warn: Warn): number {
+  if (value === undefined) return DEFAULT_SESSION_JOURNAL.maxAgeMs
+  if (typeof value !== "number" || !Number.isFinite(value) || value < 0) {
+    warn(`options.sessionJournal.maxAgeMs: expected a number >= 0, using ${DEFAULT_SESSION_JOURNAL.maxAgeMs}`)
+    return DEFAULT_SESSION_JOURNAL.maxAgeMs
+  }
+  return Math.min(MAX_JOURNAL_AGE_MS, Math.floor(value))
+}
+
+function maxBytesOption(value: unknown, warn: Warn): number {
+  if (value === undefined) return DEFAULT_SESSION_JOURNAL.maxBytes
+  if (typeof value !== "number" || !Number.isFinite(value) || value < 0) {
+    warn(`options.sessionJournal.maxBytes: expected a number >= 0, using ${DEFAULT_SESSION_JOURNAL.maxBytes}`)
+    return DEFAULT_SESSION_JOURNAL.maxBytes
+  }
+  return Math.min(MAX_JOURNAL_BYTES, Math.floor(value))
+}
+
 /**
  * Parse `options.sessionJournal` by the same rule as `readSessionBudgetOptions`:
  * a bad field is reported and replaced by its default, setup never fails.
@@ -471,6 +582,8 @@ export function readSessionJournalOptions(options: unknown, warn: Warn): Session
   return {
     enabled: booleanOption(journal?.enabled, DEFAULT_SESSION_JOURNAL.enabled, "options.sessionJournal.enabled", warn),
     maxEvents: maxEventsOption(journal?.maxEvents, warn),
+    maxAgeMs: maxAgeOption(journal?.maxAgeMs, warn),
+    maxBytes: maxBytesOption(journal?.maxBytes, warn),
   }
 }
 

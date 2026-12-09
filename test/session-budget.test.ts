@@ -60,6 +60,7 @@ import {
   toolInputChars,
   toolResultText,
 } from "../lib/session-budget"
+import { MAX_SESSION_INDEX_ENTRIES } from "../lib/tools"
 import { createHarness, memoryStorage, runTool } from "./support/harness"
 
 type HookCallback = (input: unknown) => unknown
@@ -3978,6 +3979,9 @@ describe("orch_uni_session_stats", () => {
     persisted: false,
     instanceCount: 1,
     partial: false,
+    evicted: false,
+    evictedMessages: 0,
+    messagesTracked: 0,
     costPolicyWarnings: 0,
     errors: 0,
     toolCallsByTool: { shell: 5, read: 4 },
@@ -4105,6 +4109,12 @@ describe("orch_uni_session_stats", () => {
     expect(body.sessionOutputStop).toBe(false)
     expect(body.sessionOutputBlocked).toBe(0)
     expect(body.journal).toEqual({ available: false, counts: {}, events: [] })
+    expect(body.sessionIndex).toMatchObject({
+      size: 0,
+      maxEntries: MAX_SESSION_INDEX_ENTRIES,
+      evicted: 0,
+      partial: false,
+    })
     harness.dispose()
   })
 
@@ -5159,6 +5169,9 @@ describe("v0.10 hardening: session_stats contract", () => {
     persisted: true,
     instanceCount: 2,
     partial: true,
+    evicted: false,
+    evictedMessages: 0,
+    messagesTracked: 0,
     costPolicyWarnings: 1,
     errors: 0,
     toolCallsByTool: { shell: 1, read: 1 },
@@ -5716,5 +5729,82 @@ describe("v0.10 hardening: C6 metrics contract", () => {
     const cyclic: Record<string, unknown> = {}
     cyclic.self = cyclic
     expect(toolInputChars(cyclic)).toBe(0)
+  })
+})
+
+describe("E1: bounded in-memory maps", () => {
+  test("the LRU cap evicts an idle session and never the active one", async () => {
+    const harness = createBudgetHarness()
+    const budget = await createSessionBudget(harness.ctx, config(), "en", () => {}, {
+      bounds: { maxSessions: 2, maxMessagesPerSession: 10, maxDeletedSessions: 10 },
+    })
+    const context = harness.hooks.get("session.context") as HookCallback
+    const a = sessionFor("bound_a")
+    const b = sessionFor("bound_b")
+    const c = sessionFor("bound_c")
+    await context(contextInput(a, 100))
+    await context(contextInput(b, 100))
+    // Touch a, so b becomes the least recently used state.
+    await context(contextInput(a, 100))
+    await context(contextInput(c, 100))
+    expect(budget.tracked(a)).toBe(true)
+    expect(budget.tracked(c)).toBe(true)
+    expect(budget.tracked(b)).toBe(false)
+    expect(budget.memory?.()).toMatchObject({ maxSessions: 2, trackedSessions: 2, evictedSessions: 1 })
+
+    // An evicted session is re-created with a partial marker instead of a
+    // silently exact-looking zero report.
+    await context(contextInput(b, 100))
+    const stats = budget.stats(b)
+    expect(stats.partial).toBe(true)
+    expect(stats.evicted).toBe(true)
+    expect(stats.requests).toBe(1)
+    expect(budget.memory?.().trackedSessions).toBeLessThanOrEqual(2)
+    await budget.cleanup()
+    expect(budget.memory?.().trackedSessions).toBe(0)
+    expect(budget.memory?.().deletedSessions).toBe(0)
+  })
+
+  test("the deleted-session tombstone set is bounded", async () => {
+    const harness = createBudgetHarness({ events: true })
+    const budget = await createSessionBudget(harness.ctx, config(), "en", () => {}, {
+      bounds: { maxSessions: 10, maxMessagesPerSession: 10, maxDeletedSessions: 2 },
+    })
+    for (let index = 0; index < 6; index += 1) {
+      harness.events.push({ type: "session.deleted", data: { sessionID: `ses_gone_${index}` } })
+    }
+    await drain(harness)
+    const memory = budget.memory?.()
+    expect(memory?.maxDeletedSessions).toBe(2)
+    expect(memory?.deletedSessions).toBeLessThanOrEqual(2)
+    await budget.cleanup()
+  })
+
+  test("usage.messages is capped, late redelivery is ignored and the usage is partial", async () => {
+    const harness = createBudgetHarness({ events: true })
+    const budget = await createSessionBudget(harness.ctx, config(), "en", () => {}, {
+      bounds: { maxSessions: 10, maxMessagesPerSession: 2, maxDeletedSessions: 10 },
+    })
+    const s = sessionFor("bound_messages")
+    harness.events.push(usageEvent(s, "msg_1", { cost: 0.001, input: 100, output: 10 }))
+    harness.events.push(usageEvent(s, "msg_2", { cost: 0.002, input: 200, output: 20 }))
+    harness.events.push(usageEvent(s, "msg_3", { cost: 0.003, input: 300, output: 30 }))
+    await drain(harness)
+    const first = budget.stats(s)
+    expect(first.usage.costUsd).toBeCloseTo(0.006)
+    expect(first.usage.tokens.input).toBe(600)
+    expect(first.evictedMessages).toBe(1)
+    expect(first.messagesTracked).toBe(2)
+    expect(first.usage.partial).toBe(true)
+
+    // A late, larger snapshot for the evicted message must not be added from
+    // zero: the aggregate stays exactly the same (no double count).
+    harness.events.push(usageEvent(s, "msg_1", { cost: 0.004, input: 400, output: 40 }))
+    await drain(harness)
+    const second = budget.stats(s)
+    expect(second.usage.costUsd).toBeCloseTo(0.006)
+    expect(second.usage.tokens.input).toBe(600)
+    expect(second.messagesTracked).toBe(2)
+    await budget.cleanup()
   })
 })
