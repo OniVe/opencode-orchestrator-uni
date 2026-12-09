@@ -387,8 +387,8 @@ The historical registers
 [`risks-p0-cost.md`](https://github.com/OniVe/opencode-orchestrator-uni/blob/main/risks-p0-cost.md)
 and
 [`risks-p1-cost.md`](https://github.com/OniVe/opencode-orchestrator-uni/blob/main/risks-p1-cost.md)
-record accepted risks at their stated revisions (both written against the
-0.10.0 tree). They cover, among others, the shell-write bypass, TOCTOU,
+record accepted risks at the revisions stated in each register
+(pre-0.10.0). They cover, among others, the shell-write bypass, TOCTOU,
 fail-open host-error paths, event-shape assumptions, and `not_verified` live-host
 items. The live-HEAD end-to-end smoke was outstanding in those registers;
 `bun tools/live-smoke.ts` now exists as a runnable check, but this README does
@@ -535,14 +535,6 @@ Distributed under the MIT License. See
 [license-url]: https://github.com/OniVe/opencode-orchestrator-uni/blob/main/LICENSE
 [opencode-shield]: https://img.shields.io/badge/OpenCode-V2-000000?style=for-the-badge
 [opencode-url]: https://opencode.ai/v2/docs/build/plugins
-[typescript-shield]: https://img.shields.io/badge/TypeScript-3178C6?style=for-the-badge&logo=typescript&logoColor=white
-[typescript-url]: https://www.typescriptlang.org/
-[bun-shield]: https://img.shields.io/badge/Bun-000000?style=for-the-badge&logo=bun&logoColor=white
-[bun-url]: https://bun.sh/
-[biome-shield]: https://img.shields.io/badge/Biome-60A5FA?style=for-the-badge&logo=biome&logoColor=white
-[biome-url]: https://biomejs.org/
-[semantic-release-shield]: https://img.shields.io/badge/semantic--release-E10079?style=for-the-badge
-[semantic-release-url]: https://semantic-release.gitbook.io/
 [repo-url]: https://github.com/OniVe/opencode-orchestrator-uni
 [issues-url]: https://github.com/OniVe/opencode-orchestrator-uni/issues
 [releases-url]: https://github.com/OniVe/opencode-orchestrator-uni/releases

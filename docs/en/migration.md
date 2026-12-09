@@ -3,8 +3,9 @@
 These notes cover the plugin-hardening series (published as v0.10.0) and review
 rounds 1–5 (session-index, scan, degraded-artifact and acceptance fixes). npm,
 tags and GitHub Releases point at 0.10.0. Live OpenCode smoke on the final HEAD
-remains outstanding. Everything below is additive unless marked otherwise; the
-default configuration keeps the v0.9 behaviour.
+remains outstanding. For HEAD, `bun tools/live-smoke.ts` is available (rc=2 =
+skip); it was not part of the 0.10.0 verification. Everything below is additive
+unless marked otherwise; the default configuration keeps the v0.9 behaviour.
 
 ## Configuration
 

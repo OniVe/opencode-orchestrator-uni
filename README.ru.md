@@ -395,8 +395,8 @@ CI работает на Ubuntu и Windows. Live-smoke workflow — opt-in: ну
 [`risks-p0-cost.md`](https://github.com/OniVe/opencode-orchestrator-uni/blob/main/risks-p0-cost.md)
 и
 [`risks-p1-cost.md`](https://github.com/OniVe/opencode-orchestrator-uni/blob/main/risks-p1-cost.md)
-фиксируют принятые риски на указанных в них ревизиях (оба написаны для дерева
-0.10.0). Они покрывают, среди прочего, обход через shell, TOCTOU, fail-open
+фиксируют принятые риски на указанных в каждом регистре ревизиях (до 0.10.0).
+Они покрывают, среди прочего, обход через shell, TOCTOU, fail-open
 host-error пути, предположения о форме событий и `not_verified` пункты живого
 хоста. Live-HEAD end-to-end smoke в этих регистрах был outstanding;
 `bun tools/live-smoke.ts` теперь существует как запускаемая проверка, но этот
@@ -543,14 +543,6 @@ handoff среза пишется в `docs/planning/handoff-<YYYY-MM-DD>.md`.
 [license-url]: https://github.com/OniVe/opencode-orchestrator-uni/blob/main/LICENSE
 [opencode-shield]: https://img.shields.io/badge/OpenCode-V2-000000?style=for-the-badge
 [opencode-url]: https://opencode.ai/v2/docs/build/plugins
-[typescript-shield]: https://img.shields.io/badge/TypeScript-3178C6?style=for-the-badge&logo=typescript&logoColor=white
-[typescript-url]: https://www.typescriptlang.org/
-[bun-shield]: https://img.shields.io/badge/Bun-000000?style=for-the-badge&logo=bun&logoColor=white
-[bun-url]: https://bun.sh/
-[biome-shield]: https://img.shields.io/badge/Biome-60A5FA?style=for-the-badge&logo=biome&logoColor=white
-[biome-url]: https://biomejs.org/
-[semantic-release-shield]: https://img.shields.io/badge/semantic--release-E10079?style=for-the-badge
-[semantic-release-url]: https://semantic-release.gitbook.io/
 [repo-url]: https://github.com/OniVe/opencode-orchestrator-uni
 [issues-url]: https://github.com/OniVe/opencode-orchestrator-uni/issues
 [releases-url]: https://github.com/OniVe/opencode-orchestrator-uni/releases
