@@ -498,7 +498,10 @@ path-safe сегмент ключа); в нём только whitelisted
 как один path-safe сегмент ключа (одиночный surrogate code unit становится
 `%uXXXX`, поэтому разные половины не дают один ключ), поэтому враждебный id
 (`../x`, `/`, `\`) не адресует документ вне namespace плагина; реальные id
-(`ses_…`, буквы/цифры, `_`, `-`) не меняются. При reload сохранённые
+(`ses_…`, буквы/цифры, `_`, `-`) не меняются. id, чья encoded-форма длиннее
+400 символов, ограничивается head-частью с маркером `~` плюс 16 hex-символов
+SHA-256; маркер вне safe-алфавита, поэтому такой усечённый ключ не совпадает
+ни с одним неусечённым и не является собственным кодированием. При reload сохранённые
 `budgetStop`, `hardStopWarned`, `pendingHardStop`, `compactions`,
 `compactionAttempts`, `compactionRequests`, счётчики блокировок,
 `sessionOutputStop`/`toolOutputChars`/`sessionOutputBlocked`/`toolOutputAdvisories`/
