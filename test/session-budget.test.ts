@@ -6180,10 +6180,74 @@ describe("R2 hardening", () => {
     // Real artifact locations stay fail-open and counted.
     expect(shape(`${moved}/reports/x.md`)).toMatchObject({ action: "allow", unknownPath: true })
     expect(shape(`${moved}/docs/planning/x.md`)).toMatchObject({ action: "allow", unknownPath: true })
-    expect(shape(`${moved}/audit-1/x.md`)).toMatchObject({ action: "allow", unknownPath: true })
+    expect(shape(`${moved}/audit-1/handoff-1.md`)).toMatchObject({ action: "allow", unknownPath: true })
     // The known-location branch and `decideEdit` are unchanged.
     expect(classifyHardStopTool("write", { filePath: "state.md" }, dir).action).toBe("allow")
     expect(classifyHardStopTool("write", { filePath: "reports/../src/x.ts" }, dir).action).toBe("block")
+  })
+
+  test("I-N1-R: the degraded shape follows the write guard's precedence", () => {
+    const dir = path.join(tmpdir(), "hard-stop-i-n1r")
+    const moved = path.join(tmpdir(), "hard-stop-moved-i-n1r").replaceAll("\\", "/")
+    const shape = (file: string) => classifyHardStopTool("write", { filePath: file }, dir, [], false)
+    const confirmedOverPermissive = [
+      "src/reports/x.md",
+      "src/audit-1/x",
+      "src/docs/planning/x.md",
+      "audit-notes.md",
+      "audit-secret.ts",
+    ]
+
+    // Confirmed degraded allows: an artifact-looking segment anywhere is not an
+    // artifact location, and a source root wins over a later `reports`/`audit-*`.
+    for (const rel of confirmedOverPermissive) {
+      expect(shape(`${moved}/${rel}`)).toMatchObject({ action: "block", unknownPath: false })
+      // Inside the fallback location the write guard's exact contract decides.
+      expect(shape(path.join(dir, rel))).toMatchObject({ action: "block", unknownPath: false })
+    }
+    // Real artifact locations stay fail-open and counted.
+    for (const rel of ["reports/x.md", "docs/planning/x.md", "audit-1/handoff-1.md"]) {
+      expect(shape(`${moved}/${rel}`)).toMatchObject({ action: "allow", unknownPath: true })
+    }
+    // An `audit-*` directory needs an artifact file; a bare `audit-*` name is no directory.
+    expect(shape(`${moved}/audit-1/x.md`)).toMatchObject({ action: "block", unknownPath: false })
+    // `handoff.md` is not an artifact name in the write guard's contract
+    // (`handoff-*`): the degraded branch agrees with `decideEdit` instead of widening.
+    const bareHandoff = `${moved}/audit-1/handoff.md`
+    expect(shape(bareHandoff).action).toBe(classifyHardStopTool("write", { filePath: bareHandoff }, moved).action)
+
+    // The fallback location itself may sit under a source root (`D:/src/project`):
+    // inside it the exact write-guard contract still allows `reports/**`.
+    const srcFallback = path.join(tmpdir(), "hard-stop-src-fallback", "src", "project")
+    const inSrcFallback = (file: string) => classifyHardStopTool("write", { filePath: file }, srcFallback, [], false)
+    expect(inSrcFallback(path.join(srcFallback, "reports", "handoff.md"))).toMatchObject({
+      action: "allow",
+      unknownPath: true,
+    })
+    expect(inSrcFallback(path.join(srcFallback, "src", "reports", "x.md"))).toMatchObject({
+      action: "block",
+      unknownPath: false,
+    })
+    // An artifact file at the root of the fallback location stays allowed.
+    expect(shape(path.join(dir, "state.md"))).toMatchObject({ action: "allow", unknownPath: true })
+
+    if (process.platform === "win32") {
+      // Windows folds trailing dots/spaces before resolving a name.
+      expect(shape(`${moved}/src./reports/x.md`)).toMatchObject({ action: "block", unknownPath: false })
+      expect(shape(path.join(dir, "src.", "reports", "x.md"))).toMatchObject({
+        action: "block",
+        unknownPath: false,
+      })
+      // `.. ` is not the exact `..` parent link: the host drops it, and the
+      // degraded shape must agree with the known-location branch instead of
+      // turning it into a parent (R3-N1 is refuted).
+      const dotted = `${moved}/reports/.. /src/x.ts`
+      expect(shape(dotted).action).toBe(classifyHardStopTool("write", { filePath: dotted }, moved).action)
+    }
+    // Exact `..` stays refused; the known-location branch is untouched.
+    expect(shape(`${moved}/reports/../src/x.ts`)).toMatchObject({ action: "block", unknownPath: false })
+    expect(classifyHardStopTool("write", { filePath: `${moved}/src/reports/x.md` }, moved).action).toBe("block")
+    expect(classifyHardStopTool("write", { filePath: `${moved}/reports/x.md` }, moved).action).toBe("allow")
   })
 
   test("E-M10: a failed location lookup does not block an absolute artifact path", async () => {

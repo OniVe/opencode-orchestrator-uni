@@ -768,10 +768,18 @@ note for the next request. `sessionGuard.hardStopMode` picks the behaviour:
   absolute path is checked after the stop (the write guard's moved-session
   rule), so a moved session can hand off in its new location. A missing or
   timed-out lookup falls back to the setup location with one warning; an absolute
-  path is then accepted by artifact **location** shape (`reports/`, `audit-*`,
-  `docs/planning/*.md`) or as an artifact file at the root of the fallback
-  location, and counted in `hardStopUnknown` (fail-open); a non-artifact
-  absolute path, a bare artifact file elsewhere (`src/state.md`) and any `..`
+  path inside the fallback location is then decided by the write guard's own
+  contract (`reports/**` and a root `state.md` stay writable even when the
+  fallback path contains `src`, while `src/reports/x` is refused), and a path
+  outside it by artifact **shape**: the first root decides as in `decideEdit`
+  (`reports/` allows, `docs/planning/*.md` allows, any source root refuses even
+  when `reports` follows), and below no root only a
+  `case-*`/`risks-*`/`handoff-*`/`decisions-*`/`state.md` file inside an
+  `audit-*` directory is allowed (`audit-notes.md` and `audit-1/x.md` are not
+  artifacts). Windows trailing dots/spaces are folded (`src./reports/x` is a
+  source path), while `.. ` is not a parent link. Allowed degraded paths are
+  counted in `hardStopUnknown` (fail-open); a non-artifact absolute path, a bare
+  artifact file outside the fallback root (`src/state.md`) and any exact `..`
   segment stay refused. A write-like
   call whose destination cannot be determined at all is **allowed fail-open** and
   counted in `hardStopUnknown` — never silently blocked.
