@@ -21,7 +21,8 @@
  * - `sessions` — child sessions of a session (agent, model, cost, tokens, time),
  *   read through the plugin's session API only;
  * - `session_stats` — the session-protocol counters and limits of one session,
- *   plus the persisted protocol journal when there is one;
+ *   including the hard-stop mode, blocked-call counter, estimate partiality,
+ *   persisted cross-instance counters and the persisted protocol journal;
  * - `list_tools` — the canonical call of every tool and, for
  *   `validate_report`, the schema ids with minimal examples.
  *
@@ -97,6 +98,30 @@ export interface SchemaEntry {
 
 function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error)
+}
+
+/** Bound on the optional counter load before `session_stats` reports (fail-open). */
+const SESSION_STATE_LOAD_TIMEOUT_MS = 500
+
+/**
+ * Ask the session guard to load stored counters before reporting. A missing
+ * method or a hung storage read leaves the in-memory view; it never fails the
+ * tool.
+ */
+async function ensureSessionLoaded(budget: SessionBudgetReport, sessionID: string): Promise<void> {
+  if (budget.ensureLoaded === undefined) return
+  let timer: ReturnType<typeof setTimeout> | undefined
+  try {
+    await Promise.race([
+      budget.ensureLoaded(sessionID).catch(() => undefined),
+      new Promise<void>((resolve) => {
+        timer = setTimeout(resolve, SESSION_STATE_LOAD_TIMEOUT_MS)
+        ;(timer as { unref?: () => void }).unref?.()
+      }),
+    ])
+  } finally {
+    if (timer !== undefined) clearTimeout(timer)
+  }
 }
 
 /**
@@ -1070,10 +1095,17 @@ export async function registerAuditTools(
         sessionID: target,
       })
     }
+    await ensureSessionLoaded(budget, target)
     const tracked = budget.tracked(target)
     const counters = budget.stats(target)
     const { session: sessionConfig, toolOutput } = budget.config
     const guard = budget.guard()
+    const hardStop = budget.hardStop?.() ?? { mode: sessionConfig.hardStopMode, enforced: false }
+    const autoCompact = budget.autoCompact?.() ?? {
+      enabled: sessionConfig.autoCompact,
+      available: false,
+    }
+    const persistence = budget.persistence?.() ?? { available: false }
     const getFn = sessionMethod<SessionGetFn>(session, "get")
     if (getFn === undefined && !tracked) {
       return failure(
@@ -1122,11 +1154,19 @@ export async function registerAuditTools(
         promptTokensSoft: sessionConfig.promptTokensSoft,
         hardPromptTokens: sessionConfig.hardPromptTokens,
         maxCompactions: sessionConfig.maxCompactions,
+        hardStopMode: hardStop.mode,
+        hardStopEnforced: hardStop.enforced,
         maxToolOutputChars: toolOutput.maxChars,
         costGuard: { ...budget.config.costGuard },
+        auditBudget: { ...budget.config.auditBudget },
+        autoCompact: { enabled: autoCompact.enabled, available: autoCompact.available },
+        persistence: { available: persistence.available },
+        ...(budget.costPolicy === undefined ? {} : { costPolicy: { ...budget.costPolicy } }),
       },
       overBudget: counters.promptTokensMax > sessionConfig.promptTokensSoft,
       budgetStop: counters.budgetStop,
+      hardStopMode: hardStop.mode,
+      blockedTools: counters.blockedTools,
       compactionLimitReached: compactionLimitReached(budget.config, counters.compactions),
       toolsPerTurn: counters.requests > 0 ? Math.round((counters.toolCalls / counters.requests) * 100) / 100 : 0,
       tracked,
@@ -1216,8 +1256,12 @@ export async function registerAuditTools(
           "cacheRead, cacheWrite, total}, cacheHitRate, effectiveUsdPerM and coldMisses {count, inputTokens, costUsd} " +
           "collected from V1 message.updated / V2 session.step.* events, with a terminal session.usage.updated or " +
           "session.get fallback (source:none with available:false when no numeric usage was seen), plus `budgetStop` " +
-          "(the hard prompt budget was reached; tools are not blocked) and the configured limits (including " +
-          "`limits.hardPromptTokens` and `limits.costGuard`) and toolsPerTurn. The optional `journal` field carries the persisted protocol events " +
+          "(the hard prompt budget was reached), `hardStopMode` (note|block|handoff) and `blockedTools` (refused " +
+          "calls under block/handoff), `estimatePartial` (input.tools had an unknown shape and was left out), " +
+          "`persisted`/`instanceCount`/`partial` (stored counters merged across plugin instances), " +
+          "`costPolicyWarnings`, and the configured limits (including `limits.hardPromptTokens`, " +
+          "`limits.costGuard`, `limits.auditBudget`, `limits.autoCompact`, `limits.persistence`) and toolsPerTurn. " +
+          "The optional `journal` field carries the persisted protocol events " +
           "({available, counts, events}); it is available:false when journaling is off or storage failed, never an " +
           "E_NOT_FOUND. The `protocol` field carries the loop/artifact snapshot of the protocol guard ({loop, writes, " +
           "audits, pair, fix, handoff, state, reports, ...}), or null when the guard did not classify the session yet. " +

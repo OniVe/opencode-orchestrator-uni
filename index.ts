@@ -455,7 +455,97 @@ interface TransformRegistration {
   readonly dispose: () => Promise<void> | void
 }
 
-async function setup(ctx: Plugin.Context): Promise<Plugin.Cleanup | undefined> {
+/**
+ * One live plugin instance per `(location.directory, plugin id)`. A host that
+ * loads the same package entry twice (both `exports["."]` and `exports["./server"]`,
+ * a config reload before unload, two boot passes) must not register a second set
+ * of hooks, transforms, tools and subscriptions: the duplicate reminders and
+ * double counters in the v0.9 runtime came from exactly that. The first setup
+ * owns the registrations; every further setup shares them and increments a
+ * refcount. The last cleanup disposes the instance, so a host that unloads only
+ * one of two loads leaves the plugin alive for the other.
+ */
+interface InstanceEntry {
+  refs: number
+  state: "starting" | "active" | "closing" | "closed"
+  readonly promise: Promise<Plugin.Cleanup>
+  closing?: Promise<void>
+}
+
+const instances = new Map<string, InstanceEntry>()
+
+/** Registry key: the normalized location directory plus the stable plugin id. */
+function instanceKey(ctx: Plugin.Context): string {
+  const directory = String((ctx as { location?: { directory?: unknown } }).location?.directory ?? "")
+  const resolved = path.resolve(directory)
+  return `${PLUGIN_ID}::${process.platform === "win32" ? resolved.toLowerCase() : resolved}`
+}
+
+/** One caller's cleanup handle; repeated calls are no-ops and only release one ref. */
+function instanceCleanup(key: string, entry: InstanceEntry): Plugin.Cleanup {
+  let released = false
+  return async () => {
+    if (released) return
+    released = true
+    entry.refs -= 1
+    if (entry.refs > 0) return
+    if (instances.get(key) === entry) instances.delete(key)
+    entry.state = "closing"
+    const closing = entry.promise.then(async (cleanup) => {
+      try {
+        await cleanup()
+      } finally {
+        entry.state = "closed"
+      }
+    })
+    entry.closing = closing
+    // A cleanup failure is the owner's to see; the registry entry is gone either
+    // way, so the next setup starts from a clean slate.
+    await closing
+  }
+}
+
+/**
+ * Acquire (or create) the one instance of this location. A setup racing the
+ * first one awaits the same registration promise; a setup racing an unload
+ * waits for the closing instance, then starts a fresh one.
+ */
+async function setup(ctx: Plugin.Context): Promise<Plugin.Cleanup> {
+  const key = instanceKey(ctx)
+  while (true) {
+    const existing = instances.get(key)
+    if (existing === undefined) break
+    if (existing.state === "closing") {
+      await existing.closing?.catch(() => undefined)
+      continue
+    }
+    existing.refs += 1
+    if (existing.state === "starting") {
+      // The registration promise is also the one the owner awaits; sharing it
+      // means a double setup can never run the registration body twice.
+      await existing.promise
+    }
+    return instanceCleanup(key, existing)
+  }
+  const promise = createInstance(ctx)
+  const entry: InstanceEntry = { refs: 1, state: "starting", promise }
+  instances.set(key, entry)
+  try {
+    await promise
+  } catch (error) {
+    if (instances.get(key) === entry) instances.delete(key)
+    throw error
+  }
+  if (entry.state !== "starting") {
+    // An unload released this entry while setup was still in flight; the shared
+    // cleanup already disposed the registrations, so this caller gets a no-op.
+    return async () => {}
+  }
+  entry.state = "active"
+  return instanceCleanup(key, entry)
+}
+
+async function createInstance(ctx: Plugin.Context): Promise<Plugin.Cleanup> {
   const models = readModelOptions(ctx.options)
   const locale = readLocaleOptions(ctx.options) ?? pickLocale(localeCandidates())
   const agents = await loadKitAgents(locale)
@@ -464,7 +554,8 @@ async function setup(ctx: Plugin.Context): Promise<Plugin.Cleanup | undefined> {
     if (!defined.has(id)) warn(`options.agents["${id}"]: unknown kit agent, override ignored`)
   }
   const overrides = new Map([...models.perAgent].filter(([id]) => defined.has(id)))
-  warnCostPolicy(agents, overrides, models.defaultModel, readCostPolicyOptions(ctx.options))
+  const costPolicy = readCostPolicyOptions(ctx.options)
+  warnCostPolicy(agents, overrides, models.defaultModel, costPolicy)
   // `agent.transform`/`reference.transform` stay registered for the lifetime of
   // the plugin instance: their disposers must run on cleanup and on a failed
   // setup, or a half-registered plugin leaves the callbacks behind.
@@ -562,6 +653,7 @@ async function setup(ctx: Plugin.Context): Promise<Plugin.Cleanup | undefined> {
   })
   const sessionBudget = await createSessionBudget(ctx, readSessionBudgetOptions(ctx.options, warn), locale, warn, {
     journal,
+    costPolicy,
   })
   let toolsCleanup: Plugin.Cleanup
   try {

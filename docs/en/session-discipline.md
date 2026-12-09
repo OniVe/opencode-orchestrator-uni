@@ -37,7 +37,9 @@ A session is one slice with a measurable DoD, not the whole project.
   on: handoff, commit, new session.
 - At the hard threshold (`sessionGuard.hardPromptTokens`, default 200k) the plugin
   queues one note ("stop collecting, write handoff/state, return the result") and
-  sets `budgetStop`; tools are not blocked and the history is not cut.
+  sets `budgetStop`. With the default `hardStopMode: "note"` tools are not
+  blocked and the history is not cut; opt-in `"block"`/`"handoff"` refuse
+  expensive tools until the slice is closed (artifact writes stay allowed).
 - After the first compaction the slice always closes: the summary has already lost
   details and further work runs on a paraphrase.
 - Cut work by waves, gates or fix batches; a phase change (plan → implementation →
@@ -111,9 +113,11 @@ the number of small steps.
 | Share of capped outputs among the tool's calls (`toolOutputsCappedByTool.shell / toolCallsByTool.shell`; likewise `bash`, `webfetch`) | < 5% | `tools.orch_uni.session_stats` |
 | Handoff at slice end | present | working tree |
 
-`tools.orch_uni.session_stats` reports the counters of the current plugin instance and
-the configured limits; historical runs are counted from the session database on
-the project side. Its optional `journal` field keeps the protocol facts
+`tools.orch_uni.session_stats` reports the current plugin instance's counters merged
+with the persisted `session-state` record (`persisted`, `instanceCount`,
+`partial`), the hard-stop policy (`hardStopMode`, `blockedTools`) and the
+configured limits; historical runs are counted from the session database on the
+project side. Its optional `journal` field keeps the protocol facts
 (reminders, compactions, commands, validations) across plugin reloads: `counts`
 is all-time, `events` is the newest 200, and a missing or failed journal is
 `available: false`, not an error.

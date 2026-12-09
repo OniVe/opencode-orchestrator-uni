@@ -20,6 +20,14 @@ Reference `audit-kit` указывает на per-locale каталог
 `instruction-other-session.md`, `context-efficiency.md` и
 `session-discipline.md` — например,
 `<reference path>/process-ready-loop.md`.
+Setup — **singleton на каталог локации и id плагина**: повторный setup того же
+`ctx.location.directory` переиспользует регистрации первого инстанса и
+увеличивает refcount, а не регистрирует второй набор hooks/transforms/tools/
+подписок; последний cleanup освобождает. Именно поэтому две точки входа пакета
+(`exports["."]` и `exports["./server"]`, обе — `./index.ts`) безопасны: хост,
+разрешивший обе, получает один runtime-инстанс. Ключ — каталог локации, поэтому
+действуют опции **первого** setup; перезагрузка конфига, которая должна применить
+новые опции, обязана сначала освободить (cleanup) старый инстанс.
 
 ## Защита записи
 
@@ -335,7 +343,10 @@ cache/reasoning-токены, показывает нули, а не ошибк�
     "promptTokensMedian": 148900, "band": 1, "budgetStop": false, "compactions": 1,
     "compactionAttempts": 1, "compactionFailures": 0, "compactionSource": "event",
     "reminders": 2, "toolCalls": 31, "outputsCapped": 1,
-    "outputCharsSaved": 18422, "errors": 0,
+    "outputCharsSaved": 18422, "blockedTools": 0, "hardStopUnknown": 0,
+    "compactionRequests": 0, "estimatePartial": false,
+    "persisted": false, "instanceCount": 1, "partial": false,
+    "costPolicyWarnings": 0, "errors": 0,
     "toolCallsByTool": { "shell": 18, "bash": 6, "webfetch": 2, "read": 5 },
     "toolOutputsCappedByTool": { "shell": 1, "bash": 0, "webfetch": 0, "read": 0 },
     "usage": {
@@ -346,11 +357,20 @@ cache/reasoning-токены, показывает нули, а не ошибк�
       "coldMisses": { "count": 2, "inputTokens": 180000, "costUsd": 0.027 }
     }
   },
-  "limits": { "promptTokensSoft": 150000, "hardPromptTokens": 200000, "maxCompactions": 1, "maxToolOutputChars": 20000,
+  "limits": { "promptTokensSoft": 150000, "hardPromptTokens": 200000, "maxCompactions": 1,
+              "hardStopMode": "note", "hardStopEnforced": false,
+              "maxToolOutputChars": 20000,
               "costGuard": { "enabled": true, "coldMissInputTokens": 130000,
                              "coldMissCacheTokens": 20000, "coldMissPromptTokens": 150000,
-                             "maxColdMisses": 3, "maxColdCostUsd": 0.05 } },
-  "overBudget": true, "budgetStop": false, "compactionLimitReached": true, "toolsPerTurn": 2.58,
+                             "maxColdMisses": 3, "maxColdCostUsd": 0.05 },
+              "auditBudget": { "enabled": true, "softToolCalls": 150,
+                               "agents": ["empiric", "invariant"], "includeHostAgents": false },
+              "autoCompact": { "enabled": true, "available": true },
+              "persistence": { "available": true },
+              "costPolicy": { "enabled": true,
+                              "maxVariantAgents": ["orchestrator", "arbiter", "redteam"] } },
+  "overBudget": true, "budgetStop": false, "hardStopMode": "note", "blockedTools": 0,
+  "compactionLimitReached": true, "toolsPerTurn": 2.58,
   "tracked": true,
   "guard": { "available": true, "hooksRegistered": true, "sessionEnabled": true,
              "toolOutputEnabled": true,
@@ -377,11 +397,28 @@ cache/reasoning-токены, показывает нули, а не ошибк�
 
 `sessionID` может называть **любую сессию на этом сервере**, не только дочернюю
 вызывающего; это осознанно — по отчёту оркестратор контролирует все свои срезы.
-Счётчики принадлежат инстансу плагина, а `tracked` равен `true`, как только сессию
-наблюдало любое событие или хук; событие `session.deleted` её забывает. `band` —
+Счётчики живут в инстансе плагина и персистятся на сессию в `ctx.storage`
+(`orchestrator.uni/session-state/v1/<sessionID>`): при reload сохранённые
+`budgetStop`, `hardStopWarned`, `pendingHardStop`, `compactions`,
+`compactionAttempts`, `compactionRequests`, счётчики блокировок и usage
+сливаются по max/OR (никогда не складываются) до первого хука сессии.
+`persisted` говорит, что слита сохранённая запись; `instanceCount` — число
+инстансов, внёсших вклад (хранятся последние восемь); `partial` — персист
+недоступен или чтение/запись упали, и счётчики тогда только локальны для
+инстанса. Документ хранит только
+числа и id сообщений: без текста промпта, аргументов и путей. `session.deleted`
+удаляет его; пересозданная сессия начинает с чистого листа.
+`tracked` равен `true`, как только сессию наблюдало любое событие или хук (или
+загружена сохранённая запись); событие `session.deleted` её забывает. `band` —
 максимум достигнутого уровня бюджета (`0` ниже мягкого порога); `budgetStop` —
 жёсткий бюджет (`hardPromptTokens`, по умолчанию 200k) достигнут; он остаётся
 `true` и после спада оценки, а note доставляется один раз.
+`estimatePartial` равен `true`, когда `session.context.tools` пришёл в
+неизвестной форме и не вошёл в оценку. `hardStopMode` и `blockedTools` — политика
+жёсткого стопа и число отклонённых вызовов; `hardStopUnknown` считает
+write-вызовы, разрешённые fail-open из-за неопределённого пути;
+`compactionRequests` — запросы компакции, инициированные политикой мягкого
+порога.
 `promptTokensMedian` — медиана по окну последних 256 запросов; `toolCalls` и
 per-tool счётчики включают вложенные вызовы Code Mode; `toolCallsByTool` и
 `toolOutputsCappedByTool` разносят вызовы и урезанные выводы по нормализованному
@@ -407,6 +444,14 @@ database`) — `E_INTERNAL`; известная сессия без запрос
 `E_NO_API`, наблюдаемая — `ok` с `session: null` и записью в `limitations`.
 Коды: `E_INPUT`, `E_NOT_FOUND`, `E_INTERNAL`, `E_NO_API`, `E_UNAVAILABLE`
 (guard не зарегистрирован или его хуки не установились), `E_ABORTED`.
+`limits.auditBudget` повторяет действующую политику аудита (включая
+`includeHostAgents`), `limits.autoCompact` — включён ли запрос компакции на
+мягком пороге и есть ли на хосте `ctx.session.compact`,
+`limits.persistence` — доступна ли запись счётчиков, а `limits.costPolicy`
+повторяет warning-only политику вариантов, когда guard создан точкой входа
+плагина. `limits.hardStopEnforced` равен `true` только когда
+`tool.execute.before` реально зарегистрирован; без него режим остаётся
+настроенным, но деградирует до `note` с warning (без тихого отказа).
 
 `usage` — телеметрия стоимости. Источники (`usage.source`):
 
@@ -479,17 +524,24 @@ coldMissPromptTokens` (150k). `coldMisses.inputTokens` — сумма `fresh`. �
 сессия = один срез, мягкий бюджет промпта ≤150k токенов, жёсткий стоп 200k,
 ≤1 компакция, вывод инструментов — в файл, в конце среза — handoff.
 
-Runtime-часть — три хука (`session.context`, `session.compaction`,
-`tool.execute.after`) и подписка на события компакции:
+Runtime-часть — четыре хука (`session.context`, `session.compaction`,
+`tool.execute.after` и опциональный `tool.execute.before` для
+`block`/`handoff`) и подписка на события компакции:
 
-- `session.context` — оценивает промпт (system + messages) и при переходе на
-  новый уровень бюджета добавляет одно короткое напоминание. Напоминание
-  инжектится **один раз при переходе уровня**, а не в каждом запросе; внутри
-  уровня текст стабилен, поэтому префикс-кэш не рвётся. При достижении
-  `hardPromptTokens` (по умолчанию 200k) ставится `budgetStop=true` и один раз
-  добавляется жёсткое напоминание: остановить сбор, записать handoff/state,
-  вернуть итог. Инструменты не блокируются, история не режется, компакция не
-  вызывается.
+- `session.context` — оценивает промпт (`system + messages + input.tools`, если
+  запись tools имеет объявленную объектную форму; неизвестная форма не входит в
+  оценку и помечает `estimatePartial`) и при переходе на новый уровень бюджета
+  добавляет одно короткое напоминание. Напоминание инжектится **один раз при
+  переходе уровня**, а не в каждом запросе; внутри уровня текст стабилен, поэтому
+  префикс-кэш не рвётся. При достижении `hardPromptTokens` (по умолчанию 200k)
+  ставится `budgetStop=true` и один раз добавляется жёсткое напоминание:
+  остановить сбор, записать handoff/state, вернуть итог.
+  `sessionGuard.hardStopMode` решает, остаются ли инструменты доступны (см.
+  ниже). На первом переходе мягкого порога guard также просит у хоста одну
+  компакцию, если включён `autoCompact` и есть `ctx.session.compact`;
+  напоминание всё равно доставляется, потому что компакция асинхронна и lossy.
+  Без API остаётся только note — плагин не эмулирует компакцию и не делает
+  собственных LLM-вызовов.
 - события компакции — хук `session.compaction` регистрируется **всегда**: он
   считает попытки (`compactionAttempts`) и отдаёт tentative-напоминание ближайшему
   запросу; напоминание не называет номер компакции и не заявляет лимит.
@@ -523,15 +575,59 @@ Runtime-часть — три хука (`session.context`, `session.compaction`,
   (`session_stats`) отбрасывается в конфиге с warning.
 
 **Жёсткий бюджет среза.** `sessionGuard.hardPromptTokens` (по умолчанию
-**200k**; `0` выключает) при `estimateTokens(system + messages) >= порога`
-выставляет `counters.budgetStop=true` и один раз ставит system-note к следующему
-запросу: «Жёсткий бюджет среза достигнут: останови сбор, запиши handoff/state,
-верни итог; не начинай новые tool-циклы». Note не повторяется; если push в
-`system` не удался, pending сохраняется и повторяется на следующем контексте, а
-`budgetStop` уже `true`. Это только сигнал: инструменты не блокируются, история
-не обрезается, компакция не запускается. При `sessionGuard.enabled: false`
-жёсткий note и `budgetStop` не срабатывают. `hardPromptTokens < promptTokensSoft`
-допустим: жёсткий note может прийти раньше мягкого.
+**200k**; `0` выключает) при
+`estimateTokens(system + messages + tools) >= порога` выставляет
+`counters.budgetStop=true` и один раз ставит system-note к следующему запросу.
+`sessionGuard.hardStopMode` задаёт поведение:
+
+- `"note"` (по умолчанию, поведение v0.9) — note говорит: «останови сбор,
+  запиши handoff/state, верни итог; не начинай новые tool-циклы». Инструменты не
+  блокируются, история не режется, компакция не запускается.
+- `"block"` — тот же note плюс зарегистрированный `tool.execute.before`: пока
+  `budgetStop` истинен (или достигнут лимит холодных промахов), дорогие вызовы
+  отклоняются: `shell`, `bash`, `read`, `execute`, `subagent`, write/edit в
+  не-артефактные пути и MCP/browse (`mcp*`, `browse*`, а также имена с префиксом
+  настроенного MCP-сервера, например `context7_`). Разрешены `orch_uni.*`
+  (включая плоский `orch_uni_*`), `question` и запись artifact-путей —
+  `reports/**`, `docs/planning/**/*.md`, artifact-файлы внутри каталога `audit-*`
+  и корневые `case-*`, `risks-*`, `handoff-*`, `decisions-*`, `state.md`.
+  Решение о пути переиспользует правила write guard, поэтому hard stop и
+  контракт правок не расходятся. Write-вызов с неопределённым путём
+  **разрешается fail-open** и считается в `hardStopUnknown` — молчаливой
+  блокировки нет.
+- `"handoff"` — `block` с более жёстким note («закрой срез сейчас: handoff/state,
+  зафиксируй решения и риски; не начинай новые циклы»). Текст отказа называет
+  режим.
+
+Note не повторяется; если push в `system` не удался, pending сохраняется и
+повторяется на следующем контексте, а `budgetStop` уже `true`. `blockedTools`
+считает отклонённые вызовы. При `sessionGuard.enabled: false` жёсткий note и
+`budgetStop` не срабатывают, before-hook не регистрируется.
+`hardPromptTokens < promptTokensSoft` допустим: жёсткий note может прийти раньше
+мягкого. Хост без `tool.execute.before` (или с упавшей регистрацией) сохраняет
+note и отдаёт `limits.hardStopEnforced: false` с одним warning: режим никогда не
+делает вид, что блокирует. Отказ — обычная ошибка хука, поэтому вызов
+прерывает хост; guard при этом пишет счётчики блокировок и остаётся fail-open
+для собственных ошибок.
+
+**Авто-компакция.** `sessionGuard.autoCompact` (по умолчанию `true`) просит у
+хоста одну компакцию через `ctx.session.compact({ sessionID })` при первом
+переходе мягкого порога, если `maxCompactions` ещё не исчерпан. Запрос
+асинхронный: напоминание всё равно уходит, `compactionRequests` его считает, а
+`limits.autoCompact.available` говорит, был ли API. `false` выключает запрос,
+оставляя напоминание. Упавший запрос увеличивает `errors` и даёт warning; хук
+контекста от этого не падает.
+
+**Персист счётчиков.** `budgetStop`, `hardStopWarned`, `pendingHardStop`,
+`compactions`, `compactionAttempts`, `compactionRequests`, флаг авто-компакции,
+счётчики блокировок и агрегат usage (с последними 64 снимками сообщений для
+дедупликации при reload) хранятся на сессию. Повторный setup или следующий
+процесс сливает документ по max/OR — reload не сбрасывает `budgetStop` и не
+удваивает повторное сообщение. Окно снимков ограничено: повторная доставка
+старше последних 64 сообщений может пересчитаться после reload (fail-open в
+сторону счёта). `session.deleted` удаляет документ; ошибка хранилища выключает
+персист с одним warning и помечает отчёты `partial`. Это отдельно от журнала
+событий и не содержит текста промпта.
 
 `maxCompactions: 0` отключает лимит компакций. `guard.toolOutputEnabled` равен
 `true` только когда приватный корень создан **и** эффективный список инструментов
@@ -546,14 +642,26 @@ Runtime-часть — три хука (`session.context`, `session.compaction`,
     {
       "package": "opencode-orchestrator-uni",
       "options": {
-        "sessionGuard": { "enabled": true, "promptTokensSoft": 150000, "hardPromptTokens": 200000, "maxCompactions": 1 },
+        "sessionGuard": {
+          "enabled": true,
+          "promptTokensSoft": 150000,
+          "hardPromptTokens": 200000,
+          "maxCompactions": 1,
+          "hardStopMode": "note",
+          "autoCompact": true
+        },
         "toolOutputGuard": {
           "enabled": true,
           "maxChars": 20000,
           "headChars": 4000,
           "tools": ["shell", "bash", "webfetch"]
         },
-        "auditBudget": { "enabled": true, "softToolCalls": 150, "agents": ["empiric", "invariant"] },
+        "auditBudget": {
+          "enabled": true,
+          "softToolCalls": 150,
+          "agents": ["empiric", "invariant"],
+          "includeHostAgents": false
+        },
         "costGuard": {
           "enabled": true,
           "coldMissInputTokens": 130000,
@@ -609,9 +717,12 @@ snapshot, ревизия и матрица заявок идут в оба пр�
 на сессию, не требует компакции и работает даже при
 `sessionGuard.enabled = false`; инструменты не блокируются, формат результата не
 меняется. Конфигурация: `{ "enabled": true, "softToolCalls": 150, "agents":
-["empiric", "invariant"] }`; имена агентов принимают legacy-префикс `audit-` и
-суффикс `-d`. Пустой список отключает бюджет с warning; невалидные значения
-заменяются дефолтом с warning.
+["empiric", "invariant"], "includeHostAgents": false }`; имена агентов принимают
+legacy-префикс `audit-` и суффикс `-d`. По умолчанию остаётся пара аудиторов;
+`includeHostAgents: true` добавляет `general`, `explore` и `fix-runner` (или
+перечислите их явно в `agents`), чтобы soft-note видела и host-работа — это
+opt-in и никогда не блокировка. Пустой список отключает бюджет с warning;
+невалидные значения заменяются дефолтом с warning.
 
 **Стоимость и холодный кэш.** `options.costGuard` (по умолчанию `{ "enabled":
 true, "coldMissInputTokens": 130000, "coldMissCacheTokens": 20000,
@@ -627,6 +738,16 @@ handoff/state и начни новую сессию; не переигрывай
 `maxColdMisses`/`maxColdCostUsd` выключает соответствующий триггер. Факт
 доставки пишется в журнал как `cost-note` (только счётчики и стоимость, без
 текста промпта и путей). Инструменты не блокируются.
+
+**Политика стоимости (warning-only).** `options.costPolicy` предупреждает при
+setup о kit-агентах, чья настроенная модель использует вариант `"max"` вне
+`maxVariantAgents`, и во время запроса — о **любом** агенте, включая host-агентов
+(`general`, `explore`), если финальная модель запроса
+(`session.context.model`) использует `"max"`, а агент не в allowlist. Каждый
+агент предупреждается один раз на инстанс; `counters.costPolicyWarnings` считает
+runtime-warnings. Модель никогда не переписывается: политика только пишет в лог,
+поэтому host-конфигурация сохраняет свою модель. По умолчанию:
+`{ "enabled": true, "maxVariantAgents": ["orchestrator", "arbiter", "redteam"] }`.
 
 **Как мерить.** По сессии `tools.orch_uni.session_stats` отдаёт
 `counters.toolCalls`, `counters.requests`, `counters.toolCallsByTool`,
@@ -785,8 +906,12 @@ Markdown-файл в `~/.config/opencode/agents/` (либо `.opencode/agents/`)
   для парсинга фронтматтера. OpenCode сам устанавливает зависимости пакетных
   плагинов.
 - Id плагина: `orchestrator.uni`.
-- Пакет загружается напрямую из TypeScript: `exports` указывает на `index.ts`.
-  Шага сборки и каталога `dist/` нет (тот же приём, что в `@opencode/plugin-figma`).
+- Пакет загружается напрямую из TypeScript: `exports["."]` и
+  `exports["./server"]` обе указывают на `index.ts`. Шага сборки и каталога
+  `dist/` нет (тот же приём, что в `@opencode/plugin-figma`). Оба спецификатора
+  разрешаются в один модуль; singleton setup (каталог локации + id плагина)
+  делает двойную загрузку безопасной — второй вызывающий делит регистрации
+  первого.
 - Поставляются только файлы из `package.json#files`: `index.ts`, `lib/`, `schemas/`,
   `agents/`, `docs/`, `README.md`, `README.ru.md`, `LICENSE`.
 
