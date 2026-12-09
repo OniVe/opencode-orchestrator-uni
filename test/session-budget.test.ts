@@ -31,6 +31,8 @@ import {
   estimateTokens,
   estimateToolsTokens,
   formatThreshold,
+  MAX_CAPPED_OUTPUT_PATHS,
+  matchesToolPattern,
   readSessionBudgetOptions,
   SESSION_STATE_KEY_PREFIX,
   type SessionBudget,
@@ -38,6 +40,7 @@ import {
   type SessionBudgetCounters,
   type SessionBudgetReport,
   createSessionBudget as startSessionBudget,
+  toolInputChars,
   toolResultText,
 } from "../lib/session-budget"
 import { createHarness, memoryStorage, runTool } from "./support/harness"
@@ -279,14 +282,21 @@ function contextInput(sessionID: string, chars: number) {
   }
 }
 
-function toolCall(sessionID: string, id: string, tool: string, result: Record<string, unknown>, status = "completed") {
+function toolCall(
+  sessionID: string,
+  id: string,
+  tool: string,
+  result: Record<string, unknown>,
+  status = "completed",
+  toolInput: unknown = {},
+) {
   return {
     tool,
     sessionID,
     agent: "build",
     messageID: "msg",
     id,
-    input: {},
+    input: toolInput,
     status,
     result,
     ...(status === "completed" ? {} : { error: { message: "boom" } }),
@@ -3220,7 +3230,11 @@ describe("hooks", () => {
       hooksRegistered: false,
       sessionEnabled: true,
       toolOutputEnabled: false,
-      toolOutputTools: ["shell", "bash", "webfetch"],
+      toolOutputTools: [...DEFAULT_TOOL_OUTPUT_GUARD.tools],
+      toolOutputMaxCharsPerSession: 0,
+      toolOutputSessionMode: "note",
+      toolOutputAdvisoryChars: 50_000,
+      sessionOutputStopEnforced: false,
       compactionSource: "hook",
       eventLive: false,
       streamFailures: 0,
@@ -3275,7 +3289,11 @@ describe("hooks", () => {
       hooksRegistered: true,
       sessionEnabled: false,
       toolOutputEnabled: false,
-      toolOutputTools: ["shell", "bash", "webfetch"],
+      toolOutputTools: [...DEFAULT_TOOL_OUTPUT_GUARD.tools],
+      toolOutputMaxCharsPerSession: 0,
+      toolOutputSessionMode: "note",
+      toolOutputAdvisoryChars: 50_000,
+      sessionOutputStopEnforced: false,
       compactionSource: "hook",
       eventLive: false,
       streamFailures: 0,
@@ -3820,6 +3838,16 @@ describe("orch_uni_session_stats", () => {
     toolCalls: 9,
     outputsCapped: 2,
     outputCharsSaved: 40_000,
+    outputCharsSavedEstimate: 40_000,
+    toolOutputChars: 120_000,
+    toolOutputCharsByTool: { shell: 90_000, read: 30_000 },
+    toolInputCharsByTool: { shell: 5000, read: 200 },
+    toolOutputAdvisories: 1,
+    toolOutputAdvisoryByTool: { read: 1 },
+    stubReads: 0,
+    stubReadByTool: {},
+    sessionOutputStop: false,
+    sessionOutputBlocked: 0,
     blockedTools: 0,
     hardStopUnknown: 0,
     compactionRequests: 0,
@@ -3855,7 +3883,11 @@ describe("orch_uni_session_stats", () => {
     hooksRegistered: true,
     sessionEnabled: true,
     toolOutputEnabled: true,
-    toolOutputTools: ["shell", "bash", "webfetch"] as readonly string[],
+    toolOutputTools: [...DEFAULT_TOOL_OUTPUT_GUARD.tools] as readonly string[],
+    toolOutputMaxCharsPerSession: 0,
+    toolOutputSessionMode: "note" as const,
+    toolOutputAdvisoryChars: 50_000,
+    sessionOutputStopEnforced: false,
     compactionSource: "event" as const,
     eventLive: true,
     streamFailures: 0,
@@ -3890,7 +3922,11 @@ describe("orch_uni_session_stats", () => {
       hooksRegistered: true,
       sessionEnabled: true,
       toolOutputEnabled: true,
-      toolOutputTools: ["shell", "bash", "webfetch"],
+      toolOutputTools: [...DEFAULT_TOOL_OUTPUT_GUARD.tools],
+      toolOutputMaxCharsPerSession: 0,
+      toolOutputSessionMode: "note",
+      toolOutputAdvisoryChars: 50_000,
+      sessionOutputStopEnforced: false,
       compactionSource: "event",
       eventLive: true,
       streamFailures: 0,
@@ -3900,6 +3936,15 @@ describe("orch_uni_session_stats", () => {
     expect(body.counters).toMatchObject({
       requests: 3,
       outputsCapped: 2,
+      outputCharsSavedEstimate: 40_000,
+      toolOutputChars: 120_000,
+      toolOutputCharsByTool: { shell: 90_000, read: 30_000 },
+      toolInputCharsByTool: { shell: 5000, read: 200 },
+      toolOutputAdvisories: 1,
+      toolOutputAdvisoryByTool: { read: 1 },
+      stubReads: 0,
+      sessionOutputStop: false,
+      sessionOutputBlocked: 0,
       compactionSource: "event",
       compactionAttempts: 1,
       toolCallsByTool: { shell: 5, read: 4 },
@@ -3925,10 +3970,17 @@ describe("orch_uni_session_stats", () => {
       promptTokensSoft: 150_000,
       hardPromptTokens: 200_000,
       maxCompactions: 1,
+      maxCharsPerSession: 0,
+      sessionMode: "note",
+      advisoryChars: 50_000,
+      sessionOutputStopEnforced: false,
       costGuard: DEFAULT_COST_GUARD,
       autoCompact: { enabled: false, available: false },
     })
     expect(body.budgetStop).toBe(false)
+    expect(body.toolOutputChars).toBe(120_000)
+    expect(body.sessionOutputStop).toBe(false)
+    expect(body.sessionOutputBlocked).toBe(0)
     expect(body.journal).toEqual({ available: false, counts: {}, events: [] })
     harness.dispose()
   })
@@ -4967,6 +5019,16 @@ describe("v0.10 hardening: session_stats contract", () => {
     toolCalls: 2,
     outputsCapped: 0,
     outputCharsSaved: 0,
+    outputCharsSavedEstimate: 0,
+    toolOutputChars: 0,
+    toolOutputCharsByTool: {},
+    toolInputCharsByTool: {},
+    toolOutputAdvisories: 0,
+    toolOutputAdvisoryByTool: {},
+    stubReads: 0,
+    stubReadByTool: {},
+    sessionOutputStop: false,
+    sessionOutputBlocked: 0,
     blockedTools: 3,
     hardStopUnknown: 1,
     compactionRequests: 1,
@@ -5004,6 +5066,10 @@ describe("v0.10 hardening: session_stats contract", () => {
       sessionEnabled: true,
       toolOutputEnabled: false,
       toolOutputTools: [],
+      toolOutputMaxCharsPerSession: 0,
+      toolOutputSessionMode: "note",
+      toolOutputAdvisoryChars: 50_000,
+      sessionOutputStopEnforced: false,
       compactionSource: "event",
       eventLive: true,
       streamFailures: 0,
@@ -5034,5 +5100,498 @@ describe("v0.10 hardening: session_stats contract", () => {
       costPolicy: { enabled: true, maxVariantAgents: ["orchestrator", "arbiter", "redteam"] },
     })
     harness.dispose()
+  })
+})
+
+describe("v0.10 hardening: C1 session output budget", () => {
+  test("C1: off by default, but every completed output is counted per tool", async () => {
+    const harness = createBudgetHarness()
+    const budget = await createSessionBudget(harness.ctx, config(), "en")
+    const hook = harness.hooks.get("tool.execute.after") as HookCallback
+    const s = sessionFor("c1_default")
+    expect(budget.config.toolOutput.maxCharsPerSession).toBe(0)
+    expect(budget.config.toolOutput.sessionMode).toBe("note")
+
+    const shell = { content: "a".repeat(5000), metadata: {} }
+    await hook(toolCall(s, "c1_call_1", "shell", shell, "completed", { command: "b".repeat(100) }))
+    const read = { content: "r".repeat(30_000) }
+    await hook(toolCall(s, "c1_call_2", "read", read))
+    const failed = { content: "e".repeat(90_000) }
+    await hook(toolCall(s, "c1_call_3", "shell", failed, "error"))
+
+    const stats = budget.stats(s)
+    expect(stats.toolOutputChars).toBe(35_000)
+    expect(stats.toolOutputCharsByTool).toEqual({ shell: 5000, read: 30_000 })
+    expect(stats.toolInputCharsByTool.shell).toBe(100)
+    expect(stats.sessionOutputStop).toBe(false)
+    expect(stats.sessionOutputBlocked).toBe(0)
+
+    const input = contextInput(s, 100)
+    await (harness.hooks.get("session.context") as HookCallback)(input)
+    expect(input.system).toHaveLength(0)
+    expect(harness.hooks.has("tool.execute.before")).toBe(false)
+    await budget.cleanup()
+  })
+
+  test("C1: note mode queues exactly one note at the threshold", async () => {
+    const harness = createBudgetHarness()
+    const budget = await createSessionBudget(
+      harness.ctx,
+      config({
+        toolOutput: { ...DEFAULT_TOOL_OUTPUT_GUARD, maxCharsPerSession: 1000, sessionMode: "note" },
+      }),
+      "en",
+    )
+    const hook = harness.hooks.get("tool.execute.after") as HookCallback
+    const s = sessionFor("c1_note")
+
+    await hook(toolCall(s, "c1_n1", "shell", { content: "a".repeat(600) }))
+    await hook(toolCall(s, "c1_n2", "shell", { content: "b".repeat(399) }))
+    let input = contextInput(s, 100)
+    await (harness.hooks.get("session.context") as HookCallback)(input)
+    expect(input.system).toHaveLength(0)
+    expect(budget.stats(s).toolOutputChars).toBe(999)
+
+    // Exactly the limit fires (inclusive, like the hard prompt budget).
+    await hook(toolCall(s, "c1_n3", "shell", { content: "c".repeat(1) }))
+    expect(budget.stats(s).toolOutputChars).toBe(1000)
+    input = contextInput(s, 100)
+    await (harness.hooks.get("session.context") as HookCallback)(input)
+    expect(input.system).toHaveLength(1)
+    expect(input.system[0]?.text).toContain("Tool output this session reached 1000 chars (limit 1000)")
+
+    // The one-shot does not repeat, even after more output.
+    await hook(toolCall(s, "c1_n4", "shell", { content: "d".repeat(500) }))
+    input = contextInput(s, 100)
+    await (harness.hooks.get("session.context") as HookCallback)(input)
+    expect(input.system).toHaveLength(0)
+    expect(budget.stats(s).sessionOutputStop).toBe(false)
+    expect(budget.guard()).toMatchObject({
+      toolOutputMaxCharsPerSession: 1000,
+      toolOutputSessionMode: "note",
+      sessionOutputStopEnforced: false,
+    })
+    await budget.cleanup()
+  })
+
+  test("C1: stop blocks shell/read but allows orch_uni, question and artifact writes", async () => {
+    const harness = createBudgetHarness()
+    const budget = await createSessionBudget(
+      harness.ctx,
+      config({
+        toolOutput: { ...DEFAULT_TOOL_OUTPUT_GUARD, maxCharsPerSession: 1000, sessionMode: "stop" },
+      }),
+      "en",
+    )
+    const hook = harness.hooks.get("tool.execute.after") as HookCallback
+    const s = sessionFor("c1_stop")
+    await hook(toolCall(s, "c1_stop_1", "shell", { content: "a".repeat(2000) }))
+
+    const stats = budget.stats(s)
+    expect(stats.sessionOutputStop).toBe(true)
+    expect(stats.sessionOutputBlocked).toBe(0)
+    expect(budget.guard().sessionOutputStopEnforced).toBe(true)
+    const before = harness.hooks.get("tool.execute.before") as HookCallback
+    for (const tool of ["shell", "bash", "read", "execute", "subagent", "browse_navigate"]) {
+      await expect(before({ sessionID: s, tool, input: {} }), tool).rejects.toThrow(/Session output budget/)
+    }
+    for (const [tool, input] of [
+      ["orch_uni.session_stats", {}],
+      ["question", { questions: [] }],
+      ["write", { filePath: "reports/empiric-r1.md" }],
+      ["write", { filePath: "state.md" }],
+      ["edit", { path: "docs/planning/slice.md" }],
+    ] as const) {
+      await expect(before({ sessionID: s, tool, input }), tool).resolves.toBeUndefined()
+    }
+    expect(budget.stats(s).sessionOutputBlocked).toBe(6)
+    expect(budget.stats(s).blockedTools).toBe(6)
+
+    const input = contextInput(s, 100)
+    await (harness.hooks.get("session.context") as HookCallback)(input)
+    expect(input.system.some((part) => part.text.includes("Expensive tools are blocked"))).toBe(true)
+    // Sticky: the stop is still armed after the note was delivered.
+    await expect(before({ sessionID: s, tool: "shell", input: {} })).rejects.toThrow(/Session output budget/)
+    expect(budget.stats(s).sessionOutputStop).toBe(true)
+    expect(budget.stats(s).sessionOutputBlocked).toBe(7)
+    await budget.cleanup()
+  })
+
+  test("C1: the per-call cap and the session budget coexist", async () => {
+    const harness = createBudgetHarness()
+    const budget = await createSessionBudget(
+      harness.ctx,
+      config({
+        toolOutput: {
+          ...DEFAULT_TOOL_OUTPUT_GUARD,
+          maxChars: 100,
+          headChars: 10,
+          maxCharsPerSession: 1000,
+        },
+      }),
+      "en",
+    )
+    const s = sessionFor("c1_both")
+    const result: Record<string, unknown> = { content: "x".repeat(5000), metadata: {} }
+    await (harness.hooks.get("tool.execute.after") as HookCallback)(
+      toolCall(s, "c1_both_1", "shell", result, "completed", { command: "ls" }),
+    )
+    expect((result.content as string).length).toBeLessThan(5000)
+    const stats = budget.stats(s)
+    expect(stats.outputsCapped).toBe(1)
+    expect(stats.toolOutputChars).toBe(5000)
+    expect(stats.toolOutputCharsByTool).toEqual({ shell: 5000 })
+    expect(stats.toolInputCharsByTool.shell).toBe(2)
+    expect(stats.outputCharsSaved).toBeGreaterThan(0)
+    expect(stats.outputCharsSavedEstimate).toBe(stats.outputCharsSaved)
+    await budget.cleanup()
+  })
+  test("C1: invalid session budget fields fall back with warnings", () => {
+    const warnings: string[] = []
+    const parsed = readSessionBudgetOptions(
+      { toolOutputGuard: { maxCharsPerSession: -1, sessionMode: "block", advisoryChars: -5 } },
+      (message) => warnings.push(message),
+    )
+    expect(parsed.toolOutput.maxCharsPerSession).toBe(0)
+    expect(parsed.toolOutput.sessionMode).toBe("note")
+    expect(parsed.toolOutput.advisoryChars).toBe(50_000)
+    expect(warnings).toHaveLength(3)
+    expect(warnings.some((line) => line.includes("options.toolOutputGuard.maxCharsPerSession"))).toBe(true)
+    expect(warnings.some((line) => line.includes("options.toolOutputGuard.sessionMode"))).toBe(true)
+    expect(warnings.some((line) => line.includes("options.toolOutputGuard.advisoryChars"))).toBe(true)
+  })
+
+  test("C1: protected and MCP outputs count against the session budget", async () => {
+    const harness = createBudgetHarness()
+    const budget = await createSessionBudget(
+      harness.ctx,
+      config({ toolOutput: { ...DEFAULT_TOOL_OUTPUT_GUARD, maxCharsPerSession: 1000, sessionMode: "note" } }),
+      "en",
+    )
+    const hook = harness.hooks.get("tool.execute.after") as HookCallback
+    const s = sessionFor("c1_mixed")
+    await hook(toolCall(s, "c1_mix_1", "read", { content: "r".repeat(600) }))
+    await hook(toolCall(s, "c1_mix_2", "execute", { content: "e".repeat(500) }))
+    await hook(toolCall(s, "c1_mix_3", "mcp.browser.open", { content: "m".repeat(100) }))
+    const stats = budget.stats(s)
+    expect(stats.toolOutputChars).toBe(1200)
+    expect(stats.toolOutputCharsByTool).toEqual({ read: 600, execute: 500, open: 100 })
+    const input = contextInput(s, 100)
+    await (harness.hooks.get("session.context") as HookCallback)(input)
+    expect(input.system.some((part) => part.text.includes("Tool output this session reached 1200 chars"))).toBe(true)
+    await budget.cleanup()
+  })
+
+  test("C1: a failing stop hook degrades to the note without pretending to block", async () => {
+    const harness = createBudgetHarness({ failingBeforeHook: true })
+    const warnings: string[] = []
+    const budget = await createSessionBudget(
+      harness.ctx,
+      config({
+        toolOutput: { ...DEFAULT_TOOL_OUTPUT_GUARD, maxCharsPerSession: 1000, sessionMode: "stop" },
+      }),
+      "en",
+      (message) => warnings.push(message),
+    )
+    const s = sessionFor("c1_stop_fail")
+    await (harness.hooks.get("tool.execute.after") as HookCallback)(
+      toolCall(s, "c1_stop_fail_1", "shell", { content: "a".repeat(2000) }),
+    )
+    expect(budget.stats(s).sessionOutputStop).toBe(true)
+    expect(budget.guard().sessionOutputStopEnforced).toBe(false)
+    expect(harness.hooks.has("tool.execute.before")).toBe(false)
+    expect(warnings.some((line) => line.includes('sessionMode "stop"') && line.includes("falls back to note"))).toBe(
+      true,
+    )
+    const input = contextInput(s, 100)
+    await (harness.hooks.get("session.context") as HookCallback)(input)
+    expect(input.system.some((part) => part.text.includes("This host cannot block tools"))).toBe(true)
+    await budget.cleanup()
+  })
+
+  test("C1: an output stop hook does not turn a note-mode hard budget into a block", async () => {
+    const harness = createBudgetHarness()
+    const budget = await createSessionBudget(
+      harness.ctx,
+      config({
+        session: { ...DEFAULT_SESSION_GUARD, hardPromptTokens: 1000, hardStopMode: "note" },
+        toolOutput: { ...DEFAULT_TOOL_OUTPUT_GUARD, maxCharsPerSession: 1_000_000, sessionMode: "stop" },
+      }),
+      "en",
+    )
+    const s = sessionFor("c1_note_hard")
+    await (harness.hooks.get("session.context") as HookCallback)(contextInput(s, 10_000))
+    expect(budget.stats(s).budgetStop).toBe(true)
+    expect(budget.stats(s).sessionOutputStop).toBe(false)
+    const before = harness.hooks.get("tool.execute.before") as HookCallback
+    // The hook exists for the output stop, but the hard-stop policy is note-only.
+    await expect(before({ sessionID: s, tool: "shell", input: {} })).resolves.toBeUndefined()
+    expect(budget.stats(s).blockedTools).toBe(0)
+    expect(budget.hardStop?.()).toEqual({ mode: "note", enforced: false })
+    await budget.cleanup()
+  })
+})
+
+describe("v0.10 hardening: C2 protected-tool advisory", () => {
+  test("C2: read 100k warns once, 10k is quiet, execute/subagent are measured too", async () => {
+    const harness = createBudgetHarness()
+    const budget = await createSessionBudget(harness.ctx, config(), "en")
+    const hook = harness.hooks.get("tool.execute.after") as HookCallback
+    const s = sessionFor("c2_read")
+
+    const large = { content: "r".repeat(100_000) }
+    await hook(toolCall(s, "c2_r1", "read", large))
+    await hook(toolCall(s, "c2_r2", "read", { content: "s".repeat(100_000) }))
+    await hook(toolCall(s, "c2_r3", "read", { content: "t".repeat(10_000) }))
+    await hook(toolCall(s, "c2_e1", "execute", { content: "e".repeat(60_000) }))
+    await hook(toolCall(s, "c2_s1", "subagent", { content: "u".repeat(60_000) }))
+    // The contract is untouched: no cap, the full result stays.
+    expect(large.content).toHaveLength(100_000)
+
+    const stats = budget.stats(s)
+    expect(stats.toolOutputAdvisories).toBe(3)
+    expect(stats.toolOutputAdvisoryByTool).toEqual({ read: 1, execute: 1, subagent: 1 })
+    expect(stats.outputsCapped).toBe(0)
+
+    const input = contextInput(s, 100)
+    await (harness.hooks.get("session.context") as HookCallback)(input)
+    const notes = input.system.map((part) => part.text).filter((text) => text.startsWith("[Tool output]"))
+    expect(notes).toHaveLength(3)
+    expect(notes.some((text) => text.includes('"read"'))).toBe(true)
+    expect(notes.some((text) => text.includes('"execute"'))).toBe(true)
+    expect(notes.some((text) => text.includes('"subagent"'))).toBe(true)
+
+    const input2 = contextInput(s, 100)
+    await (harness.hooks.get("session.context") as HookCallback)(input2)
+    expect(input2.system).toHaveLength(0)
+
+    const tools = await createHarness({ sessionBudget: budget })
+    const body = await runTool(tools, "orch_uni_session_stats", { sessionID: s })
+    expect((body.counters as Record<string, unknown>).toolOutputAdvisories).toBe(3)
+    tools.dispose()
+    await budget.cleanup()
+  })
+
+  test("C2: advisoryChars=0 disables the advisory without touching the output", async () => {
+    const harness = createBudgetHarness()
+    const budget = await createSessionBudget(
+      harness.ctx,
+      config({ toolOutput: { ...DEFAULT_TOOL_OUTPUT_GUARD, advisoryChars: 0 } }),
+      "en",
+    )
+    const s = sessionFor("c2_off")
+    const result = { content: "r".repeat(100_000) }
+    await (harness.hooks.get("tool.execute.after") as HookCallback)(toolCall(s, "c2_off_1", "read", result))
+    expect(result.content).toHaveLength(100_000)
+    expect(budget.stats(s).toolOutputAdvisories).toBe(0)
+    const input = contextInput(s, 100)
+    await (harness.hooks.get("session.context") as HookCallback)(input)
+    expect(input.system).toHaveLength(0)
+    expect(budget.guard().toolOutputAdvisoryChars).toBe(0)
+    await budget.cleanup()
+  })
+})
+
+describe("v0.10 hardening: C3 MCP/browse prefixes", () => {
+  test("C3: exact names and trailing-* prefixes are normalized; protected patterns are refused", () => {
+    const warnings: string[] = []
+    const parsed = readSessionBudgetOptions(
+      {
+        toolOutputGuard: {
+          tools: ["browse_*", "mcp.*", "server_*", "Search*", "functions.SHELL", "read*", "*", "a*b"],
+        },
+      },
+      (message) => warnings.push(message),
+    )
+    expect(parsed.toolOutput.tools).toEqual(["browse_*", "mcp.*", "server_*", "search*", "shell"])
+    expect(warnings).toHaveLength(3)
+    expect(warnings.some((line) => line.includes('"read*"'))).toBe(true)
+    expect(warnings.some((line) => line.includes('"*"'))).toBe(true)
+    expect(warnings.some((line) => line.includes('"a*b"'))).toBe(true)
+
+    expect(matchesToolPattern("browse_navigate", "browse_navigate", "browse_*")).toBe(true)
+    expect(matchesToolPattern("open", "mcp.browser.open", "mcp.*")).toBe(true)
+    expect(matchesToolPattern("lookup", "server_lookup", "server_*")).toBe(true)
+    expect(matchesToolPattern("shell", "functions.shell", "shell")).toBe(true)
+    expect(matchesToolPattern("shell", "shell", "browse_*")).toBe(false)
+  })
+
+  test("C3: browse_* and mcp.* cap their tools; a plain shell call is untouched", async () => {
+    const harness = createBudgetHarness()
+    const budget = await createSessionBudget(
+      harness.ctx,
+      config({
+        toolOutput: {
+          ...DEFAULT_TOOL_OUTPUT_GUARD,
+          maxChars: 100,
+          headChars: 10,
+          tools: ["browse_*", "mcp.*"],
+        },
+      }),
+      "en",
+    )
+    const hook = harness.hooks.get("tool.execute.after") as HookCallback
+    const s = sessionFor("c3_runtime")
+
+    const browse: Record<string, unknown> = { content: "b".repeat(500), metadata: {} }
+    const mcp: Record<string, unknown> = { content: "m".repeat(500), metadata: {} }
+    const shell: Record<string, unknown> = { content: "s".repeat(500), metadata: {} }
+    await hook(toolCall(s, "c3_1", "browse_navigate", browse))
+    await hook(toolCall(s, "c3_2", "mcp.browser.open", mcp))
+    await hook(toolCall(s, "c3_3", "shell", shell))
+
+    expect(browse.metadata).toMatchObject({ toolOutputGuard: { chars: 500, path: expect.any(String) } })
+    expect(mcp.metadata).toMatchObject({ toolOutputGuard: { chars: 500, path: expect.any(String) } })
+    expect(shell.content).toHaveLength(500)
+    const stats = budget.stats(s)
+    expect(stats.outputsCapped).toBe(2)
+    expect(stats.toolOutputsCappedByTool).toMatchObject({ browse_navigate: 1, open: 1, shell: 0 })
+    await budget.cleanup()
+  })
+})
+
+describe("v0.10 hardening: C4 grep/websearch defaults", () => {
+  test("C4: grep and websearch are capped by default; read/execute stay protected", async () => {
+    const parsed = readSessionBudgetOptions(undefined, () => {})
+    expect(parsed.toolOutput.tools).toEqual(["shell", "bash", "webfetch", "grep", "websearch"])
+
+    const harness = createBudgetHarness()
+    const budget = await createSessionBudget(harness.ctx, parsed, "en")
+    const hook = harness.hooks.get("tool.execute.after") as HookCallback
+    const s = sessionFor("c4_default")
+    const grep: Record<string, unknown> = { content: "g".repeat(25_000), metadata: {} }
+    const websearch: Record<string, unknown> = { content: "w".repeat(25_000), metadata: {} }
+    const read: Record<string, unknown> = { content: "r".repeat(25_000) }
+    const execute: Record<string, unknown> = { content: "e".repeat(25_000) }
+
+    await hook(toolCall(s, "c4_1", "grep", grep))
+    await hook(toolCall(s, "c4_2", "websearch", websearch))
+    await hook(toolCall(s, "c4_3", "read", read))
+    await hook(toolCall(s, "c4_4", "execute", execute))
+
+    expect(grep.metadata).toMatchObject({ toolOutputGuard: { chars: 25_000 } })
+    expect(websearch.metadata).toMatchObject({ toolOutputGuard: { chars: 25_000 } })
+    expect(read.content).toHaveLength(25_000)
+    expect(execute.content).toHaveLength(25_000)
+    expect(budget.stats(s).toolOutputsCappedByTool).toEqual({ grep: 1, websearch: 1, read: 0, execute: 0 })
+    await budget.cleanup()
+  })
+})
+
+describe("v0.10 hardening: C5 stub read-back", () => {
+  test("C5: reading a capped path is counted and noted once; a missing input path is not invented", async () => {
+    const harness = createBudgetHarness()
+    const budget = await createSessionBudget(
+      harness.ctx,
+      config({ toolOutput: { ...DEFAULT_TOOL_OUTPUT_GUARD, maxChars: 100, headChars: 10 } }),
+      "en",
+    )
+    const hook = harness.hooks.get("tool.execute.after") as HookCallback
+    const s = sessionFor("c5_readback")
+
+    const capped: Record<string, unknown> = { content: "c".repeat(5000), metadata: {} }
+    await hook(toolCall(s, "c5_cap", "shell", capped))
+    const file = (capped.metadata as { toolOutputGuard: { path: string } }).toolOutputGuard.path
+
+    const readBack = { content: "c".repeat(5000) }
+    await hook(toolCall(s, "c5_read_1", "read", readBack, "completed", { filePath: file }))
+    expect(budget.stats(s).stubReads).toBe(1)
+    expect(budget.stats(s).stubReadByTool).toEqual({ shell: 1 })
+    expect(readBack.content).toHaveLength(5000)
+
+    let input = contextInput(s, 100)
+    await (harness.hooks.get("session.context") as HookCallback)(input)
+    expect(input.system.some((part) => part.text.includes("read back in full"))).toBe(true)
+
+    await hook(toolCall(s, "c5_read_2", "read", { content: "c".repeat(5000) }, "completed", { filePath: file }))
+    expect(budget.stats(s).stubReads).toBe(2)
+    input = contextInput(s, 100)
+    await (harness.hooks.get("session.context") as HookCallback)(input)
+    expect(input.system).toHaveLength(0)
+
+    // No input path in the payload: fail-open, not verified, no invented match.
+    await hook(toolCall(s, "c5_read_3", "read", { content: "c".repeat(5000) }))
+    expect(budget.stats(s).stubReads).toBe(2)
+    await budget.cleanup()
+  })
+
+  test("C5: the capped-path memory is bounded", async () => {
+    const harness = createBudgetHarness()
+    const budget = await createSessionBudget(
+      harness.ctx,
+      config({ toolOutput: { ...DEFAULT_TOOL_OUTPUT_GUARD, maxChars: 100, headChars: 10 } }),
+      "en",
+    )
+    const hook = harness.hooks.get("tool.execute.after") as HookCallback
+    const s = sessionFor("c5_bound")
+    const paths: string[] = []
+    for (let index = 0; index < MAX_CAPPED_OUTPUT_PATHS + 1; index += 1) {
+      const result: Record<string, unknown> = { content: "p".repeat(500), metadata: {} }
+      await hook(toolCall(s, `c5_bound_${index}`, "shell", result))
+      paths.push((result.metadata as { toolOutputGuard: { path: string } }).toolOutputGuard.path)
+    }
+    const first = paths[0]!
+    const last = paths[paths.length - 1]!
+    await hook(toolCall(s, "c5_bound_read_first", "read", { content: "x" }, "completed", { filePath: first }))
+    expect(budget.stats(s).stubReads).toBe(0)
+    await hook(toolCall(s, "c5_bound_read_last", "read", { content: "x" }, "completed", { filePath: last }))
+    expect(budget.stats(s).stubReads).toBe(1)
+    expect(budget.stats(s).stubReadByTool).toEqual({ shell: 1 })
+    await budget.cleanup()
+  })
+})
+
+describe("v0.10 hardening: C6 metrics contract", () => {
+  test("C6: session_stats exposes output metrics, the estimate alias and the new limits", async () => {
+    const harness = createBudgetHarness()
+    const budget = await createSessionBudget(
+      harness.ctx,
+      config({
+        toolOutput: {
+          ...DEFAULT_TOOL_OUTPUT_GUARD,
+          maxChars: 100,
+          headChars: 10,
+          maxCharsPerSession: 10_000,
+          sessionMode: "note",
+        },
+      }),
+      "en",
+    )
+    const s = sessionFor("c6_stats")
+    const hook = harness.hooks.get("tool.execute.after") as HookCallback
+    await hook(toolCall(s, "c6_1", "shell", { content: "s".repeat(5000), metadata: {} }, "completed", { command: "x" }))
+    await hook(toolCall(s, "c6_2", "read", { content: "r".repeat(60_000) }, "completed", { filePath: "a.md" }))
+
+    const tools = await createHarness({ sessionBudget: budget })
+    const body = await runTool(tools, "orch_uni_session_stats", { sessionID: s })
+    const counters = body.counters as Record<string, unknown>
+    expect(counters.outputCharsSaved).toBeGreaterThan(0)
+    expect(counters.outputCharsSavedEstimate).toBe(counters.outputCharsSaved)
+    expect(counters.toolOutputChars).toBe(65_000)
+    expect(counters.toolOutputCharsByTool).toEqual({ shell: 5000, read: 60_000 })
+    expect(counters.toolInputCharsByTool).toMatchObject({ shell: 1 })
+    expect(counters.toolOutputAdvisories).toBe(1)
+    expect(counters.toolOutputAdvisoryByTool).toEqual({ read: 1 })
+    expect(counters.stubReads).toBe(0)
+    expect(body.toolOutputChars).toBe(65_000)
+    expect(body.sessionOutputStop).toBe(false)
+    expect(body.limits).toMatchObject({
+      maxCharsPerSession: 10_000,
+      sessionMode: "note",
+      advisoryChars: 50_000,
+      sessionOutputStopEnforced: false,
+    })
+    tools.dispose()
+    await budget.cleanup()
+  })
+
+  test("C6: toolInputChars is fail-open and counts only string content", () => {
+    expect(toolInputChars(undefined)).toBeUndefined()
+    expect(toolInputChars(null)).toBeUndefined()
+    expect(toolInputChars({ command: "abcd", nested: { flag: true } })).toBe(4)
+    expect(toolInputChars({ count: 42 })).toBe(0)
+    const cyclic: Record<string, unknown> = {}
+    cyclic.self = cyclic
+    expect(toolInputChars(cyclic)).toBe(0)
   })
 })

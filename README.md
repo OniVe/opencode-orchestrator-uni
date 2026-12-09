@@ -158,7 +158,12 @@ All options are optional and live on the plugin entry:
   Warnings cover kit and host agents (`general`, `explore`) at request time; the
   model is never changed. Default:
   `{ enabled: true, maxVariantAgents: ["orchestrator", "arbiter", "redteam"] }`.
-- `toolOutputGuard` — caps large `shell`/`bash`/`webfetch` output.
+- `toolOutputGuard` — caps large `shell`/`bash`/`webfetch`/`grep`/`websearch`
+  output (exact names and `browse_*`/`mcp.*` prefixes are configurable), counts
+  every completed output against an opt-in session budget
+  (`maxCharsPerSession`, default `0` = off; `sessionMode: "note" | "stop"`,
+  default `"note"`) and queues one advisory per protected `read`/`execute`/
+  `subagent` output over `advisoryChars` (default 50000).
 - `auditBudget` — one soft reminder to `empiric`/`invariant` at 150 tool calls;
   it never blocks a tool. `includeHostAgents: true` (default `false`) adds
   `general`/`explore`/`fix-runner`. Default:

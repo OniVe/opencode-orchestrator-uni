@@ -343,7 +343,14 @@ cache/reasoning-токены, показывает нули, а не ошибк�
     "promptTokensMedian": 148900, "band": 1, "budgetStop": false, "compactions": 1,
     "compactionAttempts": 1, "compactionFailures": 0, "compactionSource": "event",
     "reminders": 2, "toolCalls": 31, "outputsCapped": 1,
-    "outputCharsSaved": 18422, "blockedTools": 0, "hardStopUnknown": 0,
+    "outputCharsSaved": 18422, "outputCharsSavedEstimate": 18422,
+    "toolOutputChars": 412000,
+    "toolOutputCharsByTool": { "shell": 210000, "read": 180000, "grep": 22000 },
+    "toolInputCharsByTool": { "shell": 4100, "read": 900, "grep": 200 },
+    "toolOutputAdvisories": 1, "toolOutputAdvisoryByTool": { "read": 1 },
+    "stubReads": 0, "stubReadByTool": {},
+    "sessionOutputStop": false, "sessionOutputBlocked": 0,
+    "blockedTools": 0, "hardStopUnknown": 0,
     "compactionRequests": 0, "estimatePartial": false,
     "persisted": false, "instanceCount": 1, "partial": false,
     "costPolicyWarnings": 0, "errors": 0,
@@ -360,6 +367,8 @@ cache/reasoning-токены, показывает нули, а не ошибк�
   "limits": { "promptTokensSoft": 150000, "hardPromptTokens": 200000, "maxCompactions": 1,
               "hardStopMode": "note", "hardStopEnforced": false,
               "maxToolOutputChars": 20000,
+              "maxCharsPerSession": 0, "sessionMode": "note", "advisoryChars": 50000,
+              "sessionOutputStopEnforced": false,
               "costGuard": { "enabled": true, "coldMissInputTokens": 130000,
                              "coldMissCacheTokens": 20000, "coldMissPromptTokens": 150000,
                              "maxColdMisses": 3, "maxColdCostUsd": 0.05 },
@@ -370,11 +379,16 @@ cache/reasoning-токены, показывает нули, а не ошибк�
               "costPolicy": { "enabled": true,
                               "maxVariantAgents": ["orchestrator", "arbiter", "redteam"] } },
   "overBudget": true, "budgetStop": false, "hardStopMode": "note", "blockedTools": 0,
+  "sessionOutputStop": false, "sessionOutputBlocked": 0, "toolOutputChars": 412000,
   "compactionLimitReached": true, "toolsPerTurn": 2.58,
   "tracked": true,
   "guard": { "available": true, "hooksRegistered": true, "sessionEnabled": true,
              "toolOutputEnabled": true,
-             "toolOutputTools": ["shell", "bash", "webfetch"],
+             "toolOutputTools": ["shell", "bash", "webfetch", "grep", "websearch"],
+             "toolOutputMaxCharsPerSession": 0,
+             "toolOutputSessionMode": "note",
+             "toolOutputAdvisoryChars": 50000,
+             "sessionOutputStopEnforced": false,
              "compactionSource": "event", "eventLive": true,
              "streamFailures": 0, "unkeyedCalls": 0 },
   "journal": { "available": true,
@@ -423,7 +437,18 @@ write-вызовы, разрешённые fail-open из-за неопреде�
 per-tool счётчики включают вложенные вызовы Code Mode; `toolCallsByTool` и
 `toolOutputsCappedByTool` разносят вызовы и урезанные выводы по нормализованному
 имени инструмента (namespace снят, регистр нижний); `outputCharsSaved` — число
-символов, не байтов, и верхняя оценка (внедрённая заглушка вычитается).
+символов, не байтов, и верхняя оценка (внедрённая заглушка вычитается);
+`outputCharsSavedEstimate` — то же значение под именем, которое используют новые
+отчёты.
+`toolOutputChars` и `toolOutputCharsByTool` считают **каждый завершённый вывод**
+(урезанный или нет), `toolInputCharsByTool` — символы входных аргументов, когда
+они есть в payload after-хука (при отсутствии входа символы не добавляются, но
+нулевая запись у вызванного инструмента остаётся). `toolOutputAdvisories` /
+`toolOutputAdvisoryByTool` — advisory-note для protected-инструментов (один на
+инструмент на сессию), `stubReads` / `stubReadByTool` — `read`, открывшие путь,
+урезанный этим guard-ом (по инструменту-источнику), `sessionOutputStop` —
+sticky-флаг достигнутого бюджета `sessionMode: "stop"`, `sessionOutputBlocked` —
+отказы по нему (они же входят в `blockedTools`).
 `compactions` считает только подтверждённые `session.compaction.ended`;
 `compactionAttempts` — каждый вызов хука `session.compaction`, поэтому на хосте с
 умершим или отсутствующим потоком событий попытки растут, а `compactions` и
@@ -452,6 +477,11 @@ database`) — `E_INTERNAL`; известная сессия без запрос
 плагина. `limits.hardStopEnforced` равен `true` только когда
 `tool.execute.before` реально зарегистрирован; без него режим остаётся
 настроенным, но деградирует до `note` с warning (без тихого отказа).
+`limits.maxCharsPerSession`, `limits.sessionMode` и `limits.advisoryChars`
+повторяют действующую политику вывода; `limits.sessionOutputStopEnforced` равен
+`true` только когда зарегистрирован хук, исполняющий `sessionMode: "stop"`.
+`guard.toolOutputMaxCharsPerSession`, `guard.toolOutputSessionMode` и
+`guard.toolOutputAdvisoryChars` повторяют эти значения в live-wiring снимке.
 
 `usage` — телеметрия стоимости. Источники (`usage.source`):
 
@@ -555,8 +585,10 @@ Runtime-часть — четыре хука (`session.context`, `session.compac
   (per-session `errors` остаётся `0` — это не хук и не terminal `session.get`);
   хук продолжает считать попытки, но
   подтверждённых компакций и ложного «лимит исчерпан» на этом пути нет.
-- `tool.execute.after` — для `shell`, `bash`, `webfetch` урезает вывод больше
-  `maxChars`: полный текст пишется в приватный корень на инстанс плагина
+- `tool.execute.after` — для `shell`, `bash`, `webfetch`, `grep` и `websearch`
+  по умолчанию (настраиваются точные имена и
+  prefix-шаблоны с хвостовым `*`, например `browse_*` или `mcp.*`) урезает
+  вывод больше `maxChars`: полный текст пишется в приватный корень на инстанс плагина
   `os.tmpdir()/opencode-tool-output-<random>/` (POSIX: 0700 на корень и каталог
   сессии, 0600 на файл), модель получает голову и путь. На Windows mode не
   действует (замер: 0666), приватность там держится только на ACL каталога
@@ -572,8 +604,12 @@ Runtime-часть — четыре хука (`session.context`, `session.compac
   атакующий всё ещё может подменить каталог
   сессии между `realpath` и `writeFile` (в Node нет `openat`). Если `TMPDIR`
   указывает внутрь воркспейса, файлы попадут туда. `read`, `write`, `edit`,
-  `execute` и инструменты комплекта не урезаются; kit-имя без namespace
-  (`session_stats`) отбрасывается в конфиге с warning.
+  `execute`, `subagent` и инструменты комплекта не урезаются; kit-имя без namespace
+  (`session_stats`) отбрасывается в конфиге с warning. Protected-
+  инструмент (или шаблон, который его накрывает, например `read*`) отклоняется
+  парсером и перепроверяется в рантайме, поэтому hand-built конфиг его тоже не
+  урежет. Этот же хук считает весь завершённый вывод для бюджета сессии и
+  per-tool метрик и ставит advisory/read-back note (ниже).
 
 **Жёсткий бюджет среза.** `sessionGuard.hardPromptTokens` (по умолчанию
 **200k**; `0` выключает) при
@@ -614,6 +650,44 @@ note и отдаёт `limits.hardStopEnforced: false` с одним warning: р�
 делает вид, что блокирует. Отказ — обычная ошибка хука, поэтому вызов
 прерывает хост; guard при этом пишет счётчики блокировок и остаётся fail-open
 для собственных ошибок.
+
+**Бюджет вывода сессии, advisory и read-back.**
+`toolOutputGuard.maxCharsPerSession` (по умолчанию **0**, выключен;
+рекомендуется 2–4 млн) считает каждый завершённый вывод инструмента — урезанный,
+protected или нет — и при достижении
+`toolOutputChars >= maxCharsPerSession` ставит один system-note к следующему
+запросу. `toolOutputGuard.sessionMode` (по умолчанию `"note"`) задаёт поведение:
+`note` только напоминает; `stop` дополнительно включает ту же политику
+`tool.execute.before`, что и жёсткий стоп, поэтому `shell`, `read`, `execute`,
+`subagent`, MCP/browse и не-артефактные записи отклоняются, а `orch_uni.*`,
+`question` и artifact-записи остаются доступны для handoff. `sessionOutputStop`
+sticky, `sessionOutputBlocked` считает отказы (они же входят в `blockedTools`), а
+`limits.sessionOutputStopEnforced` говорит, зарегистрирован ли хук на этом хосте;
+без него режим деградирует до note. Бюджет opt-in: дефолтный конфиг не блокирует
+ни одного вызова.
+
+`toolOutputGuard.advisoryChars` (по умолчанию **50 000**, `0` выключает)
+покрывает protected-инструменты `read`, `execute` и `subagent`: вывод выше
+порога ставит один advisory-note на инструмент на сессию («используй
+limit/offset или более узкую цель») и увеличивает `toolOutputAdvisories` /
+`toolOutputAdvisoryByTool`. Их контракт не меняется, вывод не урезается.
+`toolOutputGuard.tools` принимает точные имена (нормализация: namespace снят,
+нижний регистр) и prefix-шаблоны с хвостовым `*` (`browse_*`, `mcp.*`,
+`server_*`); `*` в любом месте, кроме конца, отклоняется, а шаблон, накрывающий
+protected/kit-инструмент (`read*`, `orch_uni.*`), отбрасывается с warning.
+Дефолты остаются `shell`, `bash`, `webfetch`, `grep`, `websearch`; `browse_*` и
+MCP включаются только конфигом. Это minor-изменение v0.10.0: `grep`/`websearch`
+теперь получают тот же кап 20k, что `shell`/`bash`/`webfetch`, а бюджет сессии
+остаётся выключенным (`maxCharsPerSession: 0`), `sessionMode` — `"note"`, advisory
+— только note (по умолчанию 50k), если не настроено иное. Путь урезанного вывода запоминается (не больше
+128 последних на сессию); если последующий `read` открывает этот путь,
+`stubReads` / `stubReadByTool` растут, и один note сообщает, что полный вывод
+прочитан обратно. Для детекции нужен путь во входе инструмента в after-payload:
+без него guard ничего не делает (fail-open, `not_verified` — путь не выдумывается).
+Все эти note и счётчики fail-open: ошибка метрики/заметки увеличивает `errors` и
+не трогает результат инструмента. Бюджет сессии, one-shot advisory и окно
+128 путей привязаны к инстансу плагина: reload начинает их с нуля (в отличие от
+персистентных счётчиков hard-stop/usage).
 
 **Авто-компакция.** `sessionGuard.autoCompact` (по умолчанию `false`, opt-in)
 просит у хоста одну компакцию через `ctx.session.compact({ sessionID })` при
@@ -660,7 +734,10 @@ v0.9: напоминание — единственное действие. `tru
           "enabled": true,
           "maxChars": 20000,
           "headChars": 4000,
-          "tools": ["shell", "bash", "webfetch"]
+          "maxCharsPerSession": 0,
+          "sessionMode": "note",
+          "advisoryChars": 50000,
+          "tools": ["shell", "bash", "webfetch", "grep", "websearch"]
         },
         "auditBudget": {
           "enabled": true,

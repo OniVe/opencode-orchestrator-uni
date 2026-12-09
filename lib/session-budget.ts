@@ -29,12 +29,18 @@
  *   reports the failure in `guard.streamFailures`; on a host without an event
  *   stream attempts grow but no confirmed compaction or stop signal appears, so a
  *   failed attempt is never mistaken for a lossy summary;
- * - `tool.execute.after` — cap the model-facing content of configured tools.
- *   The full output is written to a temp file; the model gets a head plus the
- *   path. Only tools that produce read-only text (shell/bash/webfetch by
- *   default) are capped — `read`, `execute` (Code Mode), edit tools and the
- *   kit's own tools keep their contract. The same hook counts tool calls per
- *   auditor and queues one soft-budget note at `auditBudget.softToolCalls`;
+ * - `tool.execute.after` — cap the model-facing content of configured tools
+ *   (exact names and trailing-`*` prefixes such as `browse_*`/`mcp.*`; defaults
+ *   `shell`/`bash`/`webfetch`/`grep`/`websearch`). The full output is written to
+ *   a temp file; the model gets a head plus the path. Only tools that produce
+ *   read-only text are capped — `read`, `execute` (Code Mode), edit tools and the
+ *   kit's own tools keep their contract: over `advisoryChars` they only get one
+ *   advisory note per tool/session, never a cap. The same hook counts every
+ *   completed output against an opt-in session budget (`maxCharsPerSession`,
+ *   `sessionMode: "note" | "stop"`), tracks per-tool output/input characters and
+ *   detects a `read` that opens a path this guard capped (`stubReads`). The same
+ *   hook counts tool calls per auditor and queues one soft-budget note at
+ *   `auditBudget.softToolCalls`;
  * - `message.updated` — aggregate the assistant usage snapshot (`cost`,
  *   `tokens.input/output/reasoning/cache.read/write`) per session. Snapshots are
  *   cumulative per message id, so a repeated event contributes only its growth;
@@ -70,6 +76,14 @@ import { decideEdit } from "./write-guard"
  */
 export type HardStopMode = "note" | "block" | "handoff"
 
+/**
+ * How a reached session output budget is handled: `note` queues one system note
+ * and keeps every tool usable; `stop` additionally refuses expensive tools
+ * through the same `tool.execute.before` policy as the hard stop (`orch_uni.*`,
+ * `question` and artifact writes stay available). `stop` is opt-in.
+ */
+export type SessionOutputMode = "note" | "stop"
+
 /** Session guard defaults: 150k soft prompt tokens, a 200k hard stop, at most one compaction. */
 export const DEFAULT_SESSION_GUARD = {
   enabled: true,
@@ -81,12 +95,21 @@ export const DEFAULT_SESSION_GUARD = {
   autoCompact: false,
 } as const
 
-/** Tool-output guard defaults: read-only text tools, 20k chars, 4k head kept. */
+/**
+ * Tool-output guard defaults: cap read-only text tools at 20k chars (4k head
+ * kept), count every completed tool result against a session budget that is off
+ * by default (`maxCharsPerSession: 0`), and warn once per protected tool whose
+ * output exceeds 50k chars. `grep`/`websearch` are capped by default; `read`,
+ * `execute` and `subagent` stay protected and only receive the advisory.
+ */
 export const DEFAULT_TOOL_OUTPUT_GUARD = {
   enabled: true,
   maxChars: 20_000,
   headChars: 4_000,
-  tools: ["shell", "bash", "webfetch"],
+  maxCharsPerSession: 0,
+  sessionMode: "note",
+  advisoryChars: 50_000,
+  tools: ["shell", "bash", "webfetch", "grep", "websearch"],
 } as const
 
 /** Soft auditor budget defaults: one warning at 150 tool calls for the audit pair. */
@@ -135,6 +158,16 @@ export interface ToolOutputGuardConfig {
   readonly enabled: boolean
   readonly maxChars: number
   readonly headChars: number
+  /**
+   * Cumulative completed-output characters after which the session budget fires;
+   * `0` (default) keeps the budget off. Recommended 2–4 million.
+   */
+  readonly maxCharsPerSession: number
+  /** `note` (default) or `stop` (refuse expensive tools once the budget is reached). */
+  readonly sessionMode: SessionOutputMode
+  /** Advisory threshold for protected tools (`read`/`execute`/`subagent`); `0` disables it. */
+  readonly advisoryChars: number
+  /** Exact normalized names and trailing-`*` prefixes (`browse_*`, `mcp.*`). */
   readonly tools: readonly string[]
 }
 
@@ -232,7 +265,28 @@ export interface SessionBudgetCounters {
   readonly reminders: number
   readonly toolCalls: number
   readonly outputsCapped: number
+  /** Characters kept out of context by capping (upper estimate; the stub is subtracted). */
   readonly outputCharsSaved: number
+  /** Same value under the metric name used by new reports (kept for compatibility). */
+  readonly outputCharsSavedEstimate: number
+  /** Characters of every completed tool result in the session (capped or not). */
+  readonly toolOutputChars: number
+  /** Completed output characters by normalized tool name; every called tool has an entry. */
+  readonly toolOutputCharsByTool: Readonly<Record<string, number>>
+  /** Input-argument characters by normalized tool name (0 when the payload carries no input). */
+  readonly toolInputCharsByTool: Readonly<Record<string, number>>
+  /** Advisory notes queued for protected tools (`read`/`execute`/`subagent`). */
+  readonly toolOutputAdvisories: number
+  /** Advisory notes by protected tool name (one per tool per session). */
+  readonly toolOutputAdvisoryByTool: Readonly<Record<string, number>>
+  /** Reads that opened a capped output path (detected through the tool input path). */
+  readonly stubReads: number
+  /** Stub read-backs by the tool whose output was capped. */
+  readonly stubReadByTool: Readonly<Record<string, number>>
+  /** The session output budget was reached under `sessionMode: "stop"` (sticky). */
+  readonly sessionOutputStop: boolean
+  /** Calls refused because of the session output stop. */
+  readonly sessionOutputBlocked: number
   /** Hard-stop policy refusals (`hardStopMode: "block"|"handoff"`). */
   readonly blockedTools: number
   /** `block`/`handoff` calls allowed fail-open because a write path could not be determined. */
@@ -340,6 +394,27 @@ interface MutableCounters {
   pendingAuditBudget: boolean
   outputsCapped: number
   outputCharsSaved: number
+  /** Every completed tool result, capped or not. */
+  toolOutputChars: number
+  toolOutputCharsByTool: Record<string, number>
+  toolInputCharsByTool: Record<string, number>
+  /** Advisory notes queued for protected tools (unique per tool/session). */
+  toolOutputAdvisories: number
+  toolOutputAdvisoryByTool: Record<string, number>
+  stubReads: number
+  stubReadByTool: Record<string, number>
+  /** Capped output path (normalized) → producing tool; bounded insertion order. */
+  cappedOutputPaths: Map<string, string>
+  sessionOutputStop: boolean
+  sessionOutputBlocked: number
+  /** The one-shot session-output note already fired. */
+  sessionOutputNoteWarned: boolean
+  pendingSessionOutputNote: boolean
+  /** Protected tool names whose advisory note is waiting for the next context request. */
+  pendingAdvisoryTools: Set<string>
+  /** The one-shot stub read-back note already fired. */
+  stubReadNoteWarned: boolean
+  pendingStubReadNote: boolean
   blockedTools: number
   hardStopUnknown: number
   compactionRequests: number
@@ -383,8 +458,16 @@ export interface SessionBudgetGuard {
    * the effective tool list is not empty.
    */
   readonly toolOutputEnabled: boolean
-  /** The effective (normalized, protected names removed) list of capped tools. */
+  /** The effective (normalized, protected names removed) list of capped tools/prefixes. */
   readonly toolOutputTools: readonly string[]
+  /** Session output budget in characters (`0` = off). */
+  readonly toolOutputMaxCharsPerSession: number
+  /** Effective session output mode (`note` or `stop`). */
+  readonly toolOutputSessionMode: SessionOutputMode
+  /** Advisory threshold for protected tools (`0` = off). */
+  readonly toolOutputAdvisoryChars: number
+  /** `true` only when the `tool.execute.before` hook can refuse calls under the session output stop. */
+  readonly sessionOutputStopEnforced: boolean
   readonly compactionSource: CompactionSource
   /** `true` while the compaction event stream is subscribed and consuming. */
   readonly eventLive: boolean
@@ -610,6 +693,36 @@ function readHardStopMode(value: unknown, warn: Warn): HardStopMode {
   return DEFAULT_SESSION_GUARD.hardStopMode
 }
 
+/** `options.toolOutputGuard.sessionMode`: `note` (default) or `stop`. */
+function readSessionOutputMode(value: unknown, warn: Warn): SessionOutputMode {
+  if (value === undefined) return DEFAULT_TOOL_OUTPUT_GUARD.sessionMode
+  if (value === "note" || value === "stop") return value
+  warn(
+    `options.toolOutputGuard.sessionMode: expected note|stop, got ${safeJson(value)}, ` +
+      `using ${DEFAULT_TOOL_OUTPUT_GUARD.sessionMode}`,
+  )
+  return DEFAULT_TOOL_OUTPUT_GUARD.sessionMode
+}
+
+/**
+ * Normalize one `toolOutputGuard.tools` entry. A trailing `*` marks a prefix
+ * pattern (`browse_*`, `mcp.*`) and keeps its literal base — a namespace is not
+ * stripped from a prefix, otherwise `mcp.*` would collapse to `*` and match
+ * every tool. Exact entries keep the historical namespace stripping
+ * (`functions.SHELL` → `shell`). A `*` anywhere but the end is rejected.
+ */
+function normalizeToolPattern(value: string): string | undefined {
+  const lower = value.trim().toLowerCase()
+  if (lower === "") return undefined
+  if (lower.includes("*")) {
+    if (!lower.endsWith("*") || lower.indexOf("*") !== lower.length - 1) return undefined
+    const base = lower.slice(0, -1)
+    return base === "" ? undefined : `${base}*`
+  }
+  const name = normalizeToolName(lower)
+  return name === "" ? undefined : name
+}
+
 /**
  * Parse `options.sessionGuard` / `options.toolOutputGuard` / `options.auditBudget`
  * from the plugin entry. Invalid fields are reported and replaced by the
@@ -677,17 +790,23 @@ export function readSessionBudgetOptions(options: unknown, warn: Warn): SessionB
       const normalized: string[] = []
       for (const item of outputRaw.tools) {
         const full = item.trim().toLowerCase()
-        const name = normalizeToolName(item)
-        if (name === "") continue
-        if (isProtectedTool(full) || isProtectedTool(name)) {
+        const pattern = normalizeToolPattern(item)
+        if (pattern === undefined) {
+          if (full !== "") {
+            warn(`options.toolOutputGuard.tools: "${full}" is not a valid tool name or trailing-* prefix, ignored`)
+          }
+          continue
+        }
+        const base = pattern.endsWith("*") ? pattern.slice(0, -1) : pattern
+        if (isProtectedTool(full) || isProtectedTool(base) || isProtectedTool(pattern)) {
           warn(`options.toolOutputGuard.tools: "${full}" is a protected tool and cannot be capped, ignored`)
           continue
         }
-        if (KIT_TOOL_NAMES.has(name)) {
+        if (KIT_TOOL_NAMES.has(base) || KIT_TOOL_NAMES.has(pattern)) {
           warn(`options.toolOutputGuard.tools: "${full}" is a kit tool and cannot be capped, ignored`)
           continue
         }
-        if (!normalized.includes(name)) normalized.push(name)
+        if (!normalized.includes(pattern)) normalized.push(pattern)
       }
       if (normalized.length === 0) {
         warn(
@@ -718,6 +837,21 @@ export function readSessionBudgetOptions(options: unknown, warn: Warn): SessionB
     "options.toolOutputGuard.headChars",
     warn,
   )
+  const maxCharsPerSession = finiteNumber(
+    outputRaw?.maxCharsPerSession,
+    DEFAULT_TOOL_OUTPUT_GUARD.maxCharsPerSession,
+    0,
+    "options.toolOutputGuard.maxCharsPerSession",
+    warn,
+  )
+  const advisoryChars = finiteNumber(
+    outputRaw?.advisoryChars,
+    DEFAULT_TOOL_OUTPUT_GUARD.advisoryChars,
+    0,
+    "options.toolOutputGuard.advisoryChars",
+    warn,
+  )
+  const sessionMode = readSessionOutputMode(outputRaw?.sessionMode, warn)
 
   let auditAgents: readonly string[] = DEFAULT_AUDIT_BUDGET.agents
   const parsedAgents = readAuditAgents(auditRaw?.agents, warn)
@@ -809,6 +943,9 @@ export function readSessionBudgetOptions(options: unknown, warn: Warn): SessionB
       ),
       maxChars,
       headChars: Math.min(headChars, maxChars),
+      maxCharsPerSession,
+      sessionMode,
+      advisoryChars,
       tools,
     },
     auditBudget: {
@@ -1463,6 +1600,91 @@ function hardStopBlockText(locale: Locale, tool: string, mode: HardStopMode): st
   )
 }
 
+/** One session-output note: `note` is informational, `stop` says what is blocked. */
+function sessionOutputText(
+  locale: Locale,
+  chars: number,
+  limit: number,
+  mode: SessionOutputMode,
+  enforced: boolean,
+): string {
+  if (locale === "ru") {
+    if (mode === "stop") {
+      const blocked = enforced
+        ? "Дорогие инструменты заблокированы; разрешены orch_uni.*, question и запись artifact-путей."
+        : "Этот хост не умеет блокировать инструменты; стоп зафиксирован, закрой срез."
+      return (
+        `[Гигиена сессии] Бюджет вывода инструментов достигнут (${chars}/${limit} символов). ${blocked} ` +
+        "Закрой срез: handoff/state, отчёт/заметки, затем новая сессия."
+      )
+    }
+    return (
+      `[Гигиена сессии] Вывод инструментов за сессию достиг ${chars} символов (лимит ${limit}). ` +
+      "Батчинг, длинный вывод — в файл, используй limit/offset; для широкого сбора начни новую сессию."
+    )
+  }
+  if (mode === "stop") {
+    const blocked = enforced
+      ? "Expensive tools are blocked; orch_uni.*, question and artifact-path writes remain available."
+      : "This host cannot block tools; the stop is recorded, close the slice."
+    return (
+      `[Session hygiene] Session output budget reached (${chars}/${limit} chars). ${blocked} ` +
+      "Close the slice: handoff/state, reports/notes, then a new session."
+    )
+  }
+  return (
+    `[Session hygiene] Tool output this session reached ${chars} chars (limit ${limit}). ` +
+    "Batch, redirect long output to files, use limit/offset; start a new session for broad collection."
+  )
+}
+
+/** Refusal text for a session-output `stop` decision (the tool call is aborted). */
+function sessionOutputBlockText(locale: Locale, tool: string): string {
+  if (locale === "ru") {
+    return (
+      `[Гигиена сессии] Бюджет вывода инструментов достигнут (stop): вызов "${tool}" заблокирован. ` +
+      "Закрой срез: handoff/state, отчёт/заметки, затем новая сессия. " +
+      "Разрешены orch_uni.*, question и запись artifact-путей."
+    )
+  }
+  return (
+    `[Session hygiene] Session output budget reached (stop): "${tool}" is blocked. ` +
+    "Close the slice: handoff/state, reports/notes, then a new session. " +
+    "orch_uni.*, question and artifact-path writes remain available."
+  )
+}
+
+/** Advisory text for a protected tool; the output is measured, never capped. */
+function advisoryText(locale: Locale, tool: string, chars: number, limit: number): string {
+  if (locale === "ru") {
+    return (
+      `[Вывод инструмента] "${tool}": суммарно ${chars} символов (advisory ${limit}). ` +
+      "Используй limit/offset или более узкую цель; вывод не урезан, но остаётся в контексте и тарифицируется."
+    )
+  }
+  return (
+    `[Tool output] "${tool}" totals ${chars} chars (advisory ${limit}). ` +
+    "Use limit/offset or a narrower target; the output is not capped, but it stays in context and is billed."
+  )
+}
+
+/** One-shot note: a capped full output was opened back through `read`. */
+function stubReadText(locale: Locale, reads: number, byTool: string): string {
+  if (locale === "ru") {
+    return (
+      `[Вывод инструмента] Полный вывод, урезанный в контексте, прочитан обратно (${reads}; источник: ${byTool}). ` +
+      "Не перечитывай cap-файл целиком: используй limit/offset или исходный инструмент с фильтром."
+    )
+  }
+  return (
+    `[Tool output] A capped output was read back in full (${reads}; source: ${byTool}). ` +
+    "Do not re-read the whole cap file: use limit/offset or the original tool with a filter."
+  )
+}
+
+/** Tools whose large outputs only get an advisory (their contract forbids capping). */
+const ADVISORY_TOOLS: ReadonlySet<string> = new Set(["read", "execute", "subagent"])
+
 /** Tools refused under `hardStopMode: "block"|"handoff"` (normalized names). */
 const HARD_STOP_TOOLS: ReadonlySet<string> = new Set(["shell", "bash", "read", "execute", "subagent"])
 
@@ -1678,6 +1900,66 @@ function cappedContent(
   return [{ type: "text", text: stub }, ...files]
 }
 
+/**
+ * Characters of a tool's input arguments. `undefined` when the payload carries
+ * no input at all; a hostile/cyclic value is also treated as unavailable
+ * (fail-open: the metric is skipped, the tool result is untouched).
+ */
+export function toolInputChars(input: unknown): number | undefined {
+  if (input === undefined || input === null) return undefined
+  try {
+    return countChars(input, new Set())
+  } catch {
+    return undefined
+  }
+}
+
+/** `true` when a normalized tool name matches an exact entry or a trailing-`*` prefix. */
+export function matchesToolPattern(name: string, raw: string, pattern: string): boolean {
+  if (pattern.endsWith("*")) {
+    const base = pattern.slice(0, -1)
+    return base !== "" && (raw.startsWith(base) || name.startsWith(base))
+  }
+  return name === pattern || raw === pattern
+}
+
+/** `true` when any configured entry (exact or prefix) matches the runtime tool. */
+export function matchesConfiguredTool(name: string, raw: string, tools: readonly string[]): boolean {
+  return tools.some((pattern) => matchesToolPattern(name, raw, pattern))
+}
+
+/** Capped paths remembered per session; the oldest entry is evicted beyond the bound. */
+export const MAX_CAPPED_OUTPUT_PATHS = 128
+
+/** Platform-folded absolute path used as the capped-output map key. */
+function cappedPathKey(file: string): string {
+  const resolved = path.resolve(file)
+  return process.platform === "win32" || process.platform === "darwin" ? resolved.toLowerCase() : resolved
+}
+
+/** Remember one capped output path (bounded, newest last). */
+function rememberCappedPath(state: MutableCounters, file: string, tool: string): void {
+  const key = cappedPathKey(file)
+  state.cappedOutputPaths.delete(key)
+  state.cappedOutputPaths.set(key, tool)
+  while (state.cappedOutputPaths.size > MAX_CAPPED_OUTPUT_PATHS) {
+    const oldest = state.cappedOutputPaths.keys().next().value
+    if (oldest === undefined) break
+    state.cappedOutputPaths.delete(oldest)
+  }
+}
+
+/** Producing tool of a capped output the `read` input points at, or `undefined`. */
+function cappedPathReadBack(state: MutableCounters, input: unknown): string | undefined {
+  const candidate = toolInputPath(input)
+  if (candidate === undefined) return undefined
+  try {
+    return state.cappedOutputPaths.get(cappedPathKey(candidate))
+  } catch {
+    return undefined
+  }
+}
+
 /** Prefix of the per-process private root; `mkdtemp` appends its own random suffix. */
 const OUTPUT_ROOT_PREFIX = "opencode-tool-output-"
 
@@ -1704,6 +1986,16 @@ function emptyCounters(sessionID: string, source: CompactionSource): SessionBudg
     toolCalls: 0,
     outputsCapped: 0,
     outputCharsSaved: 0,
+    outputCharsSavedEstimate: 0,
+    toolOutputChars: 0,
+    toolOutputCharsByTool: {},
+    toolInputCharsByTool: {},
+    toolOutputAdvisories: 0,
+    toolOutputAdvisoryByTool: {},
+    stubReads: 0,
+    stubReadByTool: {},
+    sessionOutputStop: false,
+    sessionOutputBlocked: 0,
     blockedTools: 0,
     hardStopUnknown: 0,
     compactionRequests: 0,
@@ -2304,6 +2596,10 @@ export async function createSessionBudget(
         // No hooks, no private root: capping cannot fire here at all.
         toolOutputEnabled: false,
         toolOutputTools: config.toolOutput.tools,
+        toolOutputMaxCharsPerSession: config.toolOutput.maxCharsPerSession,
+        toolOutputSessionMode: config.toolOutput.sessionMode,
+        toolOutputAdvisoryChars: config.toolOutput.advisoryChars,
+        sessionOutputStopEnforced: false,
         compactionSource: "hook",
         eventLive: false,
         streamFailures: 0,
@@ -2396,8 +2692,33 @@ export async function createSessionBudget(
   const compactSession = sessionCompactor(ctx)
   /** `block`/`handoff` are opt-in: nothing extra is wired for the default `note`. */
   const hardStopConfigured = config.session.enabled && config.session.hardStopMode !== "note"
+  /**
+   * Session output budget (C1): counted even without a private root because it
+   * never rewrites a result; `stop` shares the `execute.before` policy with the
+   * hard stop. A hand-built config is sanitized here so a non-numeric value
+   * cannot arm a comparison accidentally.
+   */
+  const configuredSessionChars = config.toolOutput.maxCharsPerSession
+  const maxCharsPerSession =
+    typeof configuredSessionChars === "number" && Number.isFinite(configuredSessionChars) && configuredSessionChars >= 0
+      ? configuredSessionChars
+      : 0
+  const configuredAdvisoryChars = config.toolOutput.advisoryChars
+  const advisoryChars =
+    typeof configuredAdvisoryChars === "number" &&
+    Number.isFinite(configuredAdvisoryChars) &&
+    configuredAdvisoryChars >= 0
+      ? configuredAdvisoryChars
+      : 0
+  const sessionOutputMode: SessionOutputMode = config.toolOutput.sessionMode === "stop" ? "stop" : "note"
+  const sessionOutputConfigured = toolHooksAvailable && config.toolOutput.enabled && maxCharsPerSession > 0
+  const sessionOutputStopConfigured = sessionOutputConfigured && sessionOutputMode === "stop"
+  /** Protected-tool advisory is independent of capping and of the session budget. */
+  const advisoryConfigured = toolHooksAvailable && config.toolOutput.enabled && advisoryChars > 0
+  /** A before-hook is needed by the hard stop and by a session-output `stop`. */
+  const blockingConfigured = hardStopConfigured || sessionOutputStopConfigured
   /** Normalized MCP server prefixes for hard-stop classification (best-effort). */
-  const mcpServers = hardStopConfigured ? await mcpServerPrefixes(ctx, warn) : []
+  const mcpServers = blockingConfigured ? await mcpServerPrefixes(ctx, warn) : []
   /** Runtime cost policy: warnings only, the request model is never rewritten. */
   const costPolicy = runtime.costPolicy
   const costPolicyAllowed = new Set((costPolicy?.maxVariantAgents ?? []).map((id) => id.trim().toLowerCase()))
@@ -2486,6 +2807,21 @@ export async function createSessionBudget(
         pendingAuditBudget: false,
         outputsCapped: 0,
         outputCharsSaved: 0,
+        toolOutputChars: 0,
+        toolOutputCharsByTool: Object.create(null) as Record<string, number>,
+        toolInputCharsByTool: Object.create(null) as Record<string, number>,
+        toolOutputAdvisories: 0,
+        toolOutputAdvisoryByTool: Object.create(null) as Record<string, number>,
+        stubReads: 0,
+        stubReadByTool: Object.create(null) as Record<string, number>,
+        cappedOutputPaths: new Map<string, string>(),
+        sessionOutputStop: false,
+        sessionOutputBlocked: 0,
+        sessionOutputNoteWarned: false,
+        pendingSessionOutputNote: false,
+        pendingAdvisoryTools: new Set<string>(),
+        stubReadNoteWarned: false,
+        pendingStubReadNote: false,
         blockedTools: 0,
         hardStopUnknown: 0,
         compactionRequests: 0,
@@ -2649,6 +2985,8 @@ export async function createSessionBudget(
   let hooksRegistered = false
   /** `true` only after a successful `tool.execute.before` registration. */
   let hardStopEnforced = false
+  /** `true` only when the same hook can actually refuse calls under the session output stop. */
+  let sessionOutputStopEnforced = false
   /** The event consumer task; `cleanup` waits for it (bounded) before returning. */
   let streamTask: Promise<void> | undefined
 
@@ -2841,6 +3179,29 @@ export async function createSessionBudget(
           if (auditPending) {
             parts.push(auditBudgetText(locale, state.toolCalls, config.auditBudget.softToolCalls))
           }
+          // Tool-output notes are their own policy: they are delivered even when
+          // the prompt/compaction guard is disabled. Each one is one-shot.
+          const sessionOutputPending = state.pendingSessionOutputNote
+          if (sessionOutputPending) {
+            parts.push(
+              sessionOutputText(
+                locale,
+                state.toolOutputChars,
+                maxCharsPerSession,
+                sessionOutputMode,
+                sessionOutputStopEnforced,
+              ),
+            )
+          }
+          const advisoryPending = [...state.pendingAdvisoryTools]
+          for (const tool of advisoryPending) {
+            parts.push(advisoryText(locale, tool, state.toolOutputCharsByTool[tool] ?? advisoryChars, advisoryChars))
+          }
+          const stubReadPending = state.pendingStubReadNote
+          if (stubReadPending) {
+            const source = Object.keys(state.stubReadByTool)[0] ?? "read"
+            parts.push(stubReadText(locale, state.stubReads, source))
+          }
           let level = state.band
           let deliveredCompactions = 0
           let sessionNote = false
@@ -2946,6 +3307,9 @@ export async function createSessionBudget(
           }
           if (auditPending) state.pendingAuditBudget = false
           if (costPending) state.pendingCostNote = false
+          if (sessionOutputPending) state.pendingSessionOutputNote = false
+          for (const tool of advisoryPending) state.pendingAdvisoryTools.delete(tool)
+          if (stubReadPending) state.pendingStubReadNote = false
           state.reminders += parts.length
           if (persistNeeded) requestPersist(sessionID)
           // One journal event per delivered request, not per part: the fact is
@@ -3006,13 +3370,13 @@ export async function createSessionBudget(
       }),
     )
 
-    // Hard-stop enforcement is opt-in (`block`/`handoff`). The hook is
-    // registered once and decides per call: the threshold can only be known at
-    // request time. A host without `tool.execute.before` (or a failing
-    // registration) falls back to the note path with one warning — never a
-    // silent downgrade. Kit tools, `question` and artifact writes stay allowed
-    // so a slice can still be closed.
-    if (hardStopConfigured) {
+    // Hard-stop and session-output enforcement are opt-in (`block`/`handoff`,
+    // `sessionMode: "stop"`). One hook decides per call: a threshold can only be
+    // known at request time. A host without `tool.execute.before` (or a failing
+    // registration) falls back to the note path with one warning — never a silent
+    // downgrade. Kit tools, `question` and artifact writes stay allowed so a
+    // slice can still be closed.
+    if (blockingConfigured) {
       if (!toolHooksAvailable) {
         warn(
           `hardStopMode "${config.session.hardStopMode}": this host exposes no tool execute.before hook; ` +
@@ -3039,7 +3403,9 @@ export async function createSessionBudget(
                   count: state.usage.coldMissCount,
                   costUsd: state.usage.coldMissCostUsd,
                 })
-              if (!state.budgetStop && !coldLimit) return
+              const hardArmed = hardStopConfigured && (state.budgetStop || coldLimit)
+              const outputStop = state.sessionOutputStop
+              if (!hardArmed && !outputStop) return
               const tool = String(payload.tool ?? "")
               // Only write-like tools need the current directory; kit/question/
               // expensive calls are decided by name alone. A moved session must
@@ -3058,14 +3424,26 @@ export async function createSessionBudget(
                 return
               }
               state.blockedTools += 1
+              if (outputStop) state.sessionOutputBlocked += 1
               requestPersist(sessionID)
-              throw new Error(hardStopBlockText(locale, decision.tool, config.session.hardStopMode))
+              throw new Error(
+                hardArmed
+                  ? hardStopBlockText(locale, decision.tool, config.session.hardStopMode)
+                  : sessionOutputBlockText(locale, decision.tool),
+              )
             }),
           )
-          hardStopEnforced = true
+          if (hardStopConfigured) hardStopEnforced = true
+          if (sessionOutputStopConfigured) sessionOutputStopEnforced = true
         } catch (error) {
+          const modeLabel = [
+            hardStopConfigured ? `hardStopMode "${config.session.hardStopMode}"` : "",
+            sessionOutputStopConfigured ? 'toolOutputGuard.sessionMode "stop"' : "",
+          ]
+            .filter((label) => label !== "")
+            .join(" and ")
           warn(
-            `hardStopMode "${config.session.hardStopMode}": cannot register tool execute.before ` +
+            `${modeLabel}: cannot register tool execute.before ` +
               `(${errorMessage(error)}); the mode falls back to note (no tool is blocked)`,
           )
         }
@@ -3075,7 +3453,7 @@ export async function createSessionBudget(
     if (toolHooksAvailable) {
       registrations.push(
         await ctx.tool.hook("execute.after", async (input) => {
-          const payload = input as { sessionID?: unknown; agent?: unknown } | null | undefined
+          const payload = input as { sessionID?: unknown; agent?: unknown; input?: unknown } | null | undefined
           if (payload === null || payload === undefined) return
           const sessionID = payload.sessionID
           if (typeof sessionID !== "string" || sessionID === "") {
@@ -3100,23 +3478,15 @@ export async function createSessionBudget(
               state.auditBudgetWarned = true
               state.pendingAuditBudget = true
             }
-            const name = normalizeToolName(String(input.tool))
+            const rawName = String(input.tool).trim().toLowerCase()
+            const name = normalizeToolName(rawName)
             state.toolCallsByTool[name] = (state.toolCallsByTool[name] ?? 0) + 1
             state.toolOutputsCappedByTool[name] ??= 0
+            // New metrics own an entry for every called tool, even a failed one
+            // (zero characters); only completed results add length below.
+            state.toolOutputCharsByTool[name] ??= 0
+            state.toolInputCharsByTool[name] ??= 0
             if (input.status !== "completed") return
-            if (!outputGuardEnabled || outputRoot === undefined) return
-            // The kit's own tools are checked on the raw name too: a namespace-less
-            // config entry (`session_stats`) must not turn one into a capped tool, and
-            // the segment list is enforced here as well so a hand-built config cannot
-            // skip the parser.
-            if (
-              isProtectedTool(String(input.tool).trim().toLowerCase()) ||
-              isProtectedTool(name) ||
-              KIT_TOOL_NAMES.has(name)
-            ) {
-              return
-            }
-            if (!config.toolOutput.tools.includes(name)) return
 
             const result = input.result as {
               content?: string | ReadonlyArray<ToolContent>
@@ -3125,6 +3495,60 @@ export async function createSessionBudget(
             // One normalized string for the file, the head and the counters: a lone
             // surrogate would otherwise be replaced by U+FFFD on disk only.
             const text = wellFormed(toolResultText(result.content))
+
+            // C1: every completed tool result counts, capped or not. Input
+            // characters are counted when the payload carries arguments.
+            state.toolOutputChars = addSaturated(state.toolOutputChars, text.length)
+            state.toolOutputCharsByTool[name] = addSaturated(state.toolOutputCharsByTool[name] ?? 0, text.length)
+            const inputChars = toolInputChars(payload.input)
+            if (inputChars !== undefined) {
+              state.toolInputCharsByTool[name] = addSaturated(state.toolInputCharsByTool[name] ?? 0, inputChars)
+            }
+
+            // C5: a `read` that opens a path this guard capped is a stub read-back.
+            // Without a path in the after payload detection is impossible; the
+            // counter stays untouched (fail-open, not verified) — no path is invented.
+            if (name === "read") {
+              const source = cappedPathReadBack(state, payload.input)
+              if (source !== undefined) {
+                state.stubReads = addSaturated(state.stubReads, 1)
+                state.stubReadByTool[source] = addSaturated(state.stubReadByTool[source] ?? 0, 1)
+                if (!state.stubReadNoteWarned) {
+                  state.stubReadNoteWarned = true
+                  state.pendingStubReadNote = true
+                }
+              }
+            }
+
+            // C1: the session output budget is evaluated on the cumulative count;
+            // the note is one-shot and the stop flag is sticky.
+            if (sessionOutputConfigured && !state.sessionOutputStop && state.toolOutputChars >= maxCharsPerSession) {
+              if (!state.sessionOutputNoteWarned) {
+                state.sessionOutputNoteWarned = true
+                state.pendingSessionOutputNote = true
+              }
+              if (sessionOutputMode === "stop") state.sessionOutputStop = true
+            }
+
+            // C2: protected tools are measured, never capped; one advisory per
+            // tool per session, delivered on the next context request.
+            if (advisoryConfigured && ADVISORY_TOOLS.has(name) && text.length > advisoryChars) {
+              if ((state.toolOutputAdvisoryByTool[name] ?? 0) === 0) {
+                state.toolOutputAdvisoryByTool[name] = 1
+                state.toolOutputAdvisories += 1
+                state.pendingAdvisoryTools.add(name)
+              }
+            }
+
+            if (!outputGuardEnabled || outputRoot === undefined) return
+            // The kit's own tools are checked on the raw name too: a namespace-less
+            // config entry (`session_stats`) must not turn one into a capped tool, and
+            // the segment list is enforced here as well so a hand-built config cannot
+            // skip the parser.
+            if (isProtectedTool(rawName) || isProtectedTool(name) || KIT_TOOL_NAMES.has(name)) {
+              return
+            }
+            if (!matchesConfiguredTool(name, rawName, config.toolOutput.tools)) return
             if (text.length <= config.toolOutput.maxChars) return
 
             const head = headOf(text, config.toolOutput.headChars)
@@ -3184,6 +3608,7 @@ export async function createSessionBudget(
             state.outputsCapped += 1
             state.toolOutputsCappedByTool[name] = (state.toolOutputsCappedByTool[name] ?? 0) + 1
             state.outputCharsSaved += Math.max(0, text.length - stub.length)
+            rememberCappedPath(state, written, name)
           } catch {
             if (state !== undefined) state.errors += 1
           }
@@ -3245,6 +3670,10 @@ export async function createSessionBudget(
     sessionEnabled: config.session.enabled,
     toolOutputEnabled: outputGuardEnabled,
     toolOutputTools: config.toolOutput.tools,
+    toolOutputMaxCharsPerSession: maxCharsPerSession,
+    toolOutputSessionMode: sessionOutputMode,
+    toolOutputAdvisoryChars: advisoryChars,
+    sessionOutputStopEnforced,
     compactionSource,
     eventLive,
     streamFailures,
@@ -3284,6 +3713,16 @@ export async function createSessionBudget(
         toolCalls: state.toolCalls,
         outputsCapped: state.outputsCapped,
         outputCharsSaved: state.outputCharsSaved,
+        outputCharsSavedEstimate: state.outputCharsSaved,
+        toolOutputChars: state.toolOutputChars,
+        toolOutputCharsByTool: { ...state.toolOutputCharsByTool },
+        toolInputCharsByTool: { ...state.toolInputCharsByTool },
+        toolOutputAdvisories: state.toolOutputAdvisories,
+        toolOutputAdvisoryByTool: { ...state.toolOutputAdvisoryByTool },
+        stubReads: state.stubReads,
+        stubReadByTool: { ...state.stubReadByTool },
+        sessionOutputStop: state.sessionOutputStop,
+        sessionOutputBlocked: state.sessionOutputBlocked,
         blockedTools: state.blockedTools,
         hardStopUnknown: state.hardStopUnknown,
         compactionRequests: state.compactionRequests,

@@ -1157,6 +1157,10 @@ export async function registerAuditTools(
         hardStopMode: hardStop.mode,
         hardStopEnforced: hardStop.enforced,
         maxToolOutputChars: toolOutput.maxChars,
+        maxCharsPerSession: guard.toolOutputMaxCharsPerSession,
+        sessionMode: guard.toolOutputSessionMode,
+        advisoryChars: guard.toolOutputAdvisoryChars,
+        sessionOutputStopEnforced: guard.sessionOutputStopEnforced,
         costGuard: { ...budget.config.costGuard },
         auditBudget: { ...budget.config.auditBudget },
         autoCompact: { enabled: autoCompact.enabled, available: autoCompact.available },
@@ -1167,6 +1171,9 @@ export async function registerAuditTools(
       budgetStop: counters.budgetStop,
       hardStopMode: hardStop.mode,
       blockedTools: counters.blockedTools,
+      sessionOutputStop: counters.sessionOutputStop,
+      sessionOutputBlocked: counters.sessionOutputBlocked,
+      toolOutputChars: counters.toolOutputChars,
       compactionLimitReached: compactionLimitReached(budget.config, counters.compactions),
       toolsPerTurn: counters.requests > 0 ? Math.round((counters.toolCalls / counters.requests) * 100) / 100 : 0,
       tracked,
@@ -1252,14 +1259,19 @@ export async function registerAuditTools(
           "Session protocol counters of a session: requests, estimated prompt tokens (last/max/median), budget band, " +
           "confirmed compactions and compaction attempts, failed compactions, the live compaction source, reminders " +
           "injected, tool calls and capped tool outputs (totals and per normalized tool name), chars kept out of " +
-          "context, and `usage` — source (none|steps|session), available, partial, cost, tokens {input, output, reasoning, " +
+          "context (`outputCharsSaved` and the alias `outputCharsSavedEstimate`), whole-output accounting " +
+          "(`toolOutputChars`, `toolOutputCharsByTool`, `toolInputCharsByTool`), advisory notes for protected tools " +
+          "(`toolOutputAdvisories`, `toolOutputAdvisoryByTool`), capped-output read-backs (`stubReads`, `stubReadByTool`), " +
+          "and `usage` — source (none|steps|session), available, partial, cost, tokens {input, output, reasoning, " +
           "cacheRead, cacheWrite, total}, cacheHitRate, effectiveUsdPerM and coldMisses {count, inputTokens, costUsd} " +
           "collected from V1 message.updated / V2 session.step.* events, with a terminal session.usage.updated or " +
           "session.get fallback (source:none with available:false when no numeric usage was seen), plus `budgetStop` " +
           "(the hard prompt budget was reached), `hardStopMode` (note|block|handoff) and `blockedTools` (refused " +
-          "calls under block/handoff), `estimatePartial` (input.tools had an unknown shape and was left out), " +
+          "calls under block/handoff), `sessionOutputStop`/`sessionOutputBlocked` (the session output budget and " +
+          "refused calls under it), `estimatePartial` (input.tools had an unknown shape and was left out), " +
           "`persisted`/`instanceCount`/`partial` (stored counters merged across plugin instances), " +
           "`costPolicyWarnings`, and the configured limits (including `limits.hardPromptTokens`, " +
+          "`limits.maxCharsPerSession`, `limits.sessionMode`, `limits.advisoryChars`, " +
           "`limits.costGuard`, `limits.auditBudget`, `limits.autoCompact`, `limits.persistence`) and toolsPerTurn. " +
           "The optional `journal` field carries the persisted protocol events " +
           "({available, counts, events}); it is available:false when journaling is off or storage failed, never an " +
