@@ -137,7 +137,9 @@ describe("validator subset", () => {
 
   test("const and enum, including the array reading used by prism", () => {
     expect(validateValue("a", { const: "a" })).toEqual([])
-    expect(validateValue("b", { const: "a" })).toEqual([{ path: "$", message: 'expected const "a", got "b"' }])
+    expect(validateValue("b", { const: "a" })).toEqual([
+      { path: "$", message: 'expected const "a", got string(length 1)' },
+    ])
     expect(validateValue("x", { enum: ["a", "b"] })[0]?.message).toContain("expected one of")
     const prism: JsonSchemaNode = {
       type: ["string", "array"],
@@ -146,7 +148,9 @@ describe("validator subset", () => {
     }
     expect(validateValue("a", prism)).toEqual([])
     expect(validateValue(["a", "b"], prism)).toEqual([])
-    expect(validateValue(["a", "c"], prism)).toEqual([{ path: "$[1]", message: 'expected one of "a", "b", got "c"' }])
+    expect(validateValue(["a", "c"], prism)).toEqual([
+      { path: "$[1]", message: 'expected one of "a", "b", got string(length 1)' },
+    ])
     expect(validateValue("c", prism)).toHaveLength(1)
   })
 

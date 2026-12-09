@@ -8,7 +8,13 @@ import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import path from "node:path"
 import { EventJournal } from "../lib/event-journal"
-import { COMPATIBILITY_VALIDATE_REPORT, TOOL_EFFECTIVE_IDS, TOOL_IDS, TOOL_NAMESPACE } from "../lib/tools"
+import {
+  COMPATIBILITY_VALIDATE_REPORT,
+  DEFAULT_REPORT_MAX_BYTES,
+  TOOL_EFFECTIVE_IDS,
+  TOOL_IDS,
+  TOOL_NAMESPACE,
+} from "../lib/tools"
 import { createHarness, memoryStorage, runTool } from "./support/harness"
 
 describe("audit tool registration", () => {
@@ -48,6 +54,8 @@ describe("audit tool registration", () => {
         text: { type: "string", description: expect.any(String) },
         path: { type: "string", description: expect.any(String) },
         schema: { type: "string", description: expect.any(String) },
+        allowOutside: { type: "boolean", description: expect.any(String) },
+        max_bytes: { type: "number", description: expect.any(String) },
       },
     })
     expect(inputs["orch_uni.context_lint"]).toEqual({
@@ -147,6 +155,71 @@ describe("orch_uni_validate_report", () => {
     })
     expect(result).toMatchObject({ valid: true, schema: "empiric/v1" })
     expect((result.warnings as string[]).join(" ")).toContain("self_check: items 2")
+    harness.dispose()
+  })
+
+  test("D8: a report outside the location is refused unless allowOutside is set", async () => {
+    const harness = await createHarness()
+    const outside = await mkdtemp(path.join(tmpdir(), "audit-report-outside-"))
+    const outsideFile = path.join(outside, "report.md")
+    const text =
+      '```json\n{"schema":"meta/v1","verdict":"pass","gate":"pass","closing_list":[],"coverage_gaps":[],"reports":[]}\n```'
+    await writeFile(outsideFile, text, "utf8")
+    try {
+      const denied = await runTool(harness, "orch_uni_validate_report", { path: outsideFile })
+      expect(denied).toMatchObject({ ok: false, code: "E_OUT_OF_ROOT", root: harness.directory })
+      expect(denied).not.toHaveProperty("valid")
+
+      const escaped = await runTool(harness, "orch_uni_validate_report", {
+        path: path.join("..", path.basename(outside), "report.md"),
+      })
+      expect(escaped).toMatchObject({ ok: false, code: "E_OUT_OF_ROOT" })
+
+      const allowed = await runTool(harness, "orch_uni_validate_report", {
+        path: outsideFile,
+        allowOutside: true,
+      })
+      expect(allowed).toMatchObject({ valid: true, schema: "meta/v1" })
+    } finally {
+      await rm(outside, { recursive: true, force: true })
+      harness.dispose()
+    }
+  })
+
+  test("D8: a report above max_bytes is E_LIMIT_FILE without being read", async () => {
+    const harness = await createHarness()
+    const report = path.join(harness.directory, "big.md")
+    const text =
+      '```json\n{"schema":"meta/v1","verdict":"pass","gate":"pass","closing_list":[],"coverage_gaps":[],"reports":[]}\n```'
+    await writeFile(report, text, "utf8")
+    expect(DEFAULT_REPORT_MAX_BYTES).toBe(2_000_000)
+    const refused = await runTool(harness, "orch_uni_validate_report", { path: "big.md", max_bytes: 32 })
+    expect(refused).toMatchObject({ ok: false, code: "E_LIMIT_FILE", max: 32 })
+    expect(refused.bytes).toBe(Buffer.byteLength(text))
+    expect(await runTool(harness, "orch_uni_validate_report", { path: "big.md", max_bytes: 0 })).toMatchObject({
+      ok: false,
+      code: "E_INPUT",
+    })
+    harness.dispose()
+  })
+
+  test("D8: validator errors and parse failures do not echo report fragments", async () => {
+    const harness = await createHarness()
+    const sentinel = "SENTINEL-REPORT-TEXT-7d2a"
+    const invalid = await runTool(harness, "orch_uni_validate_report", {
+      text: `\`\`\`json\n${JSON.stringify({ schema: "meta/v1", verdict: sentinel, gate: "pass", closing_list: [], coverage_gaps: [], reports: [] })}\n\`\`\``,
+    })
+    expect(invalid).toMatchObject({ valid: false, code: "E_INVALID" })
+    expect(JSON.stringify(invalid)).not.toContain(sentinel)
+    expect(JSON.stringify(invalid)).toContain("string(length")
+
+    // V8 quotes the source in a JSON.parse error message; the typed body must not.
+    const parse = await runTool(harness, "orch_uni_validate_report", {
+      text: `\`\`\`json\n{"schema":"meta/v1","verdict":"${sentinel}"\n\`\`\``,
+    })
+    expect(parse).toMatchObject({ valid: false, code: "E_PARSE" })
+    expect(JSON.stringify(parse)).not.toContain(sentinel)
+    expect(String(parse.message)).toContain("invalid JSON")
     harness.dispose()
   })
 
@@ -380,6 +453,30 @@ describe("orch_uni_snapshot", () => {
     expect((withoutExtras.files as { path: string }[]).map((file) => file.path)).toEqual(["a.txt", "b.txt"])
     expect(withoutExtras.aggregate).not.toBe(result.aggregate)
     harness.dispose()
+  })
+
+  test("D8: a snapshot target outside the location is refused unless allowOutside is set", async () => {
+    const harness = await createHarness()
+    const outside = await mkdtemp(path.join(tmpdir(), "audit-snapshot-outside-"))
+    await writeFile(path.join(outside, "secret.txt"), "secret", "utf8")
+    try {
+      const denied = await runTool(harness, "orch_uni_snapshot", { path: outside })
+      expect(denied).toMatchObject({ ok: false, code: "E_OUT_OF_ROOT", root: harness.directory })
+      expect(denied).not.toHaveProperty("files")
+
+      const escaped = await runTool(harness, "orch_uni_snapshot", { path: path.join("..", path.basename(outside)) })
+      expect(escaped).toMatchObject({ ok: false, code: "E_OUT_OF_ROOT" })
+
+      const allowed = await runTool(harness, "orch_uni_snapshot", { path: outside, allowOutside: true })
+      expect((allowed.files as { path: string }[]).map((file) => file.path)).toEqual(["secret.txt"])
+      expect(await runTool(harness, "orch_uni_snapshot", { path: outside, allowOutside: "yes" })).toMatchObject({
+        ok: false,
+        code: "E_INPUT",
+      })
+    } finally {
+      await rm(outside, { recursive: true, force: true })
+      harness.dispose()
+    }
   })
 
   test("typed input and path errors", async () => {
@@ -649,6 +746,36 @@ describe("orch_uni_sessions", () => {
       "ses_child_a",
       "ses_grand",
     ])
+    harness.dispose()
+  })
+
+  test("D9: a capped page walk reports partial/truncated instead of authoritative:true", async () => {
+    let calls = 0
+    const harness = await createHarness({
+      sessions: {
+        get: async ({ sessionID }: { sessionID: string }) => child(sessionID, "ses_parent", "meta"),
+        list: async ({ cursor }: { parentID?: string; cursor?: string }) => {
+          calls += 1
+          const start = Number(cursor ?? "0")
+          const data = Array.from({ length: 200 }, (_, index) => {
+            const n = start + index
+            return { id: `ses_page_${n}`, parentID: "ses_parent", agent: "meta" }
+          })
+          return { data, cursor: { next: String(start + data.length) } }
+        },
+      },
+    })
+    const result = await runTool(harness, "orch_uni_sessions", { sessionID: "ses_parent" })
+    expect(calls).toBe(50)
+    expect(result).toMatchObject({
+      source: "session.list",
+      authoritative: false,
+      partial: true,
+      truncated: true,
+      count: 10_000,
+      limits: { pageSize: 200, maxPages: 50, maxSessions: 10_000 },
+    })
+    expect(result.next).toEqual([{ parentID: "ses_parent", cursor: "10000" }])
     harness.dispose()
   })
 

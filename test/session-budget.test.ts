@@ -12,7 +12,21 @@
  */
 import { afterEach, describe, expect, test } from "bun:test"
 import { randomUUID } from "node:crypto"
-import { chmod, lstat, mkdir, mkdtemp, readdir, readFile, realpath, rename, rm, stat, symlink } from "node:fs/promises"
+import {
+  chmod,
+  lstat,
+  mkdir,
+  mkdtemp,
+  readdir,
+  readFile,
+  realpath,
+  rename,
+  rm,
+  stat,
+  symlink,
+  utimes,
+  writeFile,
+} from "node:fs/promises"
 import { tmpdir } from "node:os"
 import path from "node:path"
 import type { Plugin } from "@opencode/plugin"
@@ -26,6 +40,7 @@ import {
   compactionLimitReached,
   DEFAULT_AUDIT_BUDGET,
   DEFAULT_COST_GUARD,
+  DEFAULT_OUTPUT_ROOT_MAX_AGE_MS,
   DEFAULT_SESSION_GUARD,
   DEFAULT_TOOL_OUTPUT_GUARD,
   estimateTokens,
@@ -33,6 +48,7 @@ import {
   formatThreshold,
   MAX_CAPPED_OUTPUT_PATHS,
   matchesToolPattern,
+  OUTPUT_ROOT_PREFIX,
   readSessionBudgetOptions,
   SESSION_STATE_KEY_PREFIX,
   type SessionBudget,
@@ -40,6 +56,7 @@ import {
   type SessionBudgetCounters,
   type SessionBudgetReport,
   createSessionBudget as startSessionBudget,
+  sweepStaleOutputRoots,
   toolInputChars,
   toolResultText,
 } from "../lib/session-budget"
@@ -3603,6 +3620,112 @@ describe("private output root", () => {
       await rm(root, { recursive: true, force: true })
       await rm(moved, { recursive: true, force: true })
       await rm(outside, { recursive: true, force: true })
+    }
+  })
+
+  test("B4: the private root name carries the process PID", async () => {
+    const harness = createBudgetHarness()
+    const budget = await createSessionBudget(harness.ctx, capConfig, "en")
+    const session = sessionFor("pid_root")
+    const result: Record<string, unknown> = { content: "p".repeat(5000), metadata: {} }
+    await (harness.hooks.get("tool.execute.after") as HookCallback)(toolCall(session, "call_pid", "shell", result))
+    const root = path.dirname(path.dirname(pathOf(result)))
+    expect(path.basename(root).startsWith(`${OUTPUT_ROOT_PREFIX}${process.pid}-`)).toBe(true)
+    await budget.cleanup()
+  })
+
+  test("B4: the setup sweep removes only old, dead-PID roots and never follows links", async () => {
+    const base = await mkdtemp(path.join(tmpdir(), "audit-sweep-base-"))
+    const outside = await mkdtemp(path.join(tmpdir(), "audit-sweep-outside-"))
+    const old = new Date(Date.now() - DEFAULT_OUTPUT_ROOT_MAX_AGE_MS - 60 * 60 * 1000)
+    const name = (suffix: string) => path.join(base, `${OUTPUT_ROOT_PREFIX}${suffix}`)
+    const stale = name("4100-stale")
+    const legacyStale = name("legacy-stale")
+    const live = name("4101-live")
+    const fresh = name("legacy-fresh")
+    const current = name("4100-current")
+    const link = name("legacy-link")
+    const fixed = path.join(base, "opencode-tool-output")
+    try {
+      for (const directory of [stale, legacyStale, live, fresh, current, fixed]) {
+        await mkdir(directory, { recursive: true })
+      }
+      await utimes(stale, old, old)
+      await utimes(legacyStale, old, old)
+      await utimes(live, old, old)
+      await utimes(current, old, old)
+      await writeFile(path.join(outside, "keep.txt"), "keep", "utf8")
+      if (linkStyle === "junction") {
+        const proc = Bun.spawnSync(["cmd", "/c", "mklink", "/J", link, outside])
+        expect(proc.exitCode).toBe(0)
+      } else if (linkStyle === "symlink") {
+        await symlink(outside, link, "dir")
+      }
+      if (linkStyle !== undefined) await utimes(link, old, old)
+
+      const swept = await sweepStaleOutputRoots({
+        directory: base,
+        currentRoot: current,
+        maxAgeMs: DEFAULT_OUTPUT_ROOT_MAX_AGE_MS,
+        isProcessAlive: (pid) => pid === 4101,
+      })
+      expect([...swept.removed].sort()).toEqual([path.basename(stale), path.basename(legacyStale)].sort())
+      expect(swept.failed).toEqual([])
+      await expect(stat(stale)).rejects.toThrow()
+      await expect(stat(legacyStale)).rejects.toThrow()
+      await expect(stat(live)).resolves.toBeDefined()
+      await expect(stat(fresh)).resolves.toBeDefined()
+      await expect(stat(current)).resolves.toBeDefined()
+      await expect(stat(fixed)).resolves.toBeDefined()
+      if (linkStyle !== undefined) {
+        await expect(lstat(link)).resolves.toBeDefined()
+        expect(await readFile(path.join(outside, "keep.txt"), "utf8")).toBe("keep")
+      }
+      expect(await sweepStaleOutputRoots({ directory: base, maxAgeMs: 0 })).toEqual({
+        scanned: 0,
+        removed: [],
+        kept: 0,
+        failed: [],
+      })
+    } finally {
+      await rm(base, { recursive: true, force: true })
+      await rm(outside, { recursive: true, force: true })
+    }
+  })
+
+  test("B4: setup sweeps stale roots under os.tmpdir() and keeps fresh and live ones", async () => {
+    const base = await mkdtemp(path.join(tmpdir(), "audit-sweep-setup-"))
+    const old = new Date(Date.now() - DEFAULT_OUTPUT_ROOT_MAX_AGE_MS - 60 * 60 * 1000)
+    const stale = path.join(base, `${OUTPUT_ROOT_PREFIX}legacy-stale`)
+    const fresh = path.join(base, `${OUTPUT_ROOT_PREFIX}legacy-fresh`)
+    const live = path.join(base, `${OUTPUT_ROOT_PREFIX}${process.pid}-live`)
+    const previous = { TMPDIR: process.env.TMPDIR, TMP: process.env.TMP, TEMP: process.env.TEMP }
+    try {
+      await mkdir(stale, { recursive: true })
+      await mkdir(fresh, { recursive: true })
+      await mkdir(live, { recursive: true })
+      await utimes(stale, old, old)
+      await utimes(live, old, old)
+      process.env.TMPDIR = base
+      process.env.TMP = base
+      process.env.TEMP = base
+      expect(path.resolve(tmpdir())).toBe(base)
+
+      const harness = createBudgetHarness()
+      const budget = await createSessionBudget(harness.ctx, capConfig, "en")
+      await expect(stat(stale)).rejects.toThrow()
+      await expect(stat(fresh)).resolves.toBeDefined()
+      await expect(stat(live)).resolves.toBeDefined()
+      expect(budget.guard().toolOutputEnabled).toBe(true)
+      await budget.cleanup()
+      await expect(stat(live)).resolves.toBeDefined()
+    } finally {
+      for (const key of ["TMPDIR", "TMP", "TEMP"] as const) {
+        const value = previous[key]
+        if (value === undefined) delete process.env[key]
+        else process.env[key] = value
+      }
+      await rm(base, { recursive: true, force: true })
     }
   })
 
