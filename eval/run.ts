@@ -30,6 +30,7 @@ import { deriveMetrics } from "./derive"
 import { type GateRun, gateFailures } from "./gate"
 import type { CaseManifest, MatchResult } from "./matcher"
 import { mdTable, type ReportComparison, type ReportSummary, renderRunReport, runTableRows } from "./report"
+import { type PluginSource, resolvePluginSource, writeSandboxConfig } from "./sandbox"
 
 const EVAL_DIR = import.meta.dir
 const CASES_DIR = path.join(EVAL_DIR, "cases")
@@ -60,6 +61,7 @@ interface Options {
   dry: boolean
   gate: boolean
   baseline?: string
+  plugin: string
 }
 
 function usage(): never {
@@ -72,6 +74,7 @@ function usage(): never {
       "  --limit-usd <n>                стоп-предохранитель по суммарной стоимости (по умолчанию 0.30)",
       "  --tag <name>                   метка прогона",
       "  --baseline <path>              сохранить (файла нет) или сравнить (файл есть) JSON-итог",
+      "  --plugin <path|spec>           плагин под тестом (по умолчанию этот checkout; EVAL_PLUGIN_PATH)",
       "  --gate                         после прогона сравнить с baseline и выйти с rc=1 при регрессии",
       "  --dry                          напечатать план и выйти",
     ].join("\n"),
@@ -89,6 +92,7 @@ function parseArgs(argv: string[]): Options {
     tag: "",
     dry: false,
     gate: false,
+    plugin: process.env.EVAL_PLUGIN_PATH?.trim() || KIT_ROOT,
   }
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i]!
@@ -138,6 +142,9 @@ function parseArgs(argv: string[]): Options {
         break
       case "--baseline":
         options.baseline = next()
+        break
+      case "--plugin":
+        options.plugin = next()
         break
       case "--gate":
         options.gate = true
@@ -267,6 +274,7 @@ async function buildProvenance(
   caseIds: readonly string[],
   tag: string,
   ts: string,
+  plugin: PluginSource,
 ): Promise<Record<string, unknown>> {
   const [pluginVersion, hostVersion, hashes] = await Promise.all([
     readPluginVersion(),
@@ -278,6 +286,8 @@ async function buildProvenance(
     origin: `fresh run ${ts} (tag ${tag})`,
     source: `eval/results/${ts}/`,
     pluginVersion,
+    pluginRef: plugin.ref,
+    pluginPath: plugin.path,
     commit: readGitCommit(),
     hostVersion,
     models: Object.fromEntries(options.roles.map((role) => [role, modelFor(options, role)])),
@@ -328,10 +338,20 @@ interface RunTotals {
   budgetExceeded: boolean
 }
 
-async function copySandbox(manifest: CaseManifest, dir: string): Promise<void> {
+/**
+ * Sandbox = manifest artifacts + `opencode.json` pointing at the plugin under
+ * test. Without that config `opencode run` would pick the global config and the
+ * published package, so the eval would measure the wrong code. A config copied
+ * from the manifest is kept as is (and warned about), never overwritten.
+ */
+async function copySandbox(manifest: CaseManifest, dir: string, plugin: PluginSource): Promise<void> {
   await mkdir(dir, { recursive: true })
   for (const file of manifest.files) {
     await cp(path.join(CASES_DIR, manifest.id, file.path), path.join(dir, file.path))
+  }
+  const config = await writeSandboxConfig(dir, plugin.path ?? plugin.ref, plugin.ref)
+  if (config.status === "kept") {
+    console.warn(`  opencode.json из манифеста сохранён как есть (${config.path}); конфиг плагина не записан`)
   }
 }
 
@@ -346,15 +366,34 @@ interface SpawnResult {
 async function runOpencode(dir: string, role: string, model: string, prompt: string): Promise<SpawnResult> {
   const started = Date.now()
   const proc = Bun.spawn(
-    [OPENCODE_BIN, "run", "--agent", role, "-m", model, "--format", "json", "--title", `eval ${role}`, prompt],
+    [
+      OPENCODE_BIN,
+      "run",
+      // Фоновый сервис держит глобальный конфиг: он загружает опубликованный
+      // плагин рядом с HEAD, и агенты глобального побеждают (проверено
+      // `debug agents`). `--standalone` поднимает приватный сервер, а
+      // `OPENCODE_CONFIG_DIR` убирает глобальный конфиг из его источников —
+      // остаётся только `opencode.json` песочницы.
+      "--standalone",
+      "--agent",
+      role,
+      "-m",
+      model,
+      "--format",
+      "json",
+      "--title",
+      `eval ${role}`,
+      prompt,
+    ],
     {
       cwd: dir,
       stdout: "pipe",
       stderr: "pipe",
       // `cwd` задаёт рабочий каталог процесса, но OpenCode определяет локацию сессии
       // по `PWD`; без этой переменной агент попадает в каталог сервиса (репозиторий),
-      // а не в песочницу.
-      env: { ...process.env, PWD: dir },
+      // а не в песочницу. `OPENCODE_CONFIG_DIR` = песочница: её `opencode.json`
+      // становится единственным конфигом, глобальный плагин не подмешивается.
+      env: { ...process.env, PWD: dir, OPENCODE_CONFIG_DIR: dir },
     },
   )
   let timedOut = false
@@ -456,6 +495,7 @@ function withProvenance(summary: ReportSummary, provenance: Record<string, unkno
 
 async function main(): Promise<void> {
   const options = parseArgs(Bun.argv.slice(2))
+  const plugin = resolvePluginSource(options.plugin)
   if (options.gate) {
     if (options.dry) {
       console.error("eval/run.ts: --gate несовместим с --dry: сравнивать нечего, прогон не выполняется")
@@ -491,6 +531,8 @@ async function main(): Promise<void> {
 
   console.log(`eval/run.ts — стенд аудиторского контура`)
   console.log(`  бинарь:     ${OPENCODE_BIN}`)
+  console.log(`  плагин:     ${plugin.ref}`)
+  if (plugin.path !== null) console.log(`  путь:       ${plugin.path}`)
   console.log(`  тег:        ${tag}`)
   console.log(`  кейсы:      ${caseIds.join(", ")}`)
   console.log(`  роли:       ${options.roles.join(", ")}`)
@@ -511,7 +553,7 @@ async function main(): Promise<void> {
 
   // Provenance собирается один раз до прогона: `run.json` и baseline несут одну
   // и ту же пометку происхождения (ревизия кода, хост, модели, хэши промптов).
-  const provenance = await buildProvenance(options, caseIds, tag, ts)
+  const provenance = await buildProvenance(options, caseIds, tag, ts, plugin)
 
   const resultsDir = path.join(RESULTS_DIR, ts)
   await mkdir(resultsDir, { recursive: true })
@@ -608,7 +650,7 @@ async function main(): Promise<void> {
       console.log(`\n=== ${id} × ${role} (${model}) ===`)
       try {
         await rm(sandbox, { recursive: true, force: true })
-        await copySandbox(manifest, sandbox)
+        await copySandbox(manifest, sandbox, plugin)
         const brief = await readFile(path.join(sandbox, "case.md"), "utf8")
         const run = await runOpencode(sandbox, role, model, brief)
         record.durationMs = run.durationMs

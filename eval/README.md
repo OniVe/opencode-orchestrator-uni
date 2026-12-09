@@ -14,6 +14,7 @@
 ```
 eval/
   run.ts                     стенд: песочницы, запуск ролей, разбор, отчёт
+  sandbox.ts                 opencode.json песочницы: ссылка на плагин под тестом
   gate.ts                    чистые правила регрессионного gate (--gate), без IO
   derive.ts                  валидация SGR + матчинг для одного отчёта (общий код)
   matcher.ts                 нормализация отчёта + матчинг находок с ключом
@@ -75,7 +76,7 @@ bun eval/recompute.ts eval/results/20261015-122730
 
 Флаги: `--cases <ids|all>`, `--roles <r1,r2>`, `--model <role>=<provider/model>`
 (можно повторять; `*` — модель для всех ролей), `--limit-usd <n>` (по умолчанию `0.30`),
-`--tag <name>`, `--baseline <path>`, `--gate`, `--dry`.
+`--tag <name>`, `--baseline <path>`, `--plugin <path|spec>`, `--gate`, `--dry`.
 
 `--gate` требует `--baseline` с **существующим** файлом (проверяется до живого
 прогона) и несовместим с `--dry`: после прогона он печатает `gate: PASS` или
@@ -87,6 +88,30 @@ bun eval/recompute.ts eval/results/20261015-122730
 - `OPENCODE_BIN` (приоритет) / `EVAL_OPENCODE_BIN` — путь к бинарю `opencode`
   (по умолчанию стенд сам ищет `opencode.exe`; `.cmd`-обёртка npm на Windows не
   подходит — она не принимает многострочный бриф).
+- `EVAL_PLUGIN_PATH` — источник плагина под тестом, если не задан `--plugin`
+  (path → `file://` URL, иначе package spec; по умолчанию `KIT_ROOT`).
+
+### Плагин под тестом
+
+Каждая песочница получает `opencode.json` вида
+`{"$schema": "https://opencode.ai/config.json", "plugins": ["<file URL>"]}`,
+направленный на этот чекаут. Одного конфига в `cwd` недостаточно: фоновый
+сервис OpenCode держит глобальный конфиг, подмешивает опубликованный плагин
+рядом с HEAD, и в `debug agents` побеждают агенты глобального (проверено на
+0.10.0 из `~/.config/opencode`). Поэтому `opencode run` спавнится с
+`--standalone` (приватный сервер) и `OPENCODE_CONFIG_DIR` = песочница: её
+`opencode.json` — единственный источник конфига, глобальный плагин не
+участвует. Побочное следствие: глобальные `provider`/`mcp`-настройки в прогон
+не попадают — доступ к моделям должен работать через auth-стор/окружение
+(проверено живым прогоном `deepseek/deepseek-flash`).
+
+Источник плагина — `--plugin <path|spec>` (по умолчанию `KIT_ROOT`) или
+`EVAL_PLUGIN_PATH`; существующий путь превращается в `file://` URL через
+`pathToFileURL` (Windows → `file:///C:/...`), иначе строка передаётся как
+package spec. Если манифест кейса сам содержит `opencode.json`, он сохраняется
+как есть (с предупреждением), а не перезаписывается. Ссылка на плагин пишется в
+`provenance` (`pluginRef`, `pluginPath`), поэтому `run.json`/baseline фиксируют,
+какой именно плагин измерялся.
 
 Windows-детали запуска (обе воспроизведены на смоуках и важны для корректности):
 
@@ -103,9 +128,11 @@ Windows-детали запуска (обе воспроизведены на с
 1. Для каждой пары (кейс, роль) создаёт свежую песочницу
    `$TEMP/opencode/eval-runs/<ts>/<case>/<role>/` и копирует туда **все** файлы из
    `manifest.json.files` (`reference-defects.md` и `manifest.json` не копируются —
-   ключ аудитору не виден).
-2. Запускает `opencode run --agent <роль> -m <модель> --format json "<текст case.md>"`
-   с `cwd` = песочница. Последовательно (не параллельно), таймаут 12 минут.
+   ключ аудитору не виден) и пишет `opencode.json` со ссылкой на плагин под тестом
+   (см. «Плагин под тестом»).
+2. Запускает `opencode run --standalone --agent <роль> -m <модель> --format json
+   "<текст case.md>"` с `cwd` = песочница и `OPENCODE_CONFIG_DIR` = песочница.
+   Последовательно (не параллельно), таймаут 12 минут.
 3. Собирает `sessionID`, сырой поток событий, финальный текст ответа, длительность и
    `cost`/`tokens_*` из `session_v2`.
 4. Извлекает SGR-блок и валидирует его **штатным** `lib/report-schema.ts` против
@@ -154,7 +181,9 @@ boolean `relabeled` сторожит `test/consistency.test.ts` (блок баз
 
 Свежий `eval/run.ts` пишет `provenance` и в `run.json`, и в новый baseline:
 `relabeled` (`false` у свежего прогона), `origin`, `source`, `pluginVersion`
-(`package.json`), `commit` (`git rev-parse HEAD`, `null` вне git), `hostVersion`
+(`package.json`), `pluginRef` (file URL или package spec), `pluginPath`
+(абсолютный путь чекаута, `null` для package spec), `commit`
+(`git rev-parse HEAD`, `null` вне git), `hostVersion`
 (`opencode --version` через резолвер, `null` при недоступности), `models`, `roles`,
 `cases`, `promptHashes` (sha256 `agents/ru/*.md`) и `generatedAt` (ISO). `relabeled` —
 часть контракта базлайна: его наличие и boolean сторожит `test/consistency.test.ts`

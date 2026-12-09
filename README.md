@@ -276,7 +276,7 @@ npm run lint:fix
 npm run smoke:live
 ```
 
-`npm test` scans only `./test/` and now runs **777 tests in 16 files** — 776 pass
+`npm test` scans only `./test/` and now runs **784 tests in 17 files** — 783 pass
 and 1 skip. A bare `bun test` from the root is red by design: it also picks up
 intentionally failing fixtures under `eval/cases/` and drafts under `lab/`; use
 `npm test`.
@@ -285,7 +285,10 @@ intentionally failing fixtures under `eval/cases/` and drafts under `lab/`; use
 `file://` plugin (an authenticated CLI is required). Exit code 2 means the
 binary was not found and the smoke was skipped, not passed; `--keep` keeps the
 temp project. `npm run eval -- --gate --baseline <path>` fails with rc=1 on a
-regression against the baseline (thresholds in `eval/README.md`).
+regression against the baseline (thresholds in `eval/README.md`). Each eval
+sandbox gets an `opencode.json` pointing at this checkout (`--plugin` /
+`EVAL_PLUGIN_PATH` override the source), so the global config cannot substitute
+the published package.
 
 `check:locales` and `verify:kit` need a git checkout — the npm package ships no
 `tools/` (`stand: unavailable`). [Biome](https://biomejs.org)
