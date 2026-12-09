@@ -126,8 +126,9 @@ Or add it to the `plugins` array in `~/.config/opencode/opencode.json(c)`:
 }
 ```
 
-Pin a version with `opencode-orchestrator-uni@0.5.1`. For model options, use the
-object form — see [Configure](#configure) and [Models](https://github.com/OniVe/opencode-orchestrator-uni/blob/main/docs/en/reference.md#models).
+Pin the exact version you tested (`opencode-orchestrator-uni@<version>`); published
+versions are on [npm][npm-url] and [GitHub Releases][releases-url]. For model
+options, use the object form — see [Configure](#configure) and [Models](https://github.com/OniVe/opencode-orchestrator-uni/blob/main/docs/en/reference.md#models).
 The package exposes both `.` and `./server` from `index.ts`; setup is a singleton
 per location directory, so a host that resolves both entrypoints registers the
 hooks, tools and subscriptions once.
@@ -249,8 +250,8 @@ write guard, the five core tools plus `list_tools` and the compatibility alias
 with schemas and limits, session hygiene, models,
 locale, precedence, and notes. Changes are recorded in
 [`CHANGELOG.md`](CHANGELOG.md); upgrade steps for the plugin-hardening series are
-in [`docs/en/migration.md`](docs/en/migration.md) (unreleased until the live
-smoke and owner approval).
+in [`docs/en/migration.md`](docs/en/migration.md) (live smoke on the final HEAD
+remains outstanding).
 
 <p align="right">(<a href="#readme-top">back to top</a>)</p>
 
@@ -263,12 +264,13 @@ npm install
 npm run typecheck
 npm test
 npm run check:locales
+npm run check:release
 npm run verify:kit
 npm run lint
 npm run lint:fix
 ```
 
-`npm test` scans only `./test/` and now runs **733 tests in 14 files** — 732 pass
+`npm test` scans only `./test/` and now runs **739 tests in 15 files** — 738 pass
 and 1 skip. A bare `bun test` from the root is red by design: it also picks up
 intentionally failing fixtures under `eval/cases/` and drafts under `lab/`; use
 `npm test`.
@@ -289,9 +291,10 @@ paths must be directories; OpenCode reloads them on change.
 
 ## Roadmap
 
-The current published release is **0.5.1**. Pre-1.0, a breaking change bumps the
-minor version. Release notes live on [GitHub Releases][releases-url]; planned
-work and known issues live in the [issue tracker][issues-url].
+The published version and release notes live on [npm][npm-url] and
+[GitHub Releases][releases-url]; pin the exact version you tested. Pre-1.0, a
+breaking change bumps the minor version. Planned work and known issues live in
+the [issue tracker][issues-url].
 
 <p align="right">(<a href="#readme-top">back to top</a>)</p>
 

@@ -18,6 +18,8 @@ concurrency:
 jobs:
   release:
     runs-on: ubuntu-latest
+    # Required reviewers on this environment gate the publish step (repo settings).
+    environment: release
     steps:
       - uses: actions/checkout@v4
         with:
@@ -25,6 +27,8 @@ jobs:
           persist-credentials: false
       - name: Set up Bun
         uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.4.5
       - uses: actions/setup-node@v4
         with:
           node-version: 24
@@ -32,6 +36,13 @@ jobs:
       - run: npm run typecheck
       - run: npm run lint
       - run: npm test
+      - name: Release truth
+        run: bun tools/release-truth.ts
+      # @semantic-release/git commits CHANGELOG.md/package.json/package-lock.json.
+      - name: Configure git author
+        run: |
+          git config user.name "semantic-release-bot"
+          git config user.email "semantic-release-bot@martynus.net"
       - run: npx semantic-release
         env:
           # A PAT, not GITHUB_TOKEN: semantic-release pushes release metadata to

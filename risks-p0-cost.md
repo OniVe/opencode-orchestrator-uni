@@ -1,5 +1,7 @@
 # P0 accepted risks and coverage gaps
 
+> Historical register, accepted at `0239e8a5dc5eb5bdd2299113a92c19ead7d000dc`; current release 0.10.0 (`324de05`), live HEAD smoke outstanding.
+
 - Revision: `0239e8a5dc5eb5bdd2299113a92c19ead7d000dc`
 - Owner instruction: publish current version (2026-12-04)
 - Scope: P0 cost telemetry; P1/P2 are not part of this release

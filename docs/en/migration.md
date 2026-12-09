@@ -1,11 +1,10 @@
 # Migration notes (plugin hardening)
 
-These notes cover the plugin-hardening series (v0.9.1 → v0.11.0) and review
-rounds 1–5 (session-index, scan, degraded-artifact and acceptance fixes). The
-series is implemented in the working tree but **not published** yet:
-npm/tags/releases still point at v0.9.0, and live OpenCode smoke has not been
-run. Everything below is additive unless marked otherwise; the default
-configuration keeps the v0.9 behaviour.
+These notes cover the plugin-hardening series (published as v0.10.0) and review
+rounds 1–5 (session-index, scan, degraded-artifact and acceptance fixes). npm,
+tags and GitHub Releases point at 0.10.0. Live OpenCode smoke on the final HEAD
+remains outstanding. Everything below is additive unless marked otherwise; the
+default configuration keeps the v0.9 behaviour.
 
 ## Configuration
 
@@ -86,5 +85,5 @@ configuration keeps the v0.9 behaviour.
 - Live OpenCode smoke (before-hook refusal, `ctx.session.compact`,
   `ctx.mcp.list()`, moved-session `session.get`, long-lived 2990-session run).
 - macOS/APFS, Windows reserved names/ADS/8.3, real 256 MiB snapshot corpus.
-- Publishing (push/tag/npm) and the release notes on GitHub remain an owner
-  decision.
+- Publishing is done (npm/GitHub Releases 0.10.0); the outstanding release gate
+  is the live smoke above.

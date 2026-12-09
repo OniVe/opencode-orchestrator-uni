@@ -128,8 +128,9 @@ opencode plugin add opencode-orchestrator-uni
 }
 ```
 
-Зафиксировать версию можно так: `opencode-orchestrator-uni@0.5.1`. Для настройки
-моделей используйте объектную форму — см. [Настройку](#настройка) и
+Зафиксируйте протестированную версию: `opencode-orchestrator-uni@<версия>`;
+опубликованные версии — в [npm][npm-url] и [GitHub Releases][releases-url]. Для
+настройки моделей используйте объектную форму — см. [Настройку](#настройка) и
 [Модели](https://github.com/OniVe/opencode-orchestrator-uni/blob/main/docs/ru/reference.md#модели).
 Пакет отдаёт обе точки входа (`.` и `./server`) из `index.ts`; setup — singleton
 на каталог локации, поэтому хост, разрешивший обе, регистрирует hooks, tools и
@@ -252,8 +253,8 @@ opencode service restart
 compatibility-алиас со схемами и лимитами, гигиена сессии,
 модели, локаль, приоритет и заметки. Изменения — в
 [`CHANGELOG.md`](CHANGELOG.md); шаги обновления для серии plugin hardening — в
-[`docs/ru/migration.md`](docs/ru/migration.md) (не опубликовано до live smoke и
-решения владельца).
+[`docs/ru/migration.md`](docs/ru/migration.md) (live smoke на финальном HEAD
+пока не выполнен).
 
 <p align="right">(<a href="#readme-top">наверх</a>)</p>
 
@@ -266,12 +267,13 @@ npm install
 npm run typecheck
 npm test
 npm run check:locales
+npm run check:release
 npm run verify:kit
 npm run lint
 npm run lint:fix
 ```
 
-`npm test` сканирует только `./test/` и сейчас насчитывает **733 теста в 14 файлах** — 732 pass и 1 skip. Голый `bun test` из корня красный по замыслу: он
+`npm test` сканирует только `./test/` и сейчас насчитывает **739 тестов в 15 файлах** — 738 pass и 1 skip. Голый `bun test` из корня красный по замыслу: он
 подхватывает и специально падающие фикстуры в `eval/cases/`, и черновики в
 `lab/`; используйте `npm test`.
 
@@ -291,9 +293,10 @@ npm run lint:fix
 
 ## Дорожная карта
 
-Текущий опубликованный релиз — **0.5.1**. До 1.0 ломающее изменение повышает
-минорную версию. Заметки о релизах — в [GitHub Releases][releases-url];
-запланированная работа и известные проблемы — в [issue tracker][issues-url].
+Опубликованная версия и заметки о релизах — в [npm][npm-url] и
+[GitHub Releases][releases-url]; фиксируйте протестированную версию. До 1.0
+ломающее изменение повышает минорную версию. Запланированная работа и известные
+проблемы — в [issue tracker][issues-url].
 
 <p align="right">(<a href="#readme-top">наверх</a>)</p>
 

@@ -6,17 +6,20 @@
  *   bun tools/kit-verify.ts                # the kit: locales, tests, lint, types
  *   bun tools/kit-verify.ts --proj <dir>   # a project copy: agents/docs ru↔en parity
  *
- * Default mode runs the kit's standard check set (locale parity, `bun test`,
- * `biome check`, `tsc --noEmit`), prints one `PASS/FAIL <step> (rc=N)` line per
- * step and `kit-verify: N/M ok`; the exit code is 1 when any step fails. The
- * output carries no timings, so two runs on the same state are byte-identical.
+ * Default mode runs the kit's standard check set (locale parity, release truth,
+ * `bun test`, `biome check`, `tsc --noEmit`), prints one `PASS/FAIL <step> (rc=N)`
+ * line per step and `kit-verify: N/M ok`; the exit code is 1 when any step fails.
+ * The output carries no timings, so two runs on the same state are
+ * byte-identical.
  * Project mode compares every `agents|docs/{ru,en}/*.md` pair under `<dir>` with
  * the same contract as `tools/locale-check.ts` (the `pairIssues` helper), flags
  * a translated file with no reference sibling as `orphan translation`, does not
  * run the kit's tests, and exits 2 when `<dir>` has neither pairs nor orphans.
  *
- * Local binaries only (`node_modules/.bin`), no network.
+ * Local binaries only (`node_modules/.bin`), no network. Release truth needs a
+ * git checkout whose tags are fetched (`fetch-depth: 0` in CI).
  */
+import { existsSync } from "node:fs"
 import { readdir, readFile } from "node:fs/promises"
 import path from "node:path"
 import { fileURLToPath } from "node:url"
@@ -37,9 +40,18 @@ interface StepOutcome {
 
 const WINDOWS = process.platform === "win32"
 
-/** Path of a local CLI shim under `node_modules/.bin` (relative to the kit root, never a network install). */
+/**
+ * Path of a local CLI shim under `node_modules/.bin` (relative to the kit root,
+ * never a network install). `npm install` writes `.cmd` shims on Windows while
+ * `bun install` writes `.exe` ones, so both are tried before the bare name.
+ */
 function localBinary(name: string): string {
-  return path.join("node_modules", ".bin", WINDOWS ? `${name}.cmd` : name)
+  const directory = path.join("node_modules", ".bin")
+  if (!WINDOWS) return path.join(directory, name)
+  for (const candidate of [`${name}.cmd`, `${name}.exe`, name]) {
+    if (existsSync(path.join(KIT_ROOT, directory, candidate))) return path.join(directory, candidate)
+  }
+  return path.join(directory, name)
 }
 
 /**
@@ -77,6 +89,7 @@ function printStep(outcome: StepOutcome): void {
 function kitSteps(): { readonly name: string; readonly command: readonly string[] }[] {
   return [
     { name: "locale-check", command: [process.execPath, "tools/locale-check.ts"] },
+    { name: "release-truth", command: [process.execPath, "tools/release-truth.ts"] },
     { name: "test", command: [process.execPath, "test", "./test/"] },
     { name: "biome", command: [localBinary("biome"), "check", "."] },
     { name: "tsc", command: [localBinary("tsc"), "--noEmit"] },

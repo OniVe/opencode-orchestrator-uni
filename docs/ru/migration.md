@@ -1,11 +1,10 @@
 # Migration notes (plugin hardening)
 
-Заметки покрывают серию plugin hardening (v0.9.1 → v0.11.0) и раунды ревью 1–5
-(исправления индекса сессий, сканирования, degraded-artifact и приёмки).
-Серия реализована в рабочем дереве, но **не опубликована**: npm/теги/releases
-по-прежнему указывают на v0.9.0, live-smoke на OpenCode не выполнялся. Всё ниже
-аддитивно, если не помечено обратное; конфигурация по умолчанию сохраняет
-поведение v0.9.
+Заметки покрывают серию plugin hardening (опубликована как v0.10.0) и раунды
+ревью 1–5 (исправления индекса сессий, сканирования, degraded-artifact и
+приёмки). npm, теги и GitHub Releases указывают на 0.10.0. Live smoke на
+OpenCode на финальном HEAD пока не выполнен. Всё ниже аддитивно, если не
+помечено обратное; конфигурация по умолчанию сохраняет поведение v0.9.
 
 ## Конфигурация
 
@@ -86,4 +85,5 @@
 - Live OpenCode smoke (отказ before-hook, `ctx.session.compact`,
   `ctx.mcp.list()`, moved-session `session.get`, long-lived прогон 2990 сессий).
 - macOS/APFS, Windows reserved names/ADS/8.3, реальный корпус снапшота 256 MiB.
-- Публикация (push/tag/npm) и release notes на GitHub — решение владельца.
+- Публикация выполнена (npm/GitHub Releases 0.10.0); оставшийся релизный гейт —
+  live smoke выше.

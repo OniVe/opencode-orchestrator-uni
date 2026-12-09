@@ -4,11 +4,12 @@ All notable changes to this kit are recorded here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions follow the
 repository's pre-1.0 rule (a breaking change bumps the minor version).
 
-## [Unreleased]
+## [0.10.0] - 2026-12-09
 
-The plugin-hardening series (v0.9.1, v0.10.0, v0.11.0) is implemented in the
-working tree and has **not been published**: npm, tags and GitHub Releases still
-point at v0.9.0. Live OpenCode smoke is outstanding (see the migration notes).
+The plugin-hardening series ships as `0.10.0` (npm, tags and GitHub Releases).
+Live OpenCode smoke against the final HEAD is outstanding and is **not** part of
+the 0.10.0 verification (see `risks-p0-cost.md`); the released tree is verified
+by the deterministic stand (`bun tools/kit-verify.ts`) and the test suite.
 Rounds 1–5 of the plugin-hardening review are included; R3–R5 cover
 session-index, scan and degraded-artifact hardening plus the acceptance
 cleanups.
