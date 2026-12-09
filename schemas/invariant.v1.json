@@ -35,13 +35,14 @@
         "type": "array",
         "items": {
           "type": "object",
-          "required": ["id", "severity", "location", "scenario", "consequence", "fix"],
+          "required": ["id", "severity", "location", "scenario", "consequence", "evidence", "fix"],
           "properties": {
             "id": { "type": "string" },
             "severity": { "type": "string", "enum": ["MAJOR", "MINOR", "NIT"] },
             "location": { "type": "string" },
             "scenario": { "type": "string" },
             "consequence": { "type": "string" },
+            "evidence": { "type": "string" },
             "fix": { "type": "string" }
           }
         }
@@ -78,7 +79,17 @@
       { "id": "I1", "statement": "cancellation is idempotent", "verdict": "held", "counterexample": null }
     ],
     "lines_checked": [],
-    "findings": [],
+    "findings": [
+      {
+        "id": "M1",
+        "severity": "MINOR",
+        "location": "lib/example.ts:1",
+        "scenario": "T1→T2",
+        "consequence": "state is stale",
+        "evidence": "bun test ./test/example.test.ts → rc=1, assertion failed",
+        "fix": "invalidate the cache on write"
+      }
+    ],
     "contract_gaps": [],
     "not_verified": []
   }

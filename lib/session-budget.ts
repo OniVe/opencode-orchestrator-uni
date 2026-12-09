@@ -1943,6 +1943,17 @@ function trimToolSegment(segment: string): string {
 }
 
 /**
+ * Windows may resolve a `.. `-like segment (`.. `, `...`, `..  .`) as a parent
+ * link or drop it; the write guard refuses it, and the hard stop refuses it too.
+ */
+const AMBIGUOUS_PARENT_SEGMENT = /^\.\.[. ]+$/
+
+/** `true` when a raw segment is an ambiguous parent link on this host. */
+function isAmbiguousParentSegment(segment: string): boolean {
+  return process.platform === "win32" && AMBIGUOUS_PARENT_SEGMENT.test(segment)
+}
+
+/**
  * Artifact shape of an absolute path outside the fallback location (a moved or
  * otherwise untrusted session). The decision follows the write guard's
  * precedence, because the hard stop and the edit contract must not disagree:
@@ -1951,15 +1962,16 @@ function trimToolSegment(segment: string): string {
  * artifact directory follows (`src/reports/x`). Below no root, only an artifact
  * file name (`case-*`, `risks-*`, `handoff-*`, `decisions-*`, `state.md`) inside
  * an `audit-*` **directory** qualifies: `audit-notes.md`, `audit-secret.ts` and
- * `audit-1/x.md` are not artifacts. An exact `..` segment is refused outright.
- * Windows trailing dots/spaces are folded before the scan (`src./reports/x` is
- * a source path); a `.. `-style segment is dropped, not treated as a parent
- * link, because the host does not resolve it into one.
+ * `audit-1/x.md` are not artifacts. An exact `..` segment and an ambiguous
+ * `.. `-style segment (`.. `, `...`) are refused outright: the host may treat
+ * them as a parent link, so their location cannot be proven. Windows trailing
+ * dots/spaces are folded before the scan (`src./reports/x` is a source path).
  */
 function artifactShapeDecision(normalized: string): boolean {
   const segments: string[] = []
   for (const raw of normalized.split("/")) {
     if (raw === "" || raw === ".") continue
+    if (isAmbiguousParentSegment(raw)) return false
     const part = trimToolSegment(raw)
     if (part === "" || part === ".") continue
     segments.push(part)
@@ -1990,7 +2002,8 @@ function artifactShapeDecision(normalized: string): boolean {
  * the same contract. A path outside it (a moved session) is checked by shape
  * only (`artifactShapeDecision`). A `..` segment is refused outright:
  * `reports/../src/x.ts` names a source file while carrying an artifact
- * directory in front. This is the fail-open branch for a moved session: the
+ * directory in front; a `.. `-style segment is refused for the same reason
+ * (the host may resolve it as a parent link). This is the fail-open branch for a moved session: the
  * write guard still applies its own boundary, and the degraded allow is counted
  * in `hardStopUnknown`.
  */

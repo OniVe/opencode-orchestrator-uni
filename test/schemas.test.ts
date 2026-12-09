@@ -135,6 +135,23 @@ describe("shipped report schemas", () => {
       }
     }
   })
+
+  test("invariant/v1 findings require evidence", async () => {
+    const schemas = await loadSchemas(SCHEMAS_DIRECTORY)
+    const schema = schemas.get("invariant/v1") as JsonSchemaNode
+    const report = {
+      schema: "invariant/v1",
+      verdict: "ready",
+      invariants: [],
+      lines_checked: [],
+      contract_gaps: [],
+      not_verified: [],
+    }
+    const finding = { id: "M1", severity: "MAJOR", location: "lib/x.ts:1", scenario: "s", consequence: "c", fix: "f" }
+    const missing = validateValue({ ...report, findings: [finding] }, schema)
+    expect(missing.map((error) => error.path)).toContain("$.findings[0].evidence")
+    expect(validateValue({ ...report, findings: [{ ...finding, evidence: "bun test → rc=0" }] }, schema)).toEqual([])
+  })
 })
 
 describe("agent prompts and schemas agree", () => {

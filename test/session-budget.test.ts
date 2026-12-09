@@ -6244,11 +6244,14 @@ describe("R2 hardening", () => {
         action: "block",
         unknownPath: false,
       })
-      // `.. ` is not the exact `..` parent link: the host drops it, and the
-      // degraded shape must agree with the known-location branch instead of
-      // turning it into a parent (R3-N1 is refuted).
+      // `.. ` is not the exact `..` parent link: Windows may resolve it as one
+      // or drop it, so both the degraded shape and the known-location branch
+      // refuse it (F2.2; R3-N1).
       const dotted = `${moved}/reports/.. /src/x.ts`
-      expect(shape(dotted).action).toBe(classifyHardStopTool("write", { filePath: dotted }, moved).action)
+      expect(shape(dotted)).toMatchObject({ action: "block", unknownPath: false })
+      expect(classifyHardStopTool("write", { filePath: dotted }, moved).action).toBe("block")
+      expect(shape(`${moved}/reports/.../x.md`)).toMatchObject({ action: "block", unknownPath: false })
+      expect(classifyHardStopTool("write", { filePath: `${moved}/reports/.../x.md` }, moved).action).toBe("block")
     }
     // Exact `..` stays refused; the known-location branch is untouched.
     expect(shape(`${moved}/reports/../src/x.ts`)).toMatchObject({ action: "block", unknownPath: false })

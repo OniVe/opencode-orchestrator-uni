@@ -80,11 +80,19 @@ an accepted risk (I-M15), not a sandbox.
   absolute artifact path may then be denied (fail-closed for that class). A
   single `sessionWarned` flag without a counter is accepted: failures after the
   first warning stay silent.
-- `shell` stays allowed for git and checks. A shell write and symlinks/junctions
-  (the host matches the normalized lexical path, not `realpath`) are accepted
-  risks, as is fail-open (a broken guard never breaks the session), governed by
-  the prompt rather than a sandbox. A tool denial is a role rule — the edit goes
-  to a subagent.
+- For an allow, the hook also checks the filesystem (`decideEditOnDisk`): the
+  real path of the location directory and of the artifact root (`reports`,
+  `docs/planning`, `audit-*`), then the target's real path with the still-missing
+  suffix appended. Anything that really leaves the artifact root (a
+  junction/symlink, including a `reports → src` root itself) is denied. A
+  realpath failure denies and warns once per guard; the exception is a missing
+  location, where the lexical answer stands (fake fixtures, a deleted workspace).
+- A `.. `-like segment (`..` plus only dots/spaces, e.g. `...`) that Windows may
+  resolve as a parent or drop is denied on win32.
+- TOCTOU between realpath and the write stays an accepted risk. `shell` stays
+  allowed for git and checks: a shell write is a documented bypass (a protocol,
+  not a sandbox). Fail-open (a broken guard never breaks the session) is an
+  accepted risk too. A tool denial is a role rule — the edit goes to a subagent.
 
 ## Tools
 
@@ -135,9 +143,9 @@ errors are redacted: the body carries the JSON path, type and (for
 strings/containers) the length, never the report value itself; a JSON parse
 failure keeps only the numeric offset. An unknown `schema` argument is refused
 with `E_UNKNOWN_SCHEMA` **before** the file is read; the body carries `available`
-(the shipped ids) and a `hint`. The tool then takes the **last** fenced ```` ```json ````
-block that parses and carries a `schema` field, resolves the schema by that field and
-validates the document.
+(the shipped ids) and a `hint`. The tool then requires exactly one fenced ```` ```json ```` block carrying a `schema` field; more than one such block is
+`E_MULTIPLE_BLOCKS`, none falls back to the last parsable block (or `E_PARSE`).
+The schema is resolved by that field and the document is validated.
 
 ```jsonc
 { "valid": true, "schema": "empiric/v1", "errors": [], "warnings": [ … ] }
@@ -149,9 +157,13 @@ validates the document.
 ```
 
 Every failure body also carries `hint` (≤300 characters): the fenced-block
-skeleton for `E_NO_JSON`, the usual JSON mistakes for `E_PARSE`, the expected and
-reported ids plus `available` for `E_SCHEMA_MISMATCH`, and the first error for
-`E_INVALID` — where each `errors[]` entry has its own `hint`.
+skeleton for `E_NO_JSON`, the keep-exactly-one-block hint for `E_MULTIPLE_BLOCKS`,
+the usual JSON mistakes for `E_PARSE`, the expected and reported ids plus
+`available` for `E_SCHEMA_MISMATCH`, and the first error for `E_INVALID` — where
+each `errors[]` entry has its own `hint`. The `errors[]` list is capped at 50:
+beyond that the report sets `truncated: true` and `message` carries the total and
+"first 50 shown". A document nested deeper than 64 levels fails with
+`maximum nesting depth 64 exceeded`.
 
 | Code                | Meaning                                                          |
 | ------------------- | ---------------------------------------------------------------- |
@@ -161,6 +173,7 @@ reported ids plus `available` for `E_SCHEMA_MISMATCH`, and the first error for
 | `E_LIMIT_BYTES`     | The report grew past `max_bytes` while it was read, or inline `text` is above it |
 | `E_NO_JSON`         | No fenced ```` ```json ```` block found; `hint` has the skeleton |
 | `E_PARSE`           | A block exists but none parses as JSON                           |
+| `E_MULTIPLE_BLOCKS` | More than one fenced block carries a `schema` field; a report is exactly one block |
 | `E_UNKNOWN_SCHEMA`  | Unknown expected id (preflight) or a report id that is not shipped (see `available`) |
 | `E_SCHEMA_MISMATCH` | The report names another schema than the expected one            |
 | `E_INVALID`         | The document does not satisfy its schema (see `errors[].hint`)   |
@@ -175,7 +188,9 @@ invariant that is `violated` without a counterexample, an uncovered mandatory
 `gate: "pass"` over a report with `result: "fail"` or non-empty `violations`),
 and `redteam`'s `closing_list`/`verdict` invariants plus ids in `closing_list`
 that are absent from `findings` or repeated. These are warnings, never schema
-errors: older reports stay `valid: true`.
+errors: older reports stay `valid: true`. In `invariant/v1` every `findings[]`
+entry must carry `evidence` (command/quote → result): it is a required schema
+field, so a report without it is invalid.
 
 The schemas ship as `schemas/*.json` and are derived **strictly** from the SGR
 sections of `agents/*.md`, which stay the source of truth: the test suite parses every

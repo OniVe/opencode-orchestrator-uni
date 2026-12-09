@@ -41,11 +41,25 @@ describe("fenced block extraction", () => {
     expect(extractJsonBlocks(text)).toEqual(["{ }"])
   })
 
-  test("prefers the last block carrying a schema field", () => {
+  test("selects the single block carrying a schema field", () => {
     const text = [fence('{"other":true}'), fence('{"schema":"meta/v1"}')].join("\n")
     const selected = selectReportJson(text)
     expect(selected.ok).toBe(true)
     if (selected.ok) expect(selected.value).toEqual({ schema: "meta/v1" })
+  })
+
+  test("E_MULTIPLE_BLOCKS when more than one block carries a schema field", () => {
+    const text = [fence('{"schema":"meta/v1"}'), fence('{"schema":"empiric/v1"}')].join("\n")
+    const selected = selectReportJson(text)
+    expect(selected.ok).toBe(false)
+    if (!selected.ok) {
+      expect(selected.code).toBe("E_MULTIPLE_BLOCKS")
+      expect(selected.message).toContain("2 fenced json blocks")
+    }
+    const report = checkReport(text, { schemas })
+    expect(report).toMatchObject({ valid: false, code: "E_MULTIPLE_BLOCKS" })
+    expect(report.hint).toContain("exactly one")
+    expect(report.errors).toEqual([])
   })
 
   test("falls back to the last parsable block without a schema field", () => {
@@ -74,6 +88,26 @@ describe("schema selection", () => {
   test("valid report passes", () => {
     const report = checkReport(fence(JSON.stringify(META_OK)), { schemas })
     expect(report).toEqual({ valid: true, schema: "meta/v1", errors: [], warnings: [] })
+  })
+
+  test("invariant/v1 findings require evidence", () => {
+    const base = {
+      schema: "invariant/v1",
+      verdict: "ready",
+      invariants: [],
+      lines_checked: [],
+      contract_gaps: [],
+      not_verified: [],
+    }
+    const finding = { id: "M1", severity: "MAJOR", location: "x:1", scenario: "s", consequence: "c", fix: "f" }
+    const missing = checkReport(fence(JSON.stringify({ ...base, findings: [finding] })), { schemas })
+    expect(missing.code).toBe("E_INVALID")
+    expect(missing.errors.map((error) => error.path)).toContain("$.findings[0].evidence")
+    const withEvidence = checkReport(
+      fence(JSON.stringify({ ...base, findings: [{ ...finding, evidence: "bun test ./test/x.test.ts → rc=1" }] })),
+      { schemas },
+    )
+    expect(withEvidence.valid).toBe(true)
   })
 
   test("extra fields are allowed", () => {
@@ -116,6 +150,27 @@ describe("schema selection", () => {
     const report = checkReport(fence(JSON.stringify({ verdict: "pass" })), { schemas, expectedSchema: "meta/v1" })
     expect(report.code).toBe("E_INVALID")
     expect(report.errors.some((error) => error.path === "$.schema")).toBe(true)
+  })
+
+  test("more than 50 errors are capped at 50 with truncated=true and the total in the message", () => {
+    const value = {
+      schema: "meta/v1",
+      verdict: "fail",
+      gate: "fail",
+      closing_list: [],
+      coverage_gaps: [],
+      reports: Array.from({ length: 100 }, () => ({})),
+    }
+    const report = checkReport(fence(JSON.stringify(value)), { schemas })
+    expect(report.code).toBe("E_INVALID")
+    expect(report.errors).toHaveLength(50)
+    expect(report.truncated).toBe(true)
+    expect(report.message).toContain("300 validation error(s)")
+    expect(report.message).toContain("first 50 shown")
+    // A small error set is not marked truncated.
+    const small = checkReport(fence(JSON.stringify({ ...META_OK, verdict: "maybe" })), { schemas })
+    expect(small.errors).toHaveLength(1)
+    expect(small.truncated).toBeUndefined()
   })
 
   test("E_INVALID lists structured errors", () => {
@@ -185,6 +240,24 @@ describe("validator subset", () => {
   test("a wrong node type stops descending", () => {
     const schema: JsonSchemaNode = { type: "object", properties: { a: { type: "string", enum: ["x"] } } }
     expect(validateValue({ a: 5 }, schema)).toHaveLength(1)
+  })
+
+  test("refuses documents nested deeper than 64 levels", () => {
+    let schema: JsonSchemaNode = { type: "string" }
+    let value: unknown = "leaf"
+    for (let level = 0; level < 70; level += 1) {
+      schema = { type: "object", required: ["a"], properties: { a: schema } }
+      value = { a: value }
+    }
+    expect(validateValue(value, schema)).toEqual([
+      { path: expect.any(String), message: "maximum nesting depth 64 exceeded" },
+    ])
+    // A chain below the limit still validates.
+    const shallow: JsonSchemaNode = {
+      type: "object",
+      properties: { a: { type: "object", properties: { a: { type: "string" } } } },
+    }
+    expect(validateValue({ a: { a: "x" } }, shallow)).toEqual([])
   })
 })
 

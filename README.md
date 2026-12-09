@@ -71,7 +71,8 @@ process documents that keep the loop honest. Plugin id: `orchestrator.uni`.
 
 The kit is a protocol, not a sandbox. Auditors are read-only by tool permission
 and prompt; the orchestrator delegates every code/doc/test edit; audit artifacts
-stay in writable paths. The write guard keeps the orchestrator out of source —
+stay in writable paths. The write guard keeps edit writes inside artifact
+paths; a shell write is a documented bypass —
 see [Write Guard](https://github.com/OniVe/opencode-orchestrator-uni/blob/main/docs/en/reference.md#write-guard).
 
 ### What You Get
@@ -270,7 +271,7 @@ npm run lint
 npm run lint:fix
 ```
 
-`npm test` scans only `./test/` and now runs **739 tests in 15 files** — 738 pass
+`npm test` scans only `./test/` and now runs **751 tests in 15 files** — 750 pass
 and 1 skip. A bare `bun test` from the root is red by design: it also picks up
 intentionally failing fixtures under `eval/cases/` and drafts under `lab/`; use
 `npm test`.

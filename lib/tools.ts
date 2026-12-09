@@ -1784,10 +1784,10 @@ export async function registerAuditTools(
         description:
           'Canonical call: tools.orch_uni.validate_report({ text: "<report>" }) or ' +
           '({ path: "reports/empiric-r1.md", schema: "empiric/v1" }). ' +
-          "Validate an SGR report: extract the last ```json block, resolve its schema, validate it and list prompt-level warnings. " +
-          "Read-only. Returns JSON {valid, schema, errors, warnings}; a failure body carries a code, a short hint, the error list " +
-          "(each error has a hint) and, for schema problems, the available schema ids. " +
-          "Typed codes: E_INPUT|E_NO_JSON|E_PARSE|E_UNKNOWN_SCHEMA|E_SCHEMA_MISMATCH|E_INVALID|E_SCHEMA_IO|E_ABORTED.",
+          "Validate an SGR report: extract the single ```json block, resolve its schema, validate it and list prompt-level warnings. " +
+          "Read-only. Returns JSON {valid, schema, errors, warnings, truncated?}; a failure body carries a code, a short hint, the error list " +
+          "(each error has a hint; capped at 50, then truncated=true) and, for schema problems, the available schema ids. " +
+          "Typed codes: E_INPUT|E_NO_JSON|E_PARSE|E_MULTIPLE_BLOCKS|E_UNKNOWN_SCHEMA|E_SCHEMA_MISMATCH|E_INVALID|E_SCHEMA_IO|E_ABORTED.",
         input: VALIDATE_REPORT_INPUT,
         options: { namespace: TOOL_NAMESPACE, codemode: true },
         execute: validateReport,
