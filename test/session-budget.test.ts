@@ -1175,6 +1175,40 @@ describe("cost telemetry", () => {
     await budget.cleanup()
   })
 
+  test("D6: a step aggregate without session.get is marked partial", async () => {
+    // No `session.get` on this host: the step sum cannot be proven to cover the
+    // whole session, so `partial` must say so instead of looking complete.
+    const harness = createBudgetHarness({ events: true })
+    const budget = await createSessionBudget(harness.ctx, config(), "ru")
+    const s = sessionFor("d6_no_get")
+
+    harness.events.push(stepEvent(s, "msg_tail", { cost: 0.01, input: 1000, output: 10, cacheRead: 100 }))
+    await drain(harness)
+    expect(budget.stats(s).usage).toMatchObject({ source: "steps", partial: false, costUsd: 0.01 })
+
+    harness.events.push(terminalEvent(s))
+    await drain(harness)
+    // Source and values stay the step aggregate; only the coverage flag changes.
+    expect(budget.stats(s).usage).toMatchObject({
+      source: "steps",
+      available: true,
+      partial: true,
+      costUsd: 0.01,
+      tokens: { input: 1000, output: 10, cacheRead: 100 },
+    })
+
+    // A repeated terminal keeps the aggregate and the flag without doubling.
+    harness.events.push(terminalEvent(s))
+    await drain(harness)
+    expect(budget.stats(s).usage).toMatchObject({
+      source: "steps",
+      partial: true,
+      costUsd: 0.01,
+      tokens: { input: 1000 },
+    })
+    await budget.cleanup()
+  })
+
   test("a failing or empty session.get fallback is fail-open", async () => {
     const failing = createBudgetHarness({
       events: true,

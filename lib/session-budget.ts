@@ -1159,7 +1159,11 @@ async function boundedDrain(promise: Promise<void> | undefined, ms: number): Pro
  *    terminal even when it looks complete: a step stream that started in the
  *    middle of the session (or lost events) undercounts, and the cumulative
  *    session snapshot/`session.get` covers the whole session. The merge is a
- *    component-wise max, so it can only raise a value — never add it twice;
+ *    component-wise max, so it can only raise a value — never add it twice. If
+ *    neither the stored snapshot nor `session.get` completes it, the aggregate
+ *    keeps `source: "steps"` and is marked `partial` (`sawIncomplete`): its
+ *    coverage of the whole session is unproven, and `partial` is the honest
+ *    signal instead of a silently complete-looking sum;
  * 3. `source: "none"` asks the store once.
  * `session.get` is bounded by a timeout and the guard's abort signal; a
  * timeout/failure increments the visible `errors` counter, leaves usage
@@ -1180,18 +1184,22 @@ async function settleTerminalUsage(
     const stored = applySessionSnapshot(usage, usage.sessionSnapshot)
     if (!stepsSource && stored.applied && !isPartialUsage(usage)) return
   }
-  if (get === undefined) return
-  const outcome = await boundedSessionGet(get, sessionID, timeoutMs, signal)
-  if (outcome.status === "timeout" || outcome.status === "failed") {
-    state.errors += 1
-    return
+  if (get !== undefined) {
+    const outcome = await boundedSessionGet(get, sessionID, timeoutMs, signal)
+    if (outcome.status === "timeout" || outcome.status === "failed") {
+      state.errors += 1
+    } else if (outcome.status === "resolved") {
+      const result = applySessionSnapshot(usage, parseUsage(asRecord(outcome.info)))
+      // An equal/stale store answer does not prove freshness: keep the dirty
+      // flag so the next terminal retries.
+      if (result.advanced) usage.sessionDirty = false
+    }
   }
-  if (outcome.status === "resolved") {
-    const result = applySessionSnapshot(usage, parseUsage(asRecord(outcome.info)))
-    // An equal/stale store answer does not prove freshness: keep the dirty
-    // flag so the next terminal retries.
-    if (result.advanced) usage.sessionDirty = false
-  }
+  // A step aggregate that is still `steps` after the reconcile attempt was not
+  // proven to cover the whole session (get is missing/empty/timed out): mark it
+  // partial without changing the source or any value. A complete session
+  // snapshot above already switched the source and cleared `sawIncomplete`.
+  if (usage.source === "steps") usage.sawIncomplete = true
 }
 
 /** One hard-stop note per session: stop collecting, hand off, no tool blocking. */
