@@ -131,6 +131,9 @@ opencode plugin add opencode-orchestrator-uni
 Зафиксировать версию можно так: `opencode-orchestrator-uni@0.5.1`. Для настройки
 моделей используйте объектную форму — см. [Настройку](#настройка) и
 [Модели](https://github.com/OniVe/opencode-orchestrator-uni/blob/main/docs/ru/reference.md#модели).
+Пакет отдаёт обе точки входа (`.` и `./server`) из `index.ts`; setup — singleton
+на каталог локации, поэтому хост, разрешивший обе, регистрирует hooks, tools и
+подписки один раз.
 
 Перезапустите сервис после изменения конфига:
 
@@ -147,15 +150,22 @@ opencode service restart
 - `locale` — `"ru"` или `"en"`; полные теги вроде `"ru-RU"` принимаются.
 - `model` / `agents` — модель по умолчанию и переопределения по агентам в форме
   `"provider/model[#variant]"` или `{ providerID, model, variant }`.
-- `sessionGuard` — напоминания о бюджете промпта, жёсткий стоп 200k (без
-  блокировки инструментов) и лимит компакций.
+- `sessionGuard` — напоминания о бюджете промпта, жёсткий стоп 200k и лимит
+  компакций. `hardStopMode: "note" | "block" | "handoff"` (по умолчанию
+  `"note"`) включает отказ дорогим инструментам после стопа; `autoCompact`
+  (по умолчанию `true`) просит у хоста одну компакцию на мягком пороге, если
+  есть `ctx.session.compact`. Счётчики персистятся на сессию и сливаются при
+  reload.
 - `costPolicy` — warning-only политика вариантов модели: `max` ожидается у
-  `orchestrator`/`arbiter`/`redteam`; механическим агентам — `default`. По
-  умолчанию: `{ enabled: true, maxVariantAgents: ["orchestrator", "arbiter", "redteam"] }`.
+  `orchestrator`/`arbiter`/`redteam`; механическим агентам — `default`.
+  Предупреждения покрывают kit- и host-агентов (`general`, `explore`) во время
+  запроса; модель не переписывается. По умолчанию:
+  `{ enabled: true, maxVariantAgents: ["orchestrator", "arbiter", "redteam"] }`.
 - `toolOutputGuard` — урезает большие выводы `shell`/`bash`/`webfetch`.
 - `auditBudget` — одно мягкое напоминание `empiric`/`invariant` на 150
-  tool-вызовов; инструменты не блокирует. По умолчанию:
-  `{ enabled: true, softToolCalls: 150, agents: ["empiric", "invariant"] }`.
+  tool-вызовов; инструменты не блокирует. `includeHostAgents: true` (по
+  умолчанию `false`) добавляет `general`/`explore`/`fix-runner`. По умолчанию:
+  `{ enabled: true, softToolCalls: 150, agents: ["empiric", "invariant"], includeHostAgents: false }`.
 - `costGuard` — телеметрия стоимости/кэша из step-событий (V1
   `message.updated`, V2 `session.step.*`), кумулятивный фолбэк
   `session.usage.updated` / `session.get` на terminal-событиях и одно

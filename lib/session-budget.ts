@@ -8,10 +8,19 @@
  * a long-running root drifts past the budget silently. This module makes the
  * protocol observable and, where it is safe, enforced:
  *
- * - `session.context`  — estimate the prompt (system + messages), keep counters,
- *   and, when the estimate crosses a budget band or a compaction just happened,
+ * - `session.context`  — estimate the prompt (`system + messages + input.tools`
+ *   when the tools record has the declared object shape), keep counters, and,
+ *   when the estimate crosses a budget band or a compaction just happened,
  *   append one short reminder to the request's system parts. The reminder text is
- *   constant within a band, so prefix caching is not broken on every turn;
+ *   constant within a band, so prefix caching is not broken on every turn. At
+ *   the first soft-band crossing it may request one host compaction
+ *   (`ctx.session.compact`) — the plugin itself makes no LLM call;
+ * - `tool.execute.before` — opt-in (`sessionGuard.hardStopMode: "block" |
+ *   "handoff"`): after `budgetStop` or the cold-miss limit, refuse expensive
+ *   calls (`shell`, `bash`, `read`, `execute`, `subagent`, MCP/browse, writes
+ *   outside artifact paths) while keeping `orch_uni.*`, `question` and artifact
+ *   writes available for the handoff. A host without the hook, or a failing
+ *   registration, degrades to `note` with a warning — never a silent block;
  * - compaction events — the `session.compaction` hook is registered on every host
  *   and counts attempts (`compactionAttempts`) plus a tentative note that names no
  *   compaction number and claims no limit; a compaction is confirmed only by
@@ -37,7 +46,11 @@
  * Everything here is fail-open: a hook error leaves the request/tool result
  * untouched and increments `errors`, because a broken guard must never break the
  * session it tries to protect. Counters are in-memory and scoped to one plugin
- * instance; `tools.orch_uni.session_stats` exposes them to the orchestrator.
+ * instance, then merged with a per-session `ctx.storage` document on a reload
+ * (max/OR, never added), so `budgetStop`/compaction/usage survive a restart
+ * without double counting. `tools.orch_uni.session_stats` exposes them to the
+ * orchestrator, including `blockedTools` and the `persisted`/`instanceCount`/
+ * `partial` view.
  */
 import { randomUUID } from "node:crypto"
 import { lstat, mkdir, mkdtemp, realpath, rm, stat, writeFile } from "node:fs/promises"
@@ -46,6 +59,16 @@ import path from "node:path"
 import type { Plugin } from "@opencode/plugin"
 import type { Locale } from "../index"
 import type { EventJournal } from "./event-journal"
+import { decideEdit } from "./write-guard"
+
+/**
+ * How a reached hard slice budget is handled: `note` keeps the v0.9 behaviour
+ * (one system note, tools stay usable); `block` also refuses expensive tool
+ * calls until the slice is closed; `handoff` is `block` with a stronger note.
+ * `block`/`handoff` are opt-in and degrade to `note` when the host has no
+ * `tool.execute.before` hook.
+ */
+export type HardStopMode = "note" | "block" | "handoff"
 
 /** Session guard defaults: 150k soft prompt tokens, a 200k hard stop, at most one compaction. */
 export const DEFAULT_SESSION_GUARD = {
@@ -53,6 +76,9 @@ export const DEFAULT_SESSION_GUARD = {
   promptTokensSoft: 150_000,
   hardPromptTokens: 200_000,
   maxCompactions: 1,
+  hardStopMode: "note",
+  /** Request one host compaction when the soft band is first crossed (no API → note only). */
+  autoCompact: true,
 } as const
 
 /** Tool-output guard defaults: read-only text tools, 20k chars, 4k head kept. */
@@ -68,7 +94,14 @@ export const DEFAULT_AUDIT_BUDGET = {
   enabled: true,
   softToolCalls: 150,
   agents: ["empiric", "invariant"],
+  includeHostAgents: false,
 } as const
+
+/**
+ * Host agents the audit budget can opt into with `includeHostAgents`; they are
+ * deliberately not in the default list — they are not mechanical auditors.
+ */
+export const AUDIT_HOST_AGENTS = ["general", "explore", "fix-runner"] as const
 
 /**
  * Cost telemetry defaults: a cold miss is a prompt with at least 130k fresh
@@ -92,6 +125,10 @@ export interface SessionGuardConfig {
   /** Hard slice budget in estimated prompt tokens; `0` disables the stop. */
   readonly hardPromptTokens: number
   readonly maxCompactions: number
+  /** `note` (default), `block` or `handoff`; see `readSessionBudgetOptions`. */
+  readonly hardStopMode: HardStopMode
+  /** Request one host compaction when the soft band is first crossed. */
+  readonly autoCompact: boolean
 }
 
 export interface ToolOutputGuardConfig {
@@ -105,6 +142,8 @@ export interface AuditBudgetConfig {
   readonly enabled: boolean
   readonly softToolCalls: number
   readonly agents: readonly string[]
+  /** Append `general`/`explore`/`fix-runner` to the effective list (opt-in). */
+  readonly includeHostAgents: boolean
 }
 
 export interface CostGuardConfig {
@@ -194,6 +233,25 @@ export interface SessionBudgetCounters {
   readonly toolCalls: number
   readonly outputsCapped: number
   readonly outputCharsSaved: number
+  /** Hard-stop policy refusals (`hardStopMode: "block"|"handoff"`). */
+  readonly blockedTools: number
+  /** `block`/`handoff` calls allowed fail-open because a write path could not be determined. */
+  readonly hardStopUnknown: number
+  /** Host compactions requested by the soft-threshold policy (not confirmed compactions). */
+  readonly compactionRequests: number
+  /** `true` when `input.tools` had an unknown shape and was left out of the estimate. */
+  readonly estimatePartial: boolean
+  /**
+   * Counters that include a stored record from an earlier plugin instance
+   * (`session-state` document). `instanceCount` is the number of distinct
+   * instances that contributed; `partial` means persistence was unavailable or
+   * a read/write failed, so a cross-instance view cannot be guaranteed.
+   */
+  readonly persisted: boolean
+  readonly instanceCount: number
+  readonly partial: boolean
+  /** Runtime cost-policy warnings emitted for host/kit agents (`#max` outside the allowlist). */
+  readonly costPolicyWarnings: number
   /** Hook errors plus bounded terminal `session.get` timeouts/failures; a dead event stream is in `guard.streamFailures`. */
   readonly errors: number
   /** All tool calls by normalized tool name (namespace stripped, lower-case). */
@@ -282,6 +340,25 @@ interface MutableCounters {
   pendingAuditBudget: boolean
   outputsCapped: number
   outputCharsSaved: number
+  blockedTools: number
+  hardStopUnknown: number
+  compactionRequests: number
+  /** A soft-threshold compaction request was already made for this session. */
+  autoCompactionRequested: boolean
+  /** `input.tools` arrived in an unknown shape and was left out of the estimate. */
+  estimatePartial: boolean
+  /** A stored counter document was merged into this state. */
+  persisted: boolean
+  /** Persistence read/write failed for this session (or the storage API is absent). */
+  partial: boolean
+  /** One stored-counter write per session is queued at a time. */
+  persistQueued: boolean
+  /** Distinct plugin instances that contributed to this session's counters. */
+  instances: Set<string>
+  /** Runtime cost-policy warnings already emitted, by agent id. */
+  costPolicyWarnedAgents: Set<string>
+  /** Runtime cost-policy warnings emitted (warning-only; no model is changed). */
+  costPolicyWarnings: number
   errors: number
   toolCallsByTool: Record<string, number>
   toolOutputsCappedByTool: Record<string, number>
@@ -317,11 +394,33 @@ export interface SessionBudgetGuard {
   readonly unkeyedCalls: number
 }
 
+/** Read-only cost-policy view used by the session guard at request time. */
+export interface CostPolicyView {
+  readonly enabled: boolean
+  readonly maxVariantAgents: readonly string[]
+}
+
+/** Effective hard-stop wiring, as reported by `session_stats.limits`. */
+export interface HardStopView {
+  readonly mode: HardStopMode
+  /** `true` only when the `tool.execute.before` hook is registered and can refuse a call. */
+  readonly enforced: boolean
+}
+
 /** Read-only view handed to the tools; keeps the hook state private. */
 export interface SessionBudgetReport {
   readonly available: boolean
   readonly config: SessionBudgetConfig
   readonly stats: (sessionID: string) => SessionBudgetCounters
+  /** Loads and merges the stored counters of one session (fail-open). */
+  readonly ensureLoaded?: (sessionID: string) => Promise<void>
+  /** Awaits queued counter writes; used by tests and `session_stats`. */
+  readonly flush?: () => Promise<void>
+  readonly hardStop?: () => HardStopView
+  readonly autoCompact?: () => { readonly enabled: boolean; readonly available: boolean }
+  readonly persistence?: () => { readonly available: boolean }
+  /** Runtime cost policy (warnings only; never changes a model). */
+  readonly costPolicy?: CostPolicyView
   /** `true` once any event or hook observed this session; `session.deleted` forgets it. */
   readonly tracked: (sessionID: string) => boolean
   readonly guard: () => SessionBudgetGuard
@@ -352,6 +451,12 @@ export interface SessionBudgetRuntime {
    * witness the fail-open path without waiting.
    */
   readonly sessionGetTimeoutMs?: number
+  /**
+   * Effective `options.costPolicy` (warnings only). The plugin entry passes it
+   * so the guard can warn about host agents (`general`, `explore`) whose final
+   * request model uses variant `#max`; the model is never changed.
+   */
+  readonly costPolicy?: CostPolicyView
 }
 
 const DEFAULT_RUNTIME: SessionBudgetRuntime = {}
@@ -494,6 +599,17 @@ function readAuditAgents(value: unknown, warn: Warn): readonly string[] | undefi
   return agents
 }
 
+/** `options.sessionGuard.hardStopMode`: one of the documented modes, default `note`. */
+function readHardStopMode(value: unknown, warn: Warn): HardStopMode {
+  if (value === undefined) return DEFAULT_SESSION_GUARD.hardStopMode
+  if (value === "note" || value === "block" || value === "handoff") return value
+  warn(
+    `options.sessionGuard.hardStopMode: expected note|block|handoff, got ${safeJson(value)}, ` +
+      `using ${DEFAULT_SESSION_GUARD.hardStopMode}`,
+  )
+  return DEFAULT_SESSION_GUARD.hardStopMode
+}
+
 /**
  * Parse `options.sessionGuard` / `options.toolOutputGuard` / `options.auditBudget`
  * from the plugin entry. Invalid fields are reported and replaced by the
@@ -545,6 +661,13 @@ export function readSessionBudgetOptions(options: unknown, warn: Warn): SessionB
           warn,
         ),
       ),
+    ),
+    hardStopMode: readHardStopMode(sessionRaw?.hardStopMode, warn),
+    autoCompact: booleanOption(
+      sessionRaw?.autoCompact,
+      DEFAULT_SESSION_GUARD.autoCompact,
+      "options.sessionGuard.autoCompact",
+      warn,
     ),
   }
 
@@ -599,6 +722,22 @@ export function readSessionBudgetOptions(options: unknown, warn: Warn): SessionB
   let auditAgents: readonly string[] = DEFAULT_AUDIT_BUDGET.agents
   const parsedAgents = readAuditAgents(auditRaw?.agents, warn)
   if (parsedAgents !== undefined) auditAgents = parsedAgents
+  const includeHostAgents = booleanOption(
+    auditRaw?.includeHostAgents,
+    DEFAULT_AUDIT_BUDGET.includeHostAgents,
+    "options.auditBudget.includeHostAgents",
+    warn,
+  )
+  // An explicit empty list disables the audit budget; `includeHostAgents` must
+  // not resurrect it. Otherwise host agents are appended, never used to replace
+  // the configured auditors.
+  if (includeHostAgents && auditAgents.length > 0) {
+    const expanded = [...auditAgents]
+    for (const id of AUDIT_HOST_AGENTS) {
+      if (!expanded.includes(id)) expanded.push(id)
+    }
+    auditAgents = expanded
+  }
   const softToolCalls = Math.min(
     2000,
     Math.floor(
@@ -676,6 +815,7 @@ export function readSessionBudgetOptions(options: unknown, warn: Warn): SessionB
       enabled: auditEnabled,
       softToolCalls,
       agents: auditAgents,
+      includeHostAgents,
     },
     costGuard,
   }
@@ -684,6 +824,19 @@ export function readSessionBudgetOptions(options: unknown, warn: Warn): SessionB
 /** Rough token estimate of any JSON-ish value: text characters / 3.3. */
 export function estimateTokens(value: unknown): number {
   return Math.round(countChars(value, new Set()) / 3.3)
+}
+
+/**
+ * `session.context.tools` estimate. The host contract declares a record of
+ * `{description, input}` definitions; a plain object is assumed to be that
+ * shape. A missing/`null` field adds nothing; an unknown shape (array, string,
+ * number) is left out and reported as `known: false` so the caller can mark the
+ * estimate partial instead of failing the request — fail-open by construction.
+ */
+export function estimateToolsTokens(value: unknown): { readonly tokens: number; readonly known: boolean } {
+  if (value === undefined || value === null) return { tokens: 0, known: true }
+  if (typeof value !== "object" || Array.isArray(value)) return { tokens: 0, known: false }
+  return { tokens: estimateTokens(value), known: true }
 }
 
 function countChars(value: unknown, seen: Set<object>): number {
@@ -1080,6 +1233,73 @@ function sessionGetter(ctx: Plugin.Context): SessionGetLike | undefined {
   return typeof get === "function" ? (get.bind(session) as SessionGetLike) : undefined
 }
 
+type SessionCompactLike = (input: { readonly sessionID: string }) => Promise<unknown>
+
+/** `ctx.session.compact` when this build exposes it; host compaction is requested, never emulated. */
+function sessionCompactor(ctx: Plugin.Context): SessionCompactLike | undefined {
+  const session = (ctx as { session?: unknown }).session
+  if (typeof session !== "object" || session === null) return undefined
+  const compact = (session as Record<string, unknown>).compact
+  return typeof compact === "function" ? (compact.bind(session) as SessionCompactLike) : undefined
+}
+
+type McpListLike = () => Promise<unknown>
+
+/** Bound on the best-effort MCP server list at setup; a slow catalog must not delay loading. */
+const MCP_LIST_TIMEOUT_MS = 250
+
+/**
+ * Normalized MCP server names (`<server>_<tool>` per the host naming rules).
+ * The list is best-effort: an absent API, a slow call or a failed call yields
+ * `[]`, and the prefix heuristics in `isMcpOrBrowseTool` still catch `mcp*` and
+ * `browse*` names.
+ */
+async function mcpServerPrefixes(ctx: Plugin.Context, warn: Warn): Promise<string[]> {
+  const mcp = (ctx as { mcp?: unknown }).mcp
+  if (typeof mcp !== "object" || mcp === null) return []
+  const list = (mcp as { list?: unknown }).list
+  if (typeof list !== "function") return []
+  let timer: ReturnType<typeof setTimeout> | undefined
+  let timedOut = false
+  try {
+    const result = await Promise.race([
+      (list as McpListLike).call(mcp),
+      new Promise<undefined>((resolve) => {
+        timer = setTimeout(() => {
+          timedOut = true
+          resolve(undefined)
+        }, MCP_LIST_TIMEOUT_MS) as unknown as ReturnType<typeof setTimeout>
+        ;(timer as { unref?: () => void }).unref?.()
+      }),
+    ])
+    if (timedOut) {
+      warn("hard stop: MCP server list timed out; MCP detection falls back to mcp*/browse* tool names")
+      return []
+    }
+    const data = asRecord(result)?.data
+    if (!Array.isArray(data)) return []
+    const names: string[] = []
+    for (const item of data) {
+      const name = asRecord(item)?.name
+      if (typeof name !== "string" || name === "") continue
+      const normalized = name
+        .trim()
+        .toLowerCase()
+        .replace(/[^a-z0-9_-]/g, "_")
+      if (normalized !== "" && !names.includes(normalized)) names.push(normalized)
+    }
+    return names
+  } catch (error) {
+    warn(
+      `hard stop: cannot list MCP servers (${errorMessage(error)}); ` +
+        "MCP detection falls back to mcp*/browse* tool names",
+    )
+    return []
+  } finally {
+    if (timer !== undefined) clearTimeout(timer)
+  }
+}
+
 type SessionGetOutcome =
   | { readonly status: "resolved"; readonly info: unknown }
   | { readonly status: "timeout" }
@@ -1202,19 +1422,140 @@ async function settleTerminalUsage(
   if (usage.source === "steps") usage.sawIncomplete = true
 }
 
-/** One hard-stop note per session: stop collecting, hand off, no tool blocking. */
-function hardStopText(locale: Locale, hardPromptTokens: number): string {
+/** One hard-stop note per session; text depends on the configured mode. */
+function hardStopText(locale: Locale, hardPromptTokens: number, mode: HardStopMode = "note"): string {
   const threshold = formatThreshold(hardPromptTokens)
+  const closing =
+    mode === "handoff"
+      ? locale === "ru"
+        ? "Закрой срез сейчас: handoff/state, фиксация решений и рисков; не начинай новые циклы."
+        : "Close the slice now: write handoff/state, pin decisions and risks; do not start new cycles."
+      : locale === "ru"
+        ? "Останови сбор, запиши handoff/state, верни итог; не начинай новые tool-циклы."
+        : "Stop collecting, write handoff/state, return the result; do not start new tool cycles."
+  const blocked =
+    mode === "note"
+      ? ""
+      : locale === "ru"
+        ? " Дорогие инструменты заблокированы; разрешены orch_uni.*, question и запись artifact-путей."
+        : " Expensive tools are blocked; orch_uni.*, question and artifact-path writes remain available."
+  if (locale === "ru") {
+    return `[Гигиена сессии] Жёсткий бюджет среза достигнут (${threshold} токенов): ${closing}${blocked}`
+  }
+  return `[Session hygiene] Hard slice budget reached (${threshold} tokens): ${closing}${blocked}`
+}
+
+/** Refusal text for a hard-stop `block`/`handoff` decision (the tool call is aborted). */
+function hardStopBlockText(locale: Locale, tool: string, mode: HardStopMode): string {
   if (locale === "ru") {
     return (
-      `[Гигиена сессии] Жёсткий бюджет среза достигнут (${threshold} токенов): ` +
-      "останови сбор, запиши handoff/state, верни итог; не начинай новые tool-циклы."
+      `[Гигиена сессии] Жёсткий бюджет среза достигнут (${mode}): вызов "${tool}" заблокирован. ` +
+      "Закрой срез: handoff/state, отчёт/заметки, затем новая сессия. " +
+      "Разрешены orch_uni.*, question и запись artifact-путей (reports/, docs/planning/**, " +
+      "artifact-файлы внутри audit-*/, case-*, risks-*, handoff-*, decisions-*, state.md)."
     )
   }
   return (
-    `[Session hygiene] Hard slice budget reached (${threshold} tokens): ` +
-    "stop collecting, write handoff/state, return the result; do not start new tool cycles."
+    `[Session hygiene] Hard slice budget reached (${mode}): "${tool}" is blocked. ` +
+    "Close the slice: handoff/state, reports/notes, then a new session. " +
+    "orch_uni.*, question and artifact-path writes remain available (reports/, docs/planning/**, " +
+    "artifact files inside audit-*/, case-*, risks-*, handoff-*, decisions-*, state.md)."
   )
+}
+
+/** Tools refused under `hardStopMode: "block"|"handoff"` (normalized names). */
+const HARD_STOP_TOOLS: ReadonlySet<string> = new Set(["shell", "bash", "read", "execute", "subagent"])
+
+/** Write-like tools whose path may still be an allowed artifact. */
+const HARD_STOP_WRITERS: ReadonlySet<string> = new Set(["write", "edit", "patch", "apply_patch"])
+
+/** Input keys that carry a write destination in the host builds seen so far. */
+const TOOL_PATH_KEYS = [
+  "filePath",
+  "file_path",
+  "filepath",
+  "path",
+  "filename",
+  "file",
+  "target",
+  "destination",
+] as const
+
+interface HardStopDecision {
+  readonly action: "allow" | "block"
+  /** Normalized tool name for diagnostics. */
+  readonly tool: string
+  /** A write-like call without a determinable path: allowed fail-open, counted. */
+  readonly unknownPath: boolean
+}
+
+/** First non-empty path-like string in a tool input; `undefined` when the shape is unknown. */
+function toolInputPath(input: unknown): string | undefined {
+  const record = asRecord(input)
+  if (record === undefined) return undefined
+  for (const key of TOOL_PATH_KEYS) {
+    const value = record[key]
+    if (typeof value === "string" && value.trim() !== "") return value
+  }
+  return undefined
+}
+
+/**
+ * `true` when `candidate` is one of the artifact paths the agent needs for a
+ * handoff. The decision reuses the write guard's path rules, so the hard stop
+ * and the orchestrator's artifact-only edit contract cannot drift (reports,
+ * planning Markdown under docs, `audit-*` locations, root case/risks/handoff/
+ * decisions/state files, Windows case/trailing-dot folding).
+ */
+export function isHardStopArtifactPath(candidate: string, locationDirectory: string): boolean {
+  const raw = candidate.trim()
+  if (raw === "") return false
+  return decideEdit(raw, locationDirectory) === "allow"
+}
+
+/** MCP/browse tool names are expensive: any external resource call is refused. */
+function isMcpOrBrowseTool(raw: string, normalized: string, mcpServers: readonly string[] = []): boolean {
+  if (normalized === "browse" || normalized.startsWith("browse_") || normalized.startsWith("browse.")) return true
+  if (raw === "browse" || raw.startsWith("browse_") || raw.startsWith("browse.")) return true
+  if (raw.startsWith("mcp.") || raw.startsWith("mcp_") || raw.startsWith("mcp__")) return true
+  if (raw.includes("__mcp__") || raw.includes(".mcp.")) return true
+  // OpenCode names an MCP tool `<server>_<tool>` (characters outside
+  // [A-Za-z0-9_-] are normalized to `_`); a configured server prefix catches
+  // names that do not carry `mcp` themselves.
+  return mcpServers.some((server) => server !== "" && raw.startsWith(`${server}_`))
+}
+
+/**
+ * Classify one tool call for the hard-stop policy. Kit tools, `question` and
+ * artifact writes stay available so the agent can close the slice; expensive
+ * local tools and every MCP/browse call are refused. A write-like call whose
+ * path cannot be determined is allowed fail-open and marked `unknownPath`
+ * (never silently blocked).
+ */
+export function classifyHardStopTool(
+  tool: string,
+  input: unknown,
+  locationDirectory: string,
+  mcpServers: readonly string[] = [],
+): HardStopDecision {
+  const raw = tool.trim().toLowerCase()
+  const name = normalizeToolName(raw)
+  if (raw.startsWith("orch_uni") || name.startsWith("orch_uni")) {
+    return { action: "allow", tool: name, unknownPath: false }
+  }
+  if (raw === "question" || name === "question") return { action: "allow", tool: name, unknownPath: false }
+  if (HARD_STOP_WRITERS.has(name)) {
+    const candidate = toolInputPath(input)
+    if (candidate === undefined) return { action: "allow", tool: name, unknownPath: true }
+    return {
+      action: isHardStopArtifactPath(candidate, locationDirectory) ? "allow" : "block",
+      tool: name,
+      unknownPath: false,
+    }
+  }
+  if (HARD_STOP_TOOLS.has(name)) return { action: "block", tool: name, unknownPath: false }
+  if (isMcpOrBrowseTool(raw, name, mcpServers)) return { action: "block", tool: name, unknownPath: false }
+  return { action: "allow", tool: name, unknownPath: false }
 }
 
 /** One cost note per session; count and spend only, no prompt text or paths. */
@@ -1358,11 +1699,347 @@ function emptyCounters(sessionID: string, source: CompactionSource): SessionBudg
     toolCalls: 0,
     outputsCapped: 0,
     outputCharsSaved: 0,
+    blockedTools: 0,
+    hardStopUnknown: 0,
+    compactionRequests: 0,
+    estimatePartial: false,
+    persisted: false,
+    instanceCount: 0,
+    partial: false,
+    costPolicyWarnings: 0,
     errors: 0,
     toolCallsByTool: {},
     toolOutputsCappedByTool: {},
     usage: emptyUsage(),
   }
+}
+
+/** Storage key of one session's persisted counters; the session id is appended verbatim. */
+export const SESSION_STATE_KEY_PREFIX = "orchestrator.uni/session-state/v1/"
+
+/** Counter document version; a different version is left untouched and ignored. */
+const PERSISTED_STATE_VERSION = 1
+
+/** Newest message snapshots kept for reload deduplication (ids and numbers only). */
+const MAX_PERSISTED_MESSAGES = 64
+
+/** Instance ids kept for `instanceCount`; older ids are dropped. */
+const MAX_INSTANCE_IDS = 8
+
+/** Bound on waiting for queued counter writes at unload. */
+const STATE_FLUSH_TIMEOUT_MS = 1000
+
+/** Bound on a hook waiting for the stored counters of a session (fail-open). */
+const STATE_LOAD_WAIT_MS = 500
+
+interface PersistedMessageUsage {
+  readonly costUsd: number
+  readonly input: number
+  readonly output: number
+  readonly reasoning: number
+  readonly cacheRead?: number
+  readonly cacheWrite: number
+  readonly cold: boolean
+}
+
+interface PersistedUsage {
+  readonly costUsd: number
+  readonly input: number
+  readonly output: number
+  readonly reasoning: number
+  readonly cacheRead: number
+  readonly cacheWrite: number
+  readonly coldMissCount: number
+  readonly coldMissInputTokens: number
+  readonly coldMissCostUsd: number
+  readonly hasNumbers: boolean
+  readonly hasCost: boolean
+  readonly hasTokens: boolean
+  readonly sawIncomplete: boolean
+  readonly source: SessionUsageSource
+  readonly messages: ReadonlyArray<readonly [string, PersistedMessageUsage]>
+}
+
+interface PersistedSessionState {
+  readonly v: 1
+  readonly instances: readonly string[]
+  readonly budgetStop: boolean
+  readonly hardStopWarned: boolean
+  readonly pendingHardStop: boolean
+  readonly compactions: number
+  readonly compactionAttempts: number
+  readonly compactionRequests: number
+  readonly autoCompactionRequested: boolean
+  readonly blockedTools: number
+  readonly hardStopUnknown: number
+  readonly usage: PersistedUsage
+}
+
+function nonNegative(value: unknown): number | undefined {
+  return typeof value === "number" && Number.isFinite(value) && value >= 0 ? Math.min(value, MAX_SAFE_SUM) : undefined
+}
+
+function persistedBoolean(value: unknown): boolean {
+  return value === true
+}
+
+function persistedMessage(value: unknown): PersistedMessageUsage | undefined {
+  const record = asRecord(value)
+  if (record === undefined) return undefined
+  const cacheRead = nonNegative(record.cacheRead)
+  return {
+    costUsd: nonNegative(record.costUsd) ?? 0,
+    input: nonNegative(record.input) ?? 0,
+    output: nonNegative(record.output) ?? 0,
+    reasoning: nonNegative(record.reasoning) ?? 0,
+    ...(cacheRead === undefined ? {} : { cacheRead }),
+    cacheWrite: nonNegative(record.cacheWrite) ?? 0,
+    cold: persistedBoolean(record.cold),
+  }
+}
+
+function persistedUsage(value: unknown): PersistedUsage {
+  const record = asRecord(value)
+  const source =
+    record?.source === "session" || record?.source === "steps" || record?.source === "none" ? record.source : "none"
+  const messages: Array<readonly [string, PersistedMessageUsage]> = []
+  if (Array.isArray(record?.messages)) {
+    for (const item of record.messages) {
+      if (!Array.isArray(item) || typeof item[0] !== "string" || item[0] === "") continue
+      const parsed = persistedMessage(item[1])
+      if (parsed !== undefined) messages.push([item[0], parsed])
+    }
+  }
+  return {
+    costUsd: nonNegative(record?.costUsd) ?? 0,
+    input: nonNegative(record?.input) ?? 0,
+    output: nonNegative(record?.output) ?? 0,
+    reasoning: nonNegative(record?.reasoning) ?? 0,
+    cacheRead: nonNegative(record?.cacheRead) ?? 0,
+    cacheWrite: nonNegative(record?.cacheWrite) ?? 0,
+    coldMissCount: nonNegative(record?.coldMissCount) ?? 0,
+    coldMissInputTokens: nonNegative(record?.coldMissInputTokens) ?? 0,
+    coldMissCostUsd: nonNegative(record?.coldMissCostUsd) ?? 0,
+    hasNumbers: persistedBoolean(record?.hasNumbers),
+    hasCost: persistedBoolean(record?.hasCost),
+    hasTokens: persistedBoolean(record?.hasTokens),
+    sawIncomplete: persistedBoolean(record?.sawIncomplete),
+    source,
+    messages: messages.slice(-MAX_PERSISTED_MESSAGES),
+  }
+}
+
+/** Parse one stored document; unknown versions/shapes are ignored, never fatal. */
+function parsePersistedState(raw: unknown): PersistedSessionState | undefined {
+  const record = asRecord(raw)
+  if (record === undefined || record.v !== PERSISTED_STATE_VERSION) return undefined
+  const instances: string[] = []
+  if (Array.isArray(record.instances)) {
+    for (const item of record.instances) {
+      if (typeof item === "string" && item !== "" && !instances.includes(item)) instances.push(item)
+    }
+  }
+  return {
+    v: 1,
+    instances: instances.slice(-MAX_INSTANCE_IDS),
+    budgetStop: persistedBoolean(record.budgetStop),
+    hardStopWarned: persistedBoolean(record.hardStopWarned),
+    pendingHardStop: persistedBoolean(record.pendingHardStop),
+    compactions: nonNegative(record.compactions) ?? 0,
+    compactionAttempts: nonNegative(record.compactionAttempts) ?? 0,
+    compactionRequests: nonNegative(record.compactionRequests) ?? 0,
+    autoCompactionRequested: persistedBoolean(record.autoCompactionRequested),
+    blockedTools: nonNegative(record.blockedTools) ?? 0,
+    hardStopUnknown: nonNegative(record.hardStopUnknown) ?? 0,
+    usage: persistedUsage(record.usage),
+  }
+}
+
+/** Merge a loaded document into live counters; max/OR only, so no counter can move backwards. */
+function mergePersistedIntoState(state: MutableCounters, doc: PersistedSessionState): void {
+  state.budgetStop = state.budgetStop || doc.budgetStop
+  state.hardStopWarned = state.hardStopWarned || doc.hardStopWarned
+  state.pendingHardStop = state.pendingHardStop || doc.pendingHardStop
+  state.compactions = Math.max(state.compactions, doc.compactions)
+  state.compactionAttempts = Math.max(state.compactionAttempts, doc.compactionAttempts)
+  state.compactionRequests = Math.max(state.compactionRequests, doc.compactionRequests)
+  state.autoCompactionRequested = state.autoCompactionRequested || doc.autoCompactionRequested
+  state.blockedTools = Math.max(state.blockedTools, doc.blockedTools)
+  state.hardStopUnknown = Math.max(state.hardStopUnknown, doc.hardStopUnknown)
+  for (const id of doc.instances) state.instances.add(id)
+  const usage = state.usage
+  const stored = doc.usage
+  usage.costUsd = Math.max(usage.costUsd, stored.costUsd)
+  usage.input = Math.max(usage.input, stored.input)
+  usage.output = Math.max(usage.output, stored.output)
+  usage.reasoning = Math.max(usage.reasoning, stored.reasoning)
+  usage.cacheRead = Math.max(usage.cacheRead, stored.cacheRead)
+  usage.cacheWrite = Math.max(usage.cacheWrite, stored.cacheWrite)
+  usage.coldMissCount = Math.max(usage.coldMissCount, stored.coldMissCount)
+  usage.coldMissInputTokens = Math.max(usage.coldMissInputTokens, stored.coldMissInputTokens)
+  usage.coldMissCostUsd = Math.max(usage.coldMissCostUsd, stored.coldMissCostUsd)
+  usage.hasNumbers = usage.hasNumbers || stored.hasNumbers
+  usage.hasCost = usage.hasCost || stored.hasCost
+  usage.hasTokens = usage.hasTokens || stored.hasTokens
+  usage.sawIncomplete = usage.sawIncomplete || stored.sawIncomplete
+  if (stored.source !== "none") {
+    // A stored aggregate ends at the previous unload: new step events must add
+    // their growth, and a terminal event must reconcile it with `session.get`.
+    if (usage.source === "none") usage.source = "steps"
+    usage.sessionDirty = usage.sessionDirty || stored.source === "session"
+    usage.sawIncomplete = true
+  }
+  for (const [id, snapshot] of stored.messages) {
+    if (usage.messages.has(id)) continue
+    usage.messages.set(id, {
+      costUsd: snapshot.costUsd,
+      input: snapshot.input,
+      output: snapshot.output,
+      reasoning: snapshot.reasoning,
+      cacheRead: snapshot.cacheRead,
+      cacheWrite: snapshot.cacheWrite,
+      cold: snapshot.cold,
+    })
+  }
+  state.persisted = true
+}
+
+/** Serialize live counters; ids and numbers only — never prompt text, arguments or paths. */
+function persistedFromState(state: MutableCounters, instanceID: string): PersistedSessionState {
+  const instances = [...state.instances]
+  if (!instances.includes(instanceID)) instances.push(instanceID)
+  while (instances.length > MAX_INSTANCE_IDS) instances.shift()
+  const messages: Array<readonly [string, PersistedMessageUsage]> = []
+  for (const [id, snapshot] of state.usage.messages) {
+    messages.push([
+      id,
+      {
+        costUsd: snapshot.costUsd,
+        input: snapshot.input,
+        output: snapshot.output,
+        reasoning: snapshot.reasoning,
+        ...(snapshot.cacheRead === undefined ? {} : { cacheRead: snapshot.cacheRead }),
+        cacheWrite: snapshot.cacheWrite,
+        cold: snapshot.cold,
+      },
+    ])
+  }
+  return {
+    v: 1,
+    instances: instances.slice(-MAX_INSTANCE_IDS),
+    budgetStop: state.budgetStop,
+    hardStopWarned: state.hardStopWarned,
+    pendingHardStop: state.pendingHardStop,
+    compactions: state.compactions,
+    compactionAttempts: state.compactionAttempts,
+    compactionRequests: state.compactionRequests,
+    autoCompactionRequested: state.autoCompactionRequested,
+    blockedTools: state.blockedTools,
+    hardStopUnknown: state.hardStopUnknown,
+    usage: {
+      costUsd: state.usage.costUsd,
+      input: state.usage.input,
+      output: state.usage.output,
+      reasoning: state.usage.reasoning,
+      cacheRead: state.usage.cacheRead,
+      cacheWrite: state.usage.cacheWrite,
+      coldMissCount: state.usage.coldMissCount,
+      coldMissInputTokens: state.usage.coldMissInputTokens,
+      coldMissCostUsd: state.usage.coldMissCostUsd,
+      hasNumbers: state.usage.hasNumbers,
+      hasCost: state.usage.hasCost,
+      hasTokens: state.usage.hasTokens,
+      sawIncomplete: state.usage.sawIncomplete,
+      source: state.usage.source,
+      messages: messages.slice(-MAX_PERSISTED_MESSAGES),
+    },
+  }
+}
+
+function mergePersistedUsage(base: PersistedUsage, next: PersistedUsage): PersistedUsage {
+  const messages = new Map<string, PersistedMessageUsage>()
+  for (const [id, snapshot] of [...base.messages, ...next.messages]) {
+    const previous = messages.get(id)
+    if (previous === undefined) {
+      messages.set(id, snapshot)
+      continue
+    }
+    // Component-wise max: another instance may have written a stale/smaller
+    // snapshot for the same message; a merge must never move a value backwards.
+    const cacheRead =
+      previous.cacheRead === undefined
+        ? snapshot.cacheRead
+        : snapshot.cacheRead === undefined
+          ? previous.cacheRead
+          : Math.max(previous.cacheRead, snapshot.cacheRead)
+    messages.set(id, {
+      costUsd: Math.max(previous.costUsd, snapshot.costUsd),
+      input: Math.max(previous.input, snapshot.input),
+      output: Math.max(previous.output, snapshot.output),
+      reasoning: Math.max(previous.reasoning, snapshot.reasoning),
+      ...(cacheRead === undefined ? {} : { cacheRead }),
+      cacheWrite: Math.max(previous.cacheWrite, snapshot.cacheWrite),
+      cold: previous.cold || snapshot.cold,
+    })
+  }
+  return {
+    costUsd: Math.max(base.costUsd, next.costUsd),
+    input: Math.max(base.input, next.input),
+    output: Math.max(base.output, next.output),
+    reasoning: Math.max(base.reasoning, next.reasoning),
+    cacheRead: Math.max(base.cacheRead, next.cacheRead),
+    cacheWrite: Math.max(base.cacheWrite, next.cacheWrite),
+    coldMissCount: Math.max(base.coldMissCount, next.coldMissCount),
+    coldMissInputTokens: Math.max(base.coldMissInputTokens, next.coldMissInputTokens),
+    coldMissCostUsd: Math.max(base.coldMissCostUsd, next.coldMissCostUsd),
+    hasNumbers: base.hasNumbers || next.hasNumbers,
+    hasCost: base.hasCost || next.hasCost,
+    hasTokens: base.hasTokens || next.hasTokens,
+    sawIncomplete: base.sawIncomplete || next.sawIncomplete,
+    // A session snapshot on either side includes all earlier events; keep the
+    // stronger source so a future load still reconciles at a terminal.
+    source:
+      base.source === "session" || next.source === "session"
+        ? "session"
+        : base.source === "steps" || next.source === "steps"
+          ? "steps"
+          : "none",
+    messages: [...messages.entries()].slice(-MAX_PERSISTED_MESSAGES),
+  }
+}
+
+/** Merge two stored documents; another instance may have written since our snapshot. */
+function mergePersistedDocuments(
+  base: PersistedSessionState | undefined,
+  next: PersistedSessionState,
+): PersistedSessionState {
+  if (base === undefined) return next
+  const instances = [...base.instances]
+  for (const id of next.instances) if (!instances.includes(id)) instances.push(id)
+  return {
+    v: 1,
+    instances: instances.slice(-MAX_INSTANCE_IDS),
+    budgetStop: base.budgetStop || next.budgetStop,
+    hardStopWarned: base.hardStopWarned || next.hardStopWarned,
+    pendingHardStop: base.pendingHardStop || next.pendingHardStop,
+    compactions: Math.max(base.compactions, next.compactions),
+    compactionAttempts: Math.max(base.compactionAttempts, next.compactionAttempts),
+    compactionRequests: Math.max(base.compactionRequests, next.compactionRequests),
+    autoCompactionRequested: base.autoCompactionRequested || next.autoCompactionRequested,
+    blockedTools: Math.max(base.blockedTools, next.blockedTools),
+    hardStopUnknown: Math.max(base.hardStopUnknown, next.hardStopUnknown),
+    usage: mergePersistedUsage(base.usage, next.usage),
+  }
+}
+
+type CounterStorage = Pick<Plugin.Context["storage"], "get" | "set" | "remove">
+
+function counterStorage(ctx: Plugin.Context): CounterStorage | undefined {
+  const storage = (ctx as { storage?: unknown }).storage
+  if (typeof storage !== "object" || storage === null) return undefined
+  const { get, set, remove } = storage as Record<string, unknown>
+  if (typeof get !== "function" || typeof set !== "function" || typeof remove !== "function") return undefined
+  return storage as CounterStorage
 }
 
 /**
@@ -1607,9 +2284,8 @@ export async function createSessionBudget(
   runtime: SessionBudgetRuntime = DEFAULT_RUNTIME,
 ): Promise<SessionBudget> {
   const sessionHook = ctx.session?.hook
-  const toolHook = ctx.tool?.hook
-  if (typeof sessionHook !== "function" || typeof toolHook !== "function") {
-    warn("session guard disabled: this OpenCode build exposes no session/tool hook API")
+  if (typeof sessionHook !== "function") {
+    warn("session guard disabled: this OpenCode build exposes no session hook API")
     return {
       available: false,
       config,
@@ -1630,6 +2306,17 @@ export async function createSessionBudget(
       }),
     }
   }
+  // Tool hooks are optional: a host without them keeps the session notes but
+  // loses capping, the audit budget and hard-stop blocking. A silent downgrade
+  // is forbidden, so the missing API is reported once.
+  const toolHook = ctx.tool?.hook
+  const toolHooksAvailable = typeof toolHook === "function"
+  if (!toolHooksAvailable) {
+    warn(
+      "tool hooks unavailable: tool-output capping, the audit budget and hard-stop blocking are disabled; " +
+        "session notes (reminders/compaction/hard-stop note) remain active",
+    )
+  }
 
   const workspace = (ctx as { location?: { directory?: unknown } }).location?.directory
   if (typeof workspace === "string" && workspace !== "") {
@@ -1647,7 +2334,7 @@ export async function createSessionBudget(
   // tool-output guard once, with a warning, instead of failing every capped call.
   // A failure never breaks the session: the tool result is left untouched.
   let outputRoot: string | undefined
-  if (config.toolOutput.enabled) {
+  if (toolHooksAvailable && config.toolOutput.enabled) {
     try {
       const created = await (runtime.createOutputRoot ?? createPrivateOutputRoot)()
       await assertPrivateRoot(created)
@@ -1659,17 +2346,56 @@ export async function createSessionBudget(
       )
     }
   }
-  // Capping needs both a private root and at least one tool to cap: a root with an
-  // empty effective list would report an enabled guard that can never fire.
-  const outputGuardEnabled = outputRoot !== undefined && config.toolOutput.tools.length > 0
+  // Capping needs a tool hook, a private root and at least one tool to cap: a
+  // root with an empty effective list would report an enabled guard that can
+  // never fire.
+  const outputGuardEnabled = toolHooksAvailable && outputRoot !== undefined && config.toolOutput.tools.length > 0
 
+  const instanceID = randomUUID()
   const states = new Map<string, MutableCounters>()
+  /** Sessions whose stored counters were already loaded (or looked up). */
+  const loadedSessions = new Set<string>()
+  /** In-flight load per session, so concurrent hooks share one storage read. */
+  const stateLoads = new Map<string, Promise<void>>()
+  /** Serialized counter writes per session. */
+  const stateWrites = new Map<string, Promise<void>>()
+  const storage = counterStorage(ctx)
+  let persistenceAvailable = storage !== undefined
+  let persistenceWarned = false
+  if (storage === undefined) {
+    warn(
+      "session counter persistence unavailable: ctx.storage is missing; " +
+        "session_stats reports partial counters (this plugin instance only)",
+    )
+  }
+  const failPersistence = (error: unknown): void => {
+    persistenceAvailable = false
+    for (const state of states.values()) state.partial = true
+    if (persistenceWarned) return
+    persistenceWarned = true
+    warn(`session counter persistence disabled after a storage error: ${errorMessage(error)}`)
+  }
   /** Normalized once: a hand-built config must not skip the parser's normal form. */
-  const auditAgents = new Set(config.auditBudget.agents.map(normalizeAuditAgent).filter((name) => name !== ""))
+  const auditAgentList = config.auditBudget.agents.map(normalizeAuditAgent).filter((name) => name !== "")
+  if (auditAgentList.length > 0 && config.auditBudget.includeHostAgents) {
+    for (const id of AUDIT_HOST_AGENTS) {
+      if (!auditAgentList.includes(id)) auditAgentList.push(id)
+    }
+  }
+  const auditAgents = new Set(auditAgentList)
   /** Persisted protocol journal; absent in isolation and in older tests. */
   const journal = runtime.journal
   /** Cumulative session fallback (`ctx.session.get`) used only at a terminal event. */
   const sessionGet = sessionGetter(ctx)
+  /** Host compaction API (`ctx.session.compact`); a missing API leaves the note path only. */
+  const compactSession = sessionCompactor(ctx)
+  /** `block`/`handoff` are opt-in: nothing extra is wired for the default `note`. */
+  const hardStopConfigured = config.session.enabled && config.session.hardStopMode !== "note"
+  /** Normalized MCP server prefixes for hard-stop classification (best-effort). */
+  const mcpServers = hardStopConfigured ? await mcpServerPrefixes(ctx, warn) : []
+  /** Runtime cost policy: warnings only, the request model is never rewritten. */
+  const costPolicy = runtime.costPolicy
+  const costPolicyAllowed = new Set((costPolicy?.maxVariantAgents ?? []).map((id) => id.trim().toLowerCase()))
   /** Bounded so a hung store pauses each terminal by at most the bound (runtime seam for tests). */
   const configuredGetTimeout = runtime.sessionGetTimeoutMs
   const sessionGetTimeoutMs =
@@ -1709,6 +2435,17 @@ export async function createSessionBudget(
         pendingAuditBudget: false,
         outputsCapped: 0,
         outputCharsSaved: 0,
+        blockedTools: 0,
+        hardStopUnknown: 0,
+        compactionRequests: 0,
+        autoCompactionRequested: false,
+        estimatePartial: false,
+        persisted: false,
+        partial: !persistenceAvailable,
+        persistQueued: false,
+        instances: new Set([instanceID]),
+        costPolicyWarnedAgents: new Set<string>(),
+        costPolicyWarnings: 0,
         errors: 0,
         // Null-prototype maps: a tool literally named `constructor` or `__proto__`
         // must not collide with `Object.prototype`.
@@ -1724,10 +2461,143 @@ export async function createSessionBudget(
     return state
   }
 
+  /**
+   * Load one session's stored counters once and merge them (max/OR only). A
+   * storage failure marks the state partial and disables persistence with one
+   * warning; it never rejects — a guard must stay fail-open.
+   */
+  const ensureLoaded = (sessionID: string): Promise<void> => {
+    const pending = stateLoads.get(sessionID)
+    if (pending !== undefined) return pending
+    if (loadedSessions.has(sessionID) || deletedSessions.has(sessionID)) return Promise.resolve()
+    if (storage === undefined || !persistenceAvailable) {
+      loadedSessions.add(sessionID)
+      return Promise.resolve()
+    }
+    const promise = (async () => {
+      try {
+        const raw = await storage.get(`${SESSION_STATE_KEY_PREFIX}${sessionID}`)
+        const document = parsePersistedState(raw)
+        if (document !== undefined) mergePersistedIntoState(stateFor(sessionID), document)
+        loadedSessions.add(sessionID)
+      } catch (error) {
+        stateFor(sessionID).partial = true
+        failPersistence(error)
+      } finally {
+        stateLoads.delete(sessionID)
+      }
+    })()
+    stateLoads.set(sessionID, promise)
+    return promise
+  }
+
+  /**
+   * Hook-side load: wait at most `STATE_LOAD_WAIT_MS`. A hung storage must not
+   * freeze every request/tool call; the load still completes in the background
+   * and merges with max/OR semantics.
+   */
+  const loadForHook = async (sessionID: string): Promise<void> => {
+    let timer: ReturnType<typeof setTimeout> | undefined
+    try {
+      await Promise.race([
+        ensureLoaded(sessionID),
+        new Promise<void>((resolve) => {
+          timer = setTimeout(resolve, STATE_LOAD_WAIT_MS) as unknown as ReturnType<typeof setTimeout>
+          ;(timer as { unref?: () => void }).unref?.()
+        }),
+      ])
+    } finally {
+      if (timer !== undefined) clearTimeout(timer)
+    }
+  }
+
+  const writeState = async (sessionID: string): Promise<void> => {
+    if (storage === undefined || !persistenceAvailable || deletedSessions.has(sessionID)) return
+    const state = states.get(sessionID)
+    if (state === undefined) return
+    const key = `${SESSION_STATE_KEY_PREFIX}${sessionID}`
+    const existing = parsePersistedState(await storage.get(key))
+    // `session.deleted` may have been observed while the read was in flight.
+    if (deletedSessions.has(sessionID)) return
+    const document = mergePersistedDocuments(existing, persistedFromState(state, instanceID))
+    await storage.set(key, document as unknown as Parameters<CounterStorage["set"]>[1])
+  }
+
+  /**
+   * Queue one counter write per session, coalesced within the current tick and
+   * serialized across ticks. Writes merge with the stored document, so a second
+   * instance cannot reset a counter it did not observe.
+   */
+  const requestPersist = (sessionID: string): void => {
+    if (storage === undefined || !persistenceAvailable || deletedSessions.has(sessionID)) return
+    const state = states.get(sessionID)
+    if (state === undefined || state.persistQueued) return
+    state.persistQueued = true
+    queueMicrotask(() => {
+      state.persistQueued = false
+      if (!persistenceAvailable || deletedSessions.has(sessionID)) return
+      const previous = stateWrites.get(sessionID) ?? Promise.resolve()
+      const next = previous.catch(() => undefined).then(() => writeState(sessionID))
+      stateWrites.set(sessionID, next)
+      void next
+        .catch((error) => failPersistence(error))
+        .finally(() => {
+          if (stateWrites.get(sessionID) === next) stateWrites.delete(sessionID)
+        })
+    })
+  }
+
+  /** Remove one session's stored counters; a pending write cannot resurrect it. */
+  const removePersistedState = (sessionID: string): Promise<void> => {
+    if (storage === undefined) return Promise.resolve()
+    const previous = stateWrites.get(sessionID) ?? Promise.resolve()
+    const next = previous.catch(() => undefined).then(() => storage.remove(`${SESSION_STATE_KEY_PREFIX}${sessionID}`))
+    stateWrites.set(sessionID, next)
+    return next
+      .catch((error) => {
+        failPersistence(error)
+      })
+      .finally(() => {
+        if (stateWrites.get(sessionID) === next) stateWrites.delete(sessionID)
+      })
+  }
+
+  /** Await queued writes (bounded); a dead storage must not hang unload. */
+  const flushStates = async (timeoutMs: number = STATE_FLUSH_TIMEOUT_MS): Promise<void> => {
+    const drainWrites = async (): Promise<void> => {
+      for (let round = 0; round < 100; round += 1) {
+        await Promise.resolve()
+        if (stateWrites.size === 0) return
+        await Promise.all([...stateWrites.values()].map((write) => write.catch(() => undefined)))
+      }
+    }
+    if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) {
+      await drainWrites()
+      return
+    }
+    let timer: ReturnType<typeof setTimeout> | undefined
+    try {
+      await Promise.race([
+        drainWrites(),
+        new Promise<void>((resolve) => {
+          timer = setTimeout(resolve, timeoutMs)
+          ;(timer as { unref?: () => void }).unref?.()
+        }),
+      ])
+      if (stateWrites.size > 0) {
+        warn("session counter persistence flush timed out; stored counters may be incomplete")
+      }
+    } finally {
+      if (timer !== undefined) clearTimeout(timer)
+    }
+  }
+
   const registrations: { dispose: () => Promise<void> | void }[] = []
   const compactionSubscription = new AbortController()
   let available = true
   let hooksRegistered = false
+  /** `true` only after a successful `tool.execute.before` registration. */
+  let hardStopEnforced = false
   /** The event consumer task; `cleanup` waits for it (bounded) before returning. */
   let streamTask: Promise<void> | undefined
 
@@ -1773,27 +2643,33 @@ export async function createSessionBudget(
               if (type === "session.deleted") {
                 states.delete(sessionID)
                 sessionDirectories.delete(sessionID)
+                loadedSessions.delete(sessionID)
                 deletedSessions.add(sessionID)
-                await journal?.clear(sessionID)
+                await Promise.all([journal?.clear(sessionID), removePersistedState(sessionID)])
                 continue
               }
               if (deletedSessions.has(sessionID)) {
                 if (type !== "session.created") continue
                 deletedSessions.delete(sessionID)
+                loadedSessions.delete(sessionID)
               }
               // A user message or a build whose event carries no assistant info
               // has no usage: it must not create a tracked session bucket.
               // `session.usage.updated` is kept for terminal settlement even when
               // its numbers are unusable.
               if (type === "message.updated" && asRecord(record.data?.info)?.role !== "assistant") continue
+              await loadForHook(sessionID)
               const state = stateFor(sessionID)
               try {
                 if (type === "message.updated") {
                   recordMessageUsage(state, record.data?.info, config.costGuard)
+                  requestPersist(sessionID)
                 } else if (type === "session.step.ended" || type === "session.step.failed") {
                   recordStepUsage(state, record.data, config.costGuard)
+                  requestPersist(sessionID)
                 } else if (type === "session.usage.updated") {
                   recordSessionSnapshot(state, record.data)
+                  requestPersist(sessionID)
                 } else if (typeof type === "string" && TERMINAL_EVENTS.has(type)) {
                   await settleTerminalUsage(
                     state,
@@ -1802,12 +2678,14 @@ export async function createSessionBudget(
                     sessionGetTimeoutMs,
                     compactionSubscription.signal,
                   )
+                  requestPersist(sessionID)
                 } else if (type === "session.compaction.ended") {
                   const key = compactionEventKey(record)
                   if (key !== undefined && !firstSighting(state, key)) continue
                   state.compactions += 1
                   state.pendingConfirmed = state.compactions
                   state.tentative = false
+                  requestPersist(sessionID)
                   await journal?.append(sessionID, {
                     kind: "compaction",
                     count: state.compactions,
@@ -1820,6 +2698,7 @@ export async function createSessionBudget(
                   // A failed attempt produces no lossy summary: drop only the tentative
                   // slot; a confirmed compaction still waiting for delivery is kept.
                   state.tentative = false
+                  requestPersist(sessionID)
                   await journal?.append(sessionID, {
                     kind: "compaction",
                     count: state.compactions,
@@ -1858,7 +2737,7 @@ export async function createSessionBudget(
     }
 
     registrations.push(
-      await ctx.session.hook("context", (input) => {
+      await ctx.session.hook("context", async (input) => {
         const payload = input as { sessionID?: unknown } | null | undefined
         if (payload === null || payload === undefined) return
         const sessionID = payload.sessionID
@@ -1868,14 +2747,41 @@ export async function createSessionBudget(
         }
         if (deletedSessions.has(sessionID)) return
         let state: MutableCounters | undefined
+        /** A stored field changed in this request; only then is a write queued. */
+        let persistNeeded = false
         try {
+          await loadForHook(sessionID)
           state = stateFor(sessionID)
           state.requests += 1
-          const tokens = estimateTokens(input.system) + estimateTokens(input.messages)
+          const tools = estimateToolsTokens((input as { tools?: unknown }).tools)
+          if (!tools.known) state.estimatePartial = true
+          const tokens = estimateTokens(input.system) + estimateTokens(input.messages) + tools.tokens
           state.promptTokensLast = tokens
           if (tokens > state.promptTokensMax) state.promptTokensMax = tokens
           state.samples.push(tokens)
           if (state.samples.length > 256) state.samples.shift()
+
+          // Cost policy is warning-only and sees every agent, including host
+          // agents (`general`, `explore`) the kit does not define: the request
+          // model is the final configured one. The model is never rewritten.
+          if (costPolicy?.enabled) {
+            const agent = typeof input.agent === "string" ? input.agent.trim().toLowerCase() : ""
+            const model = input.model as { readonly variant?: unknown } | undefined
+            const variant = typeof model?.variant === "string" ? model.variant.trim().toLowerCase() : undefined
+            if (
+              agent !== "" &&
+              variant === "max" &&
+              !costPolicyAllowed.has(agent) &&
+              !state.costPolicyWarnedAgents.has(agent)
+            ) {
+              state.costPolicyWarnedAgents.add(agent)
+              state.costPolicyWarnings += 1
+              warn(
+                `options.costPolicy: ${agent} uses variant "max"; use "default" for mechanical work ` +
+                  "or add it to maxVariantAgents",
+              )
+            }
+          }
 
           const parts: string[] = []
           // The audit-budget note is evaluated before the session-guard flag:
@@ -1892,18 +2798,46 @@ export async function createSessionBudget(
           let hardPending = false
           if (config.session.enabled) {
             // Hard slice budget: one note, the counter is sticky even when the
-            // push fails; tools are never blocked and the history is not cut.
+            // push fails; `block`/`handoff` add refusal of expensive tools in a
+            // separate before-hook, `note` keeps the v0.9 behaviour.
             if (config.session.hardPromptTokens > 0 && tokens >= config.session.hardPromptTokens) {
+              if (!state.budgetStop) persistNeeded = true
               state.budgetStop = true
+              if (!state.hardStopWarned && !state.pendingHardStop) persistNeeded = true
               if (!state.hardStopWarned) state.pendingHardStop = true
             }
             hardPending = state.pendingHardStop
             if (hardPending) {
-              parts.push(hardStopText(locale, config.session.hardPromptTokens))
+              parts.push(hardStopText(locale, config.session.hardPromptTokens, config.session.hardStopMode))
               sessionPart = true
             }
             const band = Math.floor((tokens - 1) / config.session.promptTokensSoft)
             if (band > state.band) {
+              // Soft threshold: ask the host for one compaction when the API is
+              // available. The reminder below is still delivered — compaction is
+              // asynchronous and lossy, so the model must see the close-the-slice
+              // instruction either way. A missing API leaves the note path only
+              // (never emulated, never an LLM call from this plugin).
+              if (
+                config.session.autoCompact &&
+                compactSession !== undefined &&
+                !state.autoCompactionRequested &&
+                !compactionLimitReached(config, state.compactions)
+              ) {
+                state.autoCompactionRequested = true
+                state.compactionRequests += 1
+                persistNeeded = true
+                try {
+                  const request = compactSession({ sessionID })
+                  void Promise.resolve(request).catch((error) => {
+                    state!.errors += 1
+                    warn(`auto-compaction request failed: ${errorMessage(error)}`)
+                  })
+                } catch (error) {
+                  state.errors += 1
+                  warn(`auto-compaction request failed: ${errorMessage(error)}`)
+                }
+              }
               parts.push(reminderText(locale, band, config))
               level = band
               sessionPart = true
@@ -1941,7 +2875,10 @@ export async function createSessionBudget(
             costPending = false
           }
           if (costPending) parts.push(costNoteText(locale, coldMisses))
-          if (parts.length === 0) return
+          if (parts.length === 0) {
+            if (persistNeeded) requestPersist(sessionID)
+            return
+          }
           input.system.push(...parts.map((text) => ({ type: "text" as const, text })))
           // Marks move only after the reminder was actually delivered to the
           // request: a host whose `system` array rejects the push (frozen/foreign
@@ -1953,11 +2890,13 @@ export async function createSessionBudget(
             if (hardPending) {
               state.hardStopWarned = true
               state.pendingHardStop = false
+              persistNeeded = true
             }
           }
           if (auditPending) state.pendingAuditBudget = false
           if (costPending) state.pendingCostNote = false
           state.reminders += parts.length
+          if (persistNeeded) requestPersist(sessionID)
           // One journal event per delivered request, not per part: the fact is
           // "a reminder went out at this level", not "two strings were pushed".
           // Only a real session-band/compaction part is a reminder fact; a
@@ -1981,6 +2920,7 @@ export async function createSessionBudget(
           }
         } catch {
           if (state !== undefined) state.errors += 1
+          if (persistNeeded) requestPersist(sessionID)
         }
       }),
     )
@@ -1990,7 +2930,7 @@ export async function createSessionBudget(
     // hook only records a tentative attempt — `compactions` grows on
     // `session.compaction.ended` (event hosts), and only that count raises the limit.
     registrations.push(
-      await ctx.session.hook("compaction", (input) => {
+      await ctx.session.hook("compaction", async (input) => {
         const payload = input as { sessionID?: unknown } | null | undefined
         if (payload === null || payload === undefined) return
         const sessionID = payload.sessionID
@@ -2001,133 +2941,202 @@ export async function createSessionBudget(
         if (deletedSessions.has(sessionID)) return
         let state: MutableCounters | undefined
         try {
+          await loadForHook(sessionID)
           state = stateFor(sessionID)
           state.compactionAttempts += 1
           // Tentative: the nearest primary after an attempt gets an attempt note even
           // when the terminal event is delayed. Never touches `compactions` or a
           // confirmed note that is still waiting for delivery.
           state.tentative = true
+          requestPersist(sessionID)
         } catch {
           if (state !== undefined) state.errors += 1
         }
       }),
     )
 
-    registrations.push(
-      await ctx.tool.hook("execute.after", async (input) => {
-        const payload = input as { sessionID?: unknown; agent?: unknown } | null | undefined
-        if (payload === null || payload === undefined) return
-        const sessionID = payload.sessionID
-        if (typeof sessionID !== "string" || sessionID === "") {
-          unkeyedCalls += 1
-          return
-        }
-        if (deletedSessions.has(sessionID)) return
-        let state: MutableCounters | undefined
+    // Hard-stop enforcement is opt-in (`block`/`handoff`). The hook is
+    // registered once and decides per call: the threshold can only be known at
+    // request time. A host without `tool.execute.before` (or a failing
+    // registration) falls back to the note path with one warning — never a
+    // silent downgrade. Kit tools, `question` and artifact writes stay allowed
+    // so a slice can still be closed.
+    if (hardStopConfigured) {
+      if (!toolHooksAvailable) {
+        warn(
+          `hardStopMode "${config.session.hardStopMode}": this host exposes no tool execute.before hook; ` +
+            "the mode falls back to note (no tool is blocked)",
+        )
+      } else {
         try {
-          state = stateFor(sessionID)
-          state.toolCalls += 1
-          // Soft auditor budget: one pending note per session, delivered on the
-          // next context request. The counter keeps moving; nothing is blocked.
-          const agent = typeof payload.agent === "string" ? normalizeAuditAgent(payload.agent) : ""
-          if (
-            config.auditBudget.enabled &&
-            !state.auditBudgetWarned &&
-            auditAgents.has(agent) &&
-            state.toolCalls >= config.auditBudget.softToolCalls
-          ) {
-            state.auditBudgetWarned = true
-            state.pendingAuditBudget = true
-          }
-          const name = normalizeToolName(String(input.tool))
-          state.toolCallsByTool[name] = (state.toolCallsByTool[name] ?? 0) + 1
-          state.toolOutputsCappedByTool[name] ??= 0
-          if (input.status !== "completed") return
-          if (!outputGuardEnabled || outputRoot === undefined) return
-          // The kit's own tools are checked on the raw name too: a namespace-less
-          // config entry (`session_stats`) must not turn one into a capped tool, and
-          // the segment list is enforced here as well so a hand-built config cannot
-          // skip the parser.
-          if (
-            isProtectedTool(String(input.tool).trim().toLowerCase()) ||
-            isProtectedTool(name) ||
-            KIT_TOOL_NAMES.has(name)
-          ) {
+          registrations.push(
+            await ctx.tool.hook("execute.before", async (input) => {
+              const payload = input as { sessionID?: unknown; tool?: unknown; input?: unknown } | null | undefined
+              if (payload === null || payload === undefined) return
+              const sessionID = payload.sessionID
+              if (typeof sessionID !== "string" || sessionID === "") {
+                unkeyedCalls += 1
+                return
+              }
+              if (deletedSessions.has(sessionID)) return
+              await loadForHook(sessionID)
+              const state = states.get(sessionID)
+              if (state === undefined) return
+              const coldLimit =
+                config.costGuard.enabled &&
+                coldMissLimitReached(config.costGuard, {
+                  count: state.usage.coldMissCount,
+                  costUsd: state.usage.coldMissCostUsd,
+                })
+              if (!state.budgetStop && !coldLimit) return
+              const decision = classifyHardStopTool(
+                String(payload.tool ?? ""),
+                payload.input,
+                String((ctx as { location?: { directory?: unknown } }).location?.directory ?? ""),
+                mcpServers,
+              )
+              if (decision.action === "allow") {
+                // Fail-open by contract: a write whose destination cannot be
+                // determined is allowed, but the unknown shape is counted.
+                if (decision.unknownPath) {
+                  state.hardStopUnknown += 1
+                  requestPersist(sessionID)
+                }
+                return
+              }
+              state.blockedTools += 1
+              requestPersist(sessionID)
+              throw new Error(hardStopBlockText(locale, decision.tool, config.session.hardStopMode))
+            }),
+          )
+          hardStopEnforced = true
+        } catch (error) {
+          warn(
+            `hardStopMode "${config.session.hardStopMode}": cannot register tool execute.before ` +
+              `(${errorMessage(error)}); the mode falls back to note (no tool is blocked)`,
+          )
+        }
+      }
+    }
+
+    if (toolHooksAvailable) {
+      registrations.push(
+        await ctx.tool.hook("execute.after", async (input) => {
+          const payload = input as { sessionID?: unknown; agent?: unknown } | null | undefined
+          if (payload === null || payload === undefined) return
+          const sessionID = payload.sessionID
+          if (typeof sessionID !== "string" || sessionID === "") {
+            unkeyedCalls += 1
             return
           }
-          if (!config.toolOutput.tools.includes(name)) return
-
-          const result = input.result as {
-            content?: string | ReadonlyArray<ToolContent>
-            metadata?: Record<string, unknown>
-          }
-          // One normalized string for the file, the head and the counters: a lone
-          // surrogate would otherwise be replaced by U+FFFD on disk only.
-          const text = wellFormed(toolResultText(result.content))
-          if (text.length <= config.toolOutput.maxChars) return
-
-          const head = headOf(text, config.toolOutput.headChars)
-          const root = outputRoot
-          const writeOnce = async (): Promise<string> => {
-            const directory = await sessionOutputDirectory(root, sessionID, sessionDirectories, runtime)
-            return await writeCappedOutput(directory, text)
-          }
-          let written: string
+          if (deletedSessions.has(sessionID)) return
+          let state: MutableCounters | undefined
           try {
-            written = await writeOnce()
-          } catch (error) {
-            if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
-              state.errors += 1
+            await loadForHook(sessionID)
+            state = stateFor(sessionID)
+            state.toolCalls += 1
+            // Soft auditor budget: one pending note per session, delivered on the
+            // next context request. The counter keeps moving; nothing is blocked.
+            const agent = typeof payload.agent === "string" ? normalizeAuditAgent(payload.agent) : ""
+            if (
+              config.auditBudget.enabled &&
+              !state.auditBudgetWarned &&
+              auditAgents.has(agent) &&
+              state.toolCalls >= config.auditBudget.softToolCalls
+            ) {
+              state.auditBudgetWarned = true
+              state.pendingAuditBudget = true
+            }
+            const name = normalizeToolName(String(input.tool))
+            state.toolCallsByTool[name] = (state.toolCallsByTool[name] ?? 0) + 1
+            state.toolOutputsCappedByTool[name] ??= 0
+            if (input.status !== "completed") return
+            if (!outputGuardEnabled || outputRoot === undefined) return
+            // The kit's own tools are checked on the raw name too: a namespace-less
+            // config entry (`session_stats`) must not turn one into a capped tool, and
+            // the segment list is enforced here as well so a hand-built config cannot
+            // skip the parser.
+            if (
+              isProtectedTool(String(input.tool).trim().toLowerCase()) ||
+              isProtectedTool(name) ||
+              KIT_TOOL_NAMES.has(name)
+            ) {
               return
             }
-            // The cached session directory (or the root itself) was removed outside
-            // the plugin (`%TEMP%` cleanup): drop the stale path and retry once.
-            sessionDirectories.delete(sessionID)
+            if (!config.toolOutput.tools.includes(name)) return
+
+            const result = input.result as {
+              content?: string | ReadonlyArray<ToolContent>
+              metadata?: Record<string, unknown>
+            }
+            // One normalized string for the file, the head and the counters: a lone
+            // surrogate would otherwise be replaced by U+FFFD on disk only.
+            const text = wellFormed(toolResultText(result.content))
+            if (text.length <= config.toolOutput.maxChars) return
+
+            const head = headOf(text, config.toolOutput.headChars)
+            const root = outputRoot
+            const writeOnce = async (): Promise<string> => {
+              const directory = await sessionOutputDirectory(root, sessionID, sessionDirectories, runtime)
+              return await writeCappedOutput(directory, text)
+            }
+            let written: string
             try {
               written = await writeOnce()
+            } catch (error) {
+              if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
+                state.errors += 1
+                return
+              }
+              // The cached session directory (or the root itself) was removed outside
+              // the plugin (`%TEMP%` cleanup): drop the stale path and retry once.
+              sessionDirectories.delete(sessionID)
+              try {
+                written = await writeOnce()
+              } catch {
+                state.errors += 1
+                return
+              }
+            }
+            const stub = cappedStub(head, text, written)
+            // Capping must shrink the context: a stub at least as long as the text
+            // would make the guard itself the problem, so the file is removed and the
+            // result stays untouched.
+            if (stub.length >= text.length) {
+              await removeFileQuietly(written)
+              return
+            }
+            // Assign, then verify: a host may hand out a frozen/readonly result. An
+            // unapplied stub leaves an orphaned file, so it is removed and the result
+            // is left exactly as it came.
+            const original = result.content
+            const replacement = cappedContent(original as string | ReadonlyArray<ToolContent>, stub)
+            try {
+              result.content = replacement
+              if (result.content !== replacement) throw new Error("tool result content is readonly")
+              result.metadata = {
+                ...(result.metadata ?? {}),
+                toolOutputGuard: { chars: text.length, path: written },
+              }
             } catch {
+              try {
+                result.content = original
+              } catch {
+                // frozen object: there is nothing to restore
+              }
+              await removeFileQuietly(written)
               state.errors += 1
               return
             }
-          }
-          const stub = cappedStub(head, text, written)
-          // Capping must shrink the context: a stub at least as long as the text
-          // would make the guard itself the problem, so the file is removed and the
-          // result stays untouched.
-          if (stub.length >= text.length) {
-            await removeFileQuietly(written)
-            return
-          }
-          // Assign, then verify: a host may hand out a frozen/readonly result. An
-          // unapplied stub leaves an orphaned file, so it is removed and the result
-          // is left exactly as it came.
-          const original = result.content
-          const replacement = cappedContent(original as string | ReadonlyArray<ToolContent>, stub)
-          try {
-            result.content = replacement
-            if (result.content !== replacement) throw new Error("tool result content is readonly")
-            result.metadata = {
-              ...(result.metadata ?? {}),
-              toolOutputGuard: { chars: text.length, path: written },
-            }
+            state.outputsCapped += 1
+            state.toolOutputsCappedByTool[name] = (state.toolOutputsCappedByTool[name] ?? 0) + 1
+            state.outputCharsSaved += Math.max(0, text.length - stub.length)
           } catch {
-            try {
-              result.content = original
-            } catch {
-              // frozen object: there is nothing to restore
-            }
-            await removeFileQuietly(written)
-            state.errors += 1
-            return
+            if (state !== undefined) state.errors += 1
           }
-          state.outputsCapped += 1
-          state.toolOutputsCappedByTool[name] = (state.toolOutputsCappedByTool[name] ?? 0) + 1
-          state.outputCharsSaved += Math.max(0, text.length - stub.length)
-        } catch {
-          if (state !== undefined) state.errors += 1
-        }
-      }),
-    )
+        }),
+      )
+    }
   } catch (error) {
     available = false
     hooksRegistered = false
@@ -2164,6 +3173,9 @@ export async function createSessionBudget(
         // A failing disposal must not prevent the other hooks from being removed.
       }
     }
+    // Flush counters after the hooks are gone; bounded, so a dead storage cannot
+    // hold unload open.
+    await flushStates()
     sessionDirectories.clear()
     if (outputRoot !== undefined) {
       try {
@@ -2191,6 +3203,12 @@ export async function createSessionBudget(
     config,
     cleanup,
     guard,
+    ensureLoaded,
+    flush: flushStates,
+    hardStop: () => ({ mode: config.session.hardStopMode, enforced: hardStopEnforced }),
+    autoCompact: () => ({ enabled: config.session.autoCompact, available: compactSession !== undefined }),
+    persistence: () => ({ available: persistenceAvailable }),
+    ...(costPolicy === undefined ? {} : { costPolicy }),
     tracked: (sessionID) => states.has(sessionID),
     stats: (sessionID: string): SessionBudgetCounters => {
       const state = states.get(sessionID)
@@ -2213,6 +3231,14 @@ export async function createSessionBudget(
         toolCalls: state.toolCalls,
         outputsCapped: state.outputsCapped,
         outputCharsSaved: state.outputCharsSaved,
+        blockedTools: state.blockedTools,
+        hardStopUnknown: state.hardStopUnknown,
+        compactionRequests: state.compactionRequests,
+        estimatePartial: state.estimatePartial,
+        persisted: state.persisted,
+        instanceCount: state.instances.size,
+        partial: !persistenceAvailable || state.partial,
+        costPolicyWarnings: state.costPolicyWarnings,
         errors: state.errors,
         toolCallsByTool: { ...state.toolCallsByTool },
         toolOutputsCappedByTool: { ...state.toolOutputsCappedByTool },

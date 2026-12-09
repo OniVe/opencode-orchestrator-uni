@@ -18,7 +18,9 @@ import path from "node:path"
 import type { Plugin } from "@opencode/plugin"
 import { EventJournal } from "../lib/event-journal"
 import {
+  AUDIT_HOST_AGENTS,
   asyncIteratorOf,
+  classifyHardStopTool,
   closeIteratorQuietly,
   coldMissLimitReached,
   compactionLimitReached,
@@ -27,8 +29,10 @@ import {
   DEFAULT_SESSION_GUARD,
   DEFAULT_TOOL_OUTPUT_GUARD,
   estimateTokens,
+  estimateToolsTokens,
   formatThreshold,
   readSessionBudgetOptions,
+  SESSION_STATE_KEY_PREFIX,
   type SessionBudget,
   type SessionBudgetConfig,
   type SessionBudgetCounters,
@@ -103,15 +107,25 @@ interface BudgetHarnessOptions {
   readonly stream?: AsyncIterable<unknown>
   /** Make every hook registration throw. */
   readonly failingHooks?: boolean
+  /** Make only the hard-stop `tool.execute.before` registration throw. */
+  readonly failingBeforeHook?: boolean
+  /** Omit the whole `ctx.tool` domain (note-only host). */
+  readonly noToolHooks?: boolean
   /** `ctx.session.get` for the terminal usage fallback. */
   readonly sessionGet?: (input: { readonly sessionID: string }) => Promise<unknown>
+  /** `ctx.session.compact` for the soft-threshold auto-compaction path. */
+  readonly sessionCompact?: (input: { readonly sessionID: string }) => Promise<unknown>
+  /** Reuse an existing storage map (reload/session.deleted tests). */
+  readonly storage?: Map<string, unknown>
+  /** `ctx.mcp.list()` server names (hard-stop MCP prefix detection). */
+  readonly mcpServers?: readonly string[]
 }
 
 function createBudgetHarness(options: BudgetHarnessOptions = {}): BudgetHarness {
   const hooks = new Map<string, HookCallback>()
   const disposed: string[] = []
   const events = new EventStream()
-  const storage = new Map<string, unknown>()
+  const storage = options.storage ?? new Map<string, unknown>()
   let subscribed = false
   let signal: AbortSignal | undefined
   const ctx: Record<string, unknown> = {
@@ -137,10 +151,16 @@ function createBudgetHarness(options: BudgetHarnessOptions = {}): BudgetHarness 
         }
       },
       ...(options.sessionGet === undefined ? {} : { get: options.sessionGet }),
+      ...(options.sessionCompact === undefined ? {} : { compact: options.sessionCompact }),
     },
-    tool: {
+  }
+  if (options.noToolHooks !== true) {
+    ctx.tool = {
       hook: async (name: string, callback: HookCallback) => {
         if (options.failingHooks === true) throw new Error("hook registration failed")
+        if (options.failingBeforeHook === true && name === "execute.before") {
+          throw new Error("execute.before is not supported")
+        }
         hooks.set(`tool.${name}`, callback)
         return {
           dispose: async () => {
@@ -148,7 +168,12 @@ function createBudgetHarness(options: BudgetHarnessOptions = {}): BudgetHarness 
           },
         }
       },
-    },
+    }
+  }
+  if (options.mcpServers !== undefined) {
+    ctx.mcp = {
+      list: async () => ({ data: options.mcpServers!.map((name) => ({ name })) }),
+    }
   }
   if (options.events === true || options.stream !== undefined) {
     ctx.event = {
@@ -440,7 +465,12 @@ describe("options", () => {
       { auditBudget: { softToolCalls: 500, agents: [" audit-empiric ", "invariant-d", "empiric", ""] } },
       (message) => warnings.push(message),
     )
-    expect(overridden.auditBudget).toEqual({ enabled: true, softToolCalls: 500, agents: ["empiric", "invariant"] })
+    expect(overridden.auditBudget).toEqual({
+      enabled: true,
+      softToolCalls: 500,
+      agents: ["empiric", "invariant"],
+      includeHostAgents: false,
+    })
     expect(warnings).toEqual([])
 
     const clamped = readSessionBudgetOptions({ auditBudget: { softToolCalls: 5000 } }, (message) =>
@@ -3790,6 +3820,14 @@ describe("orch_uni_session_stats", () => {
     toolCalls: 9,
     outputsCapped: 2,
     outputCharsSaved: 40_000,
+    blockedTools: 0,
+    hardStopUnknown: 0,
+    compactionRequests: 0,
+    estimatePartial: false,
+    persisted: false,
+    instanceCount: 1,
+    partial: false,
+    costPolicyWarnings: 0,
     errors: 0,
     toolCallsByTool: { shell: 5, read: 4 },
     toolOutputsCappedByTool: { shell: 2, read: 0 },
@@ -4210,6 +4248,676 @@ describe("orch_uni_session_stats", () => {
     expect(body.ok).toBe(true)
     expect(body.tracked).toBe(true)
     expect(body.session).toBeUndefined()
+    harness.dispose()
+  })
+})
+
+describe("v0.10 hardening: A1 hard-stop modes", () => {
+  test("A1: note mode keeps the v0.9 behaviour — one note, no before-hook, no blocking", async () => {
+    const harness = createBudgetHarness()
+    const budget = await createSessionBudget(
+      harness.ctx,
+      config({ session: { ...DEFAULT_SESSION_GUARD, hardPromptTokens: 1000, hardStopMode: "note" } }),
+      "en",
+    )
+    const s = sessionFor("hardstop_note")
+    expect(harness.hooks.has("tool.execute.before")).toBe(false)
+
+    const input = contextInput(s, 10_000)
+    await (harness.hooks.get("session.context") as HookCallback)(input)
+    expect(input.system.some((part) => part.text.includes("Hard slice budget reached"))).toBe(true)
+    expect(budget.stats(s).budgetStop).toBe(true)
+    expect(budget.stats(s).blockedTools).toBe(0)
+    expect(budget.hardStop?.()).toEqual({ mode: "note", enforced: false })
+    await budget.cleanup()
+  })
+
+  test("A1: block refuses expensive tools but allows kit tools, question and artifact writes", async () => {
+    const harness = createBudgetHarness()
+    const budget = await createSessionBudget(
+      harness.ctx,
+      config({ session: { ...DEFAULT_SESSION_GUARD, hardPromptTokens: 1000, hardStopMode: "block" } }),
+      "en",
+    )
+    const s = sessionFor("hardstop_block")
+    const context = harness.hooks.get("session.context") as HookCallback
+    await context(contextInput(s, 10_000))
+    expect(budget.stats(s).budgetStop).toBe(true)
+    expect(budget.hardStop?.()).toEqual({ mode: "block", enforced: true })
+
+    const before = harness.hooks.get("tool.execute.before") as HookCallback
+    for (const tool of ["shell", "bash", "read", "execute", "subagent", "browse_navigate", "mcp.server.tool"]) {
+      await expect(before({ sessionID: s, tool, input: {} }), tool).rejects.toThrow(/blocked/)
+    }
+    // Allowed so the slice can still be closed.
+    for (const [tool, input] of [
+      ["orch_uni.session_stats", {}],
+      ["orch_uni_session_stats", {}],
+      ["question", { questions: [] }],
+      ["write", { filePath: "reports/empiric-r1.md" }],
+      ["edit", { path: "docs/planning/slice.md" }],
+      ["write", { filePath: "state.md" }],
+      ["write", { filePath: "audit-1/handoff-1.md" }],
+      ["edit", { filePath: "risks-p0-cost.md" }],
+    ] as const) {
+      await expect(before({ sessionID: s, tool, input }), tool).resolves.toBeUndefined()
+    }
+    // A source write and a non-artifact audit file are refused; an
+    // undeterminable path is fail-open + counted.
+    await expect(before({ sessionID: s, tool: "write", input: { filePath: "lib/tools.ts" } })).rejects.toThrow(
+      /blocked/,
+    )
+    await expect(before({ sessionID: s, tool: "write", input: { filePath: "audit-notes.md" } })).rejects.toThrow(
+      /blocked/,
+    )
+    await expect(before({ sessionID: s, tool: "write", input: {} })).resolves.toBeUndefined()
+    expect(budget.stats(s).blockedTools).toBe(9)
+    expect(budget.stats(s).hardStopUnknown).toBe(1)
+    await budget.cleanup()
+  })
+
+  test("A1: configured MCP server prefixes are blocked at the hook", async () => {
+    const harness = createBudgetHarness({ mcpServers: ["context7"] })
+    const budget = await createSessionBudget(
+      harness.ctx,
+      config({ session: { ...DEFAULT_SESSION_GUARD, hardPromptTokens: 1000, hardStopMode: "block" } }),
+      "en",
+    )
+    const s = sessionFor("hardstop_mcp")
+    await (harness.hooks.get("session.context") as HookCallback)(contextInput(s, 10_000))
+    const before = harness.hooks.get("tool.execute.before") as HookCallback
+    await expect(before({ sessionID: s, tool: "context7_lookup", input: {} })).rejects.toThrow(/blocked/)
+    await expect(before({ sessionID: s, tool: "unrelated_tool", input: {} })).resolves.toBeUndefined()
+    await budget.cleanup()
+  })
+
+  test("A1: before the threshold, block mode allows every tool", async () => {
+    const harness = createBudgetHarness()
+    const budget = await createSessionBudget(
+      harness.ctx,
+      config({ session: { ...DEFAULT_SESSION_GUARD, hardPromptTokens: 100_000, hardStopMode: "block" } }),
+      "en",
+    )
+    const s = sessionFor("hardstop_early")
+    await (harness.hooks.get("session.context") as HookCallback)(contextInput(s, 1000))
+    const before = harness.hooks.get("tool.execute.before") as HookCallback
+    await expect(before({ sessionID: s, tool: "shell", input: {} })).resolves.toBeUndefined()
+    expect(budget.stats(s).blockedTools).toBe(0)
+    await budget.cleanup()
+  })
+
+  test("A1: handoff is block plus a stronger note", async () => {
+    const harness = createBudgetHarness()
+    const budget = await createSessionBudget(
+      harness.ctx,
+      config({ session: { ...DEFAULT_SESSION_GUARD, hardPromptTokens: 1000, hardStopMode: "handoff" } }),
+      "en",
+    )
+    const s = sessionFor("hardstop_handoff")
+    const input = contextInput(s, 10_000)
+    await (harness.hooks.get("session.context") as HookCallback)(input)
+    expect(input.system.some((part) => part.text.includes("Close the slice now"))).toBe(true)
+    const before = harness.hooks.get("tool.execute.before") as HookCallback
+    await expect(before({ sessionID: s, tool: "shell", input: {} })).rejects.toThrow(/\(handoff\)/)
+    await budget.cleanup()
+  })
+
+  test("A1: the cold-miss limit also arms block mode", async () => {
+    const harness = createBudgetHarness({ events: true })
+    const budget = await createSessionBudget(
+      harness.ctx,
+      config({ session: { ...DEFAULT_SESSION_GUARD, hardPromptTokens: 0, hardStopMode: "block" } }),
+      "en",
+    )
+    const s = sessionFor("hardstop_cold")
+    for (let index = 0; index < 3; index += 1) {
+      harness.events.push({
+        type: "message.updated",
+        data: {
+          sessionID: s,
+          info: {
+            role: "assistant",
+            id: `msg_cold_${index}`,
+            cost: 0.02,
+            tokens: { input: 150_000, output: 0, reasoning: 0, cache: { read: 0, write: 0 } },
+          },
+        },
+      })
+    }
+    await drain(harness)
+    expect(budget.stats(s).budgetStop).toBe(false)
+    expect(budget.stats(s).usage.coldMisses.count).toBe(3)
+    const before = harness.hooks.get("tool.execute.before") as HookCallback
+    await expect(before({ sessionID: s, tool: "shell", input: {} })).rejects.toThrow(/blocked/)
+    await budget.cleanup()
+  })
+
+  test("A1: a host without before-hook falls back to note with a warning, session notes stay live", async () => {
+    const harness = createBudgetHarness({ noToolHooks: true })
+    const warnings: string[] = []
+    const budget = await createSessionBudget(
+      harness.ctx,
+      config({ session: { ...DEFAULT_SESSION_GUARD, hardPromptTokens: 1000, hardStopMode: "block" } }),
+      "en",
+      (message) => warnings.push(message),
+    )
+    expect(budget.available).toBe(true)
+    expect(warnings.some((line) => line.includes("tool hooks unavailable"))).toBe(true)
+    expect(budget.hardStop?.()).toEqual({ mode: "block", enforced: false })
+    const input = contextInput(sessionFor("hardstop_nohook"), 10_000)
+    await (harness.hooks.get("session.context") as HookCallback)(input)
+    expect(input.system.some((part) => part.text.includes("Hard slice budget reached"))).toBe(true)
+    expect(harness.hooks.has("tool.execute.before")).toBe(false)
+    await budget.cleanup()
+  })
+
+  test("A1: a failing execute.before registration degrades to note, never disables the guard", async () => {
+    const harness = createBudgetHarness({ failingBeforeHook: true })
+    const warnings: string[] = []
+    const budget = await createSessionBudget(
+      harness.ctx,
+      config({ session: { ...DEFAULT_SESSION_GUARD, hardStopMode: "block" } }),
+      "en",
+      (message) => warnings.push(message),
+    )
+    expect(budget.available).toBe(true)
+    expect(budget.guard().hooksRegistered).toBe(true)
+    expect(warnings.some((line) => line.includes("falls back to note"))).toBe(true)
+    expect(budget.hardStop?.()).toEqual({ mode: "block", enforced: false })
+    expect(harness.hooks.has("tool.execute.after")).toBe(true)
+    await budget.cleanup()
+  })
+
+  test("A1: hardStopMode parsing validates and defaults to note", () => {
+    const warnings: string[] = []
+    expect(readSessionBudgetOptions(undefined, (m) => warnings.push(m)).session.hardStopMode).toBe("note")
+    expect(
+      readSessionBudgetOptions({ sessionGuard: { hardStopMode: "block" } }, (m) => warnings.push(m)).session
+        .hardStopMode,
+    ).toBe("block")
+    expect(
+      readSessionBudgetOptions({ sessionGuard: { hardStopMode: "handoff" } }, (m) => warnings.push(m)).session
+        .hardStopMode,
+    ).toBe("handoff")
+    expect(
+      readSessionBudgetOptions({ sessionGuard: { hardStopMode: "drop" } }, (m) => warnings.push(m)).session
+        .hardStopMode,
+    ).toBe("note")
+    expect(warnings).toHaveLength(1)
+    expect(warnings[0]).toContain("options.sessionGuard.hardStopMode")
+  })
+
+  test("A1: pure classifier pins MCP/browse/artifact path boundaries", () => {
+    const dir = path.join(tmpdir(), "hard-stop-location")
+    expect(classifyHardStopTool("shell", {}, dir).action).toBe("block")
+    expect(classifyHardStopTool("browse_navigate", {}, dir).action).toBe("block")
+    expect(classifyHardStopTool("mcp.browser.open", {}, dir).action).toBe("block")
+    expect(classifyHardStopTool("context7_lookup", {}, dir, ["context7"]).action).toBe("block")
+    expect(classifyHardStopTool("orch_uni.snapshot", {}, dir).action).toBe("allow")
+    expect(classifyHardStopTool("question", {}, dir).action).toBe("allow")
+    expect(classifyHardStopTool("write", { filePath: "reports/x.md" }, dir).action).toBe("allow")
+    expect(classifyHardStopTool("write", { filePath: "docs/planning/x.md" }, dir).action).toBe("allow")
+    expect(classifyHardStopTool("write", { filePath: "docs/other/x.md" }, dir).action).toBe("block")
+    expect(classifyHardStopTool("write", { filePath: "src/state.md" }, dir).action).toBe("block")
+    expect(classifyHardStopTool("write", { filePath: "sub/state.md" }, dir).action).toBe("block")
+    expect(classifyHardStopTool("write", { filePath: "handoff-1.md" }, dir).action).toBe("allow")
+    expect(classifyHardStopTool("write", { filePath: "audit-1/handoff-1.md" }, dir).action).toBe("allow")
+    expect(classifyHardStopTool("write", { filePath: "audit-notes.md" }, dir).action).toBe("block")
+    if (process.platform === "win32") {
+      // D1: a trailing dot is folded on Windows, so this is a source path.
+      expect(classifyHardStopTool("write", { filePath: "lib./reports/x.ts" }, dir).action).toBe("block")
+    }
+    expect(classifyHardStopTool("write", { filePath: path.join(dir, "lib", "tools.ts") }, dir).action).toBe("block")
+    expect(classifyHardStopTool("write", { filePath: path.join(dir, "reports", "x.md") }, dir).action).toBe("allow")
+    const unknown = classifyHardStopTool("write", { note: "no path" }, dir)
+    expect(unknown.action).toBe("allow")
+    expect(unknown.unknownPath).toBe(true)
+  })
+})
+
+describe("v0.10 hardening: A2 tools estimate", () => {
+  test("A2: estimateToolsTokens is fail-open on missing and unknown shapes", () => {
+    expect(estimateToolsTokens(undefined)).toEqual({ tokens: 0, known: true })
+    expect(estimateToolsTokens(null)).toEqual({ tokens: 0, known: true })
+    expect(estimateToolsTokens(["x"]).known).toBe(false)
+    expect(estimateToolsTokens("x").known).toBe(false)
+    expect(
+      estimateToolsTokens({ read: { description: "x".repeat(33), input: { type: "object" } } }).tokens,
+    ).toBeGreaterThan(0)
+  })
+
+  test("A2: input.tools adds tokens; an unknown shape leaves the estimate unchanged and marks it partial", async () => {
+    const harness = createBudgetHarness()
+    const budget = await createSessionBudget(harness.ctx, config(), "en")
+    const hook = harness.hooks.get("session.context") as HookCallback
+    const s = sessionFor("tools_estimate")
+
+    const base = contextInput(s, 3300)
+    await hook(base)
+    const withoutTools = budget.stats(s).promptTokensLast
+    expect(withoutTools).toBe(estimateTokens(base.system) + estimateTokens(base.messages))
+    expect(budget.stats(s).estimatePartial).toBe(false)
+
+    const withTools = {
+      ...contextInput(s, 3300),
+      tools: { read: { description: "d".repeat(3300), input: { type: "object", properties: {} } } },
+    }
+    await hook(withTools)
+    expect(budget.stats(s).promptTokensLast).toBeGreaterThan(withoutTools)
+
+    const unknown = { ...contextInput(s, 3300), tools: ["not-the-declared-shape"] }
+    await hook(unknown)
+    expect(budget.stats(s).promptTokensLast).toBe(withoutTools)
+    expect(budget.stats(s).estimatePartial).toBe(true)
+    await budget.cleanup()
+  })
+})
+
+describe("v0.10 hardening: A3 auto-compaction", () => {
+  test("A3: the soft threshold requests one host compaction and still emits the reminder", async () => {
+    const requested: string[] = []
+    const harness = createBudgetHarness({
+      sessionCompact: async (input) => {
+        requested.push(input.sessionID)
+        return {}
+      },
+    })
+    const budget = await createSessionBudget(
+      harness.ctx,
+      config({ session: { ...DEFAULT_SESSION_GUARD, promptTokensSoft: 1000, hardPromptTokens: 0 } }),
+      "en",
+    )
+    const hook = harness.hooks.get("session.context") as HookCallback
+    const s = sessionFor("autocompact")
+    const first = contextInput(s, 5000)
+    await hook(first)
+    await Promise.resolve()
+    expect(requested).toEqual([s])
+    expect(first.system.some((part) => part.text.includes("level 1×1k"))).toBe(true)
+    expect(budget.stats(s).compactionRequests).toBe(1)
+    expect(budget.autoCompact?.()).toEqual({ enabled: true, available: true })
+
+    const second = contextInput(s, 9000)
+    await hook(second)
+    await Promise.resolve()
+    expect(requested).toHaveLength(1)
+    expect(budget.stats(s).compactionRequests).toBe(1)
+    await budget.cleanup()
+  })
+
+  test("A3: without a compact API the reminder is the fallback and nothing is invented", async () => {
+    const harness = createBudgetHarness()
+    const s = sessionFor("autocompact_missing")
+    const budget = await createSessionBudget(
+      harness.ctx,
+      config({ session: { ...DEFAULT_SESSION_GUARD, promptTokensSoft: 1000, hardPromptTokens: 0 } }),
+      "en",
+    )
+    const input = contextInput(s, 5000)
+    await (harness.hooks.get("session.context") as HookCallback)(input)
+    expect(input.system.some((part) => part.text.includes("level 1×1k"))).toBe(true)
+    expect(budget.stats(s).compactionRequests).toBe(0)
+    expect(budget.autoCompact?.()).toEqual({ enabled: true, available: false })
+    await budget.cleanup()
+  })
+
+  test("A3: autoCompact=false and a failing compact API are fail-open", async () => {
+    const disabledHarness = createBudgetHarness({ sessionCompact: async () => ({}) })
+    const disabled = await createSessionBudget(
+      disabledHarness.ctx,
+      config({
+        session: { ...DEFAULT_SESSION_GUARD, promptTokensSoft: 1000, hardPromptTokens: 0, autoCompact: false },
+      }),
+      "en",
+    )
+    const disabledSession = sessionFor("autocompact_off")
+    await (disabledHarness.hooks.get("session.context") as HookCallback)(contextInput(disabledSession, 5000))
+    expect(disabled.stats(disabledSession).compactionRequests).toBe(0)
+    await disabled.cleanup()
+
+    const warnings: string[] = []
+    const failingHarness = createBudgetHarness({
+      sessionCompact: async () => {
+        throw new Error("compact exploded")
+      },
+    })
+    const failing = await createSessionBudget(
+      failingHarness.ctx,
+      config({ session: { ...DEFAULT_SESSION_GUARD, promptTokensSoft: 1000, hardPromptTokens: 0 } }),
+      "en",
+      (message) => warnings.push(message),
+    )
+    const s = sessionFor("autocompact_fail")
+    const input = contextInput(s, 5000)
+    await (failingHarness.hooks.get("session.context") as HookCallback)(input)
+    await Promise.resolve()
+    expect(warnings.some((line) => line.includes("auto-compaction request failed"))).toBe(true)
+    expect(failing.stats(s).errors).toBe(1)
+    await failing.cleanup()
+  })
+})
+
+describe("v0.10 hardening: A4 persisted counters", () => {
+  test("A4: budgetStop survives a reload, merges without reset, and counts instances", async () => {
+    const harness = createBudgetHarness()
+    const cfg = config({ session: { ...DEFAULT_SESSION_GUARD, hardPromptTokens: 1000 } })
+    const s = sessionFor("persist_reload")
+    const first = await createSessionBudget(harness.ctx, cfg, "en")
+    await (harness.hooks.get("session.context") as HookCallback)(contextInput(s, 100_000))
+    expect(first.stats(s).budgetStop).toBe(true)
+    await first.flush?.()
+    const key = `${SESSION_STATE_KEY_PREFIX}${s}`
+    expect(harness.storage.has(key)).toBe(true)
+    await first.cleanup()
+
+    const second = await createSessionBudget(harness.ctx, cfg, "en")
+    await second.ensureLoaded?.(s)
+    const stats = second.stats(s)
+    expect(stats.budgetStop).toBe(true)
+    expect(stats.persisted).toBe(true)
+    expect(stats.instanceCount).toBe(2)
+    expect(stats.partial).toBe(false)
+    // A small request does not reset the sticky counter.
+    await (harness.hooks.get("session.context") as HookCallback)(contextInput(s, 100))
+    expect(second.stats(s).budgetStop).toBe(true)
+    await second.cleanup()
+  })
+
+  test("A4: a repeated message snapshot after reload is not double counted", async () => {
+    const storage = new Map<string, unknown>()
+    const s = sessionFor("persist_usage")
+    const event = {
+      type: "message.updated",
+      data: {
+        sessionID: s,
+        info: {
+          role: "assistant",
+          id: "msg_persisted",
+          cost: 0.5,
+          tokens: { input: 1000, output: 100, reasoning: 0, cache: { read: 500, write: 0 } },
+        },
+      },
+    }
+    const firstHarness = createBudgetHarness({ events: true, storage })
+    const first = await createSessionBudget(firstHarness.ctx, config(), "en")
+    firstHarness.events.push(event)
+    await drain(firstHarness)
+    expect(first.stats(s).usage.costUsd).toBeCloseTo(0.5, 6)
+    await first.flush?.()
+    await first.cleanup()
+
+    const secondHarness = createBudgetHarness({ events: true, storage })
+    const second = await createSessionBudget(secondHarness.ctx, config(), "en")
+    await second.ensureLoaded?.(s)
+    secondHarness.events.push(event)
+    await drain(secondHarness)
+    expect(second.stats(s).usage.costUsd).toBeCloseTo(0.5, 6)
+    expect(second.stats(s).usage.tokens.input).toBe(1000)
+    await second.cleanup()
+  })
+
+  test("A4: session.deleted clears the stored counters and a reload does not resurrect them", async () => {
+    const storage = new Map<string, unknown>()
+    const harness = createBudgetHarness({ events: true, storage })
+    const s = sessionFor("persist_deleted")
+    const first = await createSessionBudget(
+      harness.ctx,
+      config({ session: { ...DEFAULT_SESSION_GUARD, hardPromptTokens: 1000 } }),
+      "en",
+    )
+    await (harness.hooks.get("session.context") as HookCallback)(contextInput(s, 100_000))
+    await first.flush?.()
+    const key = `${SESSION_STATE_KEY_PREFIX}${s}`
+    expect(storage.has(key)).toBe(true)
+
+    harness.events.push({ type: "session.deleted", data: { sessionID: s } })
+    await drain(harness)
+    expect(storage.has(key)).toBe(false)
+    expect(first.tracked(s)).toBe(false)
+    await first.cleanup()
+
+    const reload = createBudgetHarness({ storage })
+    const second = await createSessionBudget(reload.ctx, config(), "en")
+    await second.ensureLoaded?.(s)
+    expect(second.tracked(s)).toBe(false)
+    expect(second.stats(s).persisted).toBe(false)
+    await second.cleanup()
+  })
+
+  test("A4: the stored document carries counters and usage numbers, never prompt text", async () => {
+    const storage = new Map<string, unknown>()
+    const harness = createBudgetHarness({ storage })
+    const s = sessionFor("persist_privacy")
+    const budget = await createSessionBudget(
+      harness.ctx,
+      config({ session: { ...DEFAULT_SESSION_GUARD, hardPromptTokens: 1000 } }),
+      "en",
+    )
+    const input = contextInput(s, 10_000)
+    input.messages[0]!.content[0]!.text = `SECRET_PROMPT_MARKER${"x".repeat(10_000)}`
+    await (harness.hooks.get("session.context") as HookCallback)(input)
+    await budget.flush?.()
+    const document = JSON.stringify(storage.get(`${SESSION_STATE_KEY_PREFIX}${s}`))
+    expect(document).toContain('"budgetStop":true')
+    expect(document).not.toContain("SECRET_PROMPT_MARKER")
+    await budget.cleanup()
+  })
+
+  test("A4: a storage failure is reported and marks counters partial; the hook stays fail-open", async () => {
+    const harness = createBudgetHarness()
+    const warnings: string[] = []
+    const budget = await createSessionBudget(
+      harness.ctx,
+      config({ session: { ...DEFAULT_SESSION_GUARD, hardPromptTokens: 1000 } }),
+      "en",
+      (message) => warnings.push(message),
+    )
+    const storage = harness.ctx.storage as unknown as { set: (key: string, value: unknown) => Promise<void> }
+    storage.set = async () => {
+      throw new Error("disk full")
+    }
+    const s = sessionFor("persist_fail")
+    await expect(
+      (harness.hooks.get("session.context") as HookCallback)(contextInput(s, 10_000)),
+    ).resolves.toBeUndefined()
+    await budget.flush?.()
+    expect(warnings.some((line) => line.includes("session counter persistence disabled"))).toBe(true)
+    expect(budget.stats(s).partial).toBe(true)
+    expect(budget.persistence?.()).toEqual({ available: false })
+    await budget.cleanup()
+  })
+})
+
+describe("v0.10 hardening: A5 host-agent policies", () => {
+  test("A5: includeHostAgents is opt-in and appends general/explore/fix-runner", () => {
+    const defaults = readSessionBudgetOptions(undefined, () => {})
+    expect(defaults.auditBudget.includeHostAgents).toBe(false)
+    expect(defaults.auditBudget.agents).toEqual(["empiric", "invariant"])
+
+    const expanded = readSessionBudgetOptions({ auditBudget: { includeHostAgents: true } }, () => {})
+    expect(expanded.auditBudget.includeHostAgents).toBe(true)
+    expect(expanded.auditBudget.agents).toEqual(["empiric", "invariant", ...AUDIT_HOST_AGENTS])
+
+    const explicit = readSessionBudgetOptions(
+      { auditBudget: { agents: ["general"], includeHostAgents: true } },
+      () => {},
+    )
+    expect(explicit.auditBudget.agents).toEqual(["general", "explore", "fix-runner"])
+
+    // An explicit empty list still disables the policy.
+    const disabled = readSessionBudgetOptions({ auditBudget: { agents: [], includeHostAgents: true } }, () => {})
+    expect(disabled.auditBudget.enabled).toBe(false)
+    expect(disabled.auditBudget.agents).toEqual([])
+  })
+
+  test("A5: the soft audit note reaches general only with includeHostAgents", async () => {
+    const call = (sessionID: string, index: number) => ({
+      tool: "read",
+      sessionID,
+      agent: "general",
+      messageID: "msg",
+      id: `call_${index}`,
+      input: {},
+      status: "error",
+      error: { message: "boom" },
+    })
+
+    const auditConfig = (include: boolean) =>
+      config({
+        auditBudget: {
+          ...DEFAULT_AUDIT_BUDGET,
+          enabled: true,
+          softToolCalls: 20,
+          includeHostAgents: include,
+        },
+      })
+
+    const included = createBudgetHarness()
+    const includedBudget = await createSessionBudget(included.ctx, auditConfig(true), "en")
+    const includedTool = included.hooks.get("tool.execute.after") as HookCallback
+    const includedSession = sessionFor("audit_host_yes")
+    for (let index = 0; index < 20; index += 1) await includedTool(call(includedSession, index))
+    const includedContext = contextInput(includedSession, 100)
+    await (included.hooks.get("session.context") as HookCallback)(includedContext)
+    expect(includedContext.system.some((part) => part.text.includes("[Audit budget]"))).toBe(true)
+    await includedBudget.cleanup()
+
+    const excluded = createBudgetHarness()
+    const excludedBudget = await createSessionBudget(excluded.ctx, auditConfig(false), "en")
+    const excludedTool = excluded.hooks.get("tool.execute.after") as HookCallback
+    const excludedSession = sessionFor("audit_host_no")
+    for (let index = 0; index < 20; index += 1) await excludedTool(call(excludedSession, index))
+    const excludedContext = contextInput(excludedSession, 100)
+    await (excluded.hooks.get("session.context") as HookCallback)(excludedContext)
+    expect(excludedContext.system.some((part) => part.text.includes("[Audit budget]"))).toBe(false)
+    await excludedBudget.cleanup()
+  })
+
+  test("A5: costPolicy warns for general#max once, never rewrites the model", async () => {
+    const harness = createBudgetHarness()
+    const warnings: string[] = []
+    const budget = await createSessionBudget(harness.ctx, config(), "en", (message) => warnings.push(message), {
+      costPolicy: { enabled: true, maxVariantAgents: ["orchestrator", "arbiter", "redteam"] },
+    })
+    const hook = harness.hooks.get("session.context") as HookCallback
+    const s = sessionFor("cost_host")
+    const input = {
+      ...contextInput(s, 1000),
+      agent: "general",
+      model: { providerID: "deepseek", id: "deepseek-flash", variant: "max" },
+    }
+    await hook(input)
+    const hostWarnings = warnings.filter((line) => line.includes("general uses variant"))
+    expect(hostWarnings).toHaveLength(1)
+    expect(input.model.variant).toBe("max")
+    expect(budget.stats(s).costPolicyWarnings).toBe(1)
+
+    await hook({
+      ...contextInput(s, 1000),
+      agent: "general",
+      model: { providerID: "deepseek", id: "deepseek-flash", variant: "max" },
+    })
+    expect(warnings.filter((line) => line.includes("general uses variant"))).toHaveLength(1)
+
+    // An allowlisted agent (or a non-max variant) stays silent.
+    await hook({
+      ...contextInput(s, 1000),
+      agent: "orchestrator",
+      model: { providerID: "deepseek", id: "deepseek-flash", variant: "max" },
+    })
+    await hook({
+      ...contextInput(s, 1000),
+      agent: "explore",
+      model: { providerID: "deepseek", id: "deepseek-flash", variant: "default" },
+    })
+    expect(warnings).toHaveLength(1)
+    await budget.cleanup()
+  })
+})
+
+describe("v0.10 hardening: session_stats contract", () => {
+  const counters: SessionBudgetCounters = {
+    sessionID: "ses_test",
+    requests: 2,
+    promptTokensLast: 1000,
+    promptTokensMax: 1000,
+    promptTokensMedian: 1000,
+    band: 1,
+    budgetStop: true,
+    compactions: 1,
+    compactionAttempts: 1,
+    compactionFailures: 0,
+    compactionSource: "event",
+    reminders: 1,
+    toolCalls: 2,
+    outputsCapped: 0,
+    outputCharsSaved: 0,
+    blockedTools: 3,
+    hardStopUnknown: 1,
+    compactionRequests: 1,
+    estimatePartial: true,
+    persisted: true,
+    instanceCount: 2,
+    partial: true,
+    costPolicyWarnings: 1,
+    errors: 0,
+    toolCallsByTool: { shell: 1, read: 1 },
+    toolOutputsCappedByTool: { shell: 0, read: 0 },
+    usage: {
+      source: "steps",
+      available: true,
+      partial: false,
+      costUsd: 0.01,
+      tokens: { input: 100, output: 10, reasoning: 0, cacheRead: 0, cacheWrite: 0, total: 110 },
+      cacheHitRate: 0,
+      effectiveUsdPerM: 0,
+      coldMisses: { count: 0, inputTokens: 0, costUsd: 0 },
+    },
+  }
+
+  const report: SessionBudgetReport = {
+    available: true,
+    config: config({
+      session: { ...DEFAULT_SESSION_GUARD, hardStopMode: "block" },
+      auditBudget: { ...DEFAULT_AUDIT_BUDGET, includeHostAgents: true },
+    }),
+    stats: (sessionID) => ({ ...counters, sessionID }),
+    tracked: () => true,
+    guard: () => ({
+      available: true,
+      hooksRegistered: true,
+      sessionEnabled: true,
+      toolOutputEnabled: false,
+      toolOutputTools: [],
+      compactionSource: "event",
+      eventLive: true,
+      streamFailures: 0,
+      unkeyedCalls: 0,
+    }),
+    hardStop: () => ({ mode: "block", enforced: true }),
+    autoCompact: () => ({ enabled: true, available: true }),
+    persistence: () => ({ available: true }),
+    costPolicy: { enabled: true, maxVariantAgents: ["orchestrator", "arbiter", "redteam"] },
+  }
+
+  test("reports hard-stop, persistence and host-policy fields", async () => {
+    const harness = await createHarness({ sessionBudget: report })
+    const body = await runTool(harness, "orch_uni_session_stats", { sessionID: "ses_test" })
+    expect(body.hardStopMode).toBe("block")
+    expect(body.blockedTools).toBe(3)
+    expect((body.counters as Record<string, unknown>).hardStopUnknown).toBe(1)
+    expect((body.counters as Record<string, unknown>).estimatePartial).toBe(true)
+    expect((body.counters as Record<string, unknown>).persisted).toBe(true)
+    expect((body.counters as Record<string, unknown>).instanceCount).toBe(2)
+    expect((body.counters as Record<string, unknown>).partial).toBe(true)
+    expect(body.limits).toMatchObject({
+      hardStopMode: "block",
+      hardStopEnforced: true,
+      autoCompact: { enabled: true, available: true },
+      persistence: { available: true },
+      auditBudget: { enabled: true, softToolCalls: 150, includeHostAgents: true },
+      costPolicy: { enabled: true, maxVariantAgents: ["orchestrator", "arbiter", "redteam"] },
+    })
     harness.dispose()
   })
 })

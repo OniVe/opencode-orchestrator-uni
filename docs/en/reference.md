@@ -13,6 +13,15 @@ order; a setup that fails after a registration rolls the earlier ones back, so a
 half-registered plugin leaves no listeners or callbacks behind. Guard cleanup
 aborts its event stream and waits (bounded) for an in-flight handler, and the
 journal flush is bounded too: unload cannot hang on a dead storage.
+Setup is a **singleton per location directory and plugin id**: a second setup of
+the same `ctx.location.directory` shares the first instance's registrations and
+increments a refcount instead of registering a second set of hooks, transforms,
+tools and subscriptions; the last cleanup disposes them. This is what makes the
+two package entrypoints (`exports["."]` and `exports["./server"]`, both
+`./index.ts`) safe: a host that resolves both gets one runtime instance. Because
+the key is the location directory, the **first** setup's options are the
+effective ones; a config reload that must apply new options has to release
+(cleanup) the old instance first.
 The `audit-kit` reference points at this package's per-locale `docs/<locale>/`
 directory; OpenCode lists it as an additional local directory, so agents read
 `<reference path>/call-mechanics.md` directly. The reference ships
@@ -338,7 +347,10 @@ tokens). Without `recursive` there is no `totals` field.
     "promptTokensMedian": 148900, "band": 1, "budgetStop": false, "compactions": 1,
     "compactionAttempts": 1, "compactionFailures": 0, "compactionSource": "event",
     "reminders": 2, "toolCalls": 31, "outputsCapped": 1,
-    "outputCharsSaved": 18422, "errors": 0,
+    "outputCharsSaved": 18422, "blockedTools": 0, "hardStopUnknown": 0,
+    "compactionRequests": 0, "estimatePartial": false,
+    "persisted": false, "instanceCount": 1, "partial": false,
+    "costPolicyWarnings": 0, "errors": 0,
     "toolCallsByTool": { "shell": 18, "bash": 6, "webfetch": 2, "read": 5 },
     "toolOutputsCappedByTool": { "shell": 1, "bash": 0, "webfetch": 0, "read": 0 },
     "usage": {
@@ -349,11 +361,20 @@ tokens). Without `recursive` there is no `totals` field.
       "coldMisses": { "count": 2, "inputTokens": 180000, "costUsd": 0.027 }
     }
   },
-  "limits": { "promptTokensSoft": 150000, "hardPromptTokens": 200000, "maxCompactions": 1, "maxToolOutputChars": 20000,
+  "limits": { "promptTokensSoft": 150000, "hardPromptTokens": 200000, "maxCompactions": 1,
+              "hardStopMode": "note", "hardStopEnforced": false,
+              "maxToolOutputChars": 20000,
               "costGuard": { "enabled": true, "coldMissInputTokens": 130000,
                              "coldMissCacheTokens": 20000, "coldMissPromptTokens": 150000,
-                             "maxColdMisses": 3, "maxColdCostUsd": 0.05 } },
-  "overBudget": true, "budgetStop": false, "compactionLimitReached": true, "toolsPerTurn": 2.58,
+                             "maxColdMisses": 3, "maxColdCostUsd": 0.05 },
+              "auditBudget": { "enabled": true, "softToolCalls": 150,
+                               "agents": ["empiric", "invariant"], "includeHostAgents": false },
+              "autoCompact": { "enabled": true, "available": true },
+              "persistence": { "available": true },
+              "costPolicy": { "enabled": true,
+                              "maxVariantAgents": ["orchestrator", "arbiter", "redteam"] } },
+  "overBudget": true, "budgetStop": false, "hardStopMode": "note", "blockedTools": 0,
+  "compactionLimitReached": true, "toolsPerTurn": 2.58,
   "tracked": true,
   "guard": { "available": true, "hooksRegistered": true, "sessionEnabled": true,
              "toolOutputEnabled": true,
@@ -380,11 +401,28 @@ and the field stays a normal success shape; it is never `E_NOT_FOUND`.
 
 `sessionID` may name **any session on this server**, not only a child of the caller;
 that is deliberate — the orchestrator uses the report to control every slice it runs.
-Counters are per plugin instance, and `tracked` is `true` once any event or hook
-observed the session; a `session.deleted` event forgets it. `band` is the highest
+Counters live in one plugin instance and are persisted per session in
+`ctx.storage` (`orchestrator.uni/session-state/v1/<sessionID>`): on a reload the
+stored `budgetStop`, `hardStopWarned`, `pendingHardStop`, `compactions`,
+`compactionAttempts`, `compactionRequests`, blocked/unknown counters and usage are
+merged with max/OR semantics (never added twice) before the first hook of that
+session. `persisted` says a stored record was merged, `instanceCount` is the
+number of plugin instances that contributed (the last eight are kept), and
+`partial` means persistence was unavailable or a read/write failed — the
+counters are then instance-local only.
+The document holds numbers and message ids only: no prompt text, tool arguments
+or paths. `session.deleted` removes it; a re-created session starts clean.
+`tracked` is `true` once any event or hook observed the session (or a stored
+record was loaded); a `session.deleted` event forgets it. `band` is the highest
 budget level reached (`0` below the soft threshold); `budgetStop` means the hard
 budget (`hardPromptTokens`, default 200k) was reached; it stays `true` after the
-estimate falls and the note is delivered once. `promptTokensMedian` is the
+estimate falls and the note is delivered once. `estimatePartial` is `true` when
+`session.context.tools` had an unknown shape and was left out of the estimate.
+`hardStopMode` and `blockedTools` report the effective hard-stop policy and the
+number of refused calls; `hardStopUnknown` counts write-like calls allowed
+fail-open because their destination could not be determined;
+`compactionRequests` counts host compactions requested by the soft-threshold
+policy. `promptTokensMedian` is the
 median over the last 256 requests; `toolCalls` and the per-tool counters include
 nested Code Mode calls; `toolCallsByTool` and `toolOutputsCappedByTool` split calls
 and capped outputs by the normalized tool name (namespace stripped, lower-case);
@@ -410,6 +448,14 @@ answer; a transient `session.get` failure (a lock, permission, `unknown database
 an untracked session is `E_NO_API`, a tracked one is `ok` with `session: null` and a
 `limitations` entry. Codes: `E_INPUT`, `E_NOT_FOUND`, `E_INTERNAL`, `E_NO_API`,
 `E_UNAVAILABLE` (the guard is not registered or its hooks failed), `E_ABORTED`.
+`limits.auditBudget` mirrors the effective audit policy (including
+`includeHostAgents`), `limits.autoCompact` reports whether the soft-threshold
+request is enabled and whether this host exposes `ctx.session.compact`,
+`limits.persistence` reports whether stored counters are writable, and
+`limits.costPolicy` mirrors the warning-only variant policy when the guard was
+constructed by the plugin entry. `limits.hardStopEnforced` is `true` only when
+`tool.execute.before` is actually registered; on a host without it the mode stays
+configured but degrades to `note` with a warning (never silently).
 
 `usage` is cost telemetry. Sources (`usage.source`):
 
@@ -485,16 +531,23 @@ protocol: a session is one slice, the soft prompt budget is ≤150k tokens, the
 hard stop is 200k, at most one compaction, tool output goes to a file, and a
 slice ends with a handoff.
 
-The runtime part is three hooks (`session.context`, `session.compaction`,
-`tool.execute.after`) plus a compaction-event subscription:
+The runtime part is four hooks (`session.context`, `session.compaction`,
+`tool.execute.after`, and the opt-in `tool.execute.before` for `block`/`handoff`)
+plus a compaction-event subscription:
 
-- `session.context` — estimates the prompt (system + messages) and, when it crosses
-  a budget level, adds one short reminder. The reminder is injected **once, when a
-  new level is crossed**, not on every request; within a level the text is stable,
-  so the prefix cache is not broken. Reaching `hardPromptTokens` (default 200k)
-  sets `budgetStop=true` and adds one hard note: stop collecting, write
-  handoff/state, return the result. Tools are not blocked, history is not cut and
-  no compaction is triggered.
+- `session.context` — estimates the prompt (`system + messages + input.tools`,
+  when the tools record has the declared object shape; an unknown shape is left
+  out and marks `estimatePartial`) and, when it crosses a budget level, adds one
+  short reminder. The reminder is injected **once, when a new level is crossed**,
+  not on every request; within a level the text is stable, so the prefix cache is
+  not broken. Reaching `hardPromptTokens` (default 200k) sets `budgetStop=true`
+  and adds one hard note: stop collecting, write handoff/state, return the
+  result. `sessionGuard.hardStopMode` decides whether tools stay usable (see
+  below). At the first soft-band crossing the guard also asks the host for one
+  compaction when `autoCompact` is on and `ctx.session.compact` exists; the
+  reminder is still delivered because compaction is asynchronous and lossy. A
+  missing API leaves the note path only — the plugin never emulates compaction
+  and makes no LLM call of its own.
 - compaction events — the `session.compaction` hook is registered on **every** host:
   it counts attempts (`compactionAttempts`) and sends a tentative note to the
   nearest request; the note names no compaction number and claims no limit. Only
@@ -529,15 +582,58 @@ The runtime part is three hooks (`session.context`, `session.compaction`,
 
 **Hard slice budget.** `sessionGuard.hardPromptTokens` (default **200k**; `0`
 disables it) sets `counters.budgetStop=true` when
-`estimateTokens(system + messages) >= threshold` and queues one system note for
-the next request: "Hard slice budget reached: stop collecting, write
-handoff/state, return the result; do not start new tool cycles." The note never
-repeats; if the `system` push fails, pending is kept and retried on the next
-context, while `budgetStop` is already `true`. It is a signal only: tools are
-never blocked, the history is not cut and no compaction is triggered. With
-`sessionGuard.enabled: false` the hard note and `budgetStop` do not fire.
-`hardPromptTokens < promptTokensSoft` is allowed: the hard note may arrive
-before the soft one.
+`estimateTokens(system + messages + tools) >= threshold` and queues one system
+note for the next request. `sessionGuard.hardStopMode` picks the behaviour:
+
+- `"note"` (default, v0.9 behaviour) — the note says "stop collecting, write
+  handoff/state, return the result; do not start new tool cycles". Tools are not
+  blocked, history is not cut, no compaction is triggered.
+- `"block"` — the same note plus a registered `tool.execute.before`: while
+  `budgetStop` is true (or the configured cold-miss limit is reached), expensive
+  calls are refused: `shell`, `bash`, `read`, `execute`, `subagent`, write/edit
+  to non-artifact paths, and MCP/browse tools (`mcp*`, `browse*`, and names
+  starting with a configured MCP server prefix such as `context7_`). Allowed:
+  `orch_uni.*` (including the flat `orch_uni_*` alias), `question`, and writes to
+  artifact paths — `reports/**`, `docs/planning/**/*.md`, artifact files inside an
+  `audit-*` directory, and root-level `case-*`, `risks-*`, `handoff-*`,
+  `decisions-*`, `state.md`. The path decision reuses the write guard's rules, so
+  the hard stop and the edit contract cannot disagree. A write-like call whose
+  destination cannot be determined is **allowed fail-open** and counted in
+  `hardStopUnknown` — never silently blocked.
+- `"handoff"` — `block` with a stronger note ("close the slice now: handoff/state,
+  pin decisions and risks; do not start new cycles"). The refusal text names the
+  mode.
+
+The note never repeats; if the `system` push fails, pending is kept and retried on
+the next context, while `budgetStop` is already `true`. `blockedTools` counts
+refused calls. With `sessionGuard.enabled: false` the hard note and `budgetStop`
+do not fire and no before-hook is registered. `hardPromptTokens <
+promptTokensSoft` is allowed: the hard note may arrive before the soft one. A
+host without `tool.execute.before` (or whose registration fails) keeps the note
+and reports `limits.hardStopEnforced: false` with one warning: the mode never
+silently pretends to block. The refusal is an ordinary hook error, so it is the
+host that aborts the call; the guard still writes the block/unknown counters and
+stays fail-open on its own errors.
+
+**Auto-compaction.** `sessionGuard.autoCompact` (default `true`) requests one host
+compaction via `ctx.session.compact({ sessionID })` when the first soft band is
+crossed, unless `maxCompactions` is already reached. The request is asynchronous:
+the reminder still goes out, `compactionRequests` records it, and
+`limits.autoCompact.available` says whether the host API existed. `false`
+disables the request but keeps the reminder. A failing request increments
+`errors` and emits a warning; it never fails the context hook.
+
+**Persisted counters.** `budgetStop`, `hardStopWarned`, `pendingHardStop`,
+`compactions`, `compactionAttempts`, `compactionRequests`, the auto-compaction
+flag, blocked/unknown counters and the usage aggregate (with the last 64 message
+snapshots for reload deduplication) are stored per session. A repeat setup or a
+later process merges the document with max/OR — a reload cannot reset
+`budgetStop` or double count a repeated message. The snapshot window is bounded:
+a redelivery older than the last 64 messages can be counted again after a reload
+(fail-open in the direction of counting). The same document is removed by
+`session.deleted`; a storage error disables persistence with one warning and
+marks reports `partial`. This is separate from the event journal and stores no
+prompt text.
 
 `maxCompactions: 0` disables the compaction limit. `guard.toolOutputEnabled` is
 `true` only when the private root was created **and** the effective tool list is
@@ -553,14 +649,26 @@ part can be disabled with its `enabled` flag:
     {
       "package": "opencode-orchestrator-uni",
       "options": {
-        "sessionGuard": { "enabled": true, "promptTokensSoft": 150000, "hardPromptTokens": 200000, "maxCompactions": 1 },
+        "sessionGuard": {
+          "enabled": true,
+          "promptTokensSoft": 150000,
+          "hardPromptTokens": 200000,
+          "maxCompactions": 1,
+          "hardStopMode": "note",
+          "autoCompact": true
+        },
         "toolOutputGuard": {
           "enabled": true,
           "maxChars": 20000,
           "headChars": 4000,
           "tools": ["shell", "bash", "webfetch"]
         },
-        "auditBudget": { "enabled": true, "softToolCalls": 150, "agents": ["empiric", "invariant"] },
+        "auditBudget": {
+          "enabled": true,
+          "softToolCalls": 150,
+          "agents": ["empiric", "invariant"],
+          "includeHostAgents": false
+        },
         "costGuard": {
           "enabled": true,
           "coldMissInputTokens": 130000,
@@ -616,9 +724,12 @@ system note for the next context request: "stop collecting, mark `not_verified`,
 submit the SGR". It is delivered once per session, needs no compaction and works
 even with `sessionGuard.enabled = false`; it never blocks a tool call and never
 changes the result shape. Configuration: `{ "enabled": true, "softToolCalls": 150,
-"agents": ["empiric", "invariant"] }`; agent names accept the legacy `audit-`
-prefix and the `-d` suffix. An empty list disables the budget with a warning;
-invalid values fall back to the default with a warning.
+"agents": ["empiric", "invariant"], "includeHostAgents": false }`; agent names accept
+the legacy `audit-` prefix and the `-d` suffix. The default stays the audit pair;
+`includeHostAgents: true` appends `general`, `explore` and `fix-runner` (or list
+them explicitly in `agents`) so host work also gets the soft note — opt-in, never
+a block. An empty list disables the budget with a warning; invalid values fall
+back to the default with a warning.
 
 **Cost and the cold cache.** `options.costGuard` (defaults: `{ "enabled": true,
 "coldMissInputTokens": 130000, "coldMissCacheTokens": 20000,
@@ -634,6 +745,16 @@ the metrics but disables the note; `0` in
 `maxColdMisses`/`maxColdCostUsd` disables that trigger. Delivery is journaled as
 `cost-note` (counts and cost only, no prompt text or paths). Tools are never
 blocked.
+
+**Cost policy (warning-only).** `options.costPolicy` warns at setup for kit agents
+whose configured model uses variant `"max"` outside `maxVariantAgents`, and at
+request time for **every** agent — including host agents such as `general` and
+`explore` — whose final request model (`session.context.model`) uses `"max"` while
+the agent is not allowlisted. Each agent is warned once per plugin instance;
+`counters.costPolicyWarnings` counts the runtime warnings. The model is never
+rewritten: the policy only writes a log line, so host configuration keeps the
+model it asked for. Default:
+`{ "enabled": true, "maxVariantAgents": ["orchestrator", "arbiter", "redteam"] }`.
 
 **How to measure.** Per session, `tools.orch_uni.session_stats` returns
 `counters.toolCalls`, `counters.requests`, `counters.toolCallsByTool`,
@@ -787,8 +908,11 @@ overriding the plugin-provided definitions.
 - One runtime dependency: [`gray-matter`](https://www.npmjs.com/package/gray-matter)
   for frontmatter parsing. OpenCode installs package plugin dependencies automatically.
 - Plugin id: `orchestrator.uni`.
-- The package loads directly from TypeScript: `exports` points at `index.ts`.
-  There is no build step and no `dist/` (same pattern as `@opencode/plugin-figma`).
+- The package loads directly from TypeScript: `exports["."]` and
+  `exports["./server"]` both point at `index.ts`. There is no build step and no
+  `dist/` (same pattern as `@opencode/plugin-figma`). Both specifiers resolve to
+  the same module; the singleton setup (location directory + plugin id) makes a
+  double load harmless — the second caller shares the first registrations.
 - Ships only the files listed in `package.json#files`: `index.ts`, `lib/`, `schemas/`,
   `agents/`, `docs/`, `README.md`, `README.ru.md`, `LICENSE`.
 

@@ -7,6 +7,10 @@
  * Real end-to-end loading is verified separately against a live server.
  */
 import { afterEach, describe, expect, test } from "bun:test"
+import { readFile } from "node:fs/promises"
+import { tmpdir } from "node:os"
+import path from "node:path"
+import { fileURLToPath } from "node:url"
 import plugin, {
   DEFAULT_COST_POLICY,
   DOCS_DIRECTORY,
@@ -79,6 +83,17 @@ interface CommandDraft {
   }) => Promise<void>
 }
 
+/**
+ * Unique location per harness. The plugin registry is keyed by
+ * `ctx.location.directory` (B1), so every test must look like its own project;
+ * reusing `process.cwd()` would make all tests share one setup.
+ */
+let harnessLocations = 0
+function uniqueHarnessDirectory(): string {
+  harnessLocations += 1
+  return path.join(tmpdir(), `plugin-location-${process.pid}-${harnessLocations}`)
+}
+
 function createHarness(
   options?: unknown,
   faults: {
@@ -88,6 +103,7 @@ function createHarness(
     readonly failingPrompt?: boolean
     readonly failingToolTransform?: boolean
   } = {},
+  directory: string = uniqueHarnessDirectory(),
 ) {
   const agents = new Map<string, AgentDraft>()
   const references = new Map<string, unknown>()
@@ -105,6 +121,10 @@ function createHarness(
   let agentTransformDisposals = 0
   let referenceTransformDisposals = 0
   let toolTransformDisposals = 0
+  let agentTransformRegistrations = 0
+  let referenceTransformRegistrations = 0
+  let toolTransformRegistrations = 0
+  let commandTransformRegistrations = 0
   const agentEditor = {
     list: () => [...agents.values()],
     get: (id: string) => agents.get(id),
@@ -143,7 +163,7 @@ function createHarness(
   }
   const ctx = {
     options,
-    location: { directory: process.cwd() },
+    location: { directory },
     storage: {
       get: async (key: string) => storage.get(key),
       set: async (key: string, value: unknown) => {
@@ -166,7 +186,7 @@ function createHarness(
       },
     },
     session: {
-      get: async () => ({ location: { directory: process.cwd() } }),
+      get: async () => ({ location: { directory } }),
       prompt: async (input: unknown) => {
         if (faults.failingPrompt === true) throw new Error("prompt failed")
         prompts.push(input)
@@ -190,6 +210,7 @@ function createHarness(
     command: {
       transform: async (callback: (editor: typeof commandEditor) => void) => {
         if (faults.failingCommands) throw new Error("command transform failed")
+        commandTransformRegistrations += 1
         callback(commandEditor)
         return {
           dispose: async () => {
@@ -198,7 +219,7 @@ function createHarness(
           },
         }
       },
-      list: async () => ({ location: { directory: process.cwd() }, data: [...commands.values()] }),
+      list: async () => ({ location: { directory }, data: [...commands.values()] }),
     },
     tool: {
       hook: async (name: string, callback: unknown) => {
@@ -207,6 +228,7 @@ function createHarness(
       },
       transform: async (callback: (editor: unknown) => void) => {
         if (faults.failingToolTransform === true) throw new Error("tool transform failed")
+        toolTransformRegistrations += 1
         callback({
           namespace: () => {},
           add: (tool: { name: string; options?: { namespace?: string } }) => {
@@ -230,6 +252,7 @@ function createHarness(
     },
     agent: {
       transform: async (callback: (editor: typeof agentEditor) => void) => {
+        agentTransformRegistrations += 1
         callback(agentEditor)
         return {
           dispose: async () => {
@@ -241,6 +264,7 @@ function createHarness(
     },
     reference: {
       transform: async (callback: (editor: typeof referenceEditor) => void) => {
+        referenceTransformRegistrations += 1
         callback(referenceEditor)
         return {
           dispose: async () => {
@@ -277,6 +301,17 @@ function createHarness(
     },
     get toolTransformDisposals() {
       return toolTransformDisposals
+    },
+    get registrations() {
+      return {
+        agent: agentTransformRegistrations,
+        reference: referenceTransformRegistrations,
+        tool: toolTransformRegistrations,
+        command: commandTransformRegistrations,
+        sessionHooks: [...sessionHooks.values()].reduce((sum, list) => sum + list.length, 0),
+        toolHooks: [...toolHooks.values()].reduce((sum, list) => sum + list.length, 0),
+        permissionHooks: [...permissionHooks.values()].reduce((sum, list) => sum + list.length, 0),
+      }
     },
     get disposalOrder() {
       return disposalOrder
@@ -374,6 +409,106 @@ describe("opencode-orchestrator-uni", () => {
   test("exports a V2 plugin definition", () => {
     expect(plugin.id).toBe(PLUGIN_ID)
     expect(typeof plugin.setup).toBe("function")
+  })
+
+  test("B2: `.` and `./server` resolve to one module and one plugin id", async () => {
+    const root = fileURLToPath(new URL("..", import.meta.url))
+    const manifest = JSON.parse(await readFile(path.join(root, "package.json"), "utf8")) as {
+      exports?: Record<string, string>
+    }
+    expect(manifest.exports?.["."]).toBe("./index.ts")
+    expect(manifest.exports?.["./server"]).toBe("./index.ts")
+    const meta = import.meta as ImportMeta & { resolve: (specifier: string) => string }
+    expect(meta.resolve("opencode-orchestrator-uni/server")).toBe(meta.resolve("opencode-orchestrator-uni"))
+    const server = (await import("opencode-orchestrator-uni/server")) as { default: { id?: string } }
+    expect(server.default.id).toBe(PLUGIN_ID)
+  })
+
+  test("B1: double setup of one location shares a single registration set and refcounted cleanup", async () => {
+    const harness = createHarness()
+    const first = await plugin.setup(harness.ctx)
+    const registered = harness.registrations
+    expect(registered.agent).toBe(1)
+    expect(registered.reference).toBe(1)
+    expect(registered.tool).toBe(1)
+    expect(registered.command).toBe(1)
+    const signals = harness.subscriptionSignals.length
+    expect(signals).toBeGreaterThan(0)
+
+    const second = await plugin.setup(harness.ctx)
+    expect(harness.registrations).toEqual(registered)
+    expect(harness.subscriptionSignals).toHaveLength(signals)
+
+    await first()
+    await first()
+    expect(harness.aborted).toBe(false)
+    await second()
+    expect(harness.aborted).toBe(true)
+
+    // The last cleanup released the registry: a later setup registers afresh.
+    const third = await plugin.setup(harness.ctx)
+    expect(harness.registrations.agent).toBe(registered.agent + 1)
+    await third()
+  })
+
+  test("B1: different locations get independent instances", async () => {
+    const left = createHarness()
+    const right = createHarness()
+    const leftCleanup = await plugin.setup(left.ctx)
+    const rightCleanup = await plugin.setup(right.ctx)
+    expect(left.registrations.agent).toBe(1)
+    expect(right.registrations.agent).toBe(1)
+    expect(left.subscriptionSignals.length).toBeGreaterThan(0)
+    expect(right.subscriptionSignals.length).toBeGreaterThan(0)
+
+    await leftCleanup()
+    expect(left.aborted).toBe(true)
+    expect(right.aborted).toBe(false)
+    await rightCleanup()
+    expect(right.aborted).toBe(true)
+  })
+
+  test("B1: a failed setup clears the registry entry", async () => {
+    const directory = uniqueHarnessDirectory()
+    const broken = createHarness({}, { failingCommands: true }, directory)
+    await expect(plugin.setup(broken.ctx)).rejects.toThrow("command transform failed")
+
+    // A fresh setup of the same location must register instead of replaying the
+    // cached rejection.
+    const healthy = createHarness({}, {}, directory)
+    const cleanup = await plugin.setup(healthy.ctx)
+    pendingCleanups.push(cleanup)
+    expect(healthy.registrations.agent).toBe(1)
+    expect(healthy.aborted).toBe(false)
+    expect(broken.aborted).toBe(true)
+  })
+
+  test("A5: setup passes costPolicy to the guard; general#max warns at request time, model unchanged", async () => {
+    const harness = createHarness()
+    const cleanup = await plugin.setup(harness.ctx)
+    const contexts = harness.sessionHooks.get("context") ?? []
+    expect(contexts.length).toBeGreaterThan(0)
+    const input = {
+      sessionID: "ses_host_policy",
+      agent: "general",
+      model: { providerID: "deepseek", id: "deepseek-flash", variant: "max" },
+      system: [] as { type: "text"; text: string }[],
+      messages: [] as unknown[],
+      tools: {},
+    }
+    const warnings: string[] = []
+    const original = console.warn
+    console.warn = (...args: unknown[]) => {
+      warnings.push(args.map((arg) => String(arg)).join(" "))
+    }
+    try {
+      for (const context of contexts) await (context as (input: unknown) => Promise<void> | void)(input)
+    } finally {
+      console.warn = original
+    }
+    expect(warnings.some((line) => line.includes("general uses variant"))).toBe(true)
+    expect(input.model.variant).toBe("max")
+    await cleanup()
   })
 
   for (const locale of ["ru", "en"] as const) {
