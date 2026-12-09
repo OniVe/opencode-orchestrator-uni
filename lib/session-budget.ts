@@ -73,7 +73,7 @@ import type { Locale } from "../index"
 import type { EventJournal } from "./event-journal"
 import { encodeStorageKeySegment } from "./storage-keys"
 import { withStorageLock } from "./storage-lock"
-import { decideEdit } from "./write-guard"
+import { ARTIFACT_FILE, decideEdit, SOURCE_ROOTS } from "./write-guard"
 
 /**
  * How a reached hard slice budget is handled: `note` keeps the v0.9 behaviour
@@ -1821,26 +1821,6 @@ const HARD_STOP_WRITERS: ReadonlySet<string> = new Set(["write", "edit", "patch"
 /** `apply_patch` carries the destination inside the patch text: never inspectable, always refused. */
 const HARD_STOP_PATCH_TOOL = "apply_patch"
 
-/**
- * Source roots that win over a later artifact directory in the degraded shape;
- * mirrors the write guard's `SOURCE_ROOTS` (`lib/write-guard.ts`), because the
- * hard stop and the edit contract must not disagree.
- */
-const HARD_STOP_SOURCE_ROOTS: ReadonlySet<string> = new Set([
-  "src",
-  "lib",
-  "test",
-  "tests",
-  "agents",
-  "tools",
-  "schemas",
-  "eval",
-  ".github",
-])
-
-/** Artifact file names allowed inside an `audit-*` directory; mirrors the write guard's `ARTIFACT_FILE`. */
-const HARD_STOP_ARTIFACT_FILE = /^(?:case-.*|risks-.*|handoff-.*|decisions-.*|state)\.md$/
-
 /** Input keys that carry a write destination in the host builds seen so far. */
 const TOOL_PATH_KEYS = [
   "filePath",
@@ -1992,10 +1972,10 @@ function artifactShapeDecision(normalized: string): boolean {
     if (segment === "docs") {
       return segments[index + 1]?.toLowerCase() === "planning" && last.toLowerCase().endsWith(".md")
     }
-    if (HARD_STOP_SOURCE_ROOTS.has(segment)) return false
+    if (SOURCE_ROOTS.has(segment)) return false
   }
   const inAuditDirectory = segments.slice(0, -1).some((segment) => segment.toLowerCase().startsWith("audit-"))
-  return inAuditDirectory && HARD_STOP_ARTIFACT_FILE.test(last.toLowerCase())
+  return inAuditDirectory && ARTIFACT_FILE.test(last.toLowerCase())
 }
 
 /**

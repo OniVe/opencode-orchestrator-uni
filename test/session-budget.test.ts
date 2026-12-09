@@ -61,6 +61,7 @@ import {
   toolResultText,
 } from "../lib/session-budget"
 import { MAX_SESSION_INDEX_ENTRIES } from "../lib/tools"
+import { SOURCE_ROOTS } from "../lib/write-guard"
 import { createHarness, memoryStorage, runTool } from "./support/harness"
 
 type HookCallback = (input: unknown) => unknown
@@ -6017,19 +6018,24 @@ describe("R2 hardening", () => {
     await second.cleanup()
   })
 
-  test("E-M4: loaded session ids stay bounded at 200k lookups", async () => {
+  test("E-M4: loaded session ids stay bounded by the configured LRU", async () => {
     const harness = createBudgetHarness()
     // No storage: the lookup marks the id as "seen" without creating a state.
     delete (harness.ctx as unknown as { storage?: unknown }).storage
-    const budget = await createSessionBudget(harness.ctx, config(), "en")
-    for (let index = 0; index < 200_000; index += 1) {
+    // The bound itself is the property: a small cap makes a leak visible without
+    // paying for 200k `await` round-trips (that volume exceeded the 5 s default
+    // and made `verify:kit` flaky).
+    const budget = await createSessionBudget(harness.ctx, config(), "en", () => {}, {
+      bounds: { maxLoadedSessions: 64 },
+    })
+    for (let index = 0; index < 2_000; index += 1) {
       await budget.ensureLoaded?.(`ses_bulk_${index}`)
     }
     const memory = budget.memory?.()
     expect(memory).toBeDefined()
-    expect(memory?.maxLoadedSessions).toBe(20_000)
-    expect(memory?.loadedSessions).toBe(20_000)
-    expect(memory?.loadedSessions).toBeLessThan(200_000)
+    expect(memory?.maxLoadedSessions).toBe(64)
+    expect(memory?.loadedSessions).toBe(64)
+    expect(memory?.loadedSessions).toBeLessThan(2_000)
     await budget.cleanup()
   })
 
@@ -6248,6 +6254,27 @@ describe("R2 hardening", () => {
     expect(shape(`${moved}/reports/../src/x.ts`)).toMatchObject({ action: "block", unknownPath: false })
     expect(classifyHardStopTool("write", { filePath: `${moved}/src/reports/x.md` }, moved).action).toBe("block")
     expect(classifyHardStopTool("write", { filePath: `${moved}/reports/x.md` }, moved).action).toBe("allow")
+  })
+
+  test("R4-N1: the degraded shape shares the write guard's roots and artifact regex", () => {
+    const dir = path.join(tmpdir(), "hard-stop-r4-n1")
+    const moved = path.join(tmpdir(), "hard-stop-moved-r4-n1").replaceAll("\\", "/")
+    // Same absolute path, two location branches: `locationKnown: false` checks the
+    // artifact shape against the fallback `dir`, `locationKnown: true` resolves it
+    // against the moved session directory with the write guard's exact contract.
+    const degraded = (rel: string) => classifyHardStopTool("write", { filePath: `${moved}/${rel}` }, dir, [], false)
+    const known = (rel: string) => classifyHardStopTool("write", { filePath: `${moved}/${rel}` }, moved)
+
+    // `packages/` is a plausible future source root (monorepos). Whatever the
+    // shared set says about it, both branches must agree instead of drifting.
+    expect(degraded("packages/reports/x").action).toBe(known("packages/reports/x").action)
+    // One shared `SOURCE_ROOTS` set: every root wins over a later artifact
+    // directory in both branches, never only in the known one.
+    for (const root of SOURCE_ROOTS) {
+      const rel = `${root}/reports/x.md`
+      expect(known(rel).action, root).toBe("block")
+      expect(degraded(rel).action, root).toBe("block")
+    }
   })
 
   test("E-M10: a failed location lookup does not block an absolute artifact path", async () => {
