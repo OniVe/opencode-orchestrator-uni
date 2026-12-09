@@ -325,7 +325,12 @@ describe("options", () => {
   test("defaults are used when no options are given", () => {
     const warnings: string[] = []
     const parsed = readSessionBudgetOptions(undefined, (message) => warnings.push(message))
-    expect(parsed).toEqual(config())
+    // Literal values, not the exported constant: a changed default must fail here.
+    expect(parsed.session.promptTokensSoft).toBe(150_000)
+    expect(parsed.session.maxCompactions).toBe(1)
+    expect(parsed.toolOutput.maxChars).toBe(20_000)
+    expect(parsed.auditBudget.softToolCalls).toBe(150)
+    expect(parsed.costGuard.maxColdMisses).toBe(3)
     expect(warnings).toEqual([])
   })
 
@@ -3736,6 +3741,71 @@ describe("private output root", () => {
     }
   })
 
+  test("E-N2: a sweep keeps the root of a live second instance in the same process", async () => {
+    const base = await mkdtemp(path.join(tmpdir(), "audit-sweep-live-"))
+    const old = new Date(Date.now() - DEFAULT_OUTPUT_ROOT_MAX_AGE_MS - 60 * 60 * 1000)
+    const rootOf = (suffix: string) => path.join(base, `${OUTPUT_ROOT_PREFIX}${process.pid}-${suffix}`)
+    const rootA = rootOf("a")
+    const rootB = rootOf("b")
+    const deadRoot = rootOf("dead")
+    const previous = { TMPDIR: process.env.TMPDIR, TMP: process.env.TMP, TEMP: process.env.TEMP }
+    let budgetA: SessionBudget | undefined
+    let budgetB: SessionBudget | undefined
+    try {
+      await mkdir(rootA, { mode: 0o700 })
+      await mkdir(rootB, { mode: 0o700 })
+      // A second instance's live root, idle for longer than the sweep limit.
+      await utimes(rootA, old, old)
+      process.env.TMPDIR = base
+      process.env.TMP = base
+      process.env.TEMP = base
+      expect(path.resolve(tmpdir())).toBe(base)
+
+      const harnessA = createBudgetHarness()
+      budgetA = await createSessionBudget(harnessA.ctx, capConfig, "en", () => {}, {
+        createOutputRoot: async () => rootA,
+      })
+      expect(budgetA.guard().toolOutputEnabled).toBe(true)
+
+      // Instance B runs its setup sweep over the shared temp directory.
+      const harnessB = createBudgetHarness()
+      budgetB = await createSessionBudget(harnessB.ctx, capConfig, "en", () => {}, {
+        createOutputRoot: async () => rootB,
+      })
+      expect(budgetB.guard().toolOutputEnabled).toBe(true)
+      await expect(stat(rootA)).resolves.toBeDefined()
+
+      // A same-PID root nobody registered is a leftover of a dead instance and
+      // is swept by age; the two live roots stay.
+      await mkdir(deadRoot, { mode: 0o700 })
+      await utimes(deadRoot, old, old)
+      const swept = await sweepStaleOutputRoots({ directory: base, maxAgeMs: DEFAULT_OUTPUT_ROOT_MAX_AGE_MS })
+      expect(swept.removed).toContain(path.basename(deadRoot))
+      await expect(stat(rootA)).resolves.toBeDefined()
+      await expect(stat(rootB)).resolves.toBeDefined()
+
+      // Cleanup unregisters and removes A; a later leftover of the same name
+      // class is no longer protected and can be swept.
+      await budgetA.cleanup()
+      budgetA = undefined
+      await expect(stat(rootA)).rejects.toThrow()
+      await mkdir(rootA, { mode: 0o700 })
+      await utimes(rootA, old, old)
+      const after = await sweepStaleOutputRoots({ directory: base, maxAgeMs: DEFAULT_OUTPUT_ROOT_MAX_AGE_MS })
+      expect(after.removed).toContain(path.basename(rootA))
+      await expect(stat(rootB)).resolves.toBeDefined()
+    } finally {
+      await budgetA?.cleanup()
+      await budgetB?.cleanup()
+      for (const key of ["TMPDIR", "TMP", "TEMP"] as const) {
+        const value = previous[key]
+        if (value === undefined) delete process.env[key]
+        else process.env[key] = value
+      }
+      await rm(base, { recursive: true, force: true })
+    }
+  })
+
   test("cleanup removes the private root", async () => {
     const root = await mkdtemp(path.join(tmpdir(), "audit-cleanup-root-"))
     const harness = createBudgetHarness()
@@ -4844,6 +4914,45 @@ describe("v0.10 hardening: A3 auto-compaction", () => {
     await Promise.resolve()
     expect(requested).toHaveLength(1)
     expect(budget.stats(s).compactionRequests).toBe(1)
+    await budget.cleanup()
+  })
+
+  test("N2: autoCompact does not request another compaction once the limit is reached", async () => {
+    const requested: string[] = []
+    const harness = createBudgetHarness({
+      events: true,
+      sessionCompact: async (input) => {
+        requested.push(input.sessionID)
+        return {}
+      },
+    })
+    const budget = await createSessionBudget(
+      harness.ctx,
+      config({
+        session: {
+          ...DEFAULT_SESSION_GUARD,
+          promptTokensSoft: 1000,
+          hardPromptTokens: 0,
+          autoCompact: true,
+          maxCompactions: 1,
+        },
+      }),
+      "en",
+    )
+    const s = sessionFor("autocompact_limit")
+    // A confirmed compaction already used the only allowed one.
+    harness.events.push({ id: "evt_limit_1", type: "session.compaction.ended", data: { sessionID: s } })
+    await drain(harness)
+    expect(budget.stats(s).compactions).toBe(1)
+    expect(compactionLimitReached(budget.config, budget.stats(s).compactions)).toBe(true)
+
+    const input = contextInput(s, 5000)
+    await (harness.hooks.get("session.context") as HookCallback)(input)
+    await Promise.resolve()
+    expect(requested).toEqual([])
+    expect(budget.stats(s).compactionRequests).toBe(0)
+    // The close-the-slice reminder is still delivered; only the host request is withheld.
+    expect(input.system.some((part) => part.text.includes("level 1×1k"))).toBe(true)
     await budget.cleanup()
   })
 
@@ -6056,6 +6165,25 @@ describe("R2 hardening", () => {
     expect(head).toHaveLength(4000)
     expect(head).toBe("h".repeat(4000))
     await budget.cleanup()
+  })
+
+  test("I-N1: the degraded shape refuses `..` segments and bare artifact files", () => {
+    const dir = path.join(tmpdir(), "hard-stop-i-n1")
+    const moved = path.join(tmpdir(), "hard-stop-moved").replaceAll("\\", "/")
+    const shape = (file: string) => classifyHardStopTool("write", { filePath: file }, dir, [], false)
+
+    // An artifact directory in front does not legitimize the `..` escape.
+    expect(shape(`${moved}/reports/../src/x.ts`)).toMatchObject({ action: "block", unknownPath: false })
+    // Without the location root a bare artifact file name says nothing about its directory.
+    expect(shape(`${moved}/src/state.md`)).toMatchObject({ action: "block", unknownPath: false })
+    expect(shape(`${moved}/handoff-1.md`)).toMatchObject({ action: "block", unknownPath: false })
+    // Real artifact locations stay fail-open and counted.
+    expect(shape(`${moved}/reports/x.md`)).toMatchObject({ action: "allow", unknownPath: true })
+    expect(shape(`${moved}/docs/planning/x.md`)).toMatchObject({ action: "allow", unknownPath: true })
+    expect(shape(`${moved}/audit-1/x.md`)).toMatchObject({ action: "allow", unknownPath: true })
+    // The known-location branch and `decideEdit` are unchanged.
+    expect(classifyHardStopTool("write", { filePath: "state.md" }, dir).action).toBe("allow")
+    expect(classifyHardStopTool("write", { filePath: "reports/../src/x.ts" }, dir).action).toBe("block")
   })
 
   test("E-M10: a failed location lookup does not block an absolute artifact path", async () => {

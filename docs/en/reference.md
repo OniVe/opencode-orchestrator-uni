@@ -380,7 +380,11 @@ The index loads and flushes under a per-key lock and merges the stored children
 with the local ones (union, local wins; a `session.deleted` child is a bounded
 tombstone), so a second instance or a reload cannot drop entries. A storage read
 that does not answer at setup is bounded (1 s by default): the index starts
-empty with `partial: true` instead of hanging plugin setup.
+empty with `partial: true` instead of hanging plugin setup. The same bound
+applies to the read that precedes a flush: if it times out or fails, the flush
+writes **nothing** (a local-only write would overwrite the other instance's
+children), the index stays dirty and reports `partial: true`, and the next flush
+retries the union.
 
 `E_INPUT` for malformed arguments, `E_NOT_FOUND` when the parent session does not exist,
 `E_ABORTED` when the session is stopped, `E_TIMEOUT` when `session.list` or
@@ -716,11 +720,13 @@ plus a compaction-event subscription:
   disables itself with a warning (fail-open: results are untouched). The PID in
   the prefix lets setup sweep other `opencode-tool-output-*` roots older than
   `toolOutputGuard.tempRootMaxAgeHours` (default **24**; `0` disables): the
-  current root, roots whose PID belongs to another live process, fresh roots and
-  symlinks/junctions (checked with `lstat`, never followed) are kept. A root
-  that carries this process's PID but is not the current root is a leftover of
-  an earlier instance and follows the age rule, so it cannot survive every
-  sweep. A sweep or cleanup failure is
+  current root, roots registered by a live plugin instance of the same process
+  (independent locations get independent instances, so the PID alone cannot tell
+  them apart), roots whose PID belongs to another live process, fresh roots and
+  symlinks/junctions (checked with `lstat`, never followed) are kept. Cleanup
+  unregisters the root; a root that carries this process's PID but is neither
+  current nor registered is a leftover of an earlier instance and follows the
+  age rule, so it cannot survive every sweep. A sweep or cleanup failure is
   a warning, never a setup failure; a root left by a failed cleanup is removed by
   the next sweep. Session directories (`s-<uuid>`) and files
   (`c-<uuid>.txt`, written with `wx`) are random, and each `realpath` is proven
@@ -762,8 +768,11 @@ note for the next request. `sessionGuard.hardStopMode` picks the behaviour:
   absolute path is checked after the stop (the write guard's moved-session
   rule), so a moved session can hand off in its new location. A missing or
   timed-out lookup falls back to the setup location with one warning; an absolute
-  artifact path is then accepted by shape and counted in `hardStopUnknown`
-  (fail-open), while a non-artifact absolute path stays refused. A write-like
+  path is then accepted by artifact **location** shape (`reports/`, `audit-*`,
+  `docs/planning/*.md`) or as an artifact file at the root of the fallback
+  location, and counted in `hardStopUnknown` (fail-open); a non-artifact
+  absolute path, a bare artifact file elsewhere (`src/state.md`) and any `..`
+  segment stay refused. A write-like
   call whose destination cannot be determined at all is **allowed fail-open** and
   counted in `hardStopUnknown` — never silently blocked.
 - `"handoff"` — `block` with a stronger note ("close the slice now: handoff/state,

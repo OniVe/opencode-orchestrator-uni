@@ -663,7 +663,7 @@ export interface SessionIndexState {
   readonly maxEntries: number
   /** Entries dropped by the cap (newest entries are kept). */
   readonly evicted: number
-  /** `true` when some indexed children were dropped or the stored index could not be read in time. */
+  /** `true` when children were dropped or a stored read (load or flush) failed or timed out. */
   readonly partial: boolean
   /** Alias of `partial` with the listing vocabulary (`sessions` uses `truncated`). */
   readonly truncated: boolean
@@ -689,8 +689,10 @@ export interface SessionIndexState {
  * cleanup flushes on unload). A flush is a per-key locked union merge with the
  * stored document (local entries win, `session.deleted` leaves a bounded
  * tombstone), so a second instance or a stale in-memory view cannot drop
- * entries. Load, flush and the tool's session calls are bounded: a dead storage
- * never hangs setup or a tool, and the index reports `partial: true` instead.
+ * entries. A flush whose stored read fails or times out writes nothing, keeps
+ * the index dirty for the next retry and reports `partial: true`: the local map
+ * alone would overwrite the other instance's children. Load, flush and the
+ * tool's session calls are bounded: a dead storage never hangs setup or a tool.
  *
  * Limits are reported by the tool (`authoritative: false` + `limitations`):
  * sessions created before the plugin started are not indexed, the index is not
@@ -707,6 +709,8 @@ export class SessionIndex {
   private loaded = false
   private loading: Promise<void> | undefined
   private loadTimedOut = false
+  /** A flush could not read the stored document: the write is deferred, never local-only. */
+  private persistReadFailed = false
   private dirty = false
   private evicted = 0
   private timer: ReturnType<typeof setTimeout> | undefined
@@ -781,7 +785,8 @@ export class SessionIndex {
    * The stored document is merged with the local entries (union; local wins;
    * explicit forgets are tombstones), so a second instance or an earlier write
    * cannot drop children this instance knows about. Both storage calls are
-   * bounded: a dead storage leaves the index dirty for the next attempt.
+   * bounded: a read failure skips the write (the union is unknown) and a write
+   * failure keeps the index dirty; either way the next flush retries.
    */
   async flush(): Promise<void> {
     if (this.timer !== undefined) {
@@ -805,11 +810,18 @@ export class SessionIndex {
   private async persistOnce(): Promise<void> {
     try {
       await withStorageLock(SESSION_INDEX_KEY, async () => {
-        const stored = await boundedWait(
-          this.storage.get(SESSION_INDEX_KEY),
-          this.timeoutMs,
-          "session index read",
-        ).catch(() => undefined)
+        let stored: unknown
+        try {
+          stored = await boundedWait(this.storage.get(SESSION_INDEX_KEY), this.timeoutMs, "session index read")
+        } catch {
+          // The stored union is unavailable: writing the local map alone would
+          // drop the children another instance stored. Keep the index dirty for
+          // the next flush and report `partial` until a read succeeds.
+          this.persistReadFailed = true
+          this.dirty = true
+          return
+        }
+        this.persistReadFailed = false
         const merged = new Map<string, string>()
         if (typeof stored === "object" && stored !== null && !Array.isArray(stored)) {
           const children = (stored as { children?: unknown }).children
@@ -894,7 +906,7 @@ export class SessionIndex {
   }
 
   get state(): SessionIndexState {
-    const partial = this.evicted > 0 || this.loadTimedOut
+    const partial = this.evicted > 0 || this.loadTimedOut || this.persistReadFailed
     return {
       size: this.entries.size,
       maxEntries: this.maxEntries,

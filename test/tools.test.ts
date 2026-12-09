@@ -4,7 +4,7 @@
  * editors as observed in OpenCode 2.0.x).
  */
 import { describe, expect, test } from "bun:test"
-import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises"
+import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import path from "node:path"
 import type { Plugin } from "@opencode/plugin"
@@ -20,6 +20,28 @@ import {
   TOOL_NAMESPACE,
 } from "../lib/tools"
 import { createHarness, memoryStorage, runTool } from "./support/harness"
+
+/**
+ * A directory link (Windows junction, POSIX `dir` symlink) needs no extra rights
+ * on the platforms used here; where it cannot be created the containment test
+ * reports a skip instead of failing.
+ */
+async function detectDirectoryLinkStyle(): Promise<"junction" | "symlink" | undefined> {
+  const base = await mkdtemp(path.join(tmpdir(), "audit-tools-link-probe-"))
+  const source = path.join(base, "source")
+  const link = path.join(base, "link")
+  try {
+    await mkdir(source)
+    await symlink(source, link, process.platform === "win32" ? "junction" : "dir")
+    return process.platform === "win32" ? "junction" : "symlink"
+  } catch {
+    return undefined
+  } finally {
+    await rm(base, { recursive: true, force: true })
+  }
+}
+
+const directoryLinkStyle = await detectDirectoryLinkStyle()
 
 describe("audit tool registration", () => {
   test("registers six namespaced tools and the one flat compatibility alias", async () => {
@@ -190,6 +212,36 @@ describe("orch_uni_validate_report", () => {
       harness.dispose()
     }
   })
+
+  test.skipIf(directoryLinkStyle === undefined)(
+    "N2: a junction/symlink inside the root cannot smuggle a report outside",
+    async () => {
+      const harness = await createHarness()
+      const outside = await mkdtemp(path.join(tmpdir(), "audit-report-link-outside-"))
+      const link = path.join(harness.directory, "linked")
+      const text =
+        '```json\n{"schema":"meta/v1","verdict":"pass","gate":"pass","closing_list":[],"coverage_gaps":[],"reports":[]}\n```'
+      try {
+        await writeFile(path.join(outside, "report.md"), text, "utf8")
+        await symlink(outside, link, directoryLinkStyle === "junction" ? "junction" : "dir")
+        // Lexically inside the root, but `realpath` resolves the link outside:
+        // only the containment check can refuse this path.
+        const denied = await runTool(harness, "orch_uni_validate_report", { path: "linked/report.md" })
+        expect(denied).toMatchObject({ ok: false, code: "E_OUT_OF_ROOT", root: harness.directory })
+        expect(denied).not.toHaveProperty("valid")
+
+        const allowed = await runTool(harness, "orch_uni_validate_report", {
+          path: "linked/report.md",
+          allowOutside: true,
+        })
+        expect(allowed).toMatchObject({ valid: true, schema: "meta/v1" })
+      } finally {
+        await rm(link, { recursive: true, force: true })
+        await rm(outside, { recursive: true, force: true })
+        harness.dispose()
+      }
+    },
+  )
 
   test("D8: a report above max_bytes is E_LIMIT_FILE without being read", async () => {
     const harness = await createHarness()
@@ -496,6 +548,31 @@ describe("orch_uni_snapshot", () => {
       harness.dispose()
     }
   })
+
+  test.skipIf(directoryLinkStyle === undefined)(
+    "N2: a junction/symlink inside the root cannot smuggle a directory outside",
+    async () => {
+      const harness = await createHarness()
+      const outside = await mkdtemp(path.join(tmpdir(), "audit-snapshot-link-outside-"))
+      const link = path.join(harness.directory, "linked")
+      try {
+        await writeFile(path.join(outside, "secret.txt"), "secret", "utf8")
+        await symlink(outside, link, directoryLinkStyle === "junction" ? "junction" : "dir")
+        // Lexically inside the root, `realpath` outside: the snapshot must not
+        // follow the link and hash the outside tree.
+        const denied = await runTool(harness, "orch_uni_snapshot", { path: "linked" })
+        expect(denied).toMatchObject({ ok: false, code: "E_OUT_OF_ROOT", root: harness.directory })
+        expect(denied).not.toHaveProperty("files")
+
+        const allowed = await runTool(harness, "orch_uni_snapshot", { path: "linked", allowOutside: true })
+        expect((allowed.files as { path: string }[]).map((file) => file.path)).toEqual(["secret.txt"])
+      } finally {
+        await rm(link, { recursive: true, force: true })
+        await rm(outside, { recursive: true, force: true })
+        harness.dispose()
+      }
+    },
+  )
 
   test("typed input and path errors", async () => {
     const harness = await createHarness()
@@ -978,6 +1055,52 @@ describe("session index", () => {
       partial: false,
       truncated: false,
     })
+  })
+
+  test("E-N1: a flush that cannot read the stored document writes nothing and retries the union", async () => {
+    const map = new Map<string, unknown>()
+    map.set(SESSION_INDEX_KEY, { version: 2, children: { ses_stored: "ses_parent" }, evicted: 0 })
+    let sets = 0
+    let blockReads = false
+    const storage = {
+      get: async (key: string) => {
+        if (blockReads) return await new Promise<never>(() => undefined)
+        return map.get(key)
+      },
+      set: async (key: string, value: unknown) => {
+        sets += 1
+        map.set(key, value)
+      },
+      remove: async (key: string) => {
+        map.delete(key)
+      },
+      scan: async () => ({ entries: [] }),
+    } as unknown as Plugin.Context["storage"]
+    const index = new SessionIndex(storage, { timeoutMs: 50, flushDelayMs: 10_000 })
+    await index.ensureLoaded()
+    expect(index.childrenOf("ses_parent")).toEqual(["ses_stored"])
+
+    // The stored document is unreadable (hung `get`): a local-only write would
+    // silently drop the other instance's children, so nothing may be written.
+    blockReads = true
+    await index.record("ses_local", "ses_parent")
+    await index.flush()
+    expect(sets).toBe(0)
+    expect((map.get(SESSION_INDEX_KEY) as { children: Record<string, string> }).children).toEqual({
+      ses_stored: "ses_parent",
+    })
+    expect(index.state.partial).toBe(true)
+    expect(index.state.size).toBe(2)
+
+    // The next flush reads the stored document and writes the union.
+    blockReads = false
+    await index.flush()
+    expect(sets).toBe(1)
+    expect((map.get(SESSION_INDEX_KEY) as { children: Record<string, string> }).children).toEqual({
+      ses_stored: "ses_parent",
+      ses_local: "ses_parent",
+    })
+    expect(index.state.partial).toBe(false)
   })
 
   test("the cap evicts the oldest entries and reports partial", async () => {

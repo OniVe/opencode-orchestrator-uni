@@ -119,8 +119,9 @@ export const DEFAULT_TOOL_OUTPUT_GUARD = {
   advisoryChars: 50_000,
   tools: ["shell", "bash", "webfetch", "grep", "websearch"],
   /**
-   * Sweep roots older than this on setup; `0` disables the sweep. A root whose
-   * name carries a live PID is never removed, whatever its age.
+   * Sweep roots older than this on setup; `0` disables the sweep. A root
+   * registered by a live instance of this process and a root naming another
+   * live PID are never removed, whatever their age.
    */
   tempRootMaxAgeHours: 24,
 } as const
@@ -1820,9 +1821,6 @@ const HARD_STOP_WRITERS: ReadonlySet<string> = new Set(["write", "edit", "patch"
 /** `apply_patch` carries the destination inside the patch text: never inspectable, always refused. */
 const HARD_STOP_PATCH_TOOL = "apply_patch"
 
-/** Artifact file names the write guard allows in an artifact location (mirrored for the shape probe). */
-const HARD_STOP_ARTIFACT_FILE = /^(?:case-.*|risks-.*|handoff-.*|decisions-.*|state)\.md$/
-
 /** Input keys that carry a write destination in the host builds seen so far. */
 const TOOL_PATH_KEYS = [
   "filePath",
@@ -1897,7 +1895,11 @@ export function isHardStopWriterTool(tool: string): boolean {
  * `locationKnown: false` means the bounded `session.get` location lookup failed
  * (moved/unreadable session): an absolute path is then checked by artifact shape
  * only and marked `unknownPath` (fail-open, counted in `hardStopUnknown`), so a
- * handoff in the moved location is not blocked by a lookup failure.
+ * handoff in the moved location is not blocked by a lookup failure. Without the
+ * session location only an artifact **location** qualifies (`reports/`,
+ * `audit-*`, `docs/planning/*.md`) or an artifact file at the root of the
+ * fallback location; `..` segments and artifact file names elsewhere are
+ * refused because their location cannot be proven.
  */
 export function classifyHardStopTool(
   tool: string,
@@ -1936,29 +1938,32 @@ function isAbsoluteToolPath(candidate: string): boolean {
 }
 
 /**
- * Artifact shape of an absolute path without a trusted location (the session
- * lookup failed). Any artifact root (`reports/`, `audit-*`, `docs/planning/*.md`)
- * and any artifact file name pass; everything else is refused. This is the
- * fail-open branch for a moved session: the write guard still applies its own
- * boundary, and the degraded decision is counted in `hardStopUnknown`.
+ * Artifact shape of an absolute path without a trusted session location (the
+ * lookup failed and the setup location is the fallback). An artifact **location**
+ * always passes: `reports/`, `audit-*` or `docs/planning/*.md`. A bare artifact
+ * file name passes only at the root of the known fallback location — elsewhere
+ * (`src/state.md`) it says nothing about its directory. A `..` segment is
+ * refused outright: `reports/../src/x.ts` names a source file while carrying an
+ * artifact directory in front. This is the fail-open branch for a moved session:
+ * the write guard still applies its own boundary, and the degraded allow is
+ * counted in `hardStopUnknown`.
  */
-function isArtifactShapedAbsolutePath(candidate: string): boolean {
+function isArtifactShapedAbsolutePath(candidate: string, locationDirectory: string): boolean {
   const normalized = candidate.replaceAll("\\", "/")
-  const segments = normalized.split("/").filter((segment) => segment !== "" && segment !== "." && segment !== "..")
+  if (normalized.split("/").includes("..")) return false
+  const segments = normalized.split("/").filter((segment) => segment !== "" && segment !== ".")
   const last = segments.at(-1)
-  if (last !== undefined && HARD_STOP_ARTIFACT_FILE.test(last.toLowerCase())) return true
+  if (last === undefined) return false
   for (let index = 0; index < segments.length; index += 1) {
     const segment = segments[index]!.toLowerCase()
     if (segment === "reports" || segment.startsWith("audit-")) return true
-    if (
-      segment === "docs" &&
-      segments[index + 1]?.toLowerCase() === "planning" &&
-      last?.toLowerCase().endsWith(".md") === true
-    ) {
+    if (segment === "docs" && segments[index + 1]?.toLowerCase() === "planning" && last.toLowerCase().endsWith(".md")) {
       return true
     }
   }
-  return false
+  // Artifact file at the root of the fallback location (`state.md`,
+  // `handoff-*.md`): the write guard knows this location, so its own rules apply.
+  return isHardStopArtifactPath(candidate, locationDirectory)
 }
 
 /** Path decision shared by known writers and path-bearing unknown tools. */
@@ -1968,7 +1973,7 @@ function hardStopPathDecision(
   locationKnown: boolean,
 ): Pick<HardStopDecision, "action" | "unknownPath"> {
   if (!locationKnown && isAbsoluteToolPath(candidate)) {
-    return isArtifactShapedAbsolutePath(candidate)
+    return isArtifactShapedAbsolutePath(candidate, locationDirectory)
       ? { action: "allow", unknownPath: true }
       : { action: "block", unknownPath: false }
   }
@@ -2156,8 +2161,38 @@ function cappedPathReadBack(state: MutableCounters, input: unknown): string | un
  */
 export const OUTPUT_ROOT_PREFIX = "opencode-tool-output-"
 
-/** Default setup sweep age: roots older than 24 hours and owned by a dead PID. */
+/** Default setup sweep age: roots older than 24 hours and owned by a dead instance. */
 export const DEFAULT_OUTPUT_ROOT_MAX_AGE_MS = 24 * 60 * 60 * 1000
+
+/** Platform-folded absolute key of one private root (registry and sweep compare it). */
+function outputRootKey(root: string): string {
+  const resolved = path.resolve(root)
+  return process.platform === "win32" ? resolved.toLowerCase() : resolved
+}
+
+/**
+ * Roots created by live plugin instances **in this process**. A PID cannot tell
+ * two instances of the same process apart (independent locations each get their
+ * own instance), so the sweep consults this registry: a root stays while its
+ * instance is live, and cleanup unregisters it. Without the registry a 24h-old
+ * root of a second live instance would be swept as a leftover.
+ */
+const ACTIVE_OUTPUT_ROOTS = new Set<string>()
+
+/** Register the roots of a live instance; returns the keys cleanup must unregister. */
+function registerActiveOutputRoots(...roots: readonly string[]): string[] {
+  const keys: string[] = []
+  for (const root of roots) {
+    const key = outputRootKey(root)
+    ACTIVE_OUTPUT_ROOTS.add(key)
+    keys.push(key)
+  }
+  return keys
+}
+
+function unregisterActiveOutputRoots(keys: readonly string[]): void {
+  for (const key of keys) ACTIVE_OUTPUT_ROOTS.delete(key)
+}
 
 /** Summary of one setup sweep; paths are bare names inside `os.tmpdir()`. */
 export interface OutputRootSweepResult {
@@ -2208,11 +2243,12 @@ function isProcessAlive(pid: number): boolean {
  * Remove stale private roots at setup. Only direct children of `os.tmpdir()`
  * whose name starts with `opencode-tool-output-` are considered; symlinks and
  * junctions are skipped (never dereferenced), a root owned by another live PID is
- * kept whatever its age, and the current instance's root is always kept. A root
- * carrying this process's PID but not the current root is a leftover of an
- * earlier instance: it is swept once it is older than the limit (the same rule
- * as any other dead owner). Failures are reported per name, never thrown: a
- * leftover temp directory must not break setup.
+ * kept whatever its age, and a root registered by a live instance of this
+ * process (the current one included) is always kept. A root carrying this
+ * process's PID but not registered as active is a leftover of an earlier
+ * instance: it is swept once it is older than the limit (the same rule as any
+ * other dead owner). Failures are reported per name, never thrown: a leftover
+ * temp directory must not break setup.
  */
 export async function sweepStaleOutputRoots(options: OutputRootSweepOptions = {}): Promise<OutputRootSweepResult> {
   const maxAgeMs = options.maxAgeMs ?? DEFAULT_OUTPUT_ROOT_MAX_AGE_MS
@@ -2236,15 +2272,22 @@ export async function sweepStaleOutputRoots(options: OutputRootSweepOptions = {}
   for (const entry of entries) {
     if (!entry.name.startsWith(OUTPUT_ROOT_PREFIX) || entry.name === "opencode-tool-output") continue
     const candidate = path.join(directory, entry.name)
-    if (current !== undefined && path.resolve(candidate) === current) {
+    const candidateKey = outputRootKey(candidate)
+    if (current !== undefined && candidateKey === outputRootKey(current)) {
       kept += 1
       continue
     }
-    // A live PID (including this process) owns the root; PID reuse can only
-    // delay a sweep, never delete a live root. The current instance's root is
-    // resolved above; another root carrying this PID is a leftover of an earlier
-    // instance and follows the age rule below (otherwise a stale same-PID root
-    // would survive every sweep, contradicting the docs).
+    // A root registered by a live instance of this process (another location's
+    // plugin instance may be old and idle) is kept; same-PID alone cannot stand
+    // in for that, because independent instances share the PID.
+    if (ACTIVE_OUTPUT_ROOTS.has(candidateKey)) {
+      kept += 1
+      continue
+    }
+    // A live foreign PID owns the root; PID reuse can only delay a sweep, never
+    // delete a live root. A same-PID root that is not registered is a leftover
+    // of an earlier instance and follows the age rule below (otherwise a stale
+    // same-PID root would survive every sweep, contradicting the docs).
     const pid = outputRootPid(entry.name)
     if (pid !== undefined && pid !== process.pid && alive(pid)) {
       kept += 1
@@ -2767,8 +2810,10 @@ async function assertNotLink(target: string, what: string): Promise<void> {
 /**
  * Create the per-process private root: a fresh directory under `os.tmpdir()`
  * with a random name (`mkdtemp` appends its own suffix, mode 0700 on POSIX).
- * The PID in the prefix is what `sweepStaleOutputRoots` uses to keep live roots.
- * A pre-created `opencode-tool-output` directory or junction is never looked at.
+ * The PID in the prefix is the liveness hint for roots of other processes; a
+ * root of this process is protected by the active-root registry while its
+ * instance is live. A pre-created `opencode-tool-output` directory or junction
+ * is never looked at.
  */
 async function createPrivateOutputRoot(): Promise<string> {
   return await mkdtemp(path.join(tmpdir(), `${OUTPUT_ROOT_PREFIX}${process.pid}-`))
@@ -3032,11 +3077,16 @@ export async function createSessionBudget(
   // tool-output guard once, with a warning, instead of failing every capped call.
   // A failure never breaks the session: the tool result is left untouched.
   let outputRoot: string | undefined
+  /** Registry keys of this instance's root; cleanup unregisters them. */
+  let outputRootRegistryKeys: string[] = []
   if (toolHooksAvailable && config.toolOutput.enabled) {
     try {
       const created = await (runtime.createOutputRoot ?? createPrivateOutputRoot)()
       await assertPrivateRoot(created)
       outputRoot = await realpath(created)
+      // Register both the lexical and the resolved path: a sweep enumerates
+      // `os.tmpdir()` names, while this instance holds the `realpath`.
+      outputRootRegistryKeys = registerActiveOutputRoots(created, outputRoot)
     } catch (error) {
       warn(
         `tool output guard disabled: no private temp root (${errorMessage(error)}); ` +
@@ -3044,9 +3094,10 @@ export async function createSessionBudget(
       )
     }
     // One setup sweep keeps the crash leftovers of earlier processes out of
-    // `os.tmpdir()`. The current root (now created) and every root whose name
-    // carries a live PID are kept; only real directories older than the limit
-    // are removed. A sweep error never fails setup.
+    // `os.tmpdir()`. The current root (now registered as active), roots of a
+    // live instance in this process and roots whose name carries another live
+    // PID are kept; only real directories older than the limit are removed.
+    // A sweep error never fails setup.
     if (config.toolOutput.tempRootMaxAgeHours > 0) {
       try {
         const swept = await sweepStaleOutputRoots({
@@ -4270,6 +4321,11 @@ export async function createSessionBudget(
         // best effort: a leftover temp root must not break plugin unload, but it
         // is reported so the next setup sweep can remove it.
         warn(`tool output temp root cleanup failed for ${outputRoot}: ${errorMessage(error)}`)
+      } finally {
+        // The instance is dead either way: a root left behind now follows the
+        // age rule on the next sweep instead of staying "active" forever.
+        unregisterActiveOutputRoots(outputRootRegistryKeys)
+        outputRootRegistryKeys = []
       }
     }
   }
