@@ -138,6 +138,24 @@ function brief(value: unknown): string {
 }
 
 /**
+ * Report values are never echoed: a validator error is visible to the model and
+ * may quote private text. Only the JSON type and, for containers/strings, the
+ * length are reported; the path already says where the value sits.
+ */
+function redacted(value: unknown): string {
+  if (value === null) return "null"
+  if (Array.isArray(value)) return `array(length ${value.length})`
+  switch (typeof value) {
+    case "string":
+      return `string(length ${value.length})`
+    case "object":
+      return `object(keys ${Object.keys(value).length})`
+    default:
+      return typeof value
+  }
+}
+
+/**
  * Validate `value` against one schema node. Paths are JSON-pointer-ish and start
  * at `$`; the first failure at a node stops descending into it so a single
  * mistake does not flood the report.
@@ -150,12 +168,12 @@ export function validateValue(value: unknown, node: JsonSchemaNode, path: string
     return [{ path, message: `expected type ${types.join("|")}, got ${actual}` }]
   }
   if (node.const !== undefined && !deepEqual(value, node.const)) {
-    return [{ path, message: `expected const ${brief(node.const)}, got ${brief(value)}` }]
+    return [{ path, message: `expected const ${brief(node.const)}, got ${redacted(value)}` }]
   }
   if (node.enum !== undefined && !Array.isArray(value) && !node.enum.some((candidate) => deepEqual(value, candidate))) {
     errors.push({
       path,
-      message: `expected one of ${node.enum.map((item) => brief(item)).join(", ")}, got ${brief(value)}`,
+      message: `expected one of ${node.enum.map((item) => brief(item)).join(", ")}, got ${redacted(value)}`,
     })
   }
   if (Array.isArray(value)) {
@@ -300,6 +318,17 @@ export function extractJsonBlocks(text: string): string[] {
 }
 
 /**
+ * V8 JSON.parse errors quote the source in the message (`Unexpected token 'x',
+ * "secret…" is not valid JSON`). Keep only the numeric offset: the report text
+ * must not be echoed back through the error body.
+ */
+function parseErrorSummary(error: unknown): string {
+  const message = error instanceof Error ? error.message : String(error)
+  const position = /\bposition (\d+)/i.exec(message)
+  return position === null ? "invalid JSON" : `invalid JSON at position ${position[1]}`
+}
+
+/**
  * Pick the report block: the last ```json block that parses and carries a
  * string `schema` field; failing that, the last one that parses at all.
  */
@@ -322,7 +351,7 @@ export function selectReportJson(
     try {
       value = JSON.parse(block)
     } catch (error) {
-      firstError ??= error instanceof Error ? error.message : String(error)
+      firstError ??= parseErrorSummary(error)
       continue
     }
     lastParsed = value

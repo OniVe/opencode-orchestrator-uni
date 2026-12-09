@@ -985,6 +985,7 @@ describe("protocol guard: session_stats protocol field", () => {
           sessionMode: "note" as const,
           advisoryChars: 50_000,
           tools: [] as readonly string[],
+          tempRootMaxAgeHours: 24,
         },
         auditBudget: {
           enabled: false,

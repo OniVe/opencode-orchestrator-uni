@@ -59,7 +59,7 @@
  * `partial` view.
  */
 import { randomUUID } from "node:crypto"
-import { lstat, mkdir, mkdtemp, realpath, rm, stat, writeFile } from "node:fs/promises"
+import { lstat, mkdir, mkdtemp, readdir, realpath, rm, stat, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import path from "node:path"
 import type { Plugin } from "@opencode/plugin"
@@ -110,6 +110,11 @@ export const DEFAULT_TOOL_OUTPUT_GUARD = {
   sessionMode: "note",
   advisoryChars: 50_000,
   tools: ["shell", "bash", "webfetch", "grep", "websearch"],
+  /**
+   * Sweep roots older than this on setup; `0` disables the sweep. A root whose
+   * name carries a live PID is never removed, whatever its age.
+   */
+  tempRootMaxAgeHours: 24,
 } as const
 
 /** Soft auditor budget defaults: one warning at 150 tool calls for the audit pair. */
@@ -169,6 +174,8 @@ export interface ToolOutputGuardConfig {
   readonly advisoryChars: number
   /** Exact normalized names and trailing-`*` prefixes (`browse_*`, `mcp.*`). */
   readonly tools: readonly string[]
+  /** Setup sweep age for `opencode-tool-output-*` roots; `0` disables the sweep. */
+  readonly tempRootMaxAgeHours: number
 }
 
 export interface AuditBudgetConfig {
@@ -852,6 +859,16 @@ export function readSessionBudgetOptions(options: unknown, warn: Warn): SessionB
     warn,
   )
   const sessionMode = readSessionOutputMode(outputRaw?.sessionMode, warn)
+  const tempRootMaxAgeHours = Math.min(
+    24 * 365,
+    finiteNumber(
+      outputRaw?.tempRootMaxAgeHours,
+      DEFAULT_TOOL_OUTPUT_GUARD.tempRootMaxAgeHours,
+      0,
+      "options.toolOutputGuard.tempRootMaxAgeHours",
+      warn,
+    ),
+  )
 
   let auditAgents: readonly string[] = DEFAULT_AUDIT_BUDGET.agents
   const parsedAgents = readAuditAgents(auditRaw?.agents, warn)
@@ -947,6 +964,7 @@ export function readSessionBudgetOptions(options: unknown, warn: Warn): SessionB
       sessionMode,
       advisoryChars,
       tools,
+      tempRootMaxAgeHours,
     },
     auditBudget: {
       enabled: auditEnabled,
@@ -1960,10 +1978,140 @@ function cappedPathReadBack(state: MutableCounters, input: unknown): string | un
   }
 }
 
-/** Prefix of the per-process private root; `mkdtemp` appends its own random suffix. */
-const OUTPUT_ROOT_PREFIX = "opencode-tool-output-"
+/**
+ * Prefix of the private root; `mkdtemp` appends its own random suffix. The PID
+ * is part of the name so a sweep can tell a live process from a crashed one.
+ */
+export const OUTPUT_ROOT_PREFIX = "opencode-tool-output-"
 
-/** One path inside the root? `path.relative` also catches `..` escapes. */
+/** Default setup sweep age: roots older than 24 hours and owned by a dead PID. */
+export const DEFAULT_OUTPUT_ROOT_MAX_AGE_MS = 24 * 60 * 60 * 1000
+
+/** Summary of one setup sweep; paths are bare names inside `os.tmpdir()`. */
+export interface OutputRootSweepResult {
+  readonly scanned: number
+  readonly removed: readonly string[]
+  readonly kept: number
+  readonly failed: readonly string[]
+  /** Set when the temp directory itself could not be listed. */
+  readonly readError?: string
+}
+
+export interface OutputRootSweepOptions {
+  /** Directory to scan; defaults to `os.tmpdir()`. */
+  readonly directory?: string
+  /** Root just created by this instance; never removed. */
+  readonly currentRoot?: string
+  /** Age above which an unowned root is stale; `0` disables the sweep. */
+  readonly maxAgeMs?: number
+  /** Clock seam for tests. */
+  readonly now?: number
+  /** Liveness seam for tests; production uses `process.kill(pid, 0)`. */
+  readonly isProcessAlive?: (pid: number) => boolean
+}
+
+/** PID encoded in a root name (`opencode-tool-output-<pid>-<random>`), if any. */
+function outputRootPid(name: string): number | undefined {
+  const match = /^opencode-tool-output-(\d+)-/.exec(name)
+  if (match === null) return undefined
+  const pid = Number(match[1])
+  return Number.isSafeInteger(pid) && pid > 0 ? pid : undefined
+}
+
+/**
+ * `process.kill(pid, 0)` is the portable liveness probe on POSIX and Windows.
+ * `EPERM` means the process exists but is not signalable by us: treat it as live
+ * (a later sweep must not delete its root).
+ */
+function isProcessAlive(pid: number): boolean {
+  try {
+    process.kill(pid, 0)
+    return true
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code === "EPERM"
+  }
+}
+
+/**
+ * Remove stale private roots at setup. Only direct children of `os.tmpdir()`
+ * whose name starts with `opencode-tool-output-` are considered; symlinks and
+ * junctions are skipped (never dereferenced), a root owned by a live PID is kept
+ * whatever its age, and the current instance's root is always kept. Failures are
+ * reported per name, never thrown: a leftover temp directory must not break
+ * setup.
+ */
+export async function sweepStaleOutputRoots(options: OutputRootSweepOptions = {}): Promise<OutputRootSweepResult> {
+  const maxAgeMs = options.maxAgeMs ?? DEFAULT_OUTPUT_ROOT_MAX_AGE_MS
+  if (!Number.isFinite(maxAgeMs) || maxAgeMs <= 0) return { scanned: 0, removed: [], kept: 0, failed: [] }
+  const directory = options.directory ?? tmpdir()
+  const now = options.now ?? Date.now()
+  const alive = options.isProcessAlive ?? isProcessAlive
+  const current = options.currentRoot === undefined ? undefined : path.resolve(options.currentRoot)
+  const removed: string[] = []
+  const failed: string[] = []
+  let scanned = 0
+  let kept = 0
+
+  const entries = await readdir(directory, { withFileTypes: true }).catch((error: unknown) => error)
+  if (!Array.isArray(entries)) {
+    // A missing/unreadable temp directory is not a setup failure; the caller
+    // reports it as a warning.
+    return { scanned, removed, kept, failed, readError: errorMessage(entries) }
+  }
+
+  for (const entry of entries) {
+    if (!entry.name.startsWith(OUTPUT_ROOT_PREFIX) || entry.name === "opencode-tool-output") continue
+    const candidate = path.join(directory, entry.name)
+    if (current !== undefined && path.resolve(candidate) === current) {
+      kept += 1
+      continue
+    }
+    // A live PID (including this process) owns the root; PID reuse can only
+    // delay a sweep, never delete a live root.
+    const pid = outputRootPid(entry.name)
+    if (pid !== undefined && (pid === process.pid || alive(pid))) {
+      kept += 1
+      continue
+    }
+    scanned += 1
+    let info: Awaited<ReturnType<typeof lstat>>
+    try {
+      info = await lstat(candidate)
+    } catch {
+      // Raced with another sweep/unload: nothing left to do.
+      continue
+    }
+    // Never follow a link: a junction/symlink planted under the prefix could
+    // point at user data. Only a real directory older than the limit is removed.
+    if (info.isSymbolicLink() || !info.isDirectory()) {
+      kept += 1
+      continue
+    }
+    if (now - info.mtimeMs < maxAgeMs) {
+      kept += 1
+      continue
+    }
+    try {
+      // Re-check just before removal; `rm` on a symlink removes the link, not
+      // its target, but a directory swapped in after the first check is still
+      // refused.
+      const confirmed = await lstat(candidate)
+      if (confirmed.isSymbolicLink() || !confirmed.isDirectory()) {
+        kept += 1
+        continue
+      }
+      await rm(candidate, { recursive: true, force: true })
+      removed.push(entry.name)
+    } catch {
+      failed.push(entry.name)
+    }
+  }
+  return { scanned, removed, kept, failed }
+}
+
+/**
+ * One path inside the root? `path.relative` also catches `..` escapes.
+ */
 function isInside(root: string, target: string): boolean {
   const relative = path.relative(root, target)
   return relative === "" || (!relative.startsWith("..") && !path.isAbsolute(relative))
@@ -2373,10 +2521,11 @@ async function assertNotLink(target: string, what: string): Promise<void> {
 /**
  * Create the per-process private root: a fresh directory under `os.tmpdir()`
  * with a random name (`mkdtemp` appends its own suffix, mode 0700 on POSIX).
+ * The PID in the prefix is what `sweepStaleOutputRoots` uses to keep live roots.
  * A pre-created `opencode-tool-output` directory or junction is never looked at.
  */
 async function createPrivateOutputRoot(): Promise<string> {
-  return await mkdtemp(path.join(tmpdir(), OUTPUT_ROOT_PREFIX))
+  return await mkdtemp(path.join(tmpdir(), `${OUTPUT_ROOT_PREFIX}${process.pid}-`))
 }
 
 /**
@@ -2564,14 +2713,16 @@ export function closeIteratorQuietly(iterator: AsyncIterator<unknown> | null | u
  * throws, `compactionSource` flips to `hook` and `guard` exposes `eventLive: false`
  * plus `streamFailures: 1`, so a dead stream is visible instead of silently
  * freezing the count. The tool-output guard writes into one private root per
- * plugin instance (`mkdtemp(os.tmpdir()/opencode-tool-output-)`), never into a
- * fixed, guessable name; a root that cannot be created or is not private (POSIX
- * owner/mode) disables that guard with a warning instead of failing calls. The
- * returned `stats` reports one session's counters; `cleanup` aborts the
- * subscription, disposes every registration (safe to call twice) and removes the
- * private root best-effort. A host without the V2 hook domains degrades to
- * counters only: the guard is a policy layer, it must never be the reason a
- * plugin fails to load.
+ * plugin instance, named `opencode-tool-output-<pid>-<random>`; setup sweeps
+ * stale roots of dead PIDs older than `tempRootMaxAgeHours` (default 24), never
+ * touching a live/current root or a symlink, and cleanup removes the own root
+ * best-effort with a warning on failure. A root that cannot be created or is
+ * not private (POSIX owner/mode) disables that guard with a warning instead of
+ * failing calls. The returned `stats` reports one session's counters; `cleanup`
+ * aborts the subscription, disposes every registration (safe to call twice) and
+ * removes the private root best-effort. A host without the V2 hook domains
+ * degrades to counters only: the guard is a policy layer, it must never be the
+ * reason a plugin fails to load.
  */
 export async function createSessionBudget(
   ctx: Plugin.Context,
@@ -2645,6 +2796,29 @@ export async function createSessionBudget(
         `tool output guard disabled: no private temp root (${errorMessage(error)}); ` +
           "tool results are left untouched",
       )
+    }
+    // One setup sweep keeps the crash leftovers of earlier processes out of
+    // `os.tmpdir()`. The current root (now created) and every root whose name
+    // carries a live PID are kept; only real directories older than the limit
+    // are removed. A sweep error never fails setup.
+    if (config.toolOutput.tempRootMaxAgeHours > 0) {
+      try {
+        const swept = await sweepStaleOutputRoots({
+          ...(outputRoot === undefined ? {} : { currentRoot: outputRoot }),
+          maxAgeMs: config.toolOutput.tempRootMaxAgeHours * 60 * 60 * 1000,
+        })
+        if (swept.readError !== undefined) {
+          warn(`tool output temp sweep could not scan the temp directory: ${swept.readError}`)
+        }
+        if (swept.failed.length > 0) {
+          warn(
+            `tool output temp sweep: could not remove ${swept.failed.length} stale root(s) ` +
+              `(${swept.failed.slice(0, 3).join(", ")}${swept.failed.length > 3 ? ", ..." : ""}); leaving them in place`,
+          )
+        }
+      } catch (error) {
+        warn(`tool output temp sweep failed: ${errorMessage(error)}; stale roots are left in place`)
+      }
     }
   }
   // Capping needs a tool hook, a private root and at least one tool to cap: a
@@ -3658,8 +3832,10 @@ export async function createSessionBudget(
     if (outputRoot !== undefined) {
       try {
         await rm(outputRoot, { recursive: true, force: true })
-      } catch {
-        // best effort: a leftover temp root must not break plugin unload
+      } catch (error) {
+        // best effort: a leftover temp root must not break plugin unload, but it
+        // is reported so the next setup sweep can remove it.
+        warn(`tool output temp root cleanup failed for ${outputRoot}: ${errorMessage(error)}`)
       }
     }
   }

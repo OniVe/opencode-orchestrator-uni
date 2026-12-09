@@ -117,11 +117,21 @@ the six canonical tools stay registered.
 
 ```jsonc
 { "text": "<report text>" }              // or
-{ "path": "reports/empiric-r1.md",        // absolute, or relative to the location directory
+{ "path": "reports/empiric-r1.md",        // relative to the location directory (or absolute inside it)
   "schema": "empiric/v1" }          // optional: expected schema id
+{ "path": "..\\outside\\report.md", "allowOutside": true }  // explicit opt-in
+{ "path": "reports/big.md", "max_bytes": 500000 }           // default 2000000
 ```
 
-Provide exactly one of `text` / `path`. An unknown `schema` argument is refused
+Provide exactly one of `text` / `path`. A file path is confined to the location
+directory: an absolute path or a `..` escape outside it is refused with
+`E_OUT_OF_ROOT` **before the file is opened**. The opt-in `allowOutside: true`
+lifts the boundary for one call. `max_bytes` (default **2 000 000**) caps the
+file: an oversized report is `E_LIMIT_FILE` with `bytes` and `max`; a file that
+grows past the limit between `stat` and `read` is `E_LIMIT_BYTES`. Validation
+errors are redacted: the body carries the JSON path, type and (for
+strings/containers) the length, never the report value itself; a JSON parse
+failure keeps only the numeric offset. An unknown `schema` argument is refused
 with `E_UNKNOWN_SCHEMA` **before** the file is read; the body carries `available`
 (the shipped ids) and a `hint`. The tool then takes the **last** fenced ```` ```json ````
 block that parses and carries a `schema` field, resolves the schema by that field and
@@ -144,6 +154,9 @@ reported ids plus `available` for `E_SCHEMA_MISMATCH`, and the first error for
 | Code                | Meaning                                                          |
 | ------------------- | ---------------------------------------------------------------- |
 | `E_INPUT`           | Bad call: neither/both of `text`/`path`, wrong types, unreadable file |
+| `E_OUT_OF_ROOT`     | `path` is outside the location directory and `allowOutside` is not set |
+| `E_LIMIT_FILE`      | The report file is larger than `max_bytes` (default 2 MB)        |
+| `E_LIMIT_BYTES`     | The report grew past `max_bytes` while it was being read          |
 | `E_NO_JSON`         | No fenced ```` ```json ```` block found; `hint` has the skeleton |
 | `E_PARSE`           | A block exists but none parses as JSON                           |
 | `E_UNKNOWN_SCHEMA`  | Unknown expected id (preflight) or a report id that is not shipped (see `available`) |
@@ -277,6 +290,9 @@ picks up fixture trees such as `eval/`; pass an explicit path for the canonical 
   whenever one file's path or content changes.
 - Excluded by default (always): `node_modules`, `.git`, `.ae`; `exclude` adds names,
   whole relative paths or relative prefixes (`lab/tmp`). Symlinks are skipped.
+- Path boundary: `path` must stay inside the location directory; an absolute
+  path or a `..` escape outside is refused with `E_OUT_OF_ROOT` without scanning.
+  `allowOutside: true` opts out for one explicit call.
 - Limits: ≤ 5000 files, ≤ 50 MiB per file — `E_LIMIT_FILES` / `E_LIMIT_BYTES` (fail the
   whole snapshot; a truncated snapshot would be a wrong aggregate). `E_NOT_FOUND` for a
   missing path or a non-directory, `E_ABORTED` when the session is stopped.
@@ -329,6 +345,15 @@ tokens). Without `recursive` there is no `totals` field.
   children carry no session id in their tool part and compaction drops the history.
   Open question: a plugin-facing session listing (or a `parentID` filter on
   `ctx.session.context`) would remove the fallback entirely.
+
+Pagination cap: a `session.list` walk reads at most 50 pages × 200 sessions per
+parent (`recursive` repeats the cap per parent). If the host still advertises a
+cursor after the cap, the answer stops claiming completeness: `authoritative`
+becomes `false` and the body adds `partial: true`, `truncated: true`,
+`next: [{ parentID, cursor }]` and `limits: { pageSize, maxPages, maxSessions }`.
+`count`/`sessions` keep the rows read. A non-truncated answer keeps the old shape
+(no `partial`/`truncated`/`next`/`limits`). `totals.partial` is also `true` for a
+truncated recursive answer.
 
 `E_INPUT` for malformed arguments, `E_NOT_FOUND` when the parent session does not exist,
 `E_ABORTED` when the session is stopped.
@@ -595,15 +620,22 @@ plus a compaction-event subscription:
 - `tool.execute.after` — for `shell`, `bash`, `webfetch`, `grep` and `websearch`
   by default (configurable exact names and trailing-`*` prefixes such as
   `browse_*` or `mcp.*`) it caps output over `maxChars`: the full text goes to a
-  private per-process root
-  `os.tmpdir()/opencode-tool-output-<random>/` (POSIX 0700 for the root and the
-  session directory, 0600 for the file). Windows ignores mode (measured: 0666),
-  so privacy there rests on the ACL of `os.tmpdir()` and is not checked by code.
-  The model gets a head and the path; the root is created with
-  `mkdtemp` at plugin setup, so a pre-created `opencode-tool-output` directory or
-  junction is never used; on POSIX the root must belong to the current uid with no
-  group/other access, otherwise the guard disables itself with a warning (fail-open:
-  results are untouched). Session directories (`s-<uuid>`) and files
+  private per-instance root
+  `os.tmpdir()/opencode-tool-output-<pid>-<random>/` (POSIX 0700 for the root and
+  the session directory, 0600 for the file). Windows ignores mode (measured:
+  0666), so privacy there rests on the ACL of `os.tmpdir()` and is not checked by
+  code; **temp files may contain full tool output, including workspace secrets**,
+  and are deleted on unload or by the setup sweep. The model gets a head and the
+  path; the root is created with `mkdtemp` at plugin setup, so a pre-created
+  `opencode-tool-output` directory or junction is never used; on POSIX the root
+  must belong to the current uid with no group/other access, otherwise the guard
+  disables itself with a warning (fail-open: results are untouched). The PID in
+  the prefix lets setup sweep other `opencode-tool-output-*` roots older than
+  `toolOutputGuard.tempRootMaxAgeHours` (default **24**; `0` disables): the
+  current root, every root whose PID is alive, fresh roots and symlinks/junctions
+  (checked with `lstat`, never followed) are kept. A sweep or cleanup failure is
+  a warning, never a setup failure; a root left by a failed cleanup is removed by
+  the next sweep. Session directories (`s-<uuid>`) and files
   (`c-<uuid>.txt`, written with `wx`) are random, and each `realpath` is proven
   inside the root. The root is removed when the plugin unloads (best effort). A
   lone surrogate is normalized once (U+FFFD), so the file, the head and the
@@ -745,7 +777,8 @@ part can be disabled with its `enabled` flag:
           "maxCharsPerSession": 0,
           "sessionMode": "note",
           "advisoryChars": 50000,
-          "tools": ["shell", "bash", "webfetch", "grep", "websearch"]
+          "tools": ["shell", "bash", "webfetch", "grep", "websearch"],
+          "tempRootMaxAgeHours": 24
         },
         "auditBudget": {
           "enabled": true,

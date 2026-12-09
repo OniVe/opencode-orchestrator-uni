@@ -31,8 +31,11 @@
  * All are read-only: they never write to the workspace or the config; the only
  * state kept is the plugin-scoped session index (`sessions`) and the protocol
  * journal read by `session_stats`, both in `ctx.storage` (see the notes below).
+ * `validate_report` and `snapshot` are confined to the location directory by
+ * default (`E_OUT_OF_ROOT`); `allowOutside: true` is the explicit per-call
+ * opt-out, and `validate_report` also caps the report file (`max_bytes`, 2 MB).
  */
-import { readdir, readFile } from "node:fs/promises"
+import { open, readdir, readFile, realpath } from "node:fs/promises"
 import path from "node:path"
 import { fileURLToPath } from "node:url"
 import type { Plugin } from "@opencode/plugin"
@@ -251,6 +254,14 @@ const VALIDATE_REPORT_INPUT = {
     text: { type: "string", description: "Report text to validate (use either text or path)." },
     path: { type: "string", description: "Path to a report file, absolute or relative to the location directory." },
     schema: { type: "string", description: 'Expected schema id, e.g. "empiric/v1".' },
+    allowOutside: {
+      type: "boolean",
+      description: "Opt-in: allow a path outside the location directory. Default false (typed E_OUT_OF_ROOT, no read).",
+    },
+    max_bytes: {
+      type: "number",
+      description: "Largest report file that may be read, in bytes. Default: 2000000.",
+    },
   },
 } as const
 
@@ -294,6 +305,10 @@ const SNAPSHOT_INPUT = {
       type: "array",
       items: { type: "string" },
       description: `Extra names or relative prefixes to skip, on top of ${DEFAULT_EXCLUDE.join(", ")}.`,
+    },
+    allowOutside: {
+      type: "boolean",
+      description: "Opt-in: allow a path outside the location directory. Default false (typed E_OUT_OF_ROOT, no scan).",
     },
   },
 } as const
@@ -541,7 +556,15 @@ function sessionTotals(children: readonly SessionInfoLike[]): Record<string, unk
   return { cost, tokens, cacheHitRate: sessionCacheHitRate(tokens), partial: missing > 0, missing }
 }
 
-async function listChildren(listFn: SessionListFn, parentID: string, signal: AbortSignal): Promise<SessionInfoLike[]> {
+interface SessionPage {
+  readonly children: SessionInfoLike[]
+  /** The page cap was reached and the host still advertises another cursor. */
+  readonly truncated: boolean
+  /** Opaque host cursor of the first unread page. */
+  readonly next?: string
+}
+
+async function listChildren(listFn: SessionListFn, parentID: string, signal: AbortSignal): Promise<SessionPage> {
   const collected: SessionInfoLike[] = []
   const seen = new Set<string>()
   let cursor: string | undefined
@@ -558,10 +581,16 @@ async function listChildren(listFn: SessionListFn, parentID: string, signal: Abo
       collected.push(candidate)
     }
     const next = result?.cursor?.next
-    if (typeof next !== "string" || next === "" || data.length === 0) break
+    if (typeof next !== "string" || next === "" || data.length === 0) {
+      return { children: collected, truncated: false }
+    }
     cursor = next
   }
-  return collected
+  // The loop exhausted its page budget with another cursor still advertised:
+  // report the cap instead of claiming an authoritative complete list.
+  return cursor === undefined
+    ? { children: collected, truncated: false }
+    : { children: collected, truncated: true, next: cursor }
 }
 
 /**
@@ -678,6 +707,103 @@ export function resolveRoot(directory: string, input: string): string {
   return path.isAbsolute(input) ? path.normalize(input) : path.resolve(directory, input)
 }
 
+/** Default `validate_report.max_bytes`: 2 MB is far above any real SGR report. */
+export const DEFAULT_REPORT_MAX_BYTES = 2_000_000
+
+/** Windows paths are case-insensitive; the lexical boundary follows the platform. */
+function foldPath(target: string): string {
+  const resolved = path.resolve(target)
+  return process.platform === "win32" ? resolved.toLowerCase() : resolved
+}
+
+/** Lexical containment: `..`/absolute escapes are refused before any read. */
+function isPathInside(root: string, target: string): boolean {
+  const relative = path.relative(foldPath(root), foldPath(target))
+  return relative === "" || (!relative.startsWith("..") && !path.isAbsolute(relative))
+}
+
+/**
+ * Authoritative containment through `realpath`: a symlink/junction inside the
+ * root may resolve outside. A missing target is left to the tool's own
+ * `E_NOT_FOUND`/`E_INPUT` (the lexical check already refused obvious escapes).
+ */
+async function escapesRoot(root: string, target: string): Promise<boolean> {
+  if (!isPathInside(root, target)) return true
+  try {
+    const [realRoot, realTarget] = await Promise.all([realpath(root), realpath(target)])
+    return !isPathInside(realRoot, realTarget)
+  } catch {
+    return false
+  }
+}
+
+/** Typed refusal body shared by `snapshot` and `validate_report`. */
+function outOfRoot(input: string, absolute: string, root: string): { content: string } {
+  return failure("E_OUT_OF_ROOT", `path is outside the workspace root: ${input}`, {
+    path: absolute,
+    root,
+    hint: 'Pass a path inside the location directory, or set "allowOutside": true to read it explicitly.',
+  })
+}
+
+type BoundedRead =
+  | { readonly ok: true; readonly source: string }
+  | { readonly ok: false; readonly refusal: { content: string } }
+
+/**
+ * Read a report file without handing an unbounded stream to the validator. The
+ * handle is `stat`ed first: an oversized file is refused as `E_LIMIT_FILE` with
+ * its byte count and the limit, never read. A file that grows between `stat` and
+ * `read` is refused as `E_LIMIT_BYTES`; both bodies carry metadata only, never
+ * report text.
+ */
+async function readReportFile(absolute: string, maxBytes: number): Promise<BoundedRead> {
+  let handle: Awaited<ReturnType<typeof open>>
+  try {
+    handle = await open(absolute, "r")
+  } catch (error) {
+    return {
+      ok: false,
+      refusal: failure("E_INPUT", `cannot read ${absolute}: ${errorMessage(error)}`),
+    }
+  }
+  try {
+    const info = await handle.stat()
+    if (!info.isFile()) {
+      return { ok: false, refusal: failure("E_INPUT", `not a regular file: ${absolute}`) }
+    }
+    if (info.size > maxBytes) {
+      return {
+        ok: false,
+        refusal: failure("E_LIMIT_FILE", `report is ${info.size} bytes; limit ${maxBytes}`, {
+          path: absolute,
+          bytes: info.size,
+          max: maxBytes,
+        }),
+      }
+    }
+    const buffer = await handle.readFile()
+    if (buffer.byteLength > maxBytes) {
+      return {
+        ok: false,
+        refusal: failure("E_LIMIT_BYTES", `report grew past ${maxBytes} bytes while it was read`, {
+          path: absolute,
+          bytes: buffer.byteLength,
+          max: maxBytes,
+        }),
+      }
+    }
+    return { ok: true, source: buffer.toString("utf8") }
+  } catch (error) {
+    return {
+      ok: false,
+      refusal: failure("E_INPUT", `cannot read ${absolute}: ${errorMessage(error)}`),
+    }
+  } finally {
+    await handle.close().catch(() => undefined)
+  }
+}
+
 /** Optional seams for tests; the plugin calls this with the session-budget report. */
 export interface RegisterAuditToolsOptions {
   /** Directory to read `schemas/*.json` from. Defaults to the shipped `schemas/`. */
@@ -734,11 +860,17 @@ export async function registerAuditTools(
   ): Promise<{ content: string }> => {
     const record = asRecord(input)
     if (record === undefined) return failure("E_INPUT", "input must be an object ({text?} or {path?})")
-    const { text, path: reportPath, schema: expectedSchema } = record
+    const { text, path: reportPath, schema: expectedSchema, allowOutside, max_bytes } = record
     if (text !== undefined && typeof text !== "string") return failure("E_INPUT", '"text" must be a string')
     if (reportPath !== undefined && typeof reportPath !== "string") return failure("E_INPUT", '"path" must be a string')
     if (expectedSchema !== undefined && typeof expectedSchema !== "string") {
       return failure("E_INPUT", '"schema" must be a string')
+    }
+    if (allowOutside !== undefined && typeof allowOutside !== "boolean") {
+      return failure("E_INPUT", '"allowOutside" must be a boolean')
+    }
+    if (max_bytes !== undefined && (typeof max_bytes !== "number" || !Number.isFinite(max_bytes) || max_bytes <= 0)) {
+      return failure("E_INPUT", '"max_bytes" must be a positive number')
     }
     if ((text === undefined) === (reportPath === undefined)) {
       return failure("E_INPUT", 'provide exactly one of "text" or "path"')
@@ -783,11 +915,12 @@ export async function registerAuditTools(
     let source = text as string
     if (reportPath !== undefined) {
       const absolute = resolveRoot(directory, reportPath)
-      try {
-        source = await readFile(absolute, "utf8")
-      } catch (error) {
-        return failure("E_INPUT", `cannot read ${absolute}: ${error instanceof Error ? error.message : String(error)}`)
+      if (allowOutside !== true && (await escapesRoot(directory, absolute))) {
+        return outOfRoot(reportPath, absolute, directory)
       }
+      const read = await readReportFile(absolute, (max_bytes as number | undefined) ?? DEFAULT_REPORT_MAX_BYTES)
+      if (!read.ok) return read.refusal
+      source = read.source
     }
     if (toolContext.signal.aborted) return failure("E_ABORTED", "validation aborted")
     if (schemas === undefined) {
@@ -812,13 +945,20 @@ export async function registerAuditTools(
   ): Promise<{ content: string }> => {
     const record = asRecord(input)
     if (record === undefined) return failure("E_INPUT", 'input must be an object with a "path" field')
-    const { path: target, exclude } = record
+    const { path: target, exclude, allowOutside } = record
     if (typeof target !== "string" || target === "") return failure("E_INPUT", '"path" must be a non-empty string')
     if (exclude !== undefined && (!Array.isArray(exclude) || exclude.some((item) => typeof item !== "string"))) {
       return failure("E_INPUT", '"exclude" must be an array of strings')
     }
+    if (allowOutside !== undefined && typeof allowOutside !== "boolean") {
+      return failure("E_INPUT", '"allowOutside" must be a boolean')
+    }
+    const root = resolveRoot(directory, target)
+    if (allowOutside !== true && (await escapesRoot(directory, root))) {
+      return outOfRoot(target, root, directory)
+    }
     const outcome = await snapshotTree({
-      root: resolveRoot(directory, target),
+      root,
       exclude: [...new Set([...DEFAULT_EXCLUDE, ...((exclude as string[] | undefined) ?? [])])],
       signal: toolContext.signal,
     })
@@ -992,15 +1132,24 @@ export async function registerAuditTools(
         }
       }
       const children: SessionInfoLike[] = []
+      const truncatedPages: { parentID: string; cursor: string }[] = []
       if (listFn !== undefined) {
         if (recursive !== true) {
-          children.push(...(await listChildren(listFn, parentID, toolContext.signal)))
+          const direct = await listChildren(listFn, parentID, toolContext.signal)
+          children.push(...direct.children)
+          if (direct.truncated && direct.next !== undefined) {
+            truncatedPages.push({ parentID, cursor: direct.next })
+          }
         } else {
           const visited = new Set<string>([parentID])
           const queue = [parentID]
           while (queue.length > 0) {
             const current = queue.shift() as string
-            for (const item of await listChildren(listFn, current, toolContext.signal)) {
+            const page = await listChildren(listFn, current, toolContext.signal)
+            if (page.truncated && page.next !== undefined) {
+              truncatedPages.push({ parentID: current, cursor: page.next })
+            }
+            for (const item of page.children) {
               const id = item.id
               if (typeof id !== "string" || visited.has(id)) continue
               visited.add(id)
@@ -1043,11 +1192,13 @@ export async function registerAuditTools(
           }
         }
       }
+      const truncated = truncatedPages.length > 0
+      const totals = recursive === true ? sessionTotals(children) : undefined
       return json({
         sessionID: parentID,
         recursive: recursive === true,
         source,
-        authoritative: listFn !== undefined,
+        authoritative: listFn !== undefined && !truncated,
         indexSize: index.size,
         ...(listFn === undefined
           ? {
@@ -1059,7 +1210,19 @@ export async function registerAuditTools(
             }
           : {}),
         count: children.length,
-        ...(recursive === true ? { totals: sessionTotals(children) } : {}),
+        ...(totals === undefined ? {} : { totals: truncated ? { ...totals, partial: true } : totals }),
+        ...(truncated
+          ? {
+              partial: true,
+              truncated: true,
+              next: truncatedPages,
+              limits: {
+                pageSize: SESSIONS_PAGE_SIZE,
+                maxPages: SESSIONS_MAX_PAGES,
+                maxSessions: SESSIONS_PAGE_SIZE * SESSIONS_MAX_PAGES,
+              },
+            }
+          : {}),
         sessions: children.map(sessionSummary),
       })
     } catch (error) {

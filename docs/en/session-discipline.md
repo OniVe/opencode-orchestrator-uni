@@ -156,20 +156,25 @@ set of bans:
   signal is invented — no false "limit reached" on that path. `guard` exposes
   the source, liveness and stream failures.
 - `tool.execute.after` — caps the output of the configured tools and stores the
-  full text in a private per-process root
-  `os.tmpdir()/opencode-tool-output-<random>/` (POSIX 0700 for the root and the
-  session directory, 0600 for the file). Windows ignores mode (measured: 0666 for
-  the root, the session directory and the file): privacy there rests on the ACL of
-  `os.tmpdir()` and is not checked by code. The root is created
-  with `mkdtemp` at setup, so a pre-created directory or junction named
-  `opencode-tool-output` is never used; on POSIX the root must belong to the
-  current uid with no group/other access, otherwise the guard disables itself with
-  a warning (fail-open: the result is untouched). Session directories (`s-<uuid>`)
-  and files (`c-<uuid>.txt`, written with `wx`) are random, and each `realpath` is
-  proven inside the root; the root is removed when the plugin unloads (best
-  effort). A string with a lone surrogate is normalized once (U+FFFD), so the
-  file, the head and the counters describe the same string. Residual risk
-  accepted: a same-user attacker can still swap a session
+  full text in a private per-instance root
+  `os.tmpdir()/opencode-tool-output-<pid>-<random>/` (POSIX 0700 for the root and
+  the session directory, 0600 for the file). Windows ignores mode (measured: 0666
+  for the root, the session directory and the file): privacy there rests on the
+  ACL of `os.tmpdir()` and is not checked by code; **temp files may contain full
+  tool output, including workspace secrets**, and are deleted on unload or by the
+  setup sweep. The root is created with `mkdtemp` at setup, so a pre-created
+  directory or junction named `opencode-tool-output` is never used; on POSIX the
+  root must belong to the current uid with no group/other access, otherwise the
+  guard disables itself with a warning (fail-open: the result is untouched). The
+  setup sweep removes other `opencode-tool-output-*` roots older than
+  `toolOutputGuard.tempRootMaxAgeHours` (default **24**; `0` disables) while
+  keeping the current root, roots of live PIDs, fresh roots and symlinks/junctions
+  (`lstat`, never followed); sweep/cleanup errors are warnings. Session
+  directories (`s-<uuid>`) and files (`c-<uuid>.txt`, written with `wx`) are
+  random, and each `realpath` is proven inside the root; the root is removed when
+  the plugin unloads (best effort). A string with a lone surrogate is normalized
+  once (U+FFFD), so the file, the head and the counters describe the same string.
+  Residual risk accepted: a same-user attacker can still swap a session
   directory between `realpath` and `writeFile` (Node has no `openat`). If `TMPDIR`
   points inside the workspace, the files land there.
 
