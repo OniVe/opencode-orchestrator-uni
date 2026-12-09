@@ -38,7 +38,7 @@
 import type { Plugin } from "@opencode/plugin"
 
 /** Source roots that hold project code or kit content; `docs` has its own branch in `decideSegments`. */
-const SOURCE_ROOTS: ReadonlySet<string> = new Set([
+export const SOURCE_ROOTS: ReadonlySet<string> = new Set([
   "src",
   "lib",
   "test",
@@ -54,7 +54,7 @@ const SOURCE_ROOTS: ReadonlySet<string> = new Set([
 const ARTIFACT_DIR = "reports"
 
 /** Artifact files allowed only in an artifact location (see `artifactLocation`). */
-const ARTIFACT_FILE = /^(?:case-.*|risks-.*|handoff-.*|decisions-.*|state)\.md$/
+export const ARTIFACT_FILE = /^(?:case-.*|risks-.*|handoff-.*|decisions-.*|state)\.md$/
 
 /** Ad-hoc audit workspace directory; any depth below it is an artifact location. */
 const AUDIT_DIR = /^audit-/
