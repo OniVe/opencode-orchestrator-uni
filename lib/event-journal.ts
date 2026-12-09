@@ -35,9 +35,13 @@
  */
 import type { Plugin } from "@opencode/plugin"
 import { boundedWait, isTimeoutError } from "./bounded"
+import { encodeStorageKeySegment } from "./storage-keys"
 import { withStorageLock } from "./storage-lock"
 
-/** Storage key prefix; the session id is appended verbatim. */
+/**
+ * Storage key prefix; the session id is stored percent-encoded as one path-safe
+ * segment (a host may back `ctx.storage` with a filesystem path).
+ */
 export const JOURNAL_KEY_PREFIX = "orchestrator.uni/session-journal/v1/"
 
 /** Journal defaults: on, newest 200 events per session, 30 days, 256 KiB per document. */
@@ -386,7 +390,7 @@ function parseDocument(raw: unknown): JournalDocument | undefined {
 }
 
 function journalKey(sessionID: string): string {
-  return `${JOURNAL_KEY_PREFIX}${sessionID}`
+  return `${JOURNAL_KEY_PREFIX}${encodeStorageKeySegment(sessionID)}`
 }
 
 /**

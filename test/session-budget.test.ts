@@ -5814,3 +5814,274 @@ describe("E1: bounded in-memory maps", () => {
     await budget.cleanup()
   })
 })
+
+// ---------------------------------------------------------------------------
+// Round-2 hardening (plugin-hardening review): note wording, persisted output
+// counters, bounded loaded-session ids, path-tool classification, unknown
+// counter gating, literal defaults, head default and moved-session fail-open.
+// ---------------------------------------------------------------------------
+
+describe("R2 hardening", () => {
+  test("E-M2: a block/handoff note does not claim blocked tools when the host cannot block", async () => {
+    const fallbackHarness = createBudgetHarness({ noToolHooks: true })
+    const fallback = await createSessionBudget(
+      fallbackHarness.ctx,
+      config({ session: { ...DEFAULT_SESSION_GUARD, hardPromptTokens: 1000, hardStopMode: "block" } }),
+      "en",
+    )
+    const fallbackInput = contextInput(sessionFor("r2_note_fallback"), 10_000)
+    await (fallbackHarness.hooks.get("session.context") as HookCallback)(fallbackInput)
+    const fallbackNote = fallbackInput.system.map((part) => part.text).join("\n")
+    expect(fallbackNote).toContain("Hard slice budget reached")
+    expect(fallbackNote).not.toContain("Expensive tools are blocked")
+    expect(fallbackNote).toContain("cannot block tools")
+    expect(fallback.hardStop?.()).toEqual({ mode: "block", enforced: false })
+    await fallback.cleanup()
+
+    const enforcedHarness = createBudgetHarness()
+    const enforced = await createSessionBudget(
+      enforcedHarness.ctx,
+      config({ session: { ...DEFAULT_SESSION_GUARD, hardPromptTokens: 1000, hardStopMode: "block" } }),
+      "en",
+    )
+    const enforcedInput = contextInput(sessionFor("r2_note_enforced"), 10_000)
+    await (enforcedHarness.hooks.get("session.context") as HookCallback)(enforcedInput)
+    const enforcedNote = enforcedInput.system.map((part) => part.text).join("\n")
+    expect(enforcedNote).toContain("Expensive tools are blocked")
+    expect(enforced.hardStop?.()).toEqual({ mode: "block", enforced: true })
+    await enforced.cleanup()
+  })
+
+  test("E-M3: sessionOutputStop and toolOutputChars survive a reload with partial:false", async () => {
+    const storage = new Map<string, unknown>()
+    const outputConfig = config({
+      toolOutput: {
+        ...DEFAULT_TOOL_OUTPUT_GUARD,
+        maxChars: 1000,
+        headChars: 100,
+        maxCharsPerSession: 100,
+        sessionMode: "stop",
+      },
+    })
+    const before = createBudgetHarness({ storage })
+    const first = await createSessionBudget(before.ctx, outputConfig, "en")
+    const s = sessionFor("r2_persist_output")
+    const result: Record<string, unknown> = { content: "z".repeat(500), metadata: {} }
+    await (before.hooks.get("tool.execute.after") as HookCallback)(toolCall(s, "call_r2", "shell", result))
+    expect(first.stats(s).sessionOutputStop).toBe(true)
+    expect(first.stats(s).toolOutputChars).toBe(500)
+    await first.flush?.()
+    await first.cleanup()
+
+    const after = createBudgetHarness({ storage })
+    const second = await createSessionBudget(after.ctx, outputConfig, "en")
+    await second.ensureLoaded?.(s)
+    const stats = second.stats(s)
+    expect(stats.sessionOutputStop).toBe(true)
+    expect(stats.toolOutputChars).toBe(500)
+    expect(stats.persisted).toBe(true)
+    expect(stats.partial).toBe(false)
+    expect(second.memory?.().loadedSessions).toBeGreaterThanOrEqual(1)
+    await second.cleanup()
+  })
+
+  test("E-M3: a legacy v1 document stays partial after it is rewritten as v2", async () => {
+    const storage = new Map<string, unknown>()
+    const s = sessionFor("r2_legacy_partial")
+    storage.set(`${SESSION_STATE_KEY_PREFIX}${s}`, { v: 1, instances: ["old"], budgetStop: true, usage: {} })
+    const before = createBudgetHarness({ storage })
+    const first = await createSessionBudget(before.ctx, config(), "en")
+    await first.ensureLoaded?.(s)
+    expect(first.stats(s).budgetStop).toBe(true)
+    expect(first.stats(s).partial).toBe(true)
+    // Any write copies the "output subset unknown" fact into the new document.
+    await (before.hooks.get("session.compaction") as HookCallback)({ sessionID: s })
+    await first.flush?.()
+    await first.cleanup()
+
+    const after = createBudgetHarness({ storage })
+    const second = await createSessionBudget(after.ctx, config(), "en")
+    await second.ensureLoaded?.(s)
+    expect(second.stats(s).budgetStop).toBe(true)
+    expect(second.stats(s).persisted).toBe(true)
+    expect(second.stats(s).partial).toBe(true)
+    await second.cleanup()
+  })
+
+  test("E-M4: loaded session ids stay bounded at 200k lookups", async () => {
+    const harness = createBudgetHarness()
+    // No storage: the lookup marks the id as "seen" without creating a state.
+    delete (harness.ctx as unknown as { storage?: unknown }).storage
+    const budget = await createSessionBudget(harness.ctx, config(), "en")
+    for (let index = 0; index < 200_000; index += 1) {
+      await budget.ensureLoaded?.(`ses_bulk_${index}`)
+    }
+    const memory = budget.memory?.()
+    expect(memory).toBeDefined()
+    expect(memory?.maxLoadedSessions).toBe(20_000)
+    expect(memory?.loadedSessions).toBe(20_000)
+    expect(memory?.loadedSessions).toBeLessThan(200_000)
+    await budget.cleanup()
+  })
+
+  test("E-M4: sessionDirectories is bounded", async () => {
+    const harness = createBudgetHarness()
+    const budget = await createSessionBudget(
+      harness.ctx,
+      config({ toolOutput: { ...DEFAULT_TOOL_OUTPUT_GUARD, maxChars: 50, headChars: 10 } }),
+      "en",
+      () => {},
+      { bounds: { maxSessions: 2, maxSessionDirectories: 2 } },
+    )
+    const after = harness.hooks.get("tool.execute.after") as HookCallback
+    for (let index = 0; index < 3; index += 1) {
+      const result: Record<string, unknown> = { content: "q".repeat(200), metadata: {} }
+      await after(toolCall(sessionFor(`r2_dir_${index}`), `call_dir_${index}`, "shell", result))
+    }
+    expect(budget.memory?.().maxSessionDirectories).toBe(2)
+    expect(budget.memory?.().sessionDirectories).toBe(2)
+    await budget.cleanup()
+  })
+
+  test("E-M6: path-bearing unknown tools fail closed; apply_patch is refused under the stop", async () => {
+    const dir = path.join(tmpdir(), "hard-stop-r2")
+    expect(classifyHardStopTool("multiedit", { filePath: "src/x.ts" }, dir).action).toBe("block")
+    expect(classifyHardStopTool("multiedit", { path: "reports/x.md" }, dir).action).toBe("allow")
+    expect(classifyHardStopTool("multiedit", { note: "no path" }, dir).action).toBe("allow")
+    expect(classifyHardStopTool("apply_patch", { input: "*** Begin Patch" }, dir).action).toBe("block")
+    expect(classifyHardStopTool("apply_patch", { filePath: "reports/handoff.md" }, dir).action).toBe("block")
+
+    const harness = createBudgetHarness()
+    const budget = await createSessionBudget(
+      harness.ctx,
+      config({ session: { ...DEFAULT_SESSION_GUARD, hardPromptTokens: 1000, hardStopMode: "block" } }),
+      "en",
+    )
+    const s = sessionFor("r2_path_tools")
+    await (harness.hooks.get("session.context") as HookCallback)(contextInput(s, 10_000))
+    const before = harness.hooks.get("tool.execute.before") as HookCallback
+    await expect(before({ sessionID: s, tool: "multiedit", input: { filePath: "src/x.ts" } })).rejects.toThrow()
+    await expect(before({ sessionID: s, tool: "apply_patch", input: { input: "*** Begin Patch" } })).rejects.toThrow()
+    await expect(
+      before({ sessionID: s, tool: "multiedit", input: { filePath: "reports/fix.md" } }),
+    ).resolves.toBeUndefined()
+    await budget.cleanup()
+  })
+
+  test("E-M7: an output stop does not increment hardStopUnknown", async () => {
+    const harness = createBudgetHarness()
+    const budget = await createSessionBudget(
+      harness.ctx,
+      config({
+        session: { ...DEFAULT_SESSION_GUARD, hardStopMode: "block" },
+        toolOutput: {
+          ...DEFAULT_TOOL_OUTPUT_GUARD,
+          maxChars: 1000,
+          headChars: 100,
+          maxCharsPerSession: 100,
+          sessionMode: "stop",
+        },
+      }),
+      "en",
+    )
+    const s = sessionFor("r2_output_unknown")
+    const result: Record<string, unknown> = { content: "y".repeat(500), metadata: {} }
+    await (harness.hooks.get("tool.execute.after") as HookCallback)(toolCall(s, "call_r2_unknown", "shell", result))
+    expect(budget.stats(s).sessionOutputStop).toBe(true)
+    const before = harness.hooks.get("tool.execute.before") as HookCallback
+    await expect(before({ sessionID: s, tool: "write", input: {} })).resolves.toBeUndefined()
+    expect(budget.stats(s).hardStopUnknown).toBe(0)
+    await budget.cleanup()
+
+    // The same fail-open decision under an armed hard stop is counted.
+    const hardHarness = createBudgetHarness()
+    const hard = await createSessionBudget(
+      hardHarness.ctx,
+      config({ session: { ...DEFAULT_SESSION_GUARD, hardPromptTokens: 1000, hardStopMode: "block" } }),
+      "en",
+    )
+    const hardSession = sessionFor("r2_hard_unknown")
+    await (hardHarness.hooks.get("session.context") as HookCallback)(contextInput(hardSession, 10_000))
+    const hardBefore = hardHarness.hooks.get("tool.execute.before") as HookCallback
+    await expect(hardBefore({ sessionID: hardSession, tool: "write", input: {} })).resolves.toBeUndefined()
+    expect(hard.stats(hardSession).hardStopUnknown).toBe(1)
+    await hard.cleanup()
+  })
+
+  test("E-M8: shipped defaults are pinned to literal values", () => {
+    const parsed = readSessionBudgetOptions(undefined, () => {})
+    expect(parsed.session).toEqual({
+      enabled: true,
+      promptTokensSoft: 150_000,
+      hardPromptTokens: 200_000,
+      maxCompactions: 1,
+      hardStopMode: "note",
+      autoCompact: false,
+    })
+    expect(parsed.toolOutput).toEqual({
+      enabled: true,
+      maxChars: 20_000,
+      headChars: 4_000,
+      maxCharsPerSession: 0,
+      sessionMode: "note",
+      advisoryChars: 50_000,
+      tools: ["shell", "bash", "webfetch", "grep", "websearch"],
+      tempRootMaxAgeHours: 24,
+    })
+    expect(parsed.auditBudget).toEqual({
+      enabled: true,
+      softToolCalls: 150,
+      agents: ["empiric", "invariant"],
+      includeHostAgents: false,
+    })
+    expect(parsed.costGuard).toEqual({
+      enabled: true,
+      coldMissInputTokens: 130_000,
+      coldMissCacheTokens: 20_000,
+      coldMissPromptTokens: 150_000,
+      maxColdMisses: 3,
+      maxColdCostUsd: 0.05,
+    })
+  })
+
+  test("E-M9: the default head is exactly 4000 characters", async () => {
+    const harness = createBudgetHarness()
+    const budget = await createSessionBudget(harness.ctx, config(), "en")
+    const result: Record<string, unknown> = { content: "h".repeat(25_000), metadata: {} }
+    await (harness.hooks.get("tool.execute.after") as HookCallback)(
+      toolCall(sessionFor("r2_head"), "call_head", "shell", result),
+    )
+    const content = result.content as string
+    const head = content.slice(0, content.indexOf("\n\n"))
+    expect(head).toHaveLength(4000)
+    expect(head).toBe("h".repeat(4000))
+    await budget.cleanup()
+  })
+
+  test("E-M10: a failed location lookup does not block an absolute artifact path", async () => {
+    const setup = path.join(tmpdir(), `r2-setup-${randomUUID()}`)
+    const moved = path.join(tmpdir(), `r2-moved-${randomUUID()}`)
+    const harness = createBudgetHarness({
+      workspace: setup,
+      sessionGet: async () => {
+        throw new Error("session store unavailable")
+      },
+    })
+    const budget = await createSessionBudget(
+      harness.ctx,
+      config({ session: { ...DEFAULT_SESSION_GUARD, hardPromptTokens: 1000, hardStopMode: "block" } }),
+      "en",
+    )
+    const s = sessionFor("r2_moved_fallback")
+    await (harness.hooks.get("session.context") as HookCallback)(contextInput(s, 10_000))
+    const before = harness.hooks.get("tool.execute.before") as HookCallback
+    await expect(
+      before({ sessionID: s, tool: "write", input: { filePath: path.join(moved, "reports", "handoff.md") } }),
+    ).resolves.toBeUndefined()
+    expect(budget.stats(s).hardStopUnknown).toBe(1)
+    await expect(
+      before({ sessionID: s, tool: "write", input: { filePath: path.join(moved, "src", "x.ts") } }),
+    ).rejects.toThrow(/blocked/)
+    await budget.cleanup()
+  })
+})

@@ -71,6 +71,7 @@ import path from "node:path"
 import type { Plugin } from "@opencode/plugin"
 import type { Locale } from "../index"
 import type { EventJournal } from "./event-journal"
+import { encodeStorageKeySegment } from "./storage-keys"
 import { withStorageLock } from "./storage-lock"
 import { decideEdit } from "./write-guard"
 
@@ -454,6 +455,12 @@ interface MutableCounters {
   persisted: boolean
   /** Persistence read/write failed for this session (or the storage API is absent). */
   partial: boolean
+  /**
+   * A legacy document without the output subset was merged: the session-output
+   * counters before this instance are unknown, and every later document keeps
+   * `outputPersisted: false` so the gap stays visible across reloads.
+   */
+  outputPartial: boolean
   /** One stored-counter write per session is queued at a time. */
   persistQueued: boolean
   /** Distinct plugin instances that contributed to this session's counters. */
@@ -594,12 +601,18 @@ export interface SessionBudgetMemoryBounds {
   readonly maxSessions: number
   readonly maxMessagesPerSession: number
   readonly maxDeletedSessions: number
+  /** Sessions whose stored counters are considered loaded/looked up (bounded ids only). */
+  readonly maxLoadedSessions: number
+  /** Cached `sessionID → output directory` entries (a capped session needs one). */
+  readonly maxSessionDirectories: number
 }
 
 export const DEFAULT_MEMORY_BOUNDS: SessionBudgetMemoryBounds = {
   maxSessions: 2000,
   maxMessagesPerSession: 10_000,
   maxDeletedSessions: 10_000,
+  maxLoadedSessions: 20_000,
+  maxSessionDirectories: 2_000,
 }
 
 /** Read-only memory accounting for `session_stats.limits.memory`. */
@@ -612,6 +625,12 @@ export interface SessionBudgetMemory {
   readonly maxDeletedSessions: number
   /** Tombstones currently held against late events for deleted sessions. */
   readonly deletedSessions: number
+  /** Ids remembered as loaded/looked up (bounded LRU, never a second storage read while present). */
+  readonly loadedSessions: number
+  readonly maxLoadedSessions: number
+  /** Cached per-session output directories. */
+  readonly sessionDirectories: number
+  readonly maxSessionDirectories: number
 }
 
 /** A hung terminal `session.get` pauses the event stream for at most this bound (500 ms). */
@@ -1662,8 +1681,8 @@ async function settleTerminalUsage(
   if (usage.source === "steps") usage.sawIncomplete = true
 }
 
-/** One hard-stop note per session; text depends on the configured mode. */
-function hardStopText(locale: Locale, hardPromptTokens: number, mode: HardStopMode = "note"): string {
+/** One hard-stop note per session; text depends on the configured mode and on real enforcement. */
+function hardStopText(locale: Locale, hardPromptTokens: number, mode: HardStopMode = "note", enforced = false): string {
   const threshold = formatThreshold(hardPromptTokens)
   const closing =
     mode === "handoff"
@@ -1676,9 +1695,13 @@ function hardStopText(locale: Locale, hardPromptTokens: number, mode: HardStopMo
   const blocked =
     mode === "note"
       ? ""
-      : locale === "ru"
-        ? " Дорогие инструменты заблокированы; разрешены orch_uni.*, question и запись artifact-путей."
-        : " Expensive tools are blocked; orch_uni.*, question and artifact-path writes remain available."
+      : enforced
+        ? locale === "ru"
+          ? " Дорогие инструменты заблокированы; разрешены orch_uni.*, question и запись artifact-путей."
+          : " Expensive tools are blocked; orch_uni.*, question and artifact-path writes remain available."
+        : locale === "ru"
+          ? " Этот хост не умеет блокировать инструменты; стоп зафиксирован, закрой срез."
+          : " This host cannot block tools; the stop is recorded, close the slice."
   if (locale === "ru") {
     return `[Гигиена сессии] Жёсткий бюджет среза достигнут (${threshold} токенов): ${closing}${blocked}`
   }
@@ -1794,6 +1817,12 @@ const HARD_STOP_TOOLS: ReadonlySet<string> = new Set(["shell", "bash", "read", "
 /** Write-like tools whose path may still be an allowed artifact. */
 const HARD_STOP_WRITERS: ReadonlySet<string> = new Set(["write", "edit", "patch", "apply_patch"])
 
+/** `apply_patch` carries the destination inside the patch text: never inspectable, always refused. */
+const HARD_STOP_PATCH_TOOL = "apply_patch"
+
+/** Artifact file names the write guard allows in an artifact location (mirrored for the shape probe). */
+const HARD_STOP_ARTIFACT_FILE = /^(?:case-.*|risks-.*|handoff-.*|decisions-.*|state)\.md$/
+
 /** Input keys that carry a write destination in the host builds seen so far. */
 const TOOL_PATH_KEYS = [
   "filePath",
@@ -1858,15 +1887,24 @@ export function isHardStopWriterTool(tool: string): boolean {
 /**
  * Classify one tool call for the hard-stop policy. Kit tools, `question` and
  * artifact writes stay available so the agent can close the slice; expensive
- * local tools and every MCP/browse call are refused. A write-like call whose
- * path cannot be determined is allowed fail-open and marked `unknownPath`
- * (never silently blocked).
+ * local tools and every MCP/browse call are refused. Every other tool that
+ * carries a path-like input is treated as a writer (fail-closed): the path must
+ * be an artifact path. `apply_patch` cannot expose its destination and is
+ * refused; the handoff goes through `write`. A write-like call whose path cannot
+ * be determined at all is allowed fail-open and marked `unknownPath` (never
+ * silently blocked).
+ *
+ * `locationKnown: false` means the bounded `session.get` location lookup failed
+ * (moved/unreadable session): an absolute path is then checked by artifact shape
+ * only and marked `unknownPath` (fail-open, counted in `hardStopUnknown`), so a
+ * handoff in the moved location is not blocked by a lookup failure.
  */
 export function classifyHardStopTool(
   tool: string,
   input: unknown,
   locationDirectory: string,
   mcpServers: readonly string[] = [],
+  locationKnown = true,
 ): HardStopDecision {
   const raw = tool.trim().toLowerCase()
   const name = normalizeToolName(raw)
@@ -1874,18 +1912,67 @@ export function classifyHardStopTool(
     return { action: "allow", tool: name, unknownPath: false }
   }
   if (raw === "question" || name === "question") return { action: "allow", tool: name, unknownPath: false }
+  if (name === HARD_STOP_PATCH_TOOL) return { action: "block", tool: name, unknownPath: false }
+  const candidate = toolInputPath(input)
   if (HARD_STOP_WRITERS.has(name)) {
-    const candidate = toolInputPath(input)
     if (candidate === undefined) return { action: "allow", tool: name, unknownPath: true }
-    return {
-      action: isHardStopArtifactPath(candidate, locationDirectory) ? "allow" : "block",
-      tool: name,
-      unknownPath: false,
-    }
+    return { tool: name, ...hardStopPathDecision(candidate, locationDirectory, locationKnown) }
   }
   if (HARD_STOP_TOOLS.has(name)) return { action: "block", tool: name, unknownPath: false }
   if (isMcpOrBrowseTool(raw, name, mcpServers)) return { action: "block", tool: name, unknownPath: false }
+  // Unknown tools are not trusted to be read-only: a path-bearing call is a
+  // write-like candidate for the artifact gate (fail-closed); without a path the
+  // old fail-open allow stands.
+  if (candidate !== undefined) {
+    return { tool: name, ...hardStopPathDecision(candidate, locationDirectory, locationKnown) }
+  }
   return { action: "allow", tool: name, unknownPath: false }
+}
+
+/** POSIX root or a Windows drive path (mirrors the write guard's `isAbsolute`). */
+function isAbsoluteToolPath(candidate: string): boolean {
+  const normalized = candidate.replaceAll("\\", "/")
+  return normalized.startsWith("/") || /^[A-Za-z]:\//.test(normalized)
+}
+
+/**
+ * Artifact shape of an absolute path without a trusted location (the session
+ * lookup failed). Any artifact root (`reports/`, `audit-*`, `docs/planning/*.md`)
+ * and any artifact file name pass; everything else is refused. This is the
+ * fail-open branch for a moved session: the write guard still applies its own
+ * boundary, and the degraded decision is counted in `hardStopUnknown`.
+ */
+function isArtifactShapedAbsolutePath(candidate: string): boolean {
+  const normalized = candidate.replaceAll("\\", "/")
+  const segments = normalized.split("/").filter((segment) => segment !== "" && segment !== "." && segment !== "..")
+  const last = segments.at(-1)
+  if (last !== undefined && HARD_STOP_ARTIFACT_FILE.test(last.toLowerCase())) return true
+  for (let index = 0; index < segments.length; index += 1) {
+    const segment = segments[index]!.toLowerCase()
+    if (segment === "reports" || segment.startsWith("audit-")) return true
+    if (
+      segment === "docs" &&
+      segments[index + 1]?.toLowerCase() === "planning" &&
+      last?.toLowerCase().endsWith(".md") === true
+    ) {
+      return true
+    }
+  }
+  return false
+}
+
+/** Path decision shared by known writers and path-bearing unknown tools. */
+function hardStopPathDecision(
+  candidate: string,
+  locationDirectory: string,
+  locationKnown: boolean,
+): Pick<HardStopDecision, "action" | "unknownPath"> {
+  if (!locationKnown && isAbsoluteToolPath(candidate)) {
+    return isArtifactShapedAbsolutePath(candidate)
+      ? { action: "allow", unknownPath: true }
+      : { action: "block", unknownPath: false }
+  }
+  return { action: isHardStopArtifactPath(candidate, locationDirectory) ? "allow" : "block", unknownPath: false }
 }
 
 /** One cost note per session; count and spend only, no prompt text or paths. */
@@ -2252,11 +2339,11 @@ function emptyCounters(sessionID: string, source: CompactionSource): SessionBudg
   }
 }
 
-/** Storage key of one session's persisted counters; the session id is appended verbatim. */
+/** Storage key of one session's persisted counters; the session id is encoded as one path-safe segment. */
 export const SESSION_STATE_KEY_PREFIX = "orchestrator.uni/session-state/v1/"
 
 /** Counter document version; a different version is left untouched and ignored. */
-const PERSISTED_STATE_VERSION = 1
+const PERSISTED_STATE_VERSION = 2
 
 /** Newest message snapshots kept for reload deduplication (ids and numbers only). */
 const MAX_PERSISTED_MESSAGES = 64
@@ -2298,8 +2385,17 @@ interface PersistedUsage {
   readonly messages: ReadonlyArray<readonly [string, PersistedMessageUsage]>
 }
 
+/** Session-output counters persisted for a reload (the per-tool breakdown stays instance-scoped). */
+interface PersistedOutput {
+  readonly sessionOutputStop: boolean
+  readonly toolOutputChars: number
+  readonly sessionOutputBlocked: number
+  readonly toolOutputAdvisories: number
+  readonly stubReads: number
+}
+
 interface PersistedSessionState {
-  readonly v: 1
+  readonly v: 2
   readonly instances: readonly string[]
   readonly budgetStop: boolean
   readonly hardStopWarned: boolean
@@ -2310,6 +2406,13 @@ interface PersistedSessionState {
   readonly autoCompactionRequested: boolean
   readonly blockedTools: number
   readonly hardStopUnknown: number
+  /** `sessionMode: "stop"` flag and cumulative output characters survive a reload. */
+  readonly output: PersistedOutput
+  /**
+   * `false` for a legacy v1 document: the output counters were never stored, so a
+   * load must mark the counters partial instead of claiming a complete view.
+   */
+  readonly outputPersisted: boolean
   readonly usage: PersistedUsage
 }
 
@@ -2370,15 +2473,21 @@ function persistedUsage(value: unknown): PersistedUsage {
 /** Parse one stored document; unknown versions/shapes are ignored, never fatal. */
 function parsePersistedState(raw: unknown): PersistedSessionState | undefined {
   const record = asRecord(raw)
-  if (record === undefined || record.v !== PERSISTED_STATE_VERSION) return undefined
+  if (record === undefined) return undefined
+  // v1 documents predate the persisted session-output counters; they are still
+  // merged (counters are never lost on a version bump), but the caller marks the
+  // state partial because the output subset is missing.
+  const version = record.v
+  if (version !== 1 && version !== PERSISTED_STATE_VERSION) return undefined
   const instances: string[] = []
   if (Array.isArray(record.instances)) {
     for (const item of record.instances) {
       if (typeof item === "string" && item !== "" && !instances.includes(item)) instances.push(item)
     }
   }
+  const output = asRecord(record.output)
   return {
-    v: 1,
+    v: PERSISTED_STATE_VERSION,
     instances: instances.slice(-MAX_INSTANCE_IDS),
     budgetStop: persistedBoolean(record.budgetStop),
     hardStopWarned: persistedBoolean(record.hardStopWarned),
@@ -2389,6 +2498,14 @@ function parsePersistedState(raw: unknown): PersistedSessionState | undefined {
     autoCompactionRequested: persistedBoolean(record.autoCompactionRequested),
     blockedTools: nonNegative(record.blockedTools) ?? 0,
     hardStopUnknown: nonNegative(record.hardStopUnknown) ?? 0,
+    output: {
+      sessionOutputStop: persistedBoolean(output?.sessionOutputStop),
+      toolOutputChars: nonNegative(output?.toolOutputChars) ?? 0,
+      sessionOutputBlocked: nonNegative(output?.sessionOutputBlocked) ?? 0,
+      toolOutputAdvisories: nonNegative(output?.toolOutputAdvisories) ?? 0,
+      stubReads: nonNegative(output?.stubReads) ?? 0,
+    },
+    outputPersisted: version === PERSISTED_STATE_VERSION && record.outputPersisted === true,
     usage: persistedUsage(record.usage),
   }
 }
@@ -2404,6 +2521,18 @@ function mergePersistedIntoState(state: MutableCounters, doc: PersistedSessionSt
   state.autoCompactionRequested = state.autoCompactionRequested || doc.autoCompactionRequested
   state.blockedTools = Math.max(state.blockedTools, doc.blockedTools)
   state.hardStopUnknown = Math.max(state.hardStopUnknown, doc.hardStopUnknown)
+  state.sessionOutputStop = state.sessionOutputStop || doc.output.sessionOutputStop
+  state.toolOutputChars = Math.max(state.toolOutputChars, doc.output.toolOutputChars)
+  state.sessionOutputBlocked = Math.max(state.sessionOutputBlocked, doc.output.sessionOutputBlocked)
+  state.toolOutputAdvisories = Math.max(state.toolOutputAdvisories, doc.output.toolOutputAdvisories)
+  state.stubReads = Math.max(state.stubReads, doc.output.stubReads)
+  // A legacy v1 document cannot prove the output counters: mark the merged view
+  // partial instead of presenting zeros as a complete answer, and remember the
+  // gap so later documents keep saying `outputPersisted: false`.
+  if (!doc.outputPersisted) {
+    state.outputPartial = true
+    state.partial = true
+  }
   for (const id of doc.instances) state.instances.add(id)
   const usage = state.usage
   const stored = doc.usage
@@ -2471,7 +2600,7 @@ function persistedFromState(state: MutableCounters, instanceID: string): Persist
     ])
   }
   return {
-    v: 1,
+    v: PERSISTED_STATE_VERSION,
     instances: instances.slice(-MAX_INSTANCE_IDS),
     budgetStop: state.budgetStop,
     hardStopWarned: state.hardStopWarned,
@@ -2482,6 +2611,14 @@ function persistedFromState(state: MutableCounters, instanceID: string): Persist
     autoCompactionRequested: state.autoCompactionRequested,
     blockedTools: state.blockedTools,
     hardStopUnknown: state.hardStopUnknown,
+    output: {
+      sessionOutputStop: state.sessionOutputStop,
+      toolOutputChars: state.toolOutputChars,
+      sessionOutputBlocked: state.sessionOutputBlocked,
+      toolOutputAdvisories: state.toolOutputAdvisories,
+      stubReads: state.stubReads,
+    },
+    outputPersisted: !state.outputPartial,
     usage: {
       costUsd: state.usage.costUsd,
       input: state.usage.input,
@@ -2563,7 +2700,7 @@ function mergePersistedDocuments(
   const instances = [...base.instances]
   for (const id of next.instances) if (!instances.includes(id)) instances.push(id)
   return {
-    v: 1,
+    v: PERSISTED_STATE_VERSION,
     instances: instances.slice(-MAX_INSTANCE_IDS),
     budgetStop: base.budgetStop || next.budgetStop,
     hardStopWarned: base.hardStopWarned || next.hardStopWarned,
@@ -2574,6 +2711,14 @@ function mergePersistedDocuments(
     autoCompactionRequested: base.autoCompactionRequested || next.autoCompactionRequested,
     blockedTools: Math.max(base.blockedTools, next.blockedTools),
     hardStopUnknown: Math.max(base.hardStopUnknown, next.hardStopUnknown),
+    output: {
+      sessionOutputStop: base.output.sessionOutputStop || next.output.sessionOutputStop,
+      toolOutputChars: Math.max(base.output.toolOutputChars, next.output.toolOutputChars),
+      sessionOutputBlocked: Math.max(base.output.sessionOutputBlocked, next.output.sessionOutputBlocked),
+      toolOutputAdvisories: Math.max(base.output.toolOutputAdvisories, next.output.toolOutputAdvisories),
+      stubReads: Math.max(base.output.stubReads, next.output.stubReads),
+    },
+    outputPersisted: base.outputPersisted && next.outputPersisted,
     usage: mergePersistedUsage(base.usage, next.usage),
   }
 }
@@ -2939,10 +3084,29 @@ export async function createSessionBudget(
       DEFAULT_MEMORY_BOUNDS.maxMessagesPerSession,
     ),
     maxDeletedSessions: boundValue(configuredBounds.maxDeletedSessions, DEFAULT_MEMORY_BOUNDS.maxDeletedSessions),
+    maxLoadedSessions: boundValue(configuredBounds.maxLoadedSessions, DEFAULT_MEMORY_BOUNDS.maxLoadedSessions),
+    maxSessionDirectories: boundValue(
+      configuredBounds.maxSessionDirectories,
+      DEFAULT_MEMORY_BOUNDS.maxSessionDirectories,
+    ),
   }
   const states = new Map<string, MutableCounters>()
-  /** Sessions whose stored counters were already loaded (or looked up). */
+  /** Sessions whose stored counters were already loaded (or looked up); insertion-ordered LRU. */
   const loadedSessions = new Set<string>()
+  /**
+   * Remember one loaded/looked-up id as the newest entry, evicting the oldest
+   * beyond `maxLoadedSessions`. Without this a host that reports millions of
+   * session ids grows the set unbounded even though `states` is capped.
+   */
+  const markLoaded = (sessionID: string): void => {
+    loadedSessions.delete(sessionID)
+    loadedSessions.add(sessionID)
+    while (loadedSessions.size > memoryBounds.maxLoadedSessions) {
+      const oldest = loadedSessions.values().next().value
+      if (oldest === undefined) break
+      loadedSessions.delete(oldest)
+    }
+  }
   /** In-flight load per session, so concurrent hooks share one storage read. */
   const stateLoads = new Map<string, Promise<void>>()
   /** Serialized counter writes per session. */
@@ -3060,12 +3224,14 @@ export async function createSessionBudget(
    * Current session directory for hard-stop artifact checks. A moved session
    * would otherwise deny a handoff in its new location. The lookup runs only
    * after the stop is active (rare), is bounded, and falls back to the setup
-   * location with one warning — the write guard's fail-open contract.
+   * location with one warning — the write guard's fail-open contract. `known:
+   * false` marks a fallback: an absolute artifact path is then accepted by shape
+   * and counted in `hardStopUnknown` instead of being blocked by a failed lookup.
    */
-  const hardStopLocationFor = async (sessionID: string): Promise<string> => {
+  const hardStopLocationFor = async (sessionID: string): Promise<{ directory: string; known: boolean }> => {
     if (sessionGet === undefined) {
       warnHardStopLocationOnce("hard stop: ctx.session.get is unavailable, using the setup location")
-      return setupLocation
+      return { directory: setupLocation, known: false }
     }
     let timer: ReturnType<typeof setTimeout> | undefined
     try {
@@ -3080,21 +3246,29 @@ export async function createSessionBudget(
         | { readonly location?: { readonly directory?: unknown } }
         | undefined
       const directory = info?.location?.directory
-      if (typeof directory === "string" && directory !== "") return directory
+      if (typeof directory === "string" && directory !== "") return { directory, known: true }
       warnHardStopLocationOnce("hard stop: the session reports no location directory, using the setup location")
-      return setupLocation
+      return { directory: setupLocation, known: false }
     } catch (error) {
       // Fail-open: a moved/unreadable session must not block the handoff.
       warnHardStopLocationOnce(
         `hard stop: cannot read the session directory, using the setup location: ${errorMessage(error)}`,
       )
-      return setupLocation
+      return { directory: setupLocation, known: false }
     } finally {
       if (timer !== undefined) clearTimeout(timer)
     }
   }
   /** `sessionID → realpath` of its private directory, evicted with `session.deleted`. */
   const sessionDirectories = new Map<string, string>()
+  /** Keep the directory cache bounded: a long-lived host can see many capped sessions. */
+  const boundSessionDirectories = (): void => {
+    while (sessionDirectories.size > memoryBounds.maxSessionDirectories) {
+      const oldest = sessionDirectories.keys().next().value
+      if (oldest === undefined) break
+      sessionDirectories.delete(oldest)
+    }
+  }
   /** Ids whose `session.deleted` was observed: late events/hooks must not resurrect them. */
   const deletedSessions = new Set<string>()
   const deletedOrder: string[] = []
@@ -3182,6 +3356,7 @@ export async function createSessionBudget(
       // An evicted session's in-memory counters (requests, band, tool calls)
       // are gone; the stored document restores only the persisted subset.
       partial: !persistenceAvailable || wasEvicted,
+      outputPartial: wasEvicted,
       persistQueued: false,
       instances: new Set([instanceID]),
       costPolicyWarnedAgents: new Set<string>(),
@@ -3218,21 +3393,21 @@ export async function createSessionBudget(
     if (pending !== undefined) return pending
     if (loadedSessions.has(sessionID) || deletedSessions.has(sessionID)) return Promise.resolve()
     if (storage === undefined || !persistenceAvailable) {
-      loadedSessions.add(sessionID)
+      markLoaded(sessionID)
       return Promise.resolve()
     }
     const epoch = currentEpoch(sessionID)
     const holder: { promise: Promise<void> } = { promise: Promise.resolve() }
     holder.promise = (async () => {
       try {
-        const raw = await storage.get(`${SESSION_STATE_KEY_PREFIX}${sessionID}`)
+        const raw = await storage.get(`${SESSION_STATE_KEY_PREFIX}${encodeStorageKeySegment(sessionID)}`)
         // The session was deleted, or deleted and re-created, while the read was
         // in flight: drop the document, never merge it or create a state.
         if (currentEpoch(sessionID) !== epoch || deletedSessions.has(sessionID)) return
         const document = parsePersistedState(raw)
         if (document !== undefined)
           mergePersistedIntoState(stateFor(sessionID), document, memoryBounds.maxMessagesPerSession)
-        loadedSessions.add(sessionID)
+        markLoaded(sessionID)
       } catch (error) {
         if (deletedSessions.has(sessionID)) return
         stateFor(sessionID).partial = true
@@ -3273,7 +3448,7 @@ export async function createSessionBudget(
     if (storage === undefined || !persistenceAvailable || deletedSessions.has(sessionID)) return
     const state = states.get(sessionID)
     if (state === undefined) return
-    const key = `${SESSION_STATE_KEY_PREFIX}${sessionID}`
+    const key = `${SESSION_STATE_KEY_PREFIX}${encodeStorageKeySegment(sessionID)}`
     // One read-merge-write cycle per key across every plugin instance of this
     // process: a second instance cannot write back the snapshot it read before
     // the first instance wrote `budgetStop`.
@@ -3330,7 +3505,7 @@ export async function createSessionBudget(
   /** Remove one session's stored counters; a pending write cannot resurrect it. */
   const removePersistedState = (sessionID: string): Promise<void> => {
     if (storage === undefined) return Promise.resolve()
-    const key = `${SESSION_STATE_KEY_PREFIX}${sessionID}`
+    const key = `${SESSION_STATE_KEY_PREFIX}${encodeStorageKeySegment(sessionID)}`
     const previous = stateWrites.get(sessionID) ?? Promise.resolve()
     const next = previous
       .catch(() => undefined)
@@ -3637,7 +3812,9 @@ export async function createSessionBudget(
             }
             hardPending = state.pendingHardStop
             if (hardPending) {
-              parts.push(hardStopText(locale, config.session.hardPromptTokens, config.session.hardStopMode))
+              parts.push(
+                hardStopText(locale, config.session.hardPromptTokens, config.session.hardStopMode, hardStopEnforced),
+              )
               sessionPart = true
             }
             const band = Math.floor((tokens - 1) / config.session.promptTokensSoft)
@@ -3824,17 +4001,21 @@ export async function createSessionBudget(
               const outputStop = state.sessionOutputStop
               if (!hardArmed && !outputStop) return
               const tool = String(payload.tool ?? "")
-              // Only write-like tools need the current directory; kit/question/
-              // expensive calls are decided by name alone. A moved session must
-              // allow a handoff in its new location, not the setup one.
-              const locationDirectory = isHardStopWriterTool(tool)
-                ? await hardStopLocationFor(sessionID)
-                : setupLocation
-              const decision = classifyHardStopTool(tool, payload.input, locationDirectory, mcpServers)
+              // Only an absolute path needs the session's current directory; a
+              // relative artifact path is decided by its shape alone. A read-only
+              // tool without a path never triggers the lookup.
+              const candidatePath = toolInputPath(payload.input)
+              const location =
+                candidatePath !== undefined && isAbsoluteToolPath(candidatePath)
+                  ? await hardStopLocationFor(sessionID)
+                  : { directory: setupLocation, known: true }
+              const decision = classifyHardStopTool(tool, payload.input, location.directory, mcpServers, location.known)
               if (decision.action === "allow") {
                 // Fail-open by contract: a write whose destination cannot be
-                // determined is allowed, but the unknown shape is counted.
-                if (decision.unknownPath) {
+                // determined is allowed, but the degraded decision is counted
+                // only while the hard stop itself is armed (an output stop is a
+                // different policy and must not inflate `hardStopUnknown`).
+                if (decision.unknownPath && hardArmed) {
                   state.hardStopUnknown += 1
                   requestPersist(sessionID)
                 }
@@ -3921,6 +4102,9 @@ export async function createSessionBudget(
             if (inputChars !== undefined) {
               state.toolInputCharsByTool[name] = addSaturated(state.toolInputCharsByTool[name] ?? 0, inputChars)
             }
+            // C1 counters are persisted for a reload (`sessionMode: "stop"` is
+            // sticky): coalesced within the tick, serialized per session.
+            requestPersist(sessionID)
 
             // C5: a `read` that opens a path this guard capped is a stub read-back.
             // Without a path in the after payload detection is impossible; the
@@ -3972,6 +4156,7 @@ export async function createSessionBudget(
             const root = outputRoot
             const writeOnce = async (): Promise<string> => {
               const directory = await sessionOutputDirectory(root, sessionID, sessionDirectories, runtime)
+              boundSessionDirectories()
               return await writeCappedOutput(directory, text)
             }
             let written: string
@@ -4124,6 +4309,10 @@ export async function createSessionBudget(
       maxMessagesPerSession: memoryBounds.maxMessagesPerSession,
       maxDeletedSessions: memoryBounds.maxDeletedSessions,
       deletedSessions: deletedSessions.size,
+      loadedSessions: loadedSessions.size,
+      maxLoadedSessions: memoryBounds.maxLoadedSessions,
+      sessionDirectories: sessionDirectories.size,
+      maxSessionDirectories: memoryBounds.maxSessionDirectories,
     }),
     stats: (sessionID: string): SessionBudgetCounters => {
       const state = states.get(sessionID)

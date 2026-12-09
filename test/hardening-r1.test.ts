@@ -364,6 +364,29 @@ describe("R1-2 concurrent persisted writes", () => {
     expect(reload.stats(sessionID).persisted).toBe(true)
   })
 
+  test("an unrepaired cross-process conflict marks the counters partial", async () => {
+    const sessionID = sessionFor("conflict")
+    // Another OS process keeps writing a stale (same v2 format) snapshot: every
+    // `set` is lost, so the merge-retry can never make the stored document carry
+    // `budgetStop`.
+    const stale = { v: 2, outputPersisted: true, usage: {} }
+    const storage = {
+      get: async () => stale,
+      set: async () => {},
+      remove: async () => {},
+    }
+    const context = budgetContext(storage)
+    const budget = await startBudget(context)
+    await (context.hooks.get("session.context") as HookCallback)({
+      sessionID,
+      system: [{ type: "text", text: "x".repeat(800_001) }],
+      messages: [],
+    })
+    await budget.flush?.()
+    expect(budget.stats(sessionID).budgetStop).toBe(true)
+    expect(budget.stats(sessionID).partial).toBe(true)
+  })
+
   test("two journal instances appending at once keep both counts", async () => {
     const map = new Map<string, unknown>()
     const storage = memoryStorage(map)
@@ -613,6 +636,31 @@ describe("R1-5 bounded setup and tool waits", () => {
       expect(outcome.body?.ok).toBe(true)
       expect(outcome.body?.partial).toBe(true)
       expect(outcome.body?.timeouts).toContain("journal.read")
+    } finally {
+      harness.dispose()
+    }
+  })
+
+  test("session_stats marks a timed-out counter load as partial", async () => {
+    const budgetContextValue = budgetContext({
+      get: async () => never(),
+      set: async () => {},
+      remove: async () => {},
+    })
+    const budget = await startBudget(budgetContextValue)
+    const harness = await createHarness({
+      timeoutMs: 250,
+      sessionBudget: budget,
+      sessions: { get: async ({ sessionID }: { sessionID: string }) => ({ id: sessionID }) },
+    })
+    try {
+      const outcome = await Promise.race([
+        runTool(harness, "orch_uni_session_stats", { sessionID: "ses_parent" }).then((body) => ({ body })),
+        sleep(3000).then(() => ({ body: undefined })),
+      ])
+      expect(outcome.body?.ok).toBe(true)
+      expect(outcome.body?.partial).toBe(true)
+      expect(outcome.body?.timeouts).toContain("session.load")
     } finally {
       harness.dispose()
     }

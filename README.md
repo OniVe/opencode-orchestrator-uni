@@ -247,7 +247,10 @@ session, and the orchestrator follows the usual evidence and approval rules.
 The deep reference lives in [`docs/en/reference.md`](https://github.com/OniVe/opencode-orchestrator-uni/blob/main/docs/en/reference.md):
 write guard, the five core tools plus `list_tools` and the compatibility alias
 with schemas and limits, session hygiene, models,
-locale, precedence, and notes.
+locale, precedence, and notes. Changes are recorded in
+[`CHANGELOG.md`](CHANGELOG.md); upgrade steps for the plugin-hardening series are
+in [`docs/en/migration.md`](docs/en/migration.md) (unreleased until the live
+smoke and owner approval).
 
 <p align="right">(<a href="#readme-top">back to top</a>)</p>
 
@@ -265,7 +268,7 @@ npm run lint
 npm run lint:fix
 ```
 
-`npm test` scans only `./test/` and now runs **521 tests in 13 files** — 520 pass
+`npm test` scans only `./test/` and now runs **720 tests in 14 files** — 719 pass
 and 1 skip. A bare `bun test` from the root is red by design: it also picks up
 intentionally failing fixtures under `eval/cases/` and drafts under `lab/`; use
 `npm test`.

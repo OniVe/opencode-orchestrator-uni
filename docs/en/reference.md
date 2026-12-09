@@ -126,9 +126,11 @@ the six canonical tools stay registered.
 Provide exactly one of `text` / `path`. A file path is confined to the location
 directory: an absolute path or a `..` escape outside it is refused with
 `E_OUT_OF_ROOT` **before the file is opened**. The opt-in `allowOutside: true`
-lifts the boundary for one call. `max_bytes` (default **2 000 000**) caps the
-file: an oversized report is `E_LIMIT_FILE` with `bytes` and `max`; a file that
-grows past the limit between `stat` and `read` is `E_LIMIT_BYTES`. Validation
+lifts the boundary for one call. `max_bytes` (default **2 000 000**) caps both
+the file and an inline `text` body: an oversized file is `E_LIMIT_FILE` with
+`bytes` and `max`, a file that grows past the limit between `stat` and `read` is
+`E_LIMIT_BYTES`, and an inline `text` above the limit is `E_LIMIT_BYTES` with
+`bytes` and `max` (no parsing happens). Validation
 errors are redacted: the body carries the JSON path, type and (for
 strings/containers) the length, never the report value itself; a JSON parse
 failure keeps only the numeric offset. An unknown `schema` argument is refused
@@ -156,7 +158,7 @@ reported ids plus `available` for `E_SCHEMA_MISMATCH`, and the first error for
 | `E_INPUT`           | Bad call: neither/both of `text`/`path`, wrong types, unreadable file |
 | `E_OUT_OF_ROOT`     | `path` is outside the location directory and `allowOutside` is not set |
 | `E_LIMIT_FILE`      | The report file is larger than `max_bytes` (default 2 MB)        |
-| `E_LIMIT_BYTES`     | The report grew past `max_bytes` while it was being read          |
+| `E_LIMIT_BYTES`     | The report grew past `max_bytes` while it was read, or inline `text` is above it |
 | `E_NO_JSON`         | No fenced ```` ```json ```` block found; `hint` has the skeleton |
 | `E_PARSE`           | A block exists but none parses as JSON                           |
 | `E_UNKNOWN_SCHEMA`  | Unknown expected id (preflight) or a report id that is not shipped (see `available`) |
@@ -305,6 +307,7 @@ picks up fixture trees such as `eval/`; pass an explicit path for the canonical 
 ```jsonc
 {}                                        // children of the calling session
 { "sessionID": "ses_…", "recursive": true }  // whole subtree of another session
+{ "sessionID": "ses_…", "cursor": "<next[].cursor>" } // resume one truncated page
 ```
 
 ```jsonc
@@ -365,6 +368,13 @@ becomes `false` and the body adds `partial: true`, `truncated: true`,
 `count`/`sessions` keep the rows read. A non-truncated answer keeps the old shape
 (no `partial`/`truncated`/`next`/`limits`). `totals.partial` is also `true` for a
 truncated recursive answer.
+
+**Resuming a truncated page.** `next` is actionable, not diagnostic-only: pass
+the entry's `parentID` as `sessionID` and its `cursor` as `cursor` to continue
+that parent's non-recursive walk from the first unread page. A resumed answer
+keeps the ordinary shape and may carry another `next` when the cap is reached
+again. `cursor` requires the `session.list` route and is `E_INPUT` with
+`recursive: true` or on an index-only build.
 
 The index loads and flushes under a per-key lock and merges the stored children
 with the local ones (union, local wins; a `session.deleted` child is a bounded
@@ -428,7 +438,8 @@ answers `{items: [...]}` is never reported as an authoritative empty list.
               "persistence": { "available": true },
               "memory": { "maxSessions": 2000, "trackedSessions": 3, "evictedSessions": 0,
                           "maxMessagesPerSession": 10000, "maxDeletedSessions": 10000,
-                          "deletedSessions": 0 },
+                          "deletedSessions": 0, "maxLoadedSessions": 20000, "loadedSessions": 3,
+                          "maxSessionDirectories": 2000, "sessionDirectories": 2 },
               "costPolicy": { "enabled": true,
                               "maxVariantAgents": ["orchestrator", "arbiter", "redteam"] } },
   "overBudget": true, "budgetStop": false, "hardStopMode": "note", "blockedTools": 0,
@@ -468,7 +479,10 @@ plus `timeouts: ["journal.read"]` instead of hanging. Appends are queued per
 session and serialized across the plugin instances of one process by a per-key
 lock with a bounded merge-retry; the event consumer never awaits journaling or
 counter persistence, so a hung storage call cannot stop events of other sessions
-(the unload flush stays bounded).
+(the unload flush stays bounded). The counter load before a report is bounded as
+well: when it does not answer in time, the answer keeps the in-memory view and
+adds `partial: true` plus `timeouts: ["session.load"]` — zero counters are never
+presented as a complete answer.
 The journal lives in plugin storage under
 `orchestrator.uni/session-journal/v1/<sessionID>`; it contains only whitelisted
 primitives — never prompt text, tool arguments, paths or report bodies — and
@@ -479,14 +493,22 @@ and the field stays a normal success shape; it is never `E_NOT_FOUND`.
 `sessionID` may name **any session on this server**, not only a child of the caller;
 that is deliberate — the orchestrator uses the report to control every slice it runs.
 Counters live in one plugin instance and are persisted per session in
-`ctx.storage` (`orchestrator.uni/session-state/v1/<sessionID>`): on a reload the
+`ctx.storage` (`orchestrator.uni/session-state/v1/<sessionID>`): the id is
+percent-encoded as one path-safe key segment, so a hostile id (`../x`, `/`, `\`)
+cannot address a document outside the plugin namespace; ids seen from real hosts
+(`ses_…`, alphanumerics, `_`, `-`) are unchanged. On a reload the
 stored `budgetStop`, `hardStopWarned`, `pendingHardStop`, `compactions`,
-`compactionAttempts`, `compactionRequests`, blocked/unknown counters and usage are
+`compactionAttempts`, `compactionRequests`, blocked/unknown counters,
+`sessionOutputStop`/`toolOutputChars`/`sessionOutputBlocked`/`toolOutputAdvisories`/
+`stubReads` and usage are
 merged with max/OR semantics (never added twice) before the first hook of that
-session. `persisted` says a stored record was merged, `instanceCount` is the
+session. The per-tool breakdown and the one-shot note flags stay instance-scoped.
+`persisted` says a stored record was merged, `instanceCount` is the
 number of plugin instances that contributed (the last eight are kept), and
 `partial` means persistence was unavailable or a read/write failed — the
-counters are then instance-local only. A read-merge-write cycle for one key is
+counters are then instance-local only. A legacy `v1` document (without the
+session-output subset) is still merged, but marks the view `partial: true`
+because those counters cannot be reconstructed. A read-merge-write cycle for one key is
 serialized across the plugin instances of one process (a per-key lock) and
 verified with a bounded merge-retry; a conflict that cannot be repaired marks the
 counters `partial`. A second OS process is not covered by that lock: cross-process
@@ -500,8 +522,10 @@ or paths.
 `tracked` is `true` once any event or hook observed the session (or a stored
 record was loaded); a `session.deleted` event forgets it.
 **In-memory bounds.** The guard keeps at most 2000 session states
-(`limits.memory.maxSessions`), 10 000 assistant message snapshots per session and
-10 000 delete tombstones. Recording a new session evicts the least recently used
+(`limits.memory.maxSessions`), 10 000 assistant message snapshots per session,
+10 000 delete tombstones, 20 000 loaded/looked-up session ids
+(`maxLoadedSessions`) and 2000 cached session output directories
+(`maxSessionDirectories`). Recording a new session evicts the least recently used
 idle state — never the session of the current hook — and its next event re-loads
 the persisted subset; `counters.evicted` marks such a re-created state and
 `partial` becomes `true` because non-persisted counters (requests, band, tool
@@ -509,14 +533,17 @@ calls) restarted from zero. Message snapshots are evicted oldest-first;
 `evictedMessages`/`messagesTracked` report it, `usage.partial` turns `true`, and a
 late redelivery of an evicted message id is ignored rather than counted from zero.
 `limits.memory` carries the effective caps plus `trackedSessions`,
-`evictedSessions` and `deletedSessions`. `band` is the highest
+`evictedSessions`, `deletedSessions`, `loadedSessions` and `sessionDirectories`.
+`band` is the highest
 budget level reached (`0` below the soft threshold); `budgetStop` means the hard
 budget (`hardPromptTokens`, default 200k) was reached; it stays `true` after the
 estimate falls and the note is delivered once. `estimatePartial` is `true` when
 `session.context.tools` had an unknown shape and was left out of the estimate.
 `hardStopMode` and `blockedTools` report the effective hard-stop policy and the
-number of refused calls; `hardStopUnknown` counts write-like calls allowed
-fail-open because their destination could not be determined;
+number of refused calls; `hardStopUnknown` counts fail-open decisions made while
+the hard stop itself is armed (a write-like call without a determinable
+destination, or an absolute artifact path accepted after a failed location
+lookup) — never output-stop decisions;
 `compactionRequests` counts host compactions requested by the soft-threshold
 policy. `promptTokensMedian` is the
 median over the last 256 requests; `toolCalls` and the per-tool counters include
@@ -720,19 +747,24 @@ note for the next request. `sessionGuard.hardStopMode` picks the behaviour:
   blocked, history is not cut, no compaction is triggered.
 - `"block"` — the same note plus a registered `tool.execute.before`: while
   `budgetStop` is true (or the configured cold-miss limit is reached), expensive
-  calls are refused: `shell`, `bash`, `read`, `execute`, `subagent`, write/edit
-  to non-artifact paths, and MCP/browse tools (`mcp*`, `browse*`, and names
+  calls are refused: `shell`, `bash`, `read`, `execute`, `subagent`, any other
+  tool that carries a path-like input (treated as write-like: the path must be an
+  artifact), and MCP/browse tools (`mcp*`, `browse*`, and names
   starting with a configured MCP server prefix such as `context7_`). Allowed:
   `orch_uni.*` (including the flat `orch_uni_*` alias), `question`, and writes to
   artifact paths — `reports/**`, `docs/planning/**/*.md`, artifact files inside an
   `audit-*` directory, and root-level `case-*`, `risks-*`, `handoff-*`,
   `decisions-*`, `state.md`. The path decision reuses the write guard's rules, so
-  the hard stop and the edit contract cannot disagree. The location is the
-  session's **current** directory, read through a bounded `session.get` when a
-  write-like call is checked after the stop (the write guard's moved-session
+  the hard stop and the edit contract cannot disagree. `apply_patch` is always
+  refused: its destination lives inside the patch text and cannot be inspected;
+  the handoff goes through `write`. The location is the
+  session's **current** directory, read through a bounded `session.get` when an
+  absolute path is checked after the stop (the write guard's moved-session
   rule), so a moved session can hand off in its new location. A missing or
-  timed-out lookup falls back to the setup location with one warning. A write-like
-  call whose destination cannot be determined is **allowed fail-open** and
+  timed-out lookup falls back to the setup location with one warning; an absolute
+  artifact path is then accepted by shape and counted in `hardStopUnknown`
+  (fail-open), while a non-artifact absolute path stays refused. A write-like
+  call whose destination cannot be determined at all is **allowed fail-open** and
   counted in `hardStopUnknown` — never silently blocked.
 - `"handoff"` — `block` with a stronger note ("close the slice now: handoff/state,
   pin decisions and risks; do not start new cycles"). The refusal text names the
@@ -744,7 +776,8 @@ refused calls. With `sessionGuard.enabled: false` the hard note and `budgetStop`
 do not fire and no before-hook is registered. `hardPromptTokens <
 promptTokensSoft` is allowed: the hard note may arrive before the soft one. A
 host without `tool.execute.before` (or whose registration fails) keeps the note
-and reports `limits.hardStopEnforced: false` with one warning: the mode never
+and reports `limits.hardStopEnforced: false` with one warning: the note then says
+that this host cannot block tools (never "tools are blocked"), and the mode never
 silently pretends to block. The refusal is an ordinary hook error, so it is the
 host that aborts the call; the guard still writes the block/unknown counters and
 stays fail-open on its own errors.
@@ -782,9 +815,12 @@ per session); if a later `read` opens that path, `stubReads` /
 needs the tool input path in the after-hook payload: without it the guard does
 nothing (fail-open, `not_verified` — no path is invented). All of these notes and
 counters are fail-open: a metric or note error increments `errors` and leaves the
-tool result untouched. The session budget, advisory one-shots and the 128-path
-window are instance-scoped: a plugin reload starts them from zero (unlike the
-persisted hard-stop/usage counters).
+tool result untouched. The per-tool breakdown, advisory one-shots, the 128-path
+window and the one-shot note flags are instance-scoped: a plugin reload starts
+them from zero. The cumulative `toolOutputChars` and the sticky
+`sessionOutputStop` (plus `sessionOutputBlocked`, `toolOutputAdvisories`,
+`stubReads`) are persisted with the session document and survive a reload; a
+legacy `v1` document marks the counters `partial` because that subset is absent.
 
 **Auto-compaction.** `sessionGuard.autoCompact` (default `false`, opt-in)
 requests one host compaction via `ctx.session.compact({ sessionID })` when the
@@ -798,10 +834,14 @@ hook.
 
 **Persisted counters.** `budgetStop`, `hardStopWarned`, `pendingHardStop`,
 `compactions`, `compactionAttempts`, `compactionRequests`, the auto-compaction
-flag, blocked/unknown counters and the usage aggregate (with the last 64 message
-snapshots for reload deduplication) are stored per session. A repeat setup or a
+flag, blocked/unknown counters, the session-output subset
+(`sessionOutputStop`, `toolOutputChars`, `sessionOutputBlocked`,
+`toolOutputAdvisories`, `stubReads`) and the usage aggregate (with the last 64
+message snapshots for reload deduplication) are stored per session (document
+`v2`; a `v1` document still loads but marks the output subset `partial`). A
+repeat setup or a
 later process merges the document with max/OR — a reload cannot reset
-`budgetStop` or double count a repeated message. The snapshot window is bounded:
+`budgetStop` or `sessionOutputStop`, nor double count a repeated message. The snapshot window is bounded:
 a redelivery older than the last 64 messages can be counted again after a reload
 (fail-open in the direction of counting). The same document is removed by
 `session.deleted`; a storage error disables persistence with one warning and

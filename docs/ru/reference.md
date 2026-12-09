@@ -124,9 +124,11 @@ warning и пропускает алиас; шесть канонических 
 Укажите ровно одно из `text` / `path`. Путь к файлу ограничен каталогом
 локации: абсолютный путь или выход через `..` за его пределы отклоняется кодом
 `E_OUT_OF_ROOT` **до открытия файла**. Opt-in `allowOutside: true` снимает
-границу на один вызов. `max_bytes` (по умолчанию **2 000 000**) ограничивает
-файл: слишком большой отчёт — `E_LIMIT_FILE` с `bytes` и `max`; файл, выросший
-за лимит между `stat` и `read`, — `E_LIMIT_BYTES`. Ошибки валидации
+границу на один вызов. `max_bytes` (по умолчанию **2 000 000**) ограничивает и
+файл, и inline-`text`: слишком большой файл — `E_LIMIT_FILE` с `bytes` и `max`;
+файл, выросший за лимит между `stat` и `read`, — `E_LIMIT_BYTES`; inline-`text`
+сверх лимита — тоже `E_LIMIT_BYTES` с `bytes` и `max` (разбор не выполняется).
+Ошибки валидации
 редактируются: тело несёт JSON-путь, тип и (для строк/контейнеров) длину, но не
 само значение отчёта; ошибка разбора JSON сохраняет только числовую позицию.
 Неизвестный аргумент `schema` отклоняется кодом `E_UNKNOWN_SCHEMA` **до** чтения
@@ -153,7 +155,7 @@ warning и пропускает алиас; шесть канонических 
 | `E_INPUT`           | Плохой вызов: нет/оба `text`/`path`, неверные типы, нечитаемый файл   |
 | `E_OUT_OF_ROOT`     | `path` вне каталога локации, а `allowOutside` не задан              |
 | `E_LIMIT_FILE`      | Файл отчёта больше `max_bytes` (по умолчанию 2 МБ)                   |
-| `E_LIMIT_BYTES`     | Файл вырос за `max_bytes` во время чтения                            |
+| `E_LIMIT_BYTES`     | Файл вырос за `max_bytes` во время чтения, либо inline-`text` больше лимита |
 | `E_NO_JSON`         | Fenced-блок ```` ```json ```` не найден; `hint` содержит скелет       |
 | `E_PARSE`           | Блок есть, но ни один не парсится как JSON                           |
 | `E_UNKNOWN_SCHEMA`  | Неизвестный ожидаемый id (preflight) или id отчёта не из комплекта (см. `available`) |
@@ -300,6 +302,7 @@ Commands, HTML-комментарий вроде `<!-- npm install -->` кома
 ```jsonc
 {}                                           // дети вызывающей сессии
 { "sessionID": "ses_…", "recursive": true }  // всё поддерево другой сессии
+{ "sessionID": "ses_…", "cursor": "<next[].cursor>" } // продолжить усечённую страницу
 ```
 
 ```jsonc
@@ -361,6 +364,13 @@ cache/reasoning-токены, показывает нули, а не ошибк�
 прочитанные строки. Неусечённый ответ сохраняет прежнюю форму (без
 `partial`/`truncated`/`next`/`limits`). У усечённого recursive-ответа
 `totals.partial` тоже `true`.
+
+**Продолжение усечённой страницы.** `next` — рабочий контракт, а не только
+диагностика: передайте `parentID` записи как `sessionID`, а её `cursor` — как
+`cursor`, чтобы продолжить non-recursive обход этого родителя с первой
+непрочитанной страницы. Ответ сохраняет обычную форму и снова несёт `next`,
+если потолок достигнут повторно. `cursor` требует маршрута `session.list` и
+даёт `E_INPUT` при `recursive: true` или на сборке только с индексом.
 
 Индекс загружается и сбрасывается под per-key lock и сливает сохранённых
 детей с локальными (объединение, локальные важнее; удалённый через
@@ -425,7 +435,8 @@ reload не теряет записи. Чтение хранилища, не о�
               "persistence": { "available": true },
               "memory": { "maxSessions": 2000, "trackedSessions": 3, "evictedSessions": 0,
                           "maxMessagesPerSession": 10000, "maxDeletedSessions": 10000,
-                          "deletedSessions": 0 },
+                          "deletedSessions": 0, "maxLoadedSessions": 20000, "loadedSessions": 3,
+                          "maxSessionDirectories": 2000, "sessionDirectories": 2 },
               "costPolicy": { "enabled": true,
                               "maxVariantAgents": ["orchestrator", "arbiter", "redteam"] } },
   "overBudget": true, "budgetStop": false, "hardStopMode": "note", "blockedTools": 0,
@@ -461,13 +472,17 @@ reload не теряет записи. Чтение хранилища, не о�
 текущие рамки к представлению без записи; следующий append сохраняет уже
 вычищенный документ. Чтения ограничены (по умолчанию 1 с): не ответившее
 хранилище даёт `available: false` с `timeout: true`, а `session_stats` добавляет
-`partial: true` и `timeouts: ["journal.read"]` вместо зависания. Append'ы
+`partial: true` и `timeouts: ["journal.read"]` вместо зависания. Загрузка
+счётчиков перед отчётом тоже bounded: если она не успела, ответ сохраняет
+in-memory-вид и добавляет `partial: true` и `timeouts: ["session.load"]` — нули
+никогда не выдаются за полный ответ. Append'ы
 очередуются на сессию и сериализуются между инстансами одного процесса через
 per-key lock с bounded merge-retry; consumer событий не ждёт ни журнал, ни
 персист счётчиков, поэтому зависший вызов хранилища не останавливает события
 других сессий (flush при unload остаётся bounded). Журнал лежит в хранилище
 плагина по ключу
-`orchestrator.uni/session-journal/v1/<sessionID>`; в нём только whitelisted
+`orchestrator.uni/session-journal/v1/<sessionID>` (id кодируется как один
+path-safe сегмент ключа); в нём только whitelisted
 примитивы — никогда текст промпта, аргументы инструментов, пути или тела отчётов;
 `session.deleted` удаляет его вместе со счётчиками. Если журнал выключен,
 запись в хранилище упала или у сессии ещё нет журнала, `available` равен `false`,
@@ -476,14 +491,22 @@ per-key lock с bounded merge-retry; consumer событий не ждёт ни 
 `sessionID` может называть **любую сессию на этом сервере**, не только дочернюю
 вызывающего; это осознанно — по отчёту оркестратор контролирует все свои срезы.
 Счётчики живут в инстансе плагина и персистятся на сессию в `ctx.storage`
-(`orchestrator.uni/session-state/v1/<sessionID>`): при reload сохранённые
+(`orchestrator.uni/session-state/v1/<sessionID>`): id кодируется percent-encoding
+как один path-safe сегмент ключа, поэтому враждебный id (`../x`, `/`, `\`) не
+адресует документ вне namespace плагина; реальные id (`ses_…`, буквы/цифры, `_`,
+`-`) не меняются. При reload сохранённые
 `budgetStop`, `hardStopWarned`, `pendingHardStop`, `compactions`,
-`compactionAttempts`, `compactionRequests`, счётчики блокировок и usage
+`compactionAttempts`, `compactionRequests`, счётчики блокировок,
+`sessionOutputStop`/`toolOutputChars`/`sessionOutputBlocked`/`toolOutputAdvisories`/
+`stubReads` и usage
 сливаются по max/OR (никогда не складываются) до первого хука сессии.
+Per-tool разбивка и one-shot флаги заметок остаются в пределах инстанса.
 `persisted` говорит, что слита сохранённая запись; `instanceCount` — число
 инстансов, внёсших вклад (хранятся последние восемь); `partial` — персист
 недоступен или чтение/запись упали, и счётчики тогда только локальны для
-инстанса. Цикл read-merge-write одного ключа сериализуется между инстансами
+инстанса. Legacy-документ `v1` (без session-output подмножества) всё ещё
+сливается, но помечает вид `partial: true`, потому что эти счётчики
+не восстановить. Цикл read-merge-write одного ключа сериализуется между инстансами
 одного процесса (per-key lock) и проверяется bounded merge-retry; неисправимый
 конфликт помечает счётчики `partial`. Второй OS-процесс этим lock не покрыт:
 cross-process записи остаются best-effort (слитый документ перечитывается, но в
@@ -494,8 +517,10 @@ API хранилища нет compare-and-swap), поэтому многопро
 Документ хранит только
 числа и id сообщений: без текста промпта, аргументов и путей.
 **Рамки карт в памяти.** Guard держит не более 2000 состояний сессий
-(`limits.memory.maxSessions`), 10 000 снимков assistant-сообщений на сессию и
-10 000 tombstone-записей удаления. Запись новой сессии вытесняет самое давно
+(`limits.memory.maxSessions`), 10 000 снимков assistant-сообщений на сессию,
+10 000 tombstone-записей удаления, 20 000 загруженных/просмотренных id сессий
+(`maxLoadedSessions`) и 2000 кэшированных каталогов вывода сессий
+(`maxSessionDirectories`). Запись новой сессии вытесняет самое давно
 неиспользованное состояние — но никогда состояние текущего хука, — и её
 следующее событие перезагружает сохранённое подмножество; `counters.evicted`
 помечает пересозданное состояние, а `partial` становится `true`, потому что
@@ -503,8 +528,8 @@ API хранилища нет compare-and-swap), поэтому многопро
 сообщений вытесняются от старых к новым; `evictedMessages`/`messagesTracked`
 это показывают, `usage.partial` становится `true`, а поздняя переотправка
 вытесненного id игнорируется, а не считается с нуля. `limits.memory` отдаёт
-эффективные лимиты плюс `trackedSessions`, `evictedSessions` и
-`deletedSessions`.
+эффективные лимиты плюс `trackedSessions`, `evictedSessions`, `deletedSessions`,
+`loadedSessions` и `sessionDirectories`.
 `tracked` равен `true`, как только сессию наблюдало любое событие или хук (или
 загружена сохранённая запись); событие `session.deleted` её забывает. `band` —
 максимум достигнутого уровня бюджета (`0` ниже мягкого порога); `budgetStop` —
@@ -513,7 +538,9 @@ API хранилища нет compare-and-swap), поэтому многопро
 `estimatePartial` равен `true`, когда `session.context.tools` пришёл в
 неизвестной форме и не вошёл в оценку. `hardStopMode` и `blockedTools` — политика
 жёсткого стопа и число отклонённых вызовов; `hardStopUnknown` считает
-write-вызовы, разрешённые fail-open из-за неопределённого пути;
+fail-open-решения, принятые при **взведённом** жёстком стопе (write-вызов без
+определимого пути или абсолютный artifact-путь после упавшего lookup локации) —
+но никогда решения output-stop;
 `compactionRequests` — запросы компакции, инициированные политикой мягкого
 порога.
 `promptTokensMedian` — медиана по окну последних 256 запросов; `toolCalls` и
@@ -713,18 +740,23 @@ Runtime-часть — четыре хука (`session.context`, `session.compac
   блокируются, история не режется, компакция не запускается.
 - `"block"` — тот же note плюс зарегистрированный `tool.execute.before`: пока
   `budgetStop` истинен (или достигнут лимит холодных промахов), дорогие вызовы
-  отклоняются: `shell`, `bash`, `read`, `execute`, `subagent`, write/edit в
-  не-артефактные пути и MCP/browse (`mcp*`, `browse*`, а также имена с префиксом
+  отклоняются: `shell`, `bash`, `read`, `execute`, `subagent`, любой другой
+  инструмент с path-like входом (считается write-like: путь обязан быть
+  artifact-путём) и MCP/browse (`mcp*`, `browse*`, а также имена с префиксом
   настроенного MCP-сервера, например `context7_`). Разрешены `orch_uni.*`
   (включая плоский `orch_uni_*`), `question` и запись artifact-путей —
   `reports/**`, `docs/planning/**/*.md`, artifact-файлы внутри каталога `audit-*`
   и корневые `case-*`, `risks-*`, `handoff-*`, `decisions-*`, `state.md`.
-  Решение о пути переиспользует правила write guard, поэтому hard stop и
+  `apply_patch` отклоняется всегда: цель находится внутри текста патча и
+  неинспектируема; handoff идёт через `write`. Решение о пути переиспользует
+  правила write guard, поэтому hard stop и
   контракт правок не расходятся. Локация — **текущий** каталог сессии,
-  прочитанный bounded `session.get` при проверке write-вызова после стопа
+  прочитанный bounded `session.get` при проверке абсолютного пути после стопа
   (правило write guard для перемещённой сессии), поэтому перемещённая сессия
   может сделать handoff в новом каталоге. Отсутствующий или зависший lookup
-  откатывается на setup-локацию с одним warning. Write-вызов с неопределённым
+  откатывается на setup-локацию с одним warning; абсолютный artifact-путь тогда
+  принимается по форме и считается в `hardStopUnknown` (fail-open), а
+  не-artifact абсолютный путь остаётся отклонённым. Write-вызов с неопределённым
   путём **разрешается fail-open** и считается в `hardStopUnknown` — молчаливой
   блокировки нет.
 - `"handoff"` — `block` с более жёстким note («закрой срез сейчас: handoff/state,
@@ -737,8 +769,10 @@ Note не повторяется; если push в `system` не удался, p
 `budgetStop` не срабатывают, before-hook не регистрируется.
 `hardPromptTokens < promptTokensSoft` допустим: жёсткий note может прийти раньше
 мягкого. Хост без `tool.execute.before` (или с упавшей регистрацией) сохраняет
-note и отдаёт `limits.hardStopEnforced: false` с одним warning: режим никогда не
-делает вид, что блокирует. Отказ — обычная ошибка хука, поэтому вызов
+note и отдаёт `limits.hardStopEnforced: false` с одним warning: note тогда
+говорит, что хост не умеет блокировать инструменты (никогда — «tools are
+blocked»), и режим не делает вид, что блокирует. Отказ — обычная ошибка хука,
+поэтому вызов
 прерывает хост; guard при этом пишет счётчики блокировок и остаётся fail-open
 для собственных ошибок.
 
@@ -776,9 +810,12 @@ MCP включаются только конфигом. Это minor-измен�
 прочитан обратно. Для детекции нужен путь во входе инструмента в after-payload:
 без него guard ничего не делает (fail-open, `not_verified` — путь не выдумывается).
 Все эти note и счётчики fail-open: ошибка метрики/заметки увеличивает `errors` и
-не трогает результат инструмента. Бюджет сессии, one-shot advisory и окно
-128 путей привязаны к инстансу плагина: reload начинает их с нуля (в отличие от
-персистентных счётчиков hard-stop/usage).
+не трогает результат инструмента. Per-tool разбивка, one-shot advisory, окно
+128 путей и one-shot флаги заметок привязаны к инстансу плагина: reload начинает
+их с нуля. Накопительный `toolOutputChars` и sticky `sessionOutputStop` (плюс
+`sessionOutputBlocked`, `toolOutputAdvisories`, `stubReads`) персистятся вместе с
+документом сессии и переживают reload; legacy-документ `v1` помечает счётчики
+`partial`, потому что этого подмножества в нём нет.
 
 **Авто-компакция.** `sessionGuard.autoCompact` (по умолчанию `false`, opt-in)
 просит у хоста одну компакцию через `ctx.session.compact({ sessionID })` при
@@ -791,9 +828,13 @@ v0.9: напоминание — единственное действие. `tru
 
 **Персист счётчиков.** `budgetStop`, `hardStopWarned`, `pendingHardStop`,
 `compactions`, `compactionAttempts`, `compactionRequests`, флаг авто-компакции,
-счётчики блокировок и агрегат usage (с последними 64 снимками сообщений для
-дедупликации при reload) хранятся на сессию. Повторный setup или следующий
-процесс сливает документ по max/OR — reload не сбрасывает `budgetStop` и не
+счётчики блокировок, session-output подмножество (`sessionOutputStop`,
+`toolOutputChars`, `sessionOutputBlocked`, `toolOutputAdvisories`, `stubReads`) и
+агрегат usage (с последними 64 снимками сообщений для
+дедупликации при reload) хранятся на сессию (документ `v2`; документ `v1` всё
+ещё загружается, но помечает output-подмножество `partial`). Повторный setup или следующий
+процесс сливает документ по max/OR — reload не сбрасывает `budgetStop` или
+`sessionOutputStop` и не
 удваивает повторное сообщение. Окно снимков ограничено: повторная доставка
 старше последних 64 сообщений может пересчитаться после reload (fail-open в
 сторону счёта). `session.deleted` удаляет документ; ошибка хранилища выключает

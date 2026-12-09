@@ -250,7 +250,10 @@ opencode service restart
 Глубокий справочник — в [`docs/ru/reference.md`](https://github.com/OniVe/opencode-orchestrator-uni/blob/main/docs/ru/reference.md):
 защита записи, пять основных инструментов плюс `list_tools` и
 compatibility-алиас со схемами и лимитами, гигиена сессии,
-модели, локаль, приоритет и заметки.
+модели, локаль, приоритет и заметки. Изменения — в
+[`CHANGELOG.md`](CHANGELOG.md); шаги обновления для серии plugin hardening — в
+[`docs/ru/migration.md`](docs/ru/migration.md) (не опубликовано до live smoke и
+решения владельца).
 
 <p align="right">(<a href="#readme-top">наверх</a>)</p>
 
@@ -268,7 +271,7 @@ npm run lint
 npm run lint:fix
 ```
 
-`npm test` сканирует только `./test/` и сейчас насчитывает **521 тест в 13 файлах** — 520 pass и 1 skip. Голый `bun test` из корня красный по замыслу: он
+`npm test` сканирует только `./test/` и сейчас насчитывает **720 тестов в 14 файлах** — 719 pass и 1 skip. Голый `bun test` из корня красный по замыслу: он
 подхватывает и специально падающие фикстуры в `eval/cases/`, и черновики в
 `lab/`; используйте `npm test`.
 
