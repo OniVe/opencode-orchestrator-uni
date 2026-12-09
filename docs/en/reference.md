@@ -498,9 +498,10 @@ and the field stays a normal success shape; it is never `E_NOT_FOUND`.
 that is deliberate — the orchestrator uses the report to control every slice it runs.
 Counters live in one plugin instance and are persisted per session in
 `ctx.storage` (`orchestrator.uni/session-state/v1/<sessionID>`): the id is
-percent-encoded as one path-safe key segment, so a hostile id (`../x`, `/`, `\`)
-cannot address a document outside the plugin namespace; ids seen from real hosts
-(`ses_…`, alphanumerics, `_`, `-`) are unchanged. On a reload the
+percent-encoded as one path-safe key segment (an unpaired surrogate code unit
+becomes `%uXXXX`, so distinct halves never share a key), so a hostile id
+(`../x`, `/`, `\`) cannot address a document outside the plugin namespace; ids
+seen from real hosts (`ses_…`, alphanumerics, `_`, `-`) are unchanged. On a reload the
 stored `budgetStop`, `hardStopWarned`, `pendingHardStop`, `compactions`,
 `compactionAttempts`, `compactionRequests`, blocked/unknown counters,
 `sessionOutputStop`/`toolOutputChars`/`sessionOutputBlocked`/`toolOutputAdvisories`/

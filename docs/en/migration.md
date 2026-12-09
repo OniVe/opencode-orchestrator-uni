@@ -1,9 +1,10 @@
 # Migration notes (plugin hardening)
 
 These notes cover the plugin-hardening series (v0.9.1 → v0.11.0) and review
-rounds 1–2. The series is implemented in the working tree but **not published**
-yet: npm/tags/releases still point at v0.9.0, and live OpenCode smoke has not
-been run. Everything below is additive unless marked otherwise; the default
+rounds 1–5 (session-index, scan, degraded-artifact and acceptance fixes). The
+series is implemented in the working tree but **not published** yet:
+npm/tags/releases still point at v0.9.0, and live OpenCode smoke has not been
+run. Everything below is additive unless marked otherwise; the default
 configuration keeps the v0.9 behaviour.
 
 ## Configuration

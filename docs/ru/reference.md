@@ -495,9 +495,10 @@ path-safe сегмент ключа); в нём только whitelisted
 вызывающего; это осознанно — по отчёту оркестратор контролирует все свои срезы.
 Счётчики живут в инстансе плагина и персистятся на сессию в `ctx.storage`
 (`orchestrator.uni/session-state/v1/<sessionID>`): id кодируется percent-encoding
-как один path-safe сегмент ключа, поэтому враждебный id (`../x`, `/`, `\`) не
-адресует документ вне namespace плагина; реальные id (`ses_…`, буквы/цифры, `_`,
-`-`) не меняются. При reload сохранённые
+как один path-safe сегмент ключа (одиночный surrogate code unit становится
+`%uXXXX`, поэтому разные половины не дают один ключ), поэтому враждебный id
+(`../x`, `/`, `\`) не адресует документ вне namespace плагина; реальные id
+(`ses_…`, буквы/цифры, `_`, `-`) не меняются. При reload сохранённые
 `budgetStop`, `hardStopWarned`, `pendingHardStop`, `compactions`,
 `compactionAttempts`, `compactionRequests`, счётчики блокировок,
 `sessionOutputStop`/`toolOutputChars`/`sessionOutputBlocked`/`toolOutputAdvisories`/
