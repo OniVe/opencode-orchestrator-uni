@@ -418,6 +418,24 @@ export function reportWarnings(schemaId: string, value: unknown): string[] {
     if (typeof value.gate === "string" && typeof value.verdict === "string" && value.gate !== value.verdict) {
       warnings.push(`verdict (${value.verdict}) differs from gate (${value.gate}); verdict is a synonym of gate`)
     }
+    // The gate summarizes the reports: `gate=pass` over a failed or violated
+    // child report is a claim the report cannot support. Warning only: older
+    // reports must stay valid.
+    if (value.gate === "pass") {
+      const failed: number[] = []
+      const violated: number[] = []
+      list("reports").forEach((item, index) => {
+        if (!isPlainObject(item)) return
+        if (item.result === "fail") failed.push(index)
+        if (Array.isArray(item.violations) && item.violations.length > 0) violated.push(index)
+      })
+      if (failed.length > 0) {
+        warnings.push(`gate=pass with a failing report: reports[${failed.join(", ")}].result=fail`)
+      }
+      if (violated.length > 0) {
+        warnings.push(`gate=pass with recorded violations: reports[${violated.join(", ")}].violations is not empty`)
+      }
+    }
   }
 
   if (schemaId === "redteam/v1") {
@@ -428,6 +446,22 @@ export function reportWarnings(schemaId: string, value: unknown): string[] {
     }
     if (value.verdict === "not_ready" && closing.length === 0 && gaps.length === 0) {
       warnings.push("verdict=not_ready with an empty closing_list and coverage_gaps; rules demote it to ready")
+    }
+    // `closing_list` is the set of finding ids the red team closed: every id
+    // must exist in `findings`, and a repeated id hides a missing one.
+    const findingIds = new Set(
+      list("findings")
+        .filter(isPlainObject)
+        .map((item) => item.id)
+        .filter((id): id is string => typeof id === "string"),
+    )
+    const ghosts = closing.filter((id) => !findingIds.has(id))
+    if (ghosts.length > 0) {
+      warnings.push(`closing_list references ids not present in findings: ${[...new Set(ghosts)].join(", ")}`)
+    }
+    const duplicates = closing.filter((id, index) => closing.indexOf(id) !== index)
+    if (duplicates.length > 0) {
+      warnings.push(`closing_list has duplicate ids: ${[...new Set(duplicates)].join(", ")}`)
     }
   }
 

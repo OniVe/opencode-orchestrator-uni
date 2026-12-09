@@ -143,6 +143,21 @@ describe("event journal whitelist", () => {
 })
 
 describe("event journal fail-open", () => {
+  test("B5: a hung storage does not hold flush open", async () => {
+    const warnings: string[] = []
+    const storage = {
+      ...memoryStorage(),
+      get: () => new Promise<unknown>(() => {}),
+    } as unknown as Plugin.Context["storage"]
+    const journal = new EventJournal(storage, DEFAULT_SESSION_JOURNAL, (message) => warnings.push(message))
+    void journal.append("ses_hung", { kind: "reminder", band: 1 })
+    const started = Date.now()
+    await journal.flush(25)
+    expect(Date.now() - started).toBeLessThan(1000)
+    expect(journal.available).toBe(false)
+    expect(warnings.some((line) => line.includes("flush timed out"))).toBe(true)
+  })
+
   test("a storage failure produces one warning, never a throw, and disables the journal", async () => {
     const warnings: string[] = []
     const storage = {

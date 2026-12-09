@@ -275,12 +275,88 @@ describe("prompt-level warnings", () => {
     expect(reportWarnings("meta/v1", { gate: "fail", verdict: "fail" })).toEqual([])
   })
 
+  test("meta: gate=pass is checked against the child reports", () => {
+    const failing = reportWarnings("meta/v1", {
+      gate: "pass",
+      verdict: "pass",
+      reports: [
+        { report: "reports/a.md", result: "pass", violations: [] },
+        { report: "reports/b.md", result: "fail", violations: [] },
+      ],
+    })
+    expect(failing.some((line) => line.startsWith("gate=pass with a failing report: reports[1]"))).toBe(true)
+
+    const violated = reportWarnings("meta/v1", {
+      gate: "pass",
+      verdict: "pass",
+      reports: [
+        {
+          report: "reports/a.md",
+          result: "pass",
+          violations: [{ kind: "missing_evidence", detail: "no repro" }],
+        },
+      ],
+    })
+    expect(violated.some((line) => line.startsWith("gate=pass with recorded violations: reports[0]"))).toBe(true)
+
+    // A failing gate, or a passing gate over clean reports, adds no warning.
+    expect(
+      reportWarnings("meta/v1", {
+        gate: "fail",
+        verdict: "fail",
+        reports: [{ report: "reports/a.md", result: "fail", violations: [] }],
+      }),
+    ).toEqual([])
+    expect(
+      reportWarnings("meta/v1", {
+        gate: "pass",
+        verdict: "pass",
+        reports: [{ report: "reports/a.md", result: "pass", violations: [] }],
+      }),
+    ).toEqual([])
+  })
+
   test("redteam: closing_list/verdict invariants", () => {
     expect(reportWarnings("redteam/v1", { verdict: "ready", closing_list: ["R1"] })[0]).toContain("invariant violated")
     expect(reportWarnings("redteam/v1", { verdict: "not_ready", closing_list: [], coverage_gaps: [] })[0]).toContain(
       "demote",
     )
-    expect(reportWarnings("redteam/v1", { verdict: "not_ready", closing_list: ["R1"], coverage_gaps: [] })).toEqual([])
+    expect(
+      reportWarnings("redteam/v1", {
+        verdict: "not_ready",
+        closing_list: ["R1"],
+        coverage_gaps: [],
+        findings: [{ id: "R1" }],
+      }),
+    ).toEqual([])
+  })
+
+  test("redteam: closing_list ids must exist in findings and be unique", () => {
+    const ghost = reportWarnings("redteam/v1", {
+      verdict: "not_ready",
+      closing_list: ["R1", "R9"],
+      coverage_gaps: [],
+      findings: [{ id: "R1" }],
+    })
+    expect(ghost.some((line) => line.startsWith("closing_list references ids not present in findings: R9"))).toBe(true)
+
+    const duplicate = reportWarnings("redteam/v1", {
+      verdict: "not_ready",
+      closing_list: ["R1", "R1"],
+      coverage_gaps: [],
+      findings: [{ id: "R1" }, { id: "R2" }],
+    })
+    expect(duplicate.some((line) => line.startsWith("closing_list has duplicate ids: R1"))).toBe(true)
+    expect(duplicate.some((line) => line.startsWith("closing_list references ids"))).toBe(false)
+
+    // A structurally valid report keeps its warning list empty.
+    const clean = reportWarnings("redteam/v1", {
+      verdict: "not_ready",
+      closing_list: ["R1", "R2"],
+      coverage_gaps: [],
+      findings: [{ id: "R1" }, { id: "R2" }],
+    })
+    expect(clean).toEqual([])
   })
 
   test("context-lint: verdict, closing_list and files agree with the findings", () => {

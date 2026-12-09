@@ -94,6 +94,10 @@ interface HarnessOptions {
   readonly existingMetadata?: Record<string, unknown>
   /** Override the setup location and the location returned by `session.get`. */
   readonly locationDirectory?: string
+  /** Directory `session.get` reports; defaults to `locationDirectory` (a moved session differs). */
+  readonly getDirectory?: string
+  /** Return this value from `ctx.event.subscribe` instead of the push stream (D5). */
+  readonly subscribeStream?: unknown
   /** Extra `session.get` fields by session id (parentID/agent). */
   readonly sessionInfo?: Record<string, { readonly parentID?: string; readonly agent?: string }>
 }
@@ -180,7 +184,7 @@ async function setup(options: HarnessOptions = {}): Promise<SessionHarness> {
       const info = options.sessionInfo?.[input.sessionID]
       return {
         id: input.sessionID,
-        location: { directory: locationDirectory },
+        location: { directory: options.getDirectory ?? locationDirectory },
         ...(info?.parentID === undefined ? {} : { parentID: info.parentID }),
         ...(info?.agent === undefined ? {} : { agent: info.agent }),
         ...(record?.metadata === undefined ? {} : { metadata: record.metadata }),
@@ -209,7 +213,7 @@ async function setup(options: HarnessOptions = {}): Promise<SessionHarness> {
           signals.push(signal)
           signal.addEventListener("abort", () => stream.close(), { once: true })
         }
-        return stream
+        return "subscribeStream" in options ? options.subscribeStream : stream
       },
     }
   }
@@ -669,6 +673,56 @@ describe("protocol guard: artifact gate", () => {
     await harness.push(terminal(harness.sessionID))
     expect(await harness.context(harness.sessionID)).toEqual([])
   })
+
+  test("D3: a moved session scans the refreshed directory at terminal", async () => {
+    const from = await mkdtemp(path.join(tmpdir(), "protocol-moved-a-"))
+    const to = await mkdtemp(path.join(tmpdir(), "protocol-moved-b-"))
+    directories.push(from, to)
+    const harness = await setup({ config: { requirePair: false }, locationDirectory: from, getDirectory: to })
+    // The root's creation event carries directory A; `session.get` now answers B.
+    await harness.push(created(harness.sessionID, { directory: from, created: 90 }))
+    await createAuditLoop(harness)
+    harness.guard.recordWrite({
+      sessionID: `${harness.sessionID}_fix`,
+      agent: "fix-runner",
+      action: "edit",
+      resources: ["src/x.ts"],
+      effect: "allow",
+    })
+    await writeFile(path.join(to, "handoff-2026-12-09.md"), "# handoff\n")
+    await harness.push(terminal(harness.sessionID))
+    expect((await harness.guard.snapshot(harness.sessionID))?.handoff).toBe(true)
+    expect(await harness.context(harness.sessionID)).toEqual([])
+  })
+
+  test("D4: a handoff inside an audit-* directory satisfies the gate", async () => {
+    const harness = await artifactHarness()
+    await mkdir(path.join(harness.directory, "audit-1"), { recursive: true })
+    await writeFile(path.join(harness.directory, "audit-1", "handoff-x.md"), "# handoff\n")
+    await harness.push(terminal(harness.sessionID))
+    expect((await harness.guard.snapshot(harness.sessionID))?.handoff).toBe(true)
+    expect(await harness.context(harness.sessionID)).toEqual([])
+  })
+})
+
+describe("protocol guard: event stream failures", () => {
+  test("D5: a non-iterable subscription disables the guard with a warning", async () => {
+    for (const stream of [{}, null]) {
+      const harness = await setup({ subscribeStream: stream })
+      expect(harness.guard.available).toBe(false)
+      expect(harness.warnings.some((line) => line.includes("no async iterator"))).toBe(true)
+      expect(await harness.guard.snapshot("ses_any")).toBeUndefined()
+    }
+  })
+
+  test("D5: an ordinary async stream stays live", async () => {
+    const harness = await setup()
+    expect(harness.guard.available).toBe(true)
+    expect(harness.warnings).toEqual([])
+    await harness.push(created(harness.sessionID))
+    await harness.push(terminal(harness.sessionID))
+    expect(await harness.guard.snapshot(harness.sessionID)).toBeDefined()
+  })
 })
 
 describe("protocol guard: journal, metadata and options", () => {
@@ -776,6 +830,25 @@ describe("protocol guard: journal, metadata and options", () => {
     await harness.push(terminal(harness.sessionID))
     expect(harness.warnings.filter((line) => line.includes("session.update")).length).toBe(1)
     expect(await harness.guard.snapshot(harness.sessionID)).toBeDefined()
+  })
+
+  test("B5: session.deleted clears the journal without the session guard", async () => {
+    const harness = await setup({ journal: true })
+    const journal = harness.journal!
+    await journal.append(harness.sessionID, { kind: "reminder", band: 1 })
+    await journal.flush()
+    expect((await journal.read(harness.sessionID)).available).toBe(true)
+    await harness.push({ type: "session.deleted", data: { sessionID: harness.sessionID } })
+    expect((await journal.read(harness.sessionID)).available).toBe(false)
+  })
+
+  test("B5: a late terminal does not resurrect a deleted session", async () => {
+    const harness = await setup({ sessionInfo: { ses_root: { agent: "orchestrator" } } })
+    await harness.push(created(harness.sessionID))
+    await harness.push({ type: "session.deleted", data: { sessionID: harness.sessionID } })
+    await harness.push(terminal(harness.sessionID))
+    expect(await harness.guard.snapshot(harness.sessionID)).toBeUndefined()
+    expect(harness.updates).toEqual([])
   })
 
   test("disabled config registers nothing and records nothing", async () => {

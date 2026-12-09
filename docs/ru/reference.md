@@ -7,7 +7,13 @@
 [Назад в README](../../README.ru.md)
 
 Комплект регистрируется при setup через `ctx.agent.transform` /
-`ctx.reference.transform`. Reference `audit-kit` указывает на per-locale каталог
+`ctx.reference.transform`. Обе регистрации, tool-transform и подписки на события
+хранятся на время жизни инстанса и депозятся при cleanup в обратном порядке;
+setup, упавший после регистрации, откатывает более ранние, так что
+полу-зарегистрированный плагин не оставляет слушателей и callback'ов. Cleanup
+guard'ов отменяет поток событий и ждёт (bounded) in-flight обработчик, а flush
+журнала тоже bounded: unload не зависает на мёртвом хранилище.
+Reference `audit-kit` указывает на per-locale каталог
 `docs/<locale>/` пакета; OpenCode перечисляет его как дополнительный локальный
 каталог, поэтому агенты читают `<reference path>/call-mechanics.md` напрямую.
 Поставляются `call-mechanics.md`, `process-ready-loop.md`, `root-runbook.md`,
@@ -29,6 +35,12 @@ hook `permission.hook("evaluate")` в `lib/write-guard.ts` с path-root
 - Каталог сессии читается на каждое событие (`session.get`), поэтому
   перемещённая сессия оценивается от нового каталога. При ошибке чтения
   используется setup-каталог и пишется warning — fail-open.
+- Сравнение путей следует файловой системе хоста: на Windows у каждого сегмента
+  срезаются хвостовые точки и пробелы (`lib./x`, `lib /x` и `lib/x` — один и тот
+  же source-root; `reports./x` — всё ещё artifact-root). На macOS (`darwin`)
+  сравнение регистронезависимо, как на дефолтном томе APFS; Linux сохраняет
+  регистр и хвостовые символы как часть имени. Сегменты `.`/`..` по-прежнему
+  схлопываются; обычные имена (точки внутри имени) не меняются.
 - Ресурс вне каталога сессии — deny: guard и есть граница workspace, поэтому
   `reports/`, `docs/planning/` и `audit-*` вне её не пишутся. Внутри каталога
   первый **корневой** сегмент решает.
@@ -134,7 +146,10 @@ warning и пропускает алиас; шесть канонических 
 claim'а `empiric` с `method` = `run|measure|compare_base`, элементы `self_check`
 вне 1–19, инвариант `invariant`, помеченный `violated` без контрпримера,
 непокрытая обязательная строка `lines_checked`, расхождение `verdict` и `gate` у
-`meta`, инварианты `closing_list`/`verdict` у `redteam`.
+`meta` (и `gate: "pass"` при отчёте с `result: "fail"` или непустыми
+`violations`), инварианты `closing_list`/`verdict` у `redteam`, а также id в
+`closing_list`, которых нет в `findings`, или повторяющиеся id. Это warnings, не
+schema-errors: старые отчёты остаются `valid: true`.
 
 Схемы лежат в `schemas/*.json` и выведены **строго** из SGR-секций
 `agents/*.md`, которые остаются источником истины: тестовый набор парсит
@@ -398,20 +413,23 @@ database`) — `E_INTERNAL`; известная сессия без запрос
 - `steps` — per-message события: V1 `message.updated` (assistant `info`, ключ
   `info.id`) и V2 `session.step.ended` / `session.step.failed` (ключ
   `assistantMessageID`); `step.failed` без `cost`/`tokens` игнорируется. Если
-  snapshot принёс cost без tokens (или наоборот), `usage.partial = true`; на
-  terminal такой агрегат не делает early return, а добирается из
-  `session.usage.updated`/`session.get` через component-wise max (cost не
-  складывается); полный snapshot снимает `partial`.
+  snapshot принёс cost без tokens (или наоборот), `usage.partial = true`.
+  Step-поток может начаться в середине сессии или потерять события, поэтому даже
+  полный на вид step-агрегат сверяется на **каждом** terminal с сохранённым
+  `session.usage.updated` и/или `session.get` через component-wise max (cost не
+  складывается); полный session-snapshot снимает `partial` и переводит source в
+  `session`.
 - `session` — кумулятивный агрегат сессии. `session.usage.updated` хранится и
   применяется на terminal-событии (`session.idle`,
-  `session.execution.succeeded/failed/interrupted`) только если per-step usage не наблюдался;
-  если `source` уже `session`, новый snapshot применяется сразу (component-wise
+  `session.execution.succeeded/failed/interrupted`) и сливается с per-step
+  агрегатом через component-wise max — без сложения, поэтому двойного счёта нет.
+  Если `source` уже `session`, новый snapshot применяется сразу (component-wise
   max, без накопления), чтобы `session_stats` не показывал устаревшее значение
-  до следующего idle. Если не было ни step-событий, ни `session.usage.updated`,
-  terminal делает fail-open `ctx.session.get({sessionID})`, ограниченный
-  таймаутом ~500 ms и сигналом cleanup: поток стоит не дольше этой паузы на
-terminal; таймаут/ошибка не меняют usage и
-  увеличивают `counters.errors`. После `source: "session"` поздние step-события
+  до следующего idle. Чистый и полный `session`-агрегат на terminal возвращается
+  без вызова store; иначе terminal делает fail-open `ctx.session.get({sessionID})`,
+  ограниченный таймаутом ~500 ms и сигналом cleanup: поток стоит не дольше этой
+  паузы на terminal; таймаут/ошибка не меняют usage и увеличивают
+  `counters.errors`. После `source: "session"` поздние step-события
   не добавляются, но помечают агрегат dirty; следующий terminal делает bounded
   `session.get` (или применяет свежий `session.usage.updated`, который снимает
   dirty, только если он реально продвинул cost/tokens) и обновляет значения
@@ -555,8 +573,11 @@ Runtime-часть — три хука (`session.context`, `session.compaction`,
 `coldMissInputTokens`, `coldMissCostMicroUsd`). Он
 не хранит текст промпта, аргументы инструментов, пути или тела отчётов, держит
 последние `maxEvents` на сессию (по умолчанию 200), при этом `counts` переживает
-вытеснение, и удаляется на `session.deleted`. Ошибка хранилища даёт один warning
-и выключает журнал для инстанса; `session_stats.journal.available` тогда `false`.
+вытеснение, и удаляется на `session.deleted`. Protocol guard тоже очищает журнал
+на `session.deleted`, поэтому очистка не зависит от включённости session guard.
+Ошибка хранилища даёт один warning и выключает журнал для инстанса; `flush()` при
+выгрузке ограничен (~2 s), поэтому хранилище с никогда не завершающимся promise
+не вешает unload. `session_stats.journal.available` тогда `false`.
 Полностью выключается через `"sessionJournal": { "enabled": false }`.
 
 Метрики среза — `tools.orch_uni.session_stats`; закрытие среза — команда `/handoff`.
@@ -642,11 +663,21 @@ requirePair: true, artifactWarnings: true, maxArtifactEntries: 500 }`.
   system-part, один раз на root. Условие, исчезнувшее до доставки, снимается.
 - Артефактный гейт срабатывает на idle/terminal root'а, когда у root'а есть
   правки или аудит-активность: поверхностно проверяются `handoff-*.md`/`state.md`
-  в корне location и `docs/planning/`, плюс `reports/*.md` верхнего уровня. Если
+  в корне location, `docs/planning/` и первых 20 каталогах `audit-*` (write-guard
+  тоже считает их artifact-location), плюс `reports/*.md` верхнего уровня. Если
   ничего нет и `artifactWarnings` включён, применяется то же предупреждение на
   следующем контексте. Symlink'и пропускаются, отсутствующие каталоги считаются
-  пустыми, а скан, упёршийся в `maxArtifactEntries`, помечается truncated и
-  никогда не выдаёт ложное предупреждение.
+  пустыми, а скан, упёршийся в `maxArtifactEntries` (или в более чем 20
+  `audit-*` каталогов), помечается truncated и никогда не выдаёт ложное
+  предупреждение.
+- Каталог сессии обновляется один раз на terminal root'а через bounded
+  `session.get` (fail-open): сессия, перемещённая после setup, сканируется в
+  текущем каталоге. Событие `session.deleted` ставит tombstone — поздние
+  terminal-события этого id игнорируются до `session.created` с тем же id — и
+  очищает журнал (независимо от session guard). Подписка, вернувшая не
+  async-iterable, репортится и переводит guard в недоступное состояние вместо
+  ложного «живого». Cleanup отменяет поток и ждёт (bounded ~1 s) уже начатый
+  обработчик.
 - `tools.orch_uni.session_stats` возвращает последний снимок как `protocol` (или
   `null` до первого idle root'а); журнал событий хранит `loop` и `artifact`.
 - Ограничения: сессии, созданные до запуска этого инстанса плагина, не видны;

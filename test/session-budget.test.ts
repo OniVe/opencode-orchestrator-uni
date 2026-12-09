@@ -1022,7 +1022,7 @@ describe("cost telemetry", () => {
     await budget.cleanup()
   })
 
-  test("V2 step after usage.updated wins: the session aggregate is not added", async () => {
+  test("V2 step after usage.updated: a larger session aggregate wins by max, never added", async () => {
     const harness = createBudgetHarness({ events: true })
     const budget = await createSessionBudget(harness.ctx, config(), "ru")
     const s = sessionFor("v2_step_first")
@@ -1032,16 +1032,19 @@ describe("cost telemetry", () => {
     harness.events.push(terminalEvent(s))
     await drain(harness)
 
+    // D6: the cumulative session aggregate (stored from usage.updated) covers
+    // the whole session; component-wise max selects it without adding the step
+    // twice (0.02, not 0.03).
     expect(budget.stats(s).usage).toMatchObject({
-      source: "steps",
+      source: "session",
       available: true,
-      costUsd: 0.01,
-      tokens: { input: 1000, output: 10, cacheRead: 100 },
+      costUsd: 0.02,
+      tokens: { input: 2000, output: 20, cacheRead: 200 },
     })
     await budget.cleanup()
   })
 
-  test("V2 step before usage.updated wins: the terminal ignores the session aggregate", async () => {
+  test("V2 step before usage.updated: the terminal reconciles with the session aggregate", async () => {
     const harness = createBudgetHarness({ events: true })
     const budget = await createSessionBudget(harness.ctx, config(), "ru")
     const s = sessionFor("v2_usage_after")
@@ -1051,12 +1054,12 @@ describe("cost telemetry", () => {
     harness.events.push(terminalEvent(s))
     await drain(harness)
 
-    expect(budget.stats(s).usage).toMatchObject({ source: "steps", costUsd: 0.01, tokens: { input: 1000 } })
+    expect(budget.stats(s).usage).toMatchObject({ source: "session", costUsd: 0.02, tokens: { input: 2000 } })
 
-    // A second terminal is idempotent: the aggregate is still the step sum.
+    // A second terminal is idempotent: the aggregate is the max, not the sum.
     harness.events.push(terminalEvent(s))
     await drain(harness)
-    expect(budget.stats(s).usage).toMatchObject({ costUsd: 0.01, tokens: { input: 1000 } })
+    expect(budget.stats(s).usage).toMatchObject({ costUsd: 0.02, tokens: { input: 2000 } })
     await budget.cleanup()
   })
 
@@ -1128,6 +1131,47 @@ describe("cost telemetry", () => {
     harness.events.push(stepEvent(s, "msg_late", { cost: 0.01, input: 1000, cacheRead: 0 }))
     await drain(harness)
     expect(budget.stats(s).usage).toMatchObject({ source: "session", costUsd: 0.05, tokens: { input: 5000 } })
+    await budget.cleanup()
+  })
+
+  test("D6: a complete-looking step sum is reconciled with the store at terminal", async () => {
+    let getCalls = 0
+    const harness = createBudgetHarness({
+      events: true,
+      sessionGet: async ({ sessionID }) => {
+        getCalls += 1
+        return {
+          id: sessionID,
+          cost: 0.03,
+          tokens: { input: 3000, output: 30, reasoning: 15, cache: { read: 100, write: 0 } },
+        }
+      },
+    })
+    const budget = await createSessionBudget(harness.ctx, config(), "ru")
+    const s = sessionFor("d6_mid_session")
+
+    // Steps started mid-session: the step sum carries no `partial` flag, yet it
+    // covers only the tail of the session.
+    harness.events.push(stepEvent(s, "msg_tail", { cost: 0.01, input: 1000, output: 10, cacheRead: 100 }))
+    await drain(harness)
+    expect(budget.stats(s).usage).toMatchObject({ source: "steps", partial: false, costUsd: 0.01 })
+
+    harness.events.push(terminalEvent(s))
+    await drain(harness)
+    await waitFor(() => budget.stats(s).usage.source === "session", "D6 terminal reconcile")
+    expect(budget.stats(s).usage).toMatchObject({
+      source: "session",
+      partial: false,
+      costUsd: 0.03,
+      tokens: { input: 3000, output: 30, reasoning: 15 },
+    })
+    expect(getCalls).toBe(1)
+
+    // A second terminal must not double count the same cumulative snapshot.
+    harness.events.push(terminalEvent(s))
+    await drain(harness)
+    await waitFor(() => getCalls === 2, "D6 second terminal")
+    expect(budget.stats(s).usage).toMatchObject({ costUsd: 0.03, tokens: { input: 3000 } })
     await budget.cleanup()
   })
 

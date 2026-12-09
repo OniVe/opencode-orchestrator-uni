@@ -86,6 +86,7 @@ function createHarness(
     readonly failingDispose?: boolean
     readonly noCommandApi?: boolean
     readonly failingPrompt?: boolean
+    readonly failingToolTransform?: boolean
   } = {},
 ) {
   const agents = new Map<string, AgentDraft>()
@@ -98,8 +99,12 @@ function createHarness(
   const toolHooks = new Map<string, unknown[]>()
   const permissionHooks = new Map<string, unknown[]>()
   const subscriptionSignals: AbortSignal[] = []
+  const disposalOrder: string[] = []
   let subscriptionSignal: AbortSignal | undefined
   let permissionDisposals = 0
+  let agentTransformDisposals = 0
+  let referenceTransformDisposals = 0
+  let toolTransformDisposals = 0
   const agentEditor = {
     list: () => [...agents.values()],
     get: (id: string) => agents.get(id),
@@ -188,6 +193,7 @@ function createHarness(
         callback(commandEditor)
         return {
           dispose: async () => {
+            disposalOrder.push("command")
             if (faults.failingDispose) throw new Error("dispose failed")
           },
         }
@@ -200,6 +206,7 @@ function createHarness(
         return { dispose: async () => {} }
       },
       transform: async (callback: (editor: unknown) => void) => {
+        if (faults.failingToolTransform === true) throw new Error("tool transform failed")
         callback({
           namespace: () => {},
           add: (tool: { name: string; options?: { namespace?: string } }) => {
@@ -213,19 +220,34 @@ function createHarness(
             tools.delete(id)
           },
         })
-        return { dispose: async () => {} }
+        return {
+          dispose: async () => {
+            toolTransformDisposals += 1
+            disposalOrder.push("tool")
+          },
+        }
       },
     },
     agent: {
       transform: async (callback: (editor: typeof agentEditor) => void) => {
         callback(agentEditor)
-        return { dispose: async () => {} }
+        return {
+          dispose: async () => {
+            agentTransformDisposals += 1
+            disposalOrder.push("agent")
+          },
+        }
       },
     },
     reference: {
       transform: async (callback: (editor: typeof referenceEditor) => void) => {
         callback(referenceEditor)
-        return { dispose: async () => {} }
+        return {
+          dispose: async () => {
+            referenceTransformDisposals += 1
+            disposalOrder.push("reference")
+          },
+        }
       },
     },
   }
@@ -246,6 +268,18 @@ function createHarness(
     },
     get permissionDisposals() {
       return permissionDisposals
+    },
+    get agentTransformDisposals() {
+      return agentTransformDisposals
+    },
+    get referenceTransformDisposals() {
+      return referenceTransformDisposals
+    },
+    get toolTransformDisposals() {
+      return toolTransformDisposals
+    },
+    get disposalOrder() {
+      return disposalOrder
     },
   }
 }
@@ -850,6 +884,10 @@ describe("opencode-orchestrator-uni", () => {
     const harness = createHarness({ locale: "ru" }, { failingCommands: true })
     await expect(trackSetup(harness.ctx)).rejects.toThrow("command transform failed")
     expect(harness.aborted).toBe(true)
+    // B3: the transforms registered before the failure are disposed as well.
+    expect(harness.toolTransformDisposals).toBe(1)
+    expect(harness.agentTransformDisposals).toBe(1)
+    expect(harness.referenceTransformDisposals).toBe(1)
   })
 
   test("a host without the command API still registers agents and tools", async () => {
@@ -869,6 +907,34 @@ describe("opencode-orchestrator-uni", () => {
     if (cleanup === undefined) return
     await expect(cleanup()).rejects.toThrow("dispose failed")
     expect(harness.aborted).toBe(true)
+  })
+
+  test("B3: a failing tool transform aborts the session-index subscription and rolls back", async () => {
+    const harness = createHarness({ locale: "ru" }, { failingToolTransform: true })
+    await expect(trackSetup(harness.ctx)).rejects.toThrow("tool transform failed")
+    // The index subscription started before the transform: it must be aborted.
+    expect(harness.aborted).toBe(true)
+    // The transform callbacks registered before the failure are disposed too.
+    expect(harness.agentTransformDisposals).toBe(1)
+    expect(harness.referenceTransformDisposals).toBe(1)
+    expect(harness.toolTransformDisposals).toBe(0)
+  })
+
+  test("B3: cleanup disposes the tool/agent/reference transforms in reverse order", async () => {
+    const harness = createHarness({ locale: "ru" })
+    const cleanup = await trackSetup(harness.ctx)
+    if (cleanup === undefined) throw new Error("setup returned no cleanup")
+    expect(harness.toolTransformDisposals).toBe(0)
+    await cleanup()
+    expect(harness.toolTransformDisposals).toBe(1)
+    expect(harness.agentTransformDisposals).toBe(1)
+    expect(harness.referenceTransformDisposals).toBe(1)
+    expect(harness.disposalOrder).toEqual(["command", "tool", "reference", "agent"])
+    // A repeated cleanup is idempotent and does not dispose a transform twice.
+    await cleanup()
+    expect(harness.toolTransformDisposals).toBe(1)
+    expect(harness.agentTransformDisposals).toBe(1)
+    expect(harness.referenceTransformDisposals).toBe(1)
   })
 
   test("a successful cleanup disposes the write guard registration exactly once", async () => {

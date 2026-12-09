@@ -69,20 +69,48 @@ const SESSION_LOOKUP_TIMEOUT_MS = 250
 
 export type EditDecision = "allow" | "deny"
 
+/**
+ * Platforms whose filesystems resolve names case-insensitively by default:
+ * NTFS on Windows and APFS/HFS+ on macOS.
+ */
+function foldsCase(platform: string): boolean {
+  return platform === "win32" || platform === "darwin"
+}
+
 /** Case-fold one segment the way the host resolves paths on `platform`. */
 function fold(segment: string, platform: string): string {
-  return platform === "win32" ? segment.toLowerCase() : segment
+  return foldsCase(platform) ? segment.toLowerCase() : segment
+}
+
+/**
+ * Windows drops trailing dots and spaces from every path component before the
+ * filesystem sees it (`lib.` and `lib ` both resolve to `lib`). Dropping them
+ * here keeps the guard on the same path the host actually writes; POSIX keeps
+ * such names verbatim. `.`/`..` are handled before this call and never trimmed.
+ */
+function trimWindowsTrailing(part: string): string {
+  return part.replace(/[. ]+$/, "")
 }
 
 /** Split a path into segments, collapsing `.`/`..` and unifying separators. */
-function normalizeSegments(input: string): string[] {
+function normalizeSegments(input: string, platform: string): string[] {
   const segments: string[] = []
-  for (const part of input.replaceAll("\\", "/").split("/")) {
-    if (part === "" || part === ".") continue
+  for (const raw of input.replaceAll("\\", "/").split("/")) {
+    // Exact `.`/`..` are handled before trimming: stripping the dots of `..`
+    // would turn the parent link into an empty (skipped) segment.
+    if (raw === "" || raw === ".") continue
+    if (raw === "..") {
+      segments.pop()
+      continue
+    }
+    const part = platform === "win32" ? trimWindowsTrailing(raw) : raw
     if (part === "..") {
       segments.pop()
       continue
     }
+    // A component made only of trailing dots/spaces (`...`, `. .`) resolves to
+    // nothing on Windows; it must not become a segment of its own.
+    if (part === "" || part === ".") continue
     segments.push(part)
   }
   return segments
@@ -155,9 +183,11 @@ export function decideEdit(
   locationDirectory: string,
   platform: string = process.platform,
 ): EditDecision {
-  const location = normalizeSegments(locationDirectory)
+  const location = normalizeSegments(locationDirectory, platform)
   const raw = resource.replaceAll("\\", "/")
-  const resolved = isAbsolute(raw) ? normalizeSegments(raw) : normalizeSegments(`${location.join("/")}/${raw}`)
+  const resolved = isAbsolute(raw)
+    ? normalizeSegments(raw, platform)
+    : normalizeSegments(`${location.join("/")}/${raw}`, platform)
   const relative = stripLocation(resolved, location, platform)
   if (relative === undefined) return "deny"
   return decideSegments(relative, platform)

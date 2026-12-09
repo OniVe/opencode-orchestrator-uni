@@ -450,6 +450,11 @@ function readLocaleOptions(options: unknown): Locale | undefined {
   return locale
 }
 
+/** Registration returned by a `ctx.*.transform` call; disposing it removes the callback. */
+interface TransformRegistration {
+  readonly dispose: () => Promise<void> | void
+}
+
 async function setup(ctx: Plugin.Context): Promise<Plugin.Cleanup | undefined> {
   const models = readModelOptions(ctx.options)
   const locale = readLocaleOptions(ctx.options) ?? pickLocale(localeCandidates())
@@ -460,45 +465,71 @@ async function setup(ctx: Plugin.Context): Promise<Plugin.Cleanup | undefined> {
   }
   const overrides = new Map([...models.perAgent].filter(([id]) => defined.has(id)))
   warnCostPolicy(agents, overrides, models.defaultModel, readCostPolicyOptions(ctx.options))
-  if (agents.length === 0) {
-    warn(`no agent definitions found for locale "${locale}" under ${AGENTS_DIRECTORY}`)
-  } else {
-    await ctx.agent.transform((editor) => {
-      for (const agent of agents) {
-        const exists = editor.get(agent.id) !== undefined
-        const model = overrides.get(agent.id) ?? models.defaultModel
-        // Definitions provided by another source stay untouched; a configured
-        // model still applies, so the kit follows config models even when the
-        // agent is defined locally.
-        if (exists && model === undefined) continue
-        editor.update(agent.id, (target) => {
-          if (!exists) {
-            if (agent.description !== undefined) target.description = agent.description
-            target.mode = agent.mode
-            if (agent.system) target.system = agent.system
-            for (const rule of agent.permissions) target.permissions.push(rule)
-          }
-          if (model !== undefined) target.model = model
-        })
+  // `agent.transform`/`reference.transform` stay registered for the lifetime of
+  // the plugin instance: their disposers must run on cleanup and on a failed
+  // setup, or a half-registered plugin leaves the callbacks behind.
+  const transformRegistrations: TransformRegistration[] = []
+  const disposeTransforms = async (): Promise<void> => {
+    // Reverse registration order: the last registered callback is removed first.
+    while (transformRegistrations.length > 0) {
+      const registration = transformRegistrations.pop()!
+      try {
+        await registration.dispose()
+      } catch (error) {
+        // A failing transform disposal must not stop the remaining ones or mask
+        // the error being rolled back; it is reported instead.
+        warn(`cannot dispose an agent/reference transform: ${error instanceof Error ? error.message : String(error)}`)
       }
-    })
+    }
   }
+  try {
+    if (agents.length === 0) {
+      warn(`no agent definitions found for locale "${locale}" under ${AGENTS_DIRECTORY}`)
+    } else {
+      transformRegistrations.push(
+        await ctx.agent.transform((editor) => {
+          for (const agent of agents) {
+            const exists = editor.get(agent.id) !== undefined
+            const model = overrides.get(agent.id) ?? models.defaultModel
+            // Definitions provided by another source stay untouched; a configured
+            // model still applies, so the kit follows config models even when the
+            // agent is defined locally.
+            if (exists && model === undefined) continue
+            editor.update(agent.id, (target) => {
+              if (!exists) {
+                if (agent.description !== undefined) target.description = agent.description
+                target.mode = agent.mode
+                if (agent.system) target.system = agent.system
+                for (const rule of agent.permissions) target.permissions.push(rule)
+              }
+              if (model !== undefined) target.model = model
+            })
+          }
+        }),
+      )
+    }
 
-  // `description` is part of the runtime schema (`Reference.LocalSource`) and is
-  // rendered for models in session context. The promise editor's parameter type uses
-  // the public client shape, which does not declare it, so the source is built as a
-  // variable to keep the excess-property check out of the way.
-  const docs = await resolveLocalized(DOCS_DIRECTORY, "docs", locale)
-  const docsReference = {
-    type: "local" as const,
-    // AbsolutePath is a branded schema type; the runtime value is a plain path.
-    path: docs.directory as Reference.LocalSource["path"],
-    description: REFERENCE_DESCRIPTIONS[locale],
+    // `description` is part of the runtime schema (`Reference.LocalSource`) and is
+    // rendered for models in session context. The promise editor's parameter type uses
+    // the public client shape, which does not declare it, so the source is built as a
+    // variable to keep the excess-property check out of the way.
+    const docs = await resolveLocalized(DOCS_DIRECTORY, "docs", locale)
+    const docsReference = {
+      type: "local" as const,
+      // AbsolutePath is a branded schema type; the runtime value is a plain path.
+      path: docs.directory as Reference.LocalSource["path"],
+      description: REFERENCE_DESCRIPTIONS[locale],
+    }
+    transformRegistrations.push(
+      await ctx.reference.transform((editor) => {
+        if (editor.get(REFERENCE_NAME)) return
+        editor.add(REFERENCE_NAME, docsReference)
+      }),
+    )
+  } catch (error) {
+    await disposeTransforms()
+    throw error
   }
-  await ctx.reference.transform((editor) => {
-    if (editor.get(REFERENCE_NAME)) return
-    editor.add(REFERENCE_NAME, docsReference)
-  })
 
   // Deterministic, read-only audit tools: five core tools in `orch_uni`, the
   // `list_tools` discovery tool and the one flat `orch_uni_validate_report`
@@ -532,31 +563,51 @@ async function setup(ctx: Plugin.Context): Promise<Plugin.Cleanup | undefined> {
   const sessionBudget = await createSessionBudget(ctx, readSessionBudgetOptions(ctx.options, warn), locale, warn, {
     journal,
   })
-  let toolsCleanup: () => void
+  let toolsCleanup: Plugin.Cleanup
   try {
     toolsCleanup = await registerAuditTools(ctx, { sessionBudget, journal, protocolGuard, warn })
   } catch (error) {
-    await sessionBudget.cleanup()
-    await writeGuard.cleanup()
-    await protocolGuard.cleanup()
+    try {
+      await sessionBudget.cleanup()
+      await writeGuard.cleanup()
+      await protocolGuard.cleanup()
+    } finally {
+      await disposeTransforms()
+    }
     throw error
   }
   let commandsCleanup: Plugin.Cleanup
   try {
     commandsCleanup = await registerKitCommands(ctx, locale, journal)
   } catch (error) {
-    toolsCleanup()
-    await sessionBudget.cleanup()
-    await writeGuard.cleanup()
-    await protocolGuard.cleanup()
+    try {
+      await toolsCleanup()
+    } finally {
+      try {
+        await sessionBudget.cleanup()
+      } finally {
+        try {
+          await writeGuard.cleanup()
+        } finally {
+          try {
+            await protocolGuard.cleanup()
+          } finally {
+            await disposeTransforms()
+          }
+        }
+      }
+    }
     throw error
   }
   return async () => {
+    // Reverse registration order: commands, tools, session guard, write guard,
+    // protocol guard, then the transform callbacks registered at the start of
+    // setup. Each step runs even when an earlier disposal throws.
     try {
       await commandsCleanup()
     } finally {
       try {
-        toolsCleanup()
+        await toolsCleanup()
       } finally {
         try {
           await sessionBudget.cleanup()
@@ -567,7 +618,11 @@ async function setup(ctx: Plugin.Context): Promise<Plugin.Cleanup | undefined> {
             try {
               await protocolGuard.cleanup()
             } finally {
-              await journal.flush()
+              try {
+                await disposeTransforms()
+              } finally {
+                await journal.flush()
+              }
             }
           }
         }

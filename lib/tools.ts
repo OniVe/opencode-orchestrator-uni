@@ -1141,133 +1141,146 @@ export async function registerAuditTools(
     })
   }
 
-  await context.tool.transform((editor) => {
-    editor.namespace({
-      name: TOOL_NAMESPACE,
-      description:
-        "Deterministic, read-only tools of the orchestrator agent kit (SGR validation, context-file lint, state snapshots, session accounting).",
-    })
-    editor.add({
-      name: "context_lint",
-      description:
-        'Canonical call: tools.orch_uni.context_lint({ path: "." }). ' +
-        "Deterministic, read-only audit of AGENTS.md/SPEC.md/CLAUDE.md: line/token/word budget, distinct vague phrases, duplicate lines, " +
-        "broken relative links, placeholders, dates in the first three lines, required sections, AC test columns. " +
-        "A directory target is scanned to depth 3 and capped at max_files (the walk stops at the first file above the limit); " +
-        "a scan started at the root also picks up fixture trees such as eval/ (pass an explicit path for the canonical files); " +
-        "undocumented directories below depth 3, unclosed fences and links that resolve outside the workspace root are reported " +
-        "as INFO findings and never checked silently. Commands count only inside code, a Task table or a Commands section; " +
-        "tokens are estimated as Cyrillic/3 + the rest/4. " +
-        "Returns JSON {schema, ok, verdict, closing_list, files, summary, truncated?}; each file carries lines, words, chars " +
-        "and tokens_est. A per-file cap drops findings and sets truncated=true, max_total_findings keeps MAJOR first and turns " +
-        "the MAJOR overflow into one MAJOR truncated finding in closing_list. A file target is capped by max_file_bytes, " +
-        'also while it is read. A failure is JSON {schema:"context-lint-failure/v1", ok:false, code, message, path?, bytes?, ' +
-        "files?, max?} with a typed code " +
-        "(E_INPUT|E_NOT_FOUND|E_NO_FILES|E_IO|E_ABORTED|E_LIMIT_FILE|E_LIMIT_FILES|E_OUT_OF_ROOT).",
-      input: CONTEXT_LINT_INPUT,
-      options: { namespace: TOOL_NAMESPACE, codemode: true },
-      execute: contextLintTool,
-    })
-    editor.add({
-      name: "validate_report",
-      description:
-        'Canonical call: tools.orch_uni.validate_report({ text: "<report>" }) or ' +
-        '({ path: "reports/empiric-r1.md", schema: "empiric/v1" }). ' +
-        "Validate an SGR report: extract the last ```json block, resolve its schema, validate it and list prompt-level warnings. " +
-        "Read-only. Returns JSON {valid, schema, errors, warnings}; a failure body carries a code, a short hint, the error list " +
-        "(each error has a hint) and, for schema problems, the available schema ids. " +
-        "Typed codes: E_INPUT|E_NO_JSON|E_PARSE|E_UNKNOWN_SCHEMA|E_SCHEMA_MISMATCH|E_INVALID|E_SCHEMA_IO|E_ABORTED.",
-      input: VALIDATE_REPORT_INPUT,
-      options: { namespace: TOOL_NAMESPACE, codemode: true },
-      execute: validateReport,
-    })
-    editor.add({
-      name: "snapshot",
-      description:
-        'Canonical call: tools.orch_uni.snapshot({ path: "." }). ' +
-        "Deterministic revision of a directory tree: per-file sha256 + aggregate hash of sorted `<path>\\0<sha256>\\n` lines. " +
-        "Read-only, excludes node_modules/.git/.ae by default, limits 5000 files and 50 MiB per file.",
-      input: SNAPSHOT_INPUT,
-      options: { namespace: TOOL_NAMESPACE, codemode: true },
-      execute: snapshotTool,
-    })
-    editor.add({
-      name: "sessions",
-      description:
-        "Canonical call: tools.orch_uni.sessions({ recursive: true }). " +
-        "List child sessions of a session (sessionID, parentID, agent, model, title, cost, tokens {input, output, " +
-        "reasoning, cacheRead, cacheWrite, total}, cacheHitRate, created, updated). A child whose session.get failed " +
-        "carries unavailable:true and zero tokens. Defaults to the calling session; `recursive: true` walks the whole " +
-        "subtree and adds `totals` (cost, tokens, cacheHitRate, partial, missing) summed over the children. Read-only.",
-      input: SESSIONS_INPUT,
-      options: { namespace: TOOL_NAMESPACE, codemode: true },
-      execute: sessionsTool,
-    })
-    editor.add({
-      name: "session_stats",
-      description:
-        'Canonical call: tools.orch_uni.session_stats({ sessionID: "ses_..." }). ' +
-        "Session protocol counters of a session: requests, estimated prompt tokens (last/max/median), budget band, " +
-        "confirmed compactions and compaction attempts, failed compactions, the live compaction source, reminders " +
-        "injected, tool calls and capped tool outputs (totals and per normalized tool name), chars kept out of " +
-        "context, and `usage` — source (none|steps|session), available, partial, cost, tokens {input, output, reasoning, " +
-        "cacheRead, cacheWrite, total}, cacheHitRate, effectiveUsdPerM and coldMisses {count, inputTokens, costUsd} " +
-        "collected from V1 message.updated / V2 session.step.* events, with a terminal session.usage.updated or " +
-        "session.get fallback (source:none with available:false when no numeric usage was seen), plus `budgetStop` " +
-        "(the hard prompt budget was reached; tools are not blocked) and the configured limits (including " +
-        "`limits.hardPromptTokens` and `limits.costGuard`) and toolsPerTurn. The optional `journal` field carries the persisted protocol events " +
-        "({available, counts, events}); it is available:false when journaling is off or storage failed, never an " +
-        "E_NOT_FOUND. The `protocol` field carries the loop/artifact snapshot of the protocol guard ({loop, writes, " +
-        "audits, pair, fix, handoff, state, reports, ...}), or null when the guard did not classify the session yet. " +
-        "Read-only; counters belong to this plugin instance. `sessionID` may name any " +
-        "session on this server, not only a child of the caller. Returns JSON {ok, sessionID, counters, limits, overBudget, " +
-        "budgetStop, compactionLimitReached, toolsPerTurn, tracked, guard, journal, protocol, session?, limitations?} or a typed code " +
-        "(E_INPUT|E_NOT_FOUND|E_INTERNAL|E_NO_API|E_UNAVAILABLE|E_ABORTED).",
-      input: SESSION_STATS_INPUT,
-      options: { namespace: TOOL_NAMESPACE, codemode: true },
-      execute: sessionStatsTool,
-    })
-    editor.add({
-      name: "list_tools",
-      description:
-        'Canonical call: tools.orch_uni.list_tools({ tool: "validate_report" }). ' +
-        "Discovery tool: returns the namespace, the canonical call and a one-line summary of every tool, and — with " +
-        'tool:"validate_report" — the shipped schema ids with required fields and one minimal valid example each ' +
-        `(examples are capped at ${MAX_TOOL_EXAMPLE_CHARS} characters). Read-only.`,
-      input: LIST_TOOLS_INPUT,
-      options: { namespace: TOOL_NAMESPACE, codemode: true },
-      execute: listToolsTool,
-    })
-    // Compatibility alias only: older prompts named the validator
-    // `orch_uni_validate_report`. It is registered a second time without a
-    // namespace so the flat name stays callable; `not_verified` on a live host
-    // (the harness registers it, the packaged host has not been observed), and
-    // every prompt/doc prefers `tools.orch_uni.validate_report`. The registration
-    // is best-effort: a host that rejects namespace-less tools must not take the
-    // six working namespaced tools down with it.
-    try {
-      editor.add({
-        name: COMPATIBILITY_VALIDATE_REPORT,
+  let toolsRegistration: { dispose: () => Promise<void> | void }
+  try {
+    toolsRegistration = await context.tool.transform((editor) => {
+      editor.namespace({
+        name: TOOL_NAMESPACE,
         description:
-          "Compatibility flat alias of tools.orch_uni.validate_report for older prompts. " +
-          'Prefer the canonical call: tools.orch_uni.validate_report({ text: "<report>" }) or ' +
-          '({ path: "reports/x.md", schema: "empiric/v1" }). Same input and output as validate_report. ' +
-          "If the host rejects a namespace-less registration, this alias is skipped with one warning and the " +
-          "canonical tools.orch_uni.validate_report remains available. Registration of this flat name on a live " +
-          "host is not_verified.",
+          "Deterministic, read-only tools of the orchestrator agent kit (SGR validation, context-file lint, state snapshots, session accounting).",
+      })
+      editor.add({
+        name: "context_lint",
+        description:
+          'Canonical call: tools.orch_uni.context_lint({ path: "." }). ' +
+          "Deterministic, read-only audit of AGENTS.md/SPEC.md/CLAUDE.md: line/token/word budget, distinct vague phrases, duplicate lines, " +
+          "broken relative links, placeholders, dates in the first three lines, required sections, AC test columns. " +
+          "A directory target is scanned to depth 3 and capped at max_files (the walk stops at the first file above the limit); " +
+          "a scan started at the root also picks up fixture trees such as eval/ (pass an explicit path for the canonical files); " +
+          "undocumented directories below depth 3, unclosed fences and links that resolve outside the workspace root are reported " +
+          "as INFO findings and never checked silently. Commands count only inside code, a Task table or a Commands section; " +
+          "tokens are estimated as Cyrillic/3 + the rest/4. " +
+          "Returns JSON {schema, ok, verdict, closing_list, files, summary, truncated?}; each file carries lines, words, chars " +
+          "and tokens_est. A per-file cap drops findings and sets truncated=true, max_total_findings keeps MAJOR first and turns " +
+          "the MAJOR overflow into one MAJOR truncated finding in closing_list. A file target is capped by max_file_bytes, " +
+          'also while it is read. A failure is JSON {schema:"context-lint-failure/v1", ok:false, code, message, path?, bytes?, ' +
+          "files?, max?} with a typed code " +
+          "(E_INPUT|E_NOT_FOUND|E_NO_FILES|E_IO|E_ABORTED|E_LIMIT_FILE|E_LIMIT_FILES|E_OUT_OF_ROOT).",
+        input: CONTEXT_LINT_INPUT,
+        options: { namespace: TOOL_NAMESPACE, codemode: true },
+        execute: contextLintTool,
+      })
+      editor.add({
+        name: "validate_report",
+        description:
+          'Canonical call: tools.orch_uni.validate_report({ text: "<report>" }) or ' +
+          '({ path: "reports/empiric-r1.md", schema: "empiric/v1" }). ' +
+          "Validate an SGR report: extract the last ```json block, resolve its schema, validate it and list prompt-level warnings. " +
+          "Read-only. Returns JSON {valid, schema, errors, warnings}; a failure body carries a code, a short hint, the error list " +
+          "(each error has a hint) and, for schema problems, the available schema ids. " +
+          "Typed codes: E_INPUT|E_NO_JSON|E_PARSE|E_UNKNOWN_SCHEMA|E_SCHEMA_MISMATCH|E_INVALID|E_SCHEMA_IO|E_ABORTED.",
         input: VALIDATE_REPORT_INPUT,
+        options: { namespace: TOOL_NAMESPACE, codemode: true },
         execute: validateReport,
       })
-    } catch (error) {
-      warn(
-        `compatibility flat alias ${COMPATIBILITY_VALIDATE_REPORT} skipped: the host rejected a namespace-less ` +
-          `tool registration (${errorMessage(error)}); use tools.orch_uni.validate_report`,
-      )
-    }
-  })
-
-  return () => {
+      editor.add({
+        name: "snapshot",
+        description:
+          'Canonical call: tools.orch_uni.snapshot({ path: "." }). ' +
+          "Deterministic revision of a directory tree: per-file sha256 + aggregate hash of sorted `<path>\\0<sha256>\\n` lines. " +
+          "Read-only, excludes node_modules/.git/.ae by default, limits 5000 files and 50 MiB per file.",
+        input: SNAPSHOT_INPUT,
+        options: { namespace: TOOL_NAMESPACE, codemode: true },
+        execute: snapshotTool,
+      })
+      editor.add({
+        name: "sessions",
+        description:
+          "Canonical call: tools.orch_uni.sessions({ recursive: true }). " +
+          "List child sessions of a session (sessionID, parentID, agent, model, title, cost, tokens {input, output, " +
+          "reasoning, cacheRead, cacheWrite, total}, cacheHitRate, created, updated). A child whose session.get failed " +
+          "carries unavailable:true and zero tokens. Defaults to the calling session; `recursive: true` walks the whole " +
+          "subtree and adds `totals` (cost, tokens, cacheHitRate, partial, missing) summed over the children. Read-only.",
+        input: SESSIONS_INPUT,
+        options: { namespace: TOOL_NAMESPACE, codemode: true },
+        execute: sessionsTool,
+      })
+      editor.add({
+        name: "session_stats",
+        description:
+          'Canonical call: tools.orch_uni.session_stats({ sessionID: "ses_..." }). ' +
+          "Session protocol counters of a session: requests, estimated prompt tokens (last/max/median), budget band, " +
+          "confirmed compactions and compaction attempts, failed compactions, the live compaction source, reminders " +
+          "injected, tool calls and capped tool outputs (totals and per normalized tool name), chars kept out of " +
+          "context, and `usage` — source (none|steps|session), available, partial, cost, tokens {input, output, reasoning, " +
+          "cacheRead, cacheWrite, total}, cacheHitRate, effectiveUsdPerM and coldMisses {count, inputTokens, costUsd} " +
+          "collected from V1 message.updated / V2 session.step.* events, with a terminal session.usage.updated or " +
+          "session.get fallback (source:none with available:false when no numeric usage was seen), plus `budgetStop` " +
+          "(the hard prompt budget was reached; tools are not blocked) and the configured limits (including " +
+          "`limits.hardPromptTokens` and `limits.costGuard`) and toolsPerTurn. The optional `journal` field carries the persisted protocol events " +
+          "({available, counts, events}); it is available:false when journaling is off or storage failed, never an " +
+          "E_NOT_FOUND. The `protocol` field carries the loop/artifact snapshot of the protocol guard ({loop, writes, " +
+          "audits, pair, fix, handoff, state, reports, ...}), or null when the guard did not classify the session yet. " +
+          "Read-only; counters belong to this plugin instance. `sessionID` may name any " +
+          "session on this server, not only a child of the caller. Returns JSON {ok, sessionID, counters, limits, overBudget, " +
+          "budgetStop, compactionLimitReached, toolsPerTurn, tracked, guard, journal, protocol, session?, limitations?} or a typed code " +
+          "(E_INPUT|E_NOT_FOUND|E_INTERNAL|E_NO_API|E_UNAVAILABLE|E_ABORTED).",
+        input: SESSION_STATS_INPUT,
+        options: { namespace: TOOL_NAMESPACE, codemode: true },
+        execute: sessionStatsTool,
+      })
+      editor.add({
+        name: "list_tools",
+        description:
+          'Canonical call: tools.orch_uni.list_tools({ tool: "validate_report" }). ' +
+          "Discovery tool: returns the namespace, the canonical call and a one-line summary of every tool, and — with " +
+          'tool:"validate_report" — the shipped schema ids with required fields and one minimal valid example each ' +
+          `(examples are capped at ${MAX_TOOL_EXAMPLE_CHARS} characters). Read-only.`,
+        input: LIST_TOOLS_INPUT,
+        options: { namespace: TOOL_NAMESPACE, codemode: true },
+        execute: listToolsTool,
+      })
+      // Compatibility alias only: older prompts named the validator
+      // `orch_uni_validate_report`. It is registered a second time without a
+      // namespace so the flat name stays callable; `not_verified` on a live host
+      // (the harness registers it, the packaged host has not been observed), and
+      // every prompt/doc prefers `tools.orch_uni.validate_report`. The registration
+      // is best-effort: a host that rejects namespace-less tools must not take the
+      // six working namespaced tools down with it.
+      try {
+        editor.add({
+          name: COMPATIBILITY_VALIDATE_REPORT,
+          description:
+            "Compatibility flat alias of tools.orch_uni.validate_report for older prompts. " +
+            'Prefer the canonical call: tools.orch_uni.validate_report({ text: "<report>" }) or ' +
+            '({ path: "reports/x.md", schema: "empiric/v1" }). Same input and output as validate_report. ' +
+            "If the host rejects a namespace-less registration, this alias is skipped with one warning and the " +
+            "canonical tools.orch_uni.validate_report remains available. Registration of this flat name on a live " +
+            "host is not_verified.",
+          input: VALIDATE_REPORT_INPUT,
+          execute: validateReport,
+        })
+      } catch (error) {
+        warn(
+          `compatibility flat alias ${COMPATIBILITY_VALIDATE_REPORT} skipped: the host rejected a namespace-less ` +
+            `tool registration (${errorMessage(error)}); use tools.orch_uni.validate_report`,
+        )
+      }
+    })
+  } catch (error) {
+    // A failing tool registration must not leave the session-index subscription
+    // behind: no caller ever receives the cleanup that would abort it.
     subscription.abort()
+    throw error
+  }
+
+  let disposed = false
+  return async () => {
+    // Idempotent: a repeated cleanup must not dispose the transform twice.
+    if (disposed) return
+    disposed = true
+    subscription.abort()
+    await toolsRegistration.dispose()
   }
 }
 

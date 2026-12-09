@@ -177,6 +177,15 @@ const MARKDOWN_FILE = /\.md$/i
 /** Dedup windows: terminal events (durable position) and the per-root snapshots. */
 const SEEN_TERMINAL_EVENTS = 500
 
+/** Upper bound on `audit-*` directories scanned per artifact gate (the rest is truncation). */
+const AUDIT_DIR_LIMIT = 20
+
+/** `audit-*` subtree: the write guard treats it as an artifact location (see `write-guard.ts`). */
+const AUDIT_DIR = /^audit-/i
+
+/** Upper bound on waiting for the subscription task to finish on cleanup. */
+const STREAM_DRAIN_TIMEOUT_MS = 1000
+
 function asRecord(value: unknown): Record<string, unknown> | undefined {
   return typeof value === "object" && value !== null && !Array.isArray(value)
     ? (value as Record<string, unknown>)
@@ -364,16 +373,53 @@ function matchesRootArtifact(names: readonly string[], pattern: RegExp): boolean
   return names.some((name) => pattern.test(name))
 }
 
-/** Shallow artifact gate: root, `docs/planning` and top-level `reports/`. */
+/**
+ * Shallow `audit-*` scan: the write guard counts an `audit-*` directory as an
+ * artifact location, so a handoff/state there closes the slice too. Only regular
+ * files of the first `AUDIT_DIR_LIMIT` such directories are listed; more
+ * directories or more files than `cap` mark the scan truncated.
+ */
+async function listAuditFiles(
+  directory: string,
+  cap: number,
+): Promise<{ readonly names: string[]; readonly truncated: boolean }> {
+  let entries: Dirent[]
+  try {
+    entries = await readdir(directory, { withFileTypes: true })
+  } catch {
+    return { names: [], truncated: false }
+  }
+  const directories = entries
+    .filter((entry) => entry.isDirectory() && AUDIT_DIR.test(entry.name))
+    .map((entry) => entry.name)
+    .sort()
+  const names: string[] = []
+  let truncated = directories.length > AUDIT_DIR_LIMIT
+  for (const name of directories.slice(0, AUDIT_DIR_LIMIT)) {
+    const listing = await listFiles(path.join(directory, name), cap)
+    names.push(...listing.names)
+    truncated ||= listing.truncated
+  }
+  return { names, truncated }
+}
+
+/** Shallow artifact gate: root, `docs/planning`, top-level `reports/` and `audit-*` directories. */
 async function scanArtifacts(directory: string, cap: number): Promise<ArtifactScan> {
   const root = await listFiles(directory, cap)
   const planning = await listFiles(path.join(directory, "docs", "planning"), cap)
   const reports = await listFiles(path.join(directory, "reports"), cap)
+  const audit = await listAuditFiles(directory, cap)
   return {
-    handoff: matchesRootArtifact(root.names, HANDOFF_FILE) || matchesRootArtifact(planning.names, HANDOFF_FILE),
-    state: matchesRootArtifact(root.names, STATE_FILE) || matchesRootArtifact(planning.names, STATE_FILE),
+    handoff:
+      matchesRootArtifact(root.names, HANDOFF_FILE) ||
+      matchesRootArtifact(planning.names, HANDOFF_FILE) ||
+      matchesRootArtifact(audit.names, HANDOFF_FILE),
+    state:
+      matchesRootArtifact(root.names, STATE_FILE) ||
+      matchesRootArtifact(planning.names, STATE_FILE) ||
+      matchesRootArtifact(audit.names, STATE_FILE),
     reports: reports.names.filter((name) => MARKDOWN_FILE.test(name)).length,
-    truncated: root.truncated || planning.truncated || reports.truncated,
+    truncated: root.truncated || planning.truncated || reports.truncated || audit.truncated,
   }
 }
 
@@ -429,6 +475,9 @@ export async function createProtocolGuard(
   const roots = new Map<string, RootState>()
   const seenTerminal = new Set<string>()
   const seenTerminalOrder: string[] = []
+  /** `sessionID → tombstone`; late events for a deleted id are ignored until `session.created`. */
+  const deletedSessions = new Set<string>()
+  const deletedOrder: string[] = []
   let metadataFailed = false
   let metadataWarned = false
   const metadataChains = new Map<string, Promise<void>>()
@@ -506,6 +555,20 @@ export async function createProtocolGuard(
     if (known !== undefined) return known
     const record = await fetchSession(sessionID)
     return record?.directory ?? fallbackDirectory
+  }
+
+  /** Forget a deleted session and plant a bounded tombstone against late events. */
+  const forgetSession = (sessionID: string): void => {
+    sessions.delete(sessionID)
+    writes.delete(sessionID)
+    roots.delete(sessionID)
+    if (deletedSessions.has(sessionID)) return
+    deletedSessions.add(sessionID)
+    deletedOrder.push(sessionID)
+    if (deletedOrder.length > SEEN_TERMINAL_EVENTS) {
+      const oldest = deletedOrder.shift()
+      if (oldest !== undefined) deletedSessions.delete(oldest)
+    }
   }
 
   /** Root + every descendant by parent chain (cycle-safe). */
@@ -710,6 +773,9 @@ export async function createProtocolGuard(
     const sessionID = data.sessionID
     if (typeof sessionID !== "string" || sessionID === "") return
     if (type === "session.created") {
+      // A reused id starts clean: `session.created` is the only event allowed
+      // to lift a `session.deleted` tombstone.
+      deletedSessions.delete(sessionID)
       const parentID = typeof data.parentID === "string" && data.parentID !== "" ? data.parentID : undefined
       const created = typeof event.created === "number" && Number.isFinite(event.created) ? event.created : Date.now()
       const directory =
@@ -728,10 +794,13 @@ export async function createProtocolGuard(
       })
       return
     }
+    // A late event for a deleted session must not recreate its state.
+    if (deletedSessions.has(sessionID)) return
     if (type === "session.deleted") {
-      sessions.delete(sessionID)
-      writes.delete(sessionID)
-      roots.delete(sessionID)
+      forgetSession(sessionID)
+      // The journal is cleaned here as well, not only by the session guard:
+      // journaling must not depend on that guard being enabled.
+      await journal?.clear(sessionID)
       return
     }
     if (!TERMINAL_EVENTS.has(type)) return
@@ -742,14 +811,22 @@ export async function createProtocolGuard(
     if (record?.parentID !== undefined && record.parentID !== "") return
     // A session created before this instance started has no `session.created`:
     // ask the host for parentID/agent/location before deciding root vs child.
+    let lookedUp = false
     if (record === undefined || record.agent === undefined) {
       record = (await sessionRecord(sessionID, true)) ?? record
+      lookedUp = true
     }
     if (record?.parentID !== undefined && record.parentID !== "") return
     // P1 is the orchestrator's metric only: build/general/plan roots must not
     // emit warnings or journal/metadata snapshots.
     if (normalizeAgent(record?.agent) !== "orchestrator") return
     if (!rememberTerminal(event)) return
+    // The session may have been moved (the host resolves a relative artifact
+    // path against the current directory): refresh once per terminal, bounded
+    // and fail-open, so the artifact gate scans the directory in force now.
+    if (!lookedUp) record = (await sessionRecord(sessionID, true)) ?? record
+    if (record?.parentID !== undefined && record.parentID !== "") return
+    if (normalizeAgent(record?.agent) !== "orchestrator") return
     await classifyRoot(sessionID)
   }
 
@@ -808,40 +885,9 @@ export async function createProtocolGuard(
     return { available: false, config, snapshot: noSnapshot, recordWrite: () => {}, cleanup: noop }
   }
 
+  let stream: unknown
   try {
-    const stream = subscribe({ signal: abort.signal })
-    void (async () => {
-      const aborted = new Promise<"aborted">((resolve) => {
-        const signal = abort.signal
-        if (signal.aborted) {
-          resolve("aborted")
-          return
-        }
-        signal.addEventListener("abort", () => resolve("aborted"), { once: true })
-      })
-      let iterator: AsyncIterator<unknown> | undefined
-      try {
-        iterator = asyncIteratorOf(stream)
-        while (true) {
-          const step = await Promise.race([iterator.next(), aborted])
-          if (step === "aborted") break
-          if (step.done === true) break
-          const event = step.value as SessionEventLike | null | undefined
-          if (event === null || event === undefined) continue
-          try {
-            await handleEvent(event)
-          } catch {
-            // A single malformed event must not kill the stream.
-          }
-        }
-      } catch {
-        // Subscription ended or the server went away; the in-memory snapshot stays.
-      } finally {
-        closeIteratorQuietly(iterator)
-      }
-    })().catch(() => {
-      // Last barrier: no path may surface as an unhandled rejection.
-    })
+    stream = subscribe({ signal: abort.signal })
   } catch (error) {
     warn(`protocol guard disabled: cannot subscribe to events: ${errorMessage(error)}`)
     try {
@@ -851,6 +897,53 @@ export async function createProtocolGuard(
     }
     return { available: false, config, snapshot: noSnapshot, recordWrite: () => {}, cleanup: noop }
   }
+  // A non-iterable return used to fail inside the fire-and-forget task below,
+  // where the catch was silent and `available` stayed true. Validate the shape
+  // up front: a guard that cannot see the stream must say so, not look alive.
+  let iterator: AsyncIterator<unknown>
+  try {
+    iterator = asyncIteratorOf(stream)
+  } catch (error) {
+    warn(`protocol guard disabled: event.subscribe returned no async iterator: ${errorMessage(error)}`)
+    abort.abort()
+    try {
+      if (registration !== undefined) await registration.dispose()
+    } catch {
+      // best effort
+    }
+    return { available: false, config, snapshot: noSnapshot, recordWrite: () => {}, cleanup: noop }
+  }
+
+  const streamTask = (async () => {
+    const aborted = new Promise<"aborted">((resolve) => {
+      const signal = abort.signal
+      if (signal.aborted) {
+        resolve("aborted")
+        return
+      }
+      signal.addEventListener("abort", () => resolve("aborted"), { once: true })
+    })
+    try {
+      while (true) {
+        const step = await Promise.race([iterator.next(), aborted])
+        if (step === "aborted") break
+        if (step.done === true) break
+        const event = step.value as SessionEventLike | null | undefined
+        if (event === null || event === undefined) continue
+        try {
+          await handleEvent(event)
+        } catch {
+          // A single malformed event must not kill the stream.
+        }
+      }
+    } catch {
+      // Subscription ended or the server went away; the in-memory snapshot stays.
+    } finally {
+      closeIteratorQuietly(iterator)
+    }
+  })()
+  // Last barrier: no path may surface as an unhandled rejection.
+  void streamTask.catch(() => {})
 
   const recordWrite: ProtocolGuard["recordWrite"] = (event) => {
     try {
@@ -890,12 +983,21 @@ export async function createProtocolGuard(
       } catch {
         // best effort
       }
+      // A terminal handler already in flight may still be writing; wait for it
+      // (bounded) before dropping the state so a late event cannot recreate it.
+      try {
+        await bounded(streamTask, STREAM_DRAIN_TIMEOUT_MS)
+      } catch {
+        // A host that ignores abort must not hang unload.
+      }
       await Promise.allSettled([...metadataChains.values()])
       sessions.clear()
       writes.clear()
       roots.clear()
       seenTerminal.clear()
       seenTerminalOrder.length = 0
+      deletedSessions.clear()
+      deletedOrder.length = 0
     },
   }
 }

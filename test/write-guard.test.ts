@@ -129,6 +129,38 @@ describe("decideEdit", () => {
     expect(decideEdit("e:/proj/reports/x", LOCATION, "win32")).toBe("allow")
     expect(decideEdit("e:/proj/reports/x", LOCATION, "linux")).toBe("deny")
   })
+
+  test("folds case on darwin (default APFS is case-insensitive)", () => {
+    // D2: `SRC` is the source root `src` on a default macOS volume.
+    expect(decideEdit("SRC/reports/x.ts", LOCATION, "darwin")).toBe("deny")
+    expect(decideEdit("Reports/x.md", LOCATION, "darwin")).toBe("allow")
+    expect(decideEdit("STATE.MD", LOCATION, "darwin")).toBe("allow")
+    expect(decideEdit("E:/PROJ/reports/x", LOCATION, "darwin")).toBe("allow")
+    // `docs` has its own branch: a case-folded docs/planning Markdown stays allowed.
+    expect(decideEdit("Docs/Planning/x.md", LOCATION, "darwin")).toBe("allow")
+    expect(decideEdit("Docs/ru/x.md", LOCATION, "darwin")).toBe("deny")
+  })
+
+  test("strips trailing dots and spaces per segment on Windows", () => {
+    // D1: Windows resolves `lib.`/`lib ` to `lib`, so the source root must win.
+    expect(decideEdit("lib./reports/x.ts", LOCATION, "win32")).toBe("deny")
+    expect(decideEdit("src./docs", LOCATION, "win32")).toBe("deny")
+    expect(decideEdit("lib /", LOCATION, "win32")).toBe("deny")
+    expect(decideEdit("tools./x", LOCATION, "win32")).toBe("deny")
+    // An artifact root with a trailing dot is still the artifact root.
+    expect(decideEdit("reports./x", LOCATION, "win32")).toBe("allow")
+    expect(decideEdit("reports./src/x.ts", LOCATION, "win32")).toBe("allow")
+    expect(decideEdit("docs./planning/x.md", LOCATION, "win32")).toBe("allow")
+    // Absolute resources are normalized the same way.
+    expect(decideEdit("E:/proj/lib./tools.ts", LOCATION, "win32")).toBe("deny")
+    expect(decideEdit("E:/proj/reports./x", LOCATION, "win32")).toBe("allow")
+    // Ordinary names (dots inside a name) are untouched.
+    expect(decideEdit("reports/notes.v1.md", LOCATION, "win32")).toBe("allow")
+    expect(decideEdit("lib/tools.ts", LOCATION, "win32")).toBe("deny")
+    // POSIX keeps a trailing dot as part of the name: `reports.` is no artifact root.
+    expect(decideEdit("reports./x", LOCATION, "linux")).toBe("deny")
+    expect(decideEdit("lib./x", LOCATION, "linux")).toBe("deny")
+  })
 })
 
 interface EvaluateEventDraft {

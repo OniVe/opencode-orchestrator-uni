@@ -7,6 +7,12 @@ session protocol, model and locale configuration, and precedence rules.
 [Back to the README](../../README.md)
 
 The kit registers on setup via `ctx.agent.transform` / `ctx.reference.transform`.
+Both registrations, the tool transform and the event subscriptions are kept for
+the instance lifetime and disposed on plugin cleanup in reverse registration
+order; a setup that fails after a registration rolls the earlier ones back, so a
+half-registered plugin leaves no listeners or callbacks behind. Guard cleanup
+aborts its event stream and waits (bounded) for an in-flight handler, and the
+journal flush is bounded too: unload cannot hang on a dead storage.
 The `audit-kit` reference points at this package's per-locale `docs/<locale>/`
 directory; OpenCode lists it as an additional local directory, so agents read
 `<reference path>/call-mechanics.md` directly. The reference ships
@@ -29,6 +35,12 @@ an accepted risk (I-M15), not a sandbox.
 - The session directory is read per event (`session.get`), so a moved session is
   evaluated against its new directory. If the lookup fails, the setup directory
   is used and a warning is written — fail-open.
+- Path comparison follows the host filesystem: on Windows every segment loses
+  trailing dots and spaces before comparison (`lib./x`, `lib /x` and `lib/x` are
+  the same source root; `reports./x` is still the artifact root). On macOS
+  (`darwin`) the comparison is case-insensitive like the default APFS volume;
+  Linux keeps case and trailing characters as part of the name. `.`/`..` still
+  collapse as path segments; ordinary names (dots inside a name) are unchanged.
 - A resource outside the session directory is denied: the guard is the workspace
   boundary, so `reports/`, `docs/planning/` and `audit-*` are not writable
   outside it. Inside it the first **root** segment decides.
@@ -135,8 +147,11 @@ reported ids plus `available` for `E_SCHEMA_MISMATCH`, and the first error for
 JSON Schema cannot express: a missing `rc` on an `empiric` claim whose `method` is
 `run|measure|compare_base`, `self_check` items other than 1–19, an `invariant`
 invariant that is `violated` without a counterexample, an uncovered mandatory
-`lines_checked` line, `meta`'s `verdict` diverging from its `gate`, and
-`redteam`'s `closing_list`/`verdict` invariants.
+`lines_checked` line, `meta`'s `verdict` diverging from its `gate` (and a
+`gate: "pass"` over a report with `result: "fail"` or non-empty `violations`),
+and `redteam`'s `closing_list`/`verdict` invariants plus ids in `closing_list`
+that are absent from `findings` or repeated. These are warnings, never schema
+errors: older reports stay `valid: true`.
 
 The schemas ship as `schemas/*.json` and are derived **strictly** from the SGR
 sections of `agents/*.md`, which stay the source of truth: the test suite parses every
@@ -401,25 +416,27 @@ an untracked session is `E_NO_API`, a tracked one is `ok` with `session: null` a
 - `steps` — per-message events: V1 `message.updated` (assistant `info`, key
   `info.id`) and V2 `session.step.ended` / `session.step.failed` (key
   `assistantMessageID`); a `step.failed` without `cost`/`tokens` is ignored. If a
-  snapshot carried cost without tokens (or the reverse), `usage.partial = true`;
-  at a terminal such an aggregate does not early-return but is completed from
-  `session.usage.updated`/`session.get` via component-wise max (cost is never
-  added), and a complete snapshot clears `partial`.
-- `session` — a cumulative session aggregate: `session.usage.updated` is applied
-  only at a terminal event (`session.idle`,
-  `session.execution.succeeded/failed/interrupted`), and only when no per-step
-  usage was observed; otherwise it is ignored so the two cannot double count.
+  snapshot carried cost without tokens (or the reverse), `usage.partial = true`.
+  A step stream can start in the middle of a session or miss events, so even a
+  complete-looking step sum is reconciled at **every** terminal with the stored
+  `session.usage.updated` snapshot and/or `session.get` via component-wise max
+  (cost is never added); a complete session snapshot clears `partial` and
+  switches the source to `session`.
+- `session` — a cumulative session aggregate. `session.usage.updated` is stored
+  and applied at a terminal event (`session.idle`,
+  `session.execution.succeeded/failed/interrupted`), merged with any per-step
+  aggregate by component-wise max — never added — so the two cannot double count.
   Once the source is already `session`, a new cumulative snapshot is applied
-  immediately (component-wise max, never added), so `session_stats` does not
-  show a stale value until the next idle. When neither step events nor
-  `session.usage.updated` happened, the terminal handler does a fail-open
+  immediately, so `session_stats` does not show a stale value until the next
+  idle. At a terminal, a clean and complete `session` aggregate returns without a
+  store call; otherwise the handler does a fail-open
   `ctx.session.get({sessionID})` bounded by a ~500 ms timeout and the cleanup
   abort signal: the stream pauses for at most that bound per terminal; a
-  timeout/failure leaves usage untouched and increments
-  `counters.errors`. After `source: "session"` later step events are not added
-  but mark the aggregate dirty; the next terminal does a bounded `session.get`
-  (or a fresh `session.usage.updated` applies and clears the dirty flag only when
-  it actually advanced cost/tokens) and updates via component-wise max. An empty
+  timeout/failure leaves usage untouched and increments `counters.errors`.
+  After `source: "session"` later step events are not added but mark the
+  aggregate dirty; the next terminal does a bounded `session.get` (or a fresh
+  `session.usage.updated` applies and clears the dirty flag only when it actually
+  advanced cost/tokens) and updates via component-wise max. An empty
   `session.usage.updated` (no numeric fields) is ignored and does not touch
   dirty; a stale/equal snapshot and a successful but non-advancing `get` do not
   clear dirty. When applying the stored snapshot leaves the aggregate partial,
@@ -562,8 +579,11 @@ cold-cache note: `coldMisses`, `coldMissInputTokens`, `coldMissCostMicroUsd`). I
 stores no prompt text, tool
 arguments, paths or report bodies, keeps the newest `maxEvents` per session
 (default 200) while `counts` survives eviction, and is removed on `session.deleted`.
-A storage failure produces one warning and turns journaling off for the instance;
-`session_stats.journal.available` then reads `false`. Set
+The protocol guard clears the journal on `session.deleted` as well, so the
+cleanup does not depend on the session guard being enabled. A storage failure
+produces one warning and turns journaling off for the instance; `flush()` on
+unload is bounded (~2 s), so a storage whose promise never settles cannot hang
+the unload. `session_stats.journal.available` then reads `false`. Set
 `"sessionJournal": { "enabled": false }` to switch it off entirely.
 
 Slice metrics — `tools.orch_uni.session_stats`; closing a slice — the `/handoff` command.
@@ -648,10 +668,20 @@ maxArtifactEntries: 500 }`.
   condition that disappears before delivery is dropped.
 - The artifact gate runs on a root idle/terminal when the root has writes or
   audit activity: it shallowly checks `handoff-*.md`/`state.md` in the location
-  root and `docs/planning/`, plus top-level `reports/*.md`. If none is found and
-  `artifactWarnings` is on, the same next-context warning applies. Symlinks are
-  skipped, absent directories count as empty, and a scan that hits
-  `maxArtifactEntries` is marked truncated and never fabricates a warning.
+  root, `docs/planning/` and the first 20 `audit-*` directories (the write guard
+  counts them as artifact locations too), plus top-level `reports/*.md`. If none
+  is found and `artifactWarnings` is on, the same next-context warning applies.
+  Symlinks are skipped, absent directories count as empty, and a scan that hits
+  `maxArtifactEntries` (or more than 20 `audit-*` directories) is marked
+  truncated and never fabricates a warning.
+- The session location is refreshed once per root terminal through a bounded
+  `session.get` (fail-open): a session moved after setup is scanned in its
+  current directory. A `session.deleted` event plants a tombstone — late
+  terminal events for that id are ignored until a `session.created` for the same
+  id — and clears the journal (independently of the session guard). A
+  subscription that is not async-iterable is reported and turns the guard
+  unavailable instead of leaving a fake live state. Cleanup aborts the stream
+  and waits (bounded ~1 s) for a handler already in flight.
 - `tools.orch_uni.session_stats` returns the latest snapshot as `protocol` (or
   `null` before the first root idle); the event journal keeps `loop` and
   `artifact` events.
