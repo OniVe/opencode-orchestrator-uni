@@ -418,7 +418,9 @@ database`) — `E_INTERNAL`; известная сессия без запрос
   полный на вид step-агрегат сверяется на **каждом** terminal с сохранённым
   `session.usage.updated` и/или `session.get` через component-wise max (cost не
   складывается); полный session-snapshot снимает `partial` и переводит source в
-  `session`.
+  `session`. Если ни один источник не завершает агрегат (нет `session.get`,
+  пустой ответ или таймаут), он остаётся `source: "steps"` и помечается
+  `partial: true`: покрытие всей сессии не доказано.
 - `session` — кумулятивный агрегат сессии. `session.usage.updated` хранится и
   применяется на terminal-событии (`session.idle`,
   `session.execution.succeeded/failed/interrupted`) и сливается с per-step
@@ -446,9 +448,11 @@ database`) — `E_INTERNAL`; известная сессия без запрос
 `available = source != "none"` **и** есть хотя бы одно числовое usage-поле.
 `partial = true`, пока агрегат может не иметь cost или tokens-компонентов:
 какой-то step/message snapshot пришёл без одного из них, и полный session-level
-snapshot ещё не заполнил пробел. Флаг исторический/консервативный: полный
-per-message snapshot по тому же сообщению его не сбрасывает — только полный
-session-level snapshot. Отсутствие `cache.read` отслеживается отдельно
+snapshot ещё не заполнил пробел. Step-агрегат, который не удалось сверить на
+terminal (нет `session.get`, пустой ответ или таймаут), тоже `partial`, даже
+если каждый отдельный snapshot был полным. Флаг исторический/консервативный:
+полный per-message snapshot по тому же сообщению его не сбрасывает — только
+полный session-level snapshot. Отсутствие `cache.read` отслеживается отдельно
 (cold-правило) и в `partial` не входит. Переход `source: "steps"` → `"session"`
 возможен именно через такой terminal-добор. Дополнительных LLM-вызовов нет.
 

@@ -421,7 +421,9 @@ an untracked session is `E_NO_API`, a tracked one is `ok` with `session: null` a
   complete-looking step sum is reconciled at **every** terminal with the stored
   `session.usage.updated` snapshot and/or `session.get` via component-wise max
   (cost is never added); a complete session snapshot clears `partial` and
-  switches the source to `session`.
+  switches the source to `session`. If neither source completes the aggregate
+  (no `session.get`, an empty answer or a timeout), it keeps `source: "steps"`
+  and is marked `partial: true`: its coverage of the whole session is unproven.
 - `session` — a cumulative session aggregate. `session.usage.updated` is stored
   and applied at a terminal event (`session.idle`,
   `session.execution.succeeded/failed/interrupted`), merged with any per-step
@@ -449,9 +451,12 @@ an untracked session is `E_NO_API`, a tracked one is `ok` with `session: null` a
 `available = source != "none"` **and** at least one numeric usage field was
 seen. `partial = true` while the aggregate may lack cost or token components:
 some step/message snapshot arrived without one of them and a complete
-session-level snapshot has not filled the gap yet. The flag is
-historical/conservative: a later complete per-message snapshot for the same
-message does not clear it — only a complete session-level snapshot does. A
+session-level snapshot has not filled the gap yet. A step aggregate that could
+not be reconciled at a terminal (no `session.get`, an empty answer, or a
+timeout) is also `partial`, even when every individual snapshot was complete.
+The flag is historical/conservative: a later complete per-message snapshot for
+the same message does not clear it — only a complete session-level snapshot
+does. A
 missing `cache.read` is tracked separately (the cold rule) and is not part of
 `partial`. The transition `source: "steps"` → `"session"` can happen exactly
 through such a terminal completion. It costs no extra LLM calls.
