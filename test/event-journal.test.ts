@@ -438,4 +438,24 @@ describe("storage key encoding", () => {
     const surrogatesB = encodeStorageKeySegment(`${"a".repeat(400)}\uD801`)
     expect(surrogatesA).not.toBe(surrogatesB)
   })
+
+  test("R2: a truncated key is marked and is not a fixed point", () => {
+    const truncated = encodeStorageKeySegment("a".repeat(500))
+    expect(truncated.length).toBe(MAX_ENCODED_SESSION_ID)
+    expect(truncated.startsWith("~")).toBe(true)
+    // The marker is outside the safe alphabet, so re-encoding yields a new key.
+    expect(encodeStorageKeySegment(truncated)).not.toBe(truncated)
+    // An id that exactly fills the cap is still kept byte-identical.
+    const atCap = "a".repeat(MAX_ENCODED_SESSION_ID)
+    expect(encodeStorageKeySegment(atCap)).toBe(atCap)
+  })
+
+  test("R2: a short id equal to the truncated form does not collide with the long id", () => {
+    const long = "a".repeat(500)
+    const truncated = encodeStorageKeySegment(long)
+    // A host could hand us the truncated key as an ordinary id; encoding it must
+    // not land on the long id's key (the pre-fix code returned it unchanged).
+    expect(truncated).not.toBe(long)
+    expect(encodeStorageKeySegment(truncated)).not.toBe(encodeStorageKeySegment(long))
+  })
 })

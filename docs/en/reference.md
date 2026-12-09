@@ -501,7 +501,10 @@ Counters live in one plugin instance and are persisted per session in
 percent-encoded as one path-safe key segment (an unpaired surrogate code unit
 becomes `%uXXXX`, so distinct halves never share a key), so a hostile id
 (`../x`, `/`, `\`) cannot address a document outside the plugin namespace; ids
-seen from real hosts (`ses_…`, alphanumerics, `_`, `-`) are unchanged. On a reload the
+seen from real hosts (`ses_…`, alphanumerics, `_`, `-`) are unchanged. An id whose
+encoded form exceeds 400 characters is bounded to a `~`-marked head plus a
+16-hex SHA-256 digest; the marker is outside the safe alphabet, so such a
+truncated key cannot alias an untruncated one and is not its own encoding. On a reload the
 stored `budgetStop`, `hardStopWarned`, `pendingHardStop`, `compactions`,
 `compactionAttempts`, `compactionRequests`, blocked/unknown counters,
 `sessionOutputStop`/`toolOutputChars`/`sessionOutputBlocked`/`toolOutputAdvisories`/
