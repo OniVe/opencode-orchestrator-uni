@@ -43,6 +43,9 @@ export const DEFAULT_SESSION_JOURNAL = {
 /** Hard ceiling for `options.sessionJournal.maxEvents`; a typo must not grow storage without bound. */
 export const MAX_JOURNAL_EVENTS = 10_000
 
+/** Default bound on `flush()`: plugin unload must not hang on a dead storage. */
+export const DEFAULT_JOURNAL_FLUSH_TIMEOUT_MS = 2000
+
 export interface SessionJournalConfig {
   readonly enabled: boolean
   readonly maxEvents: number
@@ -413,9 +416,27 @@ export class EventJournal {
     })
   }
 
-  /** Await every queued write; used by tests and on plugin unload. Never throws. */
-  async flush(): Promise<void> {
-    await Promise.all([...this.chains.values()].map((chain) => chain.catch(() => undefined)))
+  /**
+   * Await every queued write; used by tests and on plugin unload. Never throws.
+   * The wait is bounded: a storage whose promise never settles must not hold
+   * unload open. A timeout disables journaling for the instance and warns once.
+   */
+  async flush(timeoutMs: number = DEFAULT_JOURNAL_FLUSH_TIMEOUT_MS): Promise<void> {
+    const pending = Promise.all([...this.chains.values()].map((chain) => chain.catch(() => undefined)))
+    if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) {
+      await pending
+      return
+    }
+    let timer: ReturnType<typeof setTimeout> | undefined
+    const timeout = new Promise<"timeout">((resolve) => {
+      timer = setTimeout(() => resolve("timeout"), timeoutMs)
+      ;(timer as { unref?: () => void }).unref?.()
+    })
+    const outcome = await Promise.race([pending.then(() => "done" as const), timeout])
+    if (timer !== undefined) clearTimeout(timer)
+    if (outcome === "timeout") {
+      this.fail(new Error(`flush timed out after ${timeoutMs} ms`))
+    }
   }
 }
 

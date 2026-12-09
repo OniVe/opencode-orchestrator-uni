@@ -359,6 +359,9 @@ const DEFAULT_RUNTIME: SessionBudgetRuntime = {}
 /** A hung terminal `session.get` pauses the event stream for at most this bound (500 ms). */
 export const DEFAULT_SESSION_GET_TIMEOUT_MS = 500
 
+/** Upper bound on waiting for the event task on cleanup (a host may ignore abort). */
+const STREAM_DRAIN_TIMEOUT_MS = 1000
+
 const DEFAULT_CONFIG: SessionBudgetConfig = {
   session: DEFAULT_SESSION_GUARD,
   toolOutput: DEFAULT_TOOL_OUTPUT_GUARD,
@@ -1128,12 +1131,36 @@ function boundedSessionGet(
 }
 
 /**
+ * Wait for `promise` but never longer than `ms`; `cleanup` uses it so a host
+ * that ignores abort cannot hang unload.
+ */
+async function boundedDrain(promise: Promise<void> | undefined, ms: number): Promise<void> {
+  if (promise === undefined) return
+  let timer: ReturnType<typeof setTimeout> | undefined
+  try {
+    await Promise.race([
+      promise.catch(() => undefined),
+      new Promise<void>((resolve) => {
+        timer = setTimeout(resolve, ms)
+        ;(timer as { unref?: () => void }).unref?.()
+      }),
+    ])
+  } finally {
+    if (timer !== undefined) clearTimeout(timer)
+  }
+}
+
+/**
  * Terminal settlement, fail-open:
- * 1. a complete per-step aggregate wins — the session snapshot is ignored;
- * 2. a partial per-step aggregate (`source: "steps"` + `partial`) is completed
- *    from the stored session snapshot or `session.get`, component-wise max;
- * 3. a clean `source: "session"` applies the stored snapshot, a dirty one skips
- *    it and asks the store, so a late step is reflected without double counting.
+ * 1. a complete `source: "session"` aggregate applies the stored snapshot and
+ *    returns; a dirty one skips it and asks the store, so a late step is
+ *    reflected without double counting;
+ * 2. a per-step aggregate (`source: "steps"`) is reconciled at **every**
+ *    terminal even when it looks complete: a step stream that started in the
+ *    middle of the session (or lost events) undercounts, and the cumulative
+ *    session snapshot/`session.get` covers the whole session. The merge is a
+ *    component-wise max, so it can only raise a value — never add it twice;
+ * 3. `source: "none"` asks the store once.
  * `session.get` is bounded by a timeout and the guard's abort signal; a
  * timeout/failure increments the visible `errors` counter, leaves usage
  * untouched, and keeps the dirty flag for the next terminal.
@@ -1147,16 +1174,11 @@ async function settleTerminalUsage(
   signal: AbortSignal,
 ): Promise<void> {
   const usage = state.usage
-  const stepsPartial = usage.source === "steps" && isPartialUsage(usage)
+  const stepsSource = usage.source === "steps"
   const dirtySession = usage.source === "session" && usage.sessionDirty
-  if (usage.source === "steps" && !stepsPartial) return
-  // A dirty session aggregate is stale: skip the stored snapshot and ask the
-  // store. A clean session or a partial step aggregate may apply the last
-  // stored cumulative snapshot; a snapshot that leaves the aggregate partial
-  // must not block `session.get`.
   if (!dirtySession) {
     const stored = applySessionSnapshot(usage, usage.sessionSnapshot)
-    if (stored.applied && !isPartialUsage(usage)) return
+    if (!stepsSource && stored.applied && !isPartialUsage(usage)) return
   }
   if (get === undefined) return
   const outcome = await boundedSessionGet(get, sessionID, timeoutMs, signal)
@@ -1698,6 +1720,8 @@ export async function createSessionBudget(
   const compactionSubscription = new AbortController()
   let available = true
   let hooksRegistered = false
+  /** The event consumer task; `cleanup` waits for it (bounded) before returning. */
+  let streamTask: Promise<void> | undefined
 
   try {
     const subscribe = eventSubscriber(ctx)
@@ -1706,7 +1730,7 @@ export async function createSessionBudget(
         const stream = subscribe({ signal: compactionSubscription.signal })
         compactionSource = "event"
         eventLive = true
-        void (async () => {
+        const task = (async () => {
           // Race every read against the abort signal: a host that ignores the
           // signal (or a `next()` that never settles) must not keep this loop and
           // its closures alive after `cleanup()`.
@@ -1809,7 +1833,9 @@ export async function createSessionBudget(
             compactionSource = "hook"
             if (!compactionSubscription.signal.aborted) streamFailures = 1
           }
-        })().catch(() => {
+        })()
+        streamTask = task
+        void task.catch(() => {
           // Last barrier: no path of this task may surface as an unhandled
           // rejection, and a task that died must never leave the guard lying.
           eventLive = false
@@ -2119,6 +2145,10 @@ export async function createSessionBudget(
     eventLive = false
     compactionSource = "hook"
     compactionSubscription.abort()
+    // Wait for a terminal handler already in flight (bounded): a late snapshot
+    // must not land after unload returned, and a host ignoring abort must not
+    // hang the unload.
+    await boundedDrain(streamTask, STREAM_DRAIN_TIMEOUT_MS)
     for (const registration of registrations.reverse()) {
       try {
         await registration.dispose()
