@@ -70,6 +70,17 @@ export const DEFAULT_PROTOCOL_GUARD: ProtocolGuardConfig = {
 /** Hard ceiling for `options.protocolGuard.maxArtifactEntries`. */
 export const MAX_ARTIFACT_ENTRIES = 10_000
 
+/**
+ * In-memory bounds of the guard's maps. A long-lived server sees every session
+ * it ever met; without a cap the maps (`sessions`, `writes`, `roots`, the
+ * artifact cache) would grow with the server's lifetime. The counters below are
+ * generous compared with a real audit run and are reported by `diagnostics()`.
+ */
+export const MAX_TRACKED_SESSIONS = 20_000
+export const MAX_WRITE_SESSIONS = 20_000
+export const MAX_ROOT_STATES = 2_000
+export const MAX_ARTIFACT_CACHE_ENTRIES = 128
+
 /** Metadata key the snapshot is stored under. */
 export const PROTOCOL_METADATA_KEY = "orchestrator.uni"
 
@@ -128,6 +139,20 @@ export interface ProtocolGuardDiagnostics {
   readonly artifactCacheHits: number
   /** Directories currently cached. */
   readonly artifactCacheSize: number
+  /** Sessions evicted by the `MAX_TRACKED_SESSIONS` bound. */
+  readonly sessionsEvicted: number
+  /** Root snapshots evicted by the `MAX_ROOT_STATES` bound. */
+  readonly rootsEvicted: number
+  /** Artifact-cache entries evicted by the `MAX_ARTIFACT_CACHE_ENTRIES` bound. */
+  readonly artifactCacheEvicted: number
+  /** Sessions currently in the write map (bounded by `MAX_WRITE_SESSIONS`). */
+  readonly writesEntries: number
+  /** Root snapshots currently in memory (bounded by `MAX_ROOT_STATES`). */
+  readonly roots: number
+  /** Write-map entries examined to answer a root total since setup (`0` = incremental). */
+  readonly writesRootScanEntries: number
+  /** Per-root write totals maintained incrementally; keyed by root session id. */
+  readonly rootWriteEntries: number
 }
 
 export interface ProtocolGuardRuntime {
@@ -523,6 +548,13 @@ export async function createProtocolGuard(
     artifactScans: 0,
     artifactCacheHits: 0,
     artifactCacheSize: 0,
+    sessionsEvicted: 0,
+    rootsEvicted: 0,
+    artifactCacheEvicted: 0,
+    writesEntries: 0,
+    roots: 0,
+    writesRootScanEntries: 0,
+    rootWriteEntries: 0,
   })
   if (!config.enabled) {
     return {
@@ -558,6 +590,8 @@ export async function createProtocolGuard(
   const sessions = new Map<string, SessionRecord>()
   /** `sessionID → allowed source writes`; summed by parent chain at root idle. */
   const writes = new Map<string, number>()
+  /** `rootID → writes of the root and every descendant`; updated incrementally. */
+  const rootWrites = new Map<string, number>()
   const roots = new Map<string, RootState>()
   /** Incremental `parentID → child sessionIDs` index (avoids a full sessions scan per terminal). */
   const childIndex = new Map<string, Set<string>>()
@@ -568,6 +602,11 @@ export async function createProtocolGuard(
   let loopVisits = 0
   let artifactScans = 0
   let artifactCacheHits = 0
+  let sessionsEvicted = 0
+  let rootsEvicted = 0
+  let artifactCacheEvicted = 0
+  /** Write-map entries examined to answer a root total; the incremental path never scans. */
+  const writesRootScanEntries = 0
   const cacheTtlMs =
     typeof runtime.artifactCacheTtlMs === "number" && Number.isFinite(runtime.artifactCacheTtlMs)
       ? Math.max(0, runtime.artifactCacheTtlMs)
@@ -590,6 +629,22 @@ export async function createProtocolGuard(
     if (state === undefined) {
       state = emptyState()
       roots.set(rootID, state)
+      // Bound the roots map: evict the oldest snapshot that has nothing queued
+      // for delivery. A condition that disappears is dropped anyway; an evicted
+      // idle root is simply classified again on its next terminal.
+      while (roots.size > MAX_ROOT_STATES) {
+        let victim: string | undefined
+        for (const [id, candidate] of roots) {
+          if (id === rootID) continue
+          if (!candidate.pendingLoop && !candidate.pendingArtifacts) {
+            victim = id
+            break
+          }
+        }
+        if (victim === undefined) break
+        roots.delete(victim)
+        rootsEvicted += 1
+      }
     }
     return state
   }
@@ -602,9 +657,96 @@ export async function createProtocolGuard(
       seen.add(current)
       const parentID = sessions.get(current)?.parentID
       if (parentID === undefined || parentID === "") return current
+      // A parent that is not a known session (deleted, or not seen yet) ends the
+      // chain at the current session: the orphan is its own root.
+      if (!sessions.has(parentID)) return current
       current = parentID
     }
     return current
+  }
+
+  /** Add `delta` to one root's incremental write total, dropping zeros. */
+  const addRootWrites = (rootID: string, delta: number): void => {
+    if (rootID === "" || delta === 0) return
+    const next = (rootWrites.get(rootID) ?? 0) + delta
+    if (next <= 0) rootWrites.delete(rootID)
+    else rootWrites.set(rootID, next)
+  }
+
+  /** Writes of `sessionID` and every known descendant (cycle-safe). */
+  const subtreeWrites = (sessionID: string): number => {
+    let total = 0
+    const stack = [sessionID]
+    const seen = new Set<string>()
+    while (stack.length > 0) {
+      const current = stack.pop() as string
+      if (seen.has(current)) continue
+      seen.add(current)
+      total += writes.get(current) ?? 0
+      const children = childIndex.get(current)
+      if (children !== undefined) for (const child of children) stack.push(child)
+    }
+    return total
+  }
+
+  /**
+   * Recompute every root total from the write map. Used only when a session is
+   * forgotten (a deletion rewires the parent chains below it), never on a root
+   * request — that is the O(N) path this counter removes from the hot path.
+   */
+  const reindexRootWrites = (): void => {
+    rootWrites.clear()
+    for (const [sessionID, count] of writes) addRootWrites(rootOf(sessionID), count)
+  }
+
+  /**
+   * Drop the oldest write entry (and its root contribution) when the map is
+   * full. A session that contributes to another root's total (a child of a
+   * known root) is kept when possible: evicting a child would silently shrink a
+   * live root's counter. Standalone writers (their own root, no children) are
+   * evicted first; the hard cap wins when every entry is linked.
+   */
+  const boundWrites = (): void => {
+    while (writes.size > MAX_WRITE_SESSIONS) {
+      let victim: string | undefined
+      for (const sessionID of writes.keys()) {
+        if (rootOf(sessionID) !== sessionID) continue
+        if ((childIndex.get(sessionID)?.size ?? 0) > 0) continue
+        victim = sessionID
+        break
+      }
+      if (victim === undefined) victim = writes.keys().next().value
+      if (victim === undefined) return
+      const count = writes.get(victim) ?? 0
+      const rootID = rootOf(victim)
+      writes.delete(victim)
+      addRootWrites(rootID, -count)
+    }
+  }
+
+  /** Drop the oldest childless session record when the sessions map is full. */
+  const boundSessions = (): void => {
+    while (sessions.size > MAX_TRACKED_SESSIONS) {
+      let victimID: string | undefined
+      for (const id of sessions.keys()) {
+        if ((childIndex.get(id)?.size ?? 0) > 0) continue
+        if (roots.has(id)) continue
+        victimID = id
+        break
+      }
+      if (victimID === undefined) return
+      const victim = sessions.get(victimID)
+      const rootID = rootOf(victimID)
+      const record = victim
+      if (record !== undefined) unlinkChild(victimID, record.parentID)
+      sessions.delete(victimID)
+      const count = writes.get(victimID) ?? 0
+      if (count > 0) {
+        writes.delete(victimID)
+        addRootWrites(rootID, -count)
+      }
+      sessionsEvicted += 1
+    }
   }
 
   /** Keep the parent→children index in step with one session record. */
@@ -625,11 +767,49 @@ export async function createProtocolGuard(
     if (children.size === 0) childIndex.delete(parentID)
   }
 
-  /** Apply a parent link change (creation, later `session.get`, move). */
-  const applyParent = (sessionID: string, previous: string | undefined, next: string | undefined): void => {
+  /**
+   * Apply a parent link change (creation, later `session.get`, move), moving the
+   * session's write subtree between the old and the new root total. `previousRoot`
+   * is the root that held this subtree before the caller changed the record; it
+   * cannot be derived from the previous parent after a deletion, so the caller
+   * passes it.
+   */
+  const applyParent = (
+    sessionID: string,
+    previous: string | undefined,
+    next: string | undefined,
+    previousRoot?: string,
+  ): void => {
     if (previous === next) return
+    const oldRoot = previousRoot ?? (previous === undefined || previous === "" ? sessionID : rootOf(previous))
     unlinkChild(sessionID, previous)
     if (next !== undefined && next !== "") linkChild(sessionID, next)
+    const newRoot = next === undefined || next === "" ? sessionID : rootOf(sessionID)
+    if (oldRoot === newRoot) return
+    const total = subtreeWrites(sessionID)
+    if (total === 0) return
+    addRootWrites(oldRoot, -total)
+    addRootWrites(newRoot, total)
+  }
+
+  /**
+   * Move the write subtrees of every direct child of `parentID` under its root.
+   * Called when the parent record itself appears (a child can be linked before
+   * its parent is known); without this, writes of such a child would stay
+   * attributed to the child as its own root.
+   */
+  const reattachChildren = (parentID: string): void => {
+    const children = childIndex.get(parentID)
+    if (children === undefined) return
+    const parentRoot = rootOf(parentID)
+    for (const childID of children) {
+      const childRoot = rootOf(childID)
+      if (childRoot === parentRoot) continue
+      const total = subtreeWrites(childID)
+      if (total === 0) continue
+      addRootWrites(childRoot, -total)
+      addRootWrites(parentRoot, total)
+    }
   }
 
   /** Forget a directory's cached artifact scan (any edit may add or remove an artifact). */
@@ -660,11 +840,13 @@ export async function createProtocolGuard(
         | undefined
       if (info === null || info === undefined) return sessions.get(sessionID)
       const record = sessions.get(sessionID) ?? { created: Date.now() }
+      // Root that holds this session's writes before the parent link is applied.
+      const previousRoot = rootOf(sessionID)
       sessions.set(sessionID, record)
       if (typeof info.parentID === "string" && info.parentID !== "") {
         const previous = record.parentID
         record.parentID = info.parentID
-        applyParent(sessionID, previous, record.parentID)
+        applyParent(sessionID, previous, record.parentID, previousRoot)
       }
       const agent = normalizeAgent(info.agent)
       if (agent !== undefined) record.agent = agent
@@ -673,6 +855,8 @@ export async function createProtocolGuard(
         if (record.directory !== undefined && record.directory !== directory) invalidateArtifacts(record.directory)
         record.directory = directory
       }
+      reattachChildren(sessionID)
+      boundSessions()
       return record
     } catch {
       // Fail-open: a timed-out or failing lookup leaves the known record as is.
@@ -706,6 +890,9 @@ export async function createProtocolGuard(
     sessions.delete(sessionID)
     writes.delete(sessionID)
     roots.delete(sessionID)
+    // A deletion rewires every parent chain below the deleted session: rebuild
+    // the per-root totals (deletions are rare; root requests stay O(1)).
+    reindexRootWrites()
     if (deletedSessions.has(sessionID)) return
     deletedSessions.add(sessionID)
     deletedOrder.push(sessionID)
@@ -715,24 +902,13 @@ export async function createProtocolGuard(
     }
   }
 
-  /** Root + every descendant by parent chain (cycle-safe). */
-  const writesFor = (rootID: string): number => {
-    let total = 0
-    for (const [sessionID, count] of writes) {
-      let current: string | undefined = sessionID
-      const seen = new Set<string>()
-      while (current !== undefined && !seen.has(current)) {
-        if (current === rootID) {
-          total += count
-          break
-        }
-        seen.add(current)
-        const parentID: string | undefined = sessions.get(current)?.parentID
-        current = parentID === "" ? undefined : parentID
-      }
-    }
-    return total
-  }
+  /**
+   * Root + every descendant by parent chain. The total is maintained
+   * incrementally in `rootWrites` (see `recordWrite`, `applyParent` and
+   * `forgetSession`), so a root request is one map lookup instead of a scan of
+   * every session that ever wrote.
+   */
+  const writesFor = (rootID: string): number => rootWrites.get(rootID) ?? 0
 
   const warnMetadata = (message: string): void => {
     metadataFailed = true
@@ -883,6 +1059,14 @@ export async function createProtocolGuard(
     artifactScans += 1
     if (cacheTtlMs > 0) {
       artifactCache.set(directory, { scan, at: now(), cap, signature: await artifactScanSignature(directory) })
+      // Bound the cache: evict the oldest directory entries (a later scan of an
+      // evicted directory is one readdir pass, never a correctness problem).
+      while (artifactCache.size > MAX_ARTIFACT_CACHE_ENTRIES) {
+        const oldest = artifactCache.keys().next().value
+        if (oldest === undefined) break
+        artifactCache.delete(oldest)
+        artifactCacheEvicted += 1
+      }
     }
     return scan
   }
@@ -958,6 +1142,8 @@ export async function createProtocolGuard(
           ? data.location.directory
           : undefined
       const record = sessions.get(sessionID) ?? { created }
+      // Root that holds this session's writes before the creation event is applied.
+      const previousRoot = rootOf(sessionID)
       const agent = normalizeAgent(data.agent)
       // Upsert: a repeated creation event must not lose a learned location.
       const next: SessionRecord = {
@@ -968,8 +1154,12 @@ export async function createProtocolGuard(
         ...(directory === undefined ? {} : { directory }),
       }
       sessions.set(sessionID, next)
-      applyParent(sessionID, record.parentID, next.parentID)
+      applyParent(sessionID, record.parentID, next.parentID, previousRoot)
       if (record.directory !== undefined && record.directory !== next.directory) invalidateArtifacts(record.directory)
+      // A child may have been linked before this parent record existed: move its
+      // write subtree under the parent's root now.
+      reattachChildren(sessionID)
+      boundSessions()
       return
     }
     // A late event for a deleted session must not recreate its state.
@@ -1161,6 +1351,9 @@ export async function createProtocolGuard(
       }
       if (count === 0) return
       writes.set(sessionID, (writes.get(sessionID) ?? 0) + count)
+      // Incremental root total: one lookup at root-idle instead of a scan.
+      addRootWrites(rootOf(sessionID), count)
+      boundWrites()
     } catch {
       // Fail-open: observation must never affect the guarded edit.
     }
@@ -1185,6 +1378,13 @@ export async function createProtocolGuard(
         artifactScans,
         artifactCacheHits,
         artifactCacheSize: artifactCache.size,
+        sessionsEvicted,
+        rootsEvicted,
+        artifactCacheEvicted,
+        writesEntries: writes.size,
+        roots: roots.size,
+        writesRootScanEntries,
+        rootWriteEntries: rootWrites.size,
       }
     },
     cleanup: async () => {
@@ -1207,6 +1407,7 @@ export async function createProtocolGuard(
       await Promise.allSettled([...metadataChains.values()])
       sessions.clear()
       writes.clear()
+      rootWrites.clear()
       roots.clear()
       childIndex.clear()
       artifactCache.clear()

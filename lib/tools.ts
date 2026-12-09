@@ -39,12 +39,19 @@ import { open, readdir, readFile, realpath } from "node:fs/promises"
 import path from "node:path"
 import { fileURLToPath } from "node:url"
 import type { Plugin } from "@opencode/plugin"
+import { boundedWait, DEFAULT_BOUNDED_WAIT_MS, isTimeoutError } from "./bounded"
 import { lintContext } from "./context-lint"
-import type { EventJournal } from "./event-journal"
+import type { EventJournal, JournalSnapshot } from "./event-journal"
 import type { ProtocolGuardReport } from "./protocol-guard"
 import { checkReport, type JsonSchemaNode, type ValidationCode } from "./report-schema"
-import { compactionLimitReached, type SessionBudgetReport } from "./session-budget"
+import {
+  asyncIteratorOf,
+  closeIteratorQuietly,
+  compactionLimitReached,
+  type SessionBudgetReport,
+} from "./session-budget"
 import { DEFAULT_EXCLUDE, DEFAULT_LIMITS, isSnapshotFailure, snapshotTree } from "./snapshot"
+import { withStorageLock } from "./storage-lock"
 
 /** Tool namespace; canonical calls are `tools.orch_uni.<name>`. */
 export const TOOL_NAMESPACE = "orch_uni"
@@ -572,14 +579,33 @@ interface SessionPage {
   readonly next?: string
 }
 
-async function listChildren(listFn: SessionListFn, parentID: string, signal: AbortSignal): Promise<SessionPage> {
+async function listChildren(
+  listFn: SessionListFn,
+  parentID: string,
+  signal: AbortSignal,
+  timeoutMs: number,
+): Promise<SessionPage> {
   const collected: SessionInfoLike[] = []
   const seen = new Set<string>()
   let cursor: string | undefined
   for (let page = 0; page < SESSIONS_MAX_PAGES; page += 1) {
     if (signal.aborted) throw new Error("E_ABORTED")
-    const result = await listFn({ parentID, limit: SESSIONS_PAGE_SIZE, ...(cursor === undefined ? {} : { cursor }) })
-    const data = Array.isArray(result?.data) ? result.data : []
+    const result = await boundedWait(
+      listFn({ parentID, limit: SESSIONS_PAGE_SIZE, ...(cursor === undefined ? {} : { cursor }) }),
+      timeoutMs,
+      "session.list",
+      signal,
+    )
+    const record = asRecord(result)
+    // A host build that answers in another shape (for example `{items: [...]}`)
+    // must not be reported as an authoritative empty list: there is no way to
+    // tell "no children" from "the answer was not understood".
+    if (record === undefined || !Array.isArray(record.data)) {
+      throw new Error(
+        "E_INVALID_LIST: session.list returned a malformed answer; expected { data: array, cursor?: { next } }",
+      )
+    }
+    const data = record.data
     for (const item of data) {
       // A host may put a null/garbage entry into the page: it is skipped, not fatal.
       const candidate = asRecord(item) as SessionInfoLike | undefined
@@ -588,7 +614,7 @@ async function listChildren(listFn: SessionListFn, parentID: string, signal: Abo
       seen.add(id)
       collected.push(candidate)
     }
-    const next = result?.cursor?.next
+    const next = asRecord(record.cursor)?.next
     if (typeof next !== "string" || next === "" || data.length === 0) {
       return { children: collected, truncated: false }
     }
@@ -607,11 +633,16 @@ export const MAX_SESSION_INDEX_ENTRIES = 5000
 /** Default coalescing delay for index writes (one storage write per burst). */
 export const DEFAULT_SESSION_INDEX_FLUSH_MS = 50
 
+/** Default bound for one tool-side storage/session call (setup and executors). */
+export const DEFAULT_AUDIT_TOOL_TIMEOUT_MS = DEFAULT_BOUNDED_WAIT_MS
+
 export interface SessionIndexOptions {
   /** Cap of known child entries; the oldest entry is evicted first. Default 5000. */
   readonly maxEntries?: number
   /** Write coalescing delay in ms; `0` still batches within the current timer tick. */
   readonly flushDelayMs?: number
+  /** Bound for one storage read/write; `0` disables it (tests). Default 1000 ms. */
+  readonly timeoutMs?: number
 }
 
 /** Read-only diagnostics of the index, exposed by `sessions` and `session_stats`. */
@@ -620,7 +651,7 @@ export interface SessionIndexState {
   readonly maxEntries: number
   /** Entries dropped by the cap (newest entries are kept). */
   readonly evicted: number
-  /** `true` when some indexed children were dropped; listings are then incomplete. */
+  /** `true` when some indexed children were dropped or the stored index could not be read in time. */
   readonly partial: boolean
   /** Alias of `partial` with the listing vocabulary (`sessions` uses `truncated`). */
   readonly truncated: boolean
@@ -643,7 +674,11 @@ export interface SessionIndexState {
  * newest (active) children stay addressable. Writes are coalesced — one storage
  * write per burst instead of one full-map write per `record` — and `flush()`
  * awaits the pending write (the `sessions` tool flushes before answering, and
- * cleanup flushes on unload).
+ * cleanup flushes on unload). A flush is a per-key locked union merge with the
+ * stored document (local entries win, `session.deleted` leaves a bounded
+ * tombstone), so a second instance or a stale in-memory view cannot drop
+ * entries. Load, flush and the tool's session calls are bounded: a dead storage
+ * never hangs setup or a tool, and the index reports `partial: true` instead.
  *
  * Limits are reported by the tool (`authoritative: false` + `limitations`):
  * sessions created before the plugin started are not indexed, the index is not
@@ -654,8 +689,12 @@ export class SessionIndex {
   private readonly entries = new Map<string, string>()
   private readonly maxEntries: number
   private readonly flushDelayMs: number
+  private readonly timeoutMs: number
+  /** Explicit forgets that a stored union must not resurrect. */
+  private readonly forgotten = new Set<string>()
   private loaded = false
   private loading: Promise<void> | undefined
+  private loadTimedOut = false
   private dirty = false
   private evicted = 0
   private timer: ReturnType<typeof setTimeout> | undefined
@@ -673,12 +712,25 @@ export class SessionIndex {
       typeof delay === "number" && Number.isFinite(delay) && delay >= 0
         ? Math.floor(delay)
         : DEFAULT_SESSION_INDEX_FLUSH_MS
+    const timeout = options.timeoutMs
+    this.timeoutMs =
+      typeof timeout === "number" && Number.isFinite(timeout) && timeout > 0
+        ? Math.floor(timeout)
+        : DEFAULT_AUDIT_TOOL_TIMEOUT_MS
   }
 
   async ensureLoaded(): Promise<void> {
     if (this.loaded) return
     this.loading ??= (async () => {
-      const raw = await this.storage.get(SESSION_INDEX_KEY).catch(() => undefined)
+      let raw: unknown
+      try {
+        // A hung storage must not hang plugin setup: the index starts empty,
+        // reports `partial` and retries on a later write.
+        raw = await boundedWait(this.storage.get(SESSION_INDEX_KEY), this.timeoutMs, "session index read")
+      } catch (error) {
+        this.loadTimedOut = isTimeoutError(error)
+        raw = undefined
+      }
       if (typeof raw === "object" && raw !== null && !Array.isArray(raw)) {
         const document = raw as { children?: unknown; evicted?: unknown }
         const children = document.children
@@ -712,7 +764,13 @@ export class SessionIndex {
     ;(this.timer as { unref?: () => void }).unref?.()
   }
 
-  /** Persist the current index once; awaits an in-flight write. Never throws. */
+  /**
+   * Persist the current index once; awaits an in-flight write. Never throws.
+   * The stored document is merged with the local entries (union; local wins;
+   * explicit forgets are tombstones), so a second instance or an earlier write
+   * cannot drop children this instance knows about. Both storage calls are
+   * bounded: a dead storage leaves the index dirty for the next attempt.
+   */
   async flush(): Promise<void> {
     if (this.timer !== undefined) {
       clearTimeout(this.timer)
@@ -723,17 +781,7 @@ export class SessionIndex {
     }
     if (!this.dirty) return
     this.dirty = false
-    const write = this.storage
-      .set(SESSION_INDEX_KEY, {
-        version: 2,
-        children: { ...Object.fromEntries(this.entries) },
-        evicted: this.evicted,
-      })
-      .catch(() => {
-        // Fail-open: a storage failure keeps the in-memory index; the next
-        // record/flush retries.
-        this.dirty = true
-      })
+    const write = this.persistOnce()
     this.writing = write
     try {
       await write
@@ -742,7 +790,56 @@ export class SessionIndex {
     }
   }
 
+  private async persistOnce(): Promise<void> {
+    try {
+      await withStorageLock(SESSION_INDEX_KEY, async () => {
+        const stored = await boundedWait(
+          this.storage.get(SESSION_INDEX_KEY),
+          this.timeoutMs,
+          "session index read",
+        ).catch(() => undefined)
+        const merged = new Map<string, string>()
+        if (typeof stored === "object" && stored !== null && !Array.isArray(stored)) {
+          const children = (stored as { children?: unknown }).children
+          if (typeof children === "object" && children !== null && !Array.isArray(children)) {
+            for (const [child, parent] of Object.entries(children as Record<string, unknown>)) {
+              if (typeof parent !== "string" || parent === "" || this.forgotten.has(child)) continue
+              merged.set(child, parent)
+            }
+          }
+        }
+        for (const [child, parent] of this.entries) merged.set(child, parent)
+        while (merged.size > this.maxEntries) {
+          const oldest = merged.keys().next().value
+          if (oldest === undefined) break
+          merged.delete(oldest)
+          if (this.entries.delete(oldest)) this.evicted += 1
+        }
+        await boundedWait(
+          this.storage.set(SESSION_INDEX_KEY, {
+            version: 2,
+            children: Object.fromEntries(merged),
+            evicted: this.evicted,
+          }),
+          this.timeoutMs,
+          "session index write",
+        )
+        // Adopt the stored union: keep every local entry (including one recorded
+        // while the write was in flight) and add the other instance's children.
+        for (const [child, parent] of merged) {
+          if (this.entries.has(child)) continue
+          this.entries.set(child, parent)
+        }
+      })
+    } catch {
+      // Fail-open: a storage failure keeps the in-memory index; the next
+      // record/flush retries.
+      this.dirty = true
+    }
+  }
+
   async record(childID: string, parentID: string): Promise<void> {
+    this.forgotten.delete(childID)
     if (this.entries.get(childID) === parentID) return
     if (!this.entries.has(childID) && this.entries.size >= this.maxEntries) {
       // Newest wins: the oldest child is evicted, which keeps the children of
@@ -759,7 +856,17 @@ export class SessionIndex {
   }
 
   async forget(sessionID: string): Promise<void> {
-    if (this.entries.delete(sessionID)) this.schedule()
+    if (this.entries.delete(sessionID)) {
+      // A tombstone: the union merge in `persistOnce` must not resurrect the
+      // child from a document another instance wrote earlier.
+      this.forgotten.add(sessionID)
+      while (this.forgotten.size > this.maxEntries) {
+        const oldest = this.forgotten.values().next().value
+        if (oldest === undefined) break
+        this.forgotten.delete(oldest)
+      }
+      this.schedule()
+    }
     await Promise.resolve()
   }
 
@@ -775,12 +882,13 @@ export class SessionIndex {
   }
 
   get state(): SessionIndexState {
+    const partial = this.evicted > 0 || this.loadTimedOut
     return {
       size: this.entries.size,
       maxEntries: this.maxEntries,
       evicted: this.evicted,
-      partial: this.evicted > 0,
-      truncated: this.evicted > 0,
+      partial,
+      truncated: partial,
     }
   }
 
@@ -799,20 +907,40 @@ interface SessionEventLike {
  * Feed the session index from the event stream. Returns false when this build
  * has no event subscription to offer. Failures are swallowed: an audit tool must
  * not break session execution.
+ *
+ * Every read is raced against the abort signal, so a host that ignores the
+ * signal (or a `next()` that never settles) cannot keep the loop alive after
+ * cleanup and cannot index a session after unload. The optional `onTask`
+ * callback hands the subscription task to the caller, which drains it (bounded)
+ * in cleanup.
  */
 export function startSessionIndexSubscription(
   context: Plugin.Context,
   index: SessionIndex,
   signal: AbortSignal,
+  onTask?: (task: Promise<void>) => void,
 ): boolean {
   const subscribe = sessionMethod<(options?: { signal?: AbortSignal }) => AsyncIterable<SessionEventLike>>(
     context.event,
     "subscribe",
   )
   if (subscribe === undefined) return false
-  void (async () => {
+  const task = (async () => {
+    const aborted = new Promise<"aborted">((resolve) => {
+      if (signal.aborted) {
+        resolve("aborted")
+        return
+      }
+      signal.addEventListener("abort", () => resolve("aborted"), { once: true })
+    })
+    let iterator: AsyncIterator<unknown> | undefined
     try {
-      for await (const event of subscribe({ signal })) {
+      iterator = asyncIteratorOf(subscribe({ signal }))
+      while (true) {
+        const step = await Promise.race([iterator.next(), aborted])
+        if (step === "aborted" || signal.aborted) break
+        if (step.done === true) break
+        const event = step.value as SessionEventLike | null | undefined
         const type = event?.type
         const data = event?.data
         if (data === undefined) continue
@@ -826,8 +954,12 @@ export function startSessionIndexSubscription(
       }
     } catch {
       // Subscription ended or the server went away; the index keeps its last state.
+    } finally {
+      closeIteratorQuietly(iterator)
     }
   })()
+  onTask?.(task)
+  void task.catch(() => undefined)
   return true
 }
 
@@ -947,6 +1079,8 @@ export interface RegisterAuditToolsOptions {
   readonly warn?: (message: string) => void
   /** Test seam: an existing session index (the plugin always creates its own). */
   readonly sessionIndex?: SessionIndex
+  /** Bound for one tool-side storage/session call; defaults to `DEFAULT_AUDIT_TOOL_TIMEOUT_MS`. */
+  readonly timeoutMs?: number
 }
 
 /**
@@ -964,10 +1098,18 @@ export async function registerAuditTools(
   const directory = context.location.directory
   const session = context.session
   const warn = options.warn ?? (() => {})
-  const index = options.sessionIndex ?? new SessionIndex(context.storage)
+  const configuredTimeout = options.timeoutMs
+  const timeoutMs =
+    typeof configuredTimeout === "number" && Number.isFinite(configuredTimeout) && configuredTimeout > 0
+      ? Math.floor(configuredTimeout)
+      : DEFAULT_AUDIT_TOOL_TIMEOUT_MS
+  const index = options.sessionIndex ?? new SessionIndex(context.storage, { timeoutMs })
   await index.ensureLoaded()
   const subscription = new AbortController()
-  const indexed = startSessionIndexSubscription(context, index, subscription.signal)
+  let indexTask: Promise<void> | undefined
+  const indexed = startSessionIndexSubscription(context, index, subscription.signal, (task) => {
+    indexTask = task
+  })
 
   const readSchemas = async (): Promise<Map<string, JsonSchemaNode> | { readonly content: string }> => {
     try {
@@ -1253,8 +1395,10 @@ export async function registerAuditTools(
     const parentID = (sessionID as string | undefined) ?? toolContext.sessionID
     if (toolContext.signal.aborted) return failure("E_ABORTED", "listing aborted")
     // Persist any pending index writes before enumerating, so a just-created
-    // child is both listed and durable. Clean index → no storage write.
-    await index.flush()
+    // child is both listed and durable. Clean index → no storage write. The
+    // flush is bounded: a dead storage leaves the index dirty and the listing
+    // keeps working from memory with `partial` set below.
+    await boundedWait(index.flush(), timeoutMs, "session index flush").catch(() => undefined)
 
     const listFn = sessionMethod<SessionListFn>(session, "list")
     const getFn = sessionMethod<SessionGetFn>(session, "get")
@@ -1272,7 +1416,12 @@ export async function registerAuditTools(
     }
     try {
       if (getFn !== undefined) {
-        const parentInfo = await getFn({ sessionID: parentID })
+        const parentInfo = await boundedWait(
+          getFn({ sessionID: parentID }),
+          timeoutMs,
+          "session.get",
+          toolContext.signal,
+        )
         // A nullish answer is the store's "no such session" (the same contract
         // as session_stats); it must not degrade into ok-empty or E_INTERNAL.
         if (parentInfo === undefined || parentInfo === null) {
@@ -1283,7 +1432,7 @@ export async function registerAuditTools(
       const truncatedPages: { parentID: string; cursor: string }[] = []
       if (listFn !== undefined) {
         if (recursive !== true) {
-          const direct = await listChildren(listFn, parentID, toolContext.signal)
+          const direct = await listChildren(listFn, parentID, toolContext.signal, timeoutMs)
           children.push(...direct.children)
           if (direct.truncated && direct.next !== undefined) {
             truncatedPages.push({ parentID, cursor: direct.next })
@@ -1293,7 +1442,7 @@ export async function registerAuditTools(
           const queue = [parentID]
           while (queue.length > 0) {
             const current = queue.shift() as string
-            const page = await listChildren(listFn, current, toolContext.signal)
+            const page = await listChildren(listFn, current, toolContext.signal, timeoutMs)
             if (page.truncated && page.next !== undefined) {
               truncatedPages.push({ parentID: current, cursor: page.next })
             }
@@ -1329,7 +1478,7 @@ export async function registerAuditTools(
             continue
           }
           try {
-            const child = await getFn({ sessionID: id })
+            const child = await boundedWait(getFn({ sessionID: id }), timeoutMs, "session.get", toolContext.signal)
             if (typeof child !== "object" || child === null) {
               children.push({ id, unavailable: true })
             } else {
@@ -1386,6 +1535,7 @@ export async function registerAuditTools(
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error)
       if (message === "E_ABORTED" || toolContext.signal.aborted) return failure("E_ABORTED", "listing aborted")
+      if (isTimeoutError(error)) return failure("E_TIMEOUT", message, { sessionID: parentID })
       if (getFn !== undefined && isNotFoundError(error)) {
         return failure("E_NOT_FOUND", `session ${parentID} was not found: ${message}`, { sessionID: parentID })
       }
@@ -1405,6 +1555,8 @@ export async function registerAuditTools(
     }
     if (toolContext.signal.aborted) return failure("E_ABORTED", "report aborted")
     const target = (sessionID as string | undefined) ?? toolContext.sessionID
+    /** Host calls that hit their bound: the answer is partial, the tool is not hung. */
+    const timeouts: string[] = []
     const budget = options.sessionBudget
     if (budget === undefined) {
       return failure("E_UNAVAILABLE", "the session guard is not registered in this plugin instance", {
@@ -1441,11 +1593,17 @@ export async function registerAuditTools(
     let getMissing = false
     if (getFn !== undefined) {
       try {
-        const fetched: SessionInfoLike | null | undefined = await getFn({ sessionID: target })
+        const fetched: SessionInfoLike | null | undefined = await boundedWait(
+          getFn({ sessionID: target }),
+          timeoutMs,
+          "session.get",
+          toolContext.signal,
+        )
         if (fetched === undefined || fetched === null) getMissing = true
         else info = sessionSummary(fetched)
       } catch (error) {
         getError = error
+        if (isTimeoutError(error)) timeouts.push("session.get")
       }
     }
     // A session this instance never observed is only "not found" when the store
@@ -1456,6 +1614,7 @@ export async function registerAuditTools(
     if (info === undefined && !tracked) {
       if (getError !== undefined) {
         const message = errorMessage(getError)
+        if (isTimeoutError(getError)) return failure("E_TIMEOUT", message, { sessionID: target })
         if (isNotFoundError(getError)) {
           return failure("E_NOT_FOUND", `session ${target} was not found: ${message}`, { sessionID: target })
         }
@@ -1465,12 +1624,43 @@ export async function registerAuditTools(
         return failure("E_NOT_FOUND", `session ${target} was not found`, { sessionID: target })
       }
     }
-    const journal =
-      options.journal === undefined ? { available: false, counts: {}, events: [] } : await options.journal.read(target)
-    const protocol = options.protocolGuard === undefined ? undefined : await options.protocolGuard.snapshot(target)
+    let journal: JournalSnapshot
+    if (options.journal === undefined) {
+      journal = { available: false, counts: {}, events: [] }
+    } else {
+      try {
+        journal = await boundedWait(
+          options.journal.read(target, timeoutMs),
+          timeoutMs,
+          "journal.read",
+          toolContext.signal,
+        )
+      } catch (error) {
+        // A dead journal storage must not hang the report; the field stays a
+        // normal success shape and the answer is marked partial.
+        journal = { available: false, counts: {}, events: [], timeout: isTimeoutError(error) }
+        timeouts.push("journal.read")
+      }
+      // `EventJournal.read` answers a bounded timeout itself (it never throws).
+      if (journal.timeout === true) timeouts.push("journal.read")
+    }
+    let protocol: Awaited<ReturnType<ProtocolGuardReport["snapshot"]>>
+    if (options.protocolGuard !== undefined) {
+      try {
+        protocol = await boundedWait(
+          options.protocolGuard.snapshot(target),
+          timeoutMs,
+          "protocol.snapshot",
+          toolContext.signal,
+        )
+      } catch {
+        timeouts.push("protocol.snapshot")
+      }
+    }
     return json({
       ok: true,
       sessionID: target,
+      ...(timeouts.length === 0 ? {} : { partial: true, timeouts }),
       counters,
       limits: {
         promptTokensSoft: sessionConfig.promptTokensSoft,
@@ -1576,7 +1766,8 @@ export async function registerAuditTools(
           "subtree and adds `totals` (cost, tokens, cacheHitRate, partial, missing) summed over the children. " +
           "`sessionIndex` reports the bounded child index ({size, maxEntries, evicted, partial, truncated}); the index keeps the " +
           "newest 5000 entries and flags a capped listing with partial:true/truncated:true plus `limits.indexMaxEntries`. " +
-          "Read-only.",
+          "A listing answer without a `data` array is E_INTERNAL (never an authoritative empty list); a host call that " +
+          "does not answer within the tool bound is E_TIMEOUT. Read-only.",
         input: SESSIONS_INPUT,
         options: { namespace: TOOL_NAMESPACE, codemode: true },
         execute: sessionsTool,
@@ -1611,9 +1802,11 @@ export async function registerAuditTools(
           "E_NOT_FOUND. The `protocol` field carries the loop/artifact snapshot of the protocol guard ({loop, writes, " +
           "audits, pair, fix, handoff, state, reports, ...}), or null when the guard did not classify the session yet. " +
           "Read-only; counters belong to this plugin instance. `sessionID` may name any " +
-          "session on this server, not only a child of the caller. Returns JSON {ok, sessionID, counters, limits, overBudget, " +
+          "session on this server, not only a child of the caller. A host call that does not answer within the tool bound " +
+          "leaves a normal success shape with `partial: true` and a `timeouts` list (or E_TIMEOUT when the session cannot be " +
+          "reported at all). Returns JSON {ok, sessionID, counters, limits, overBudget, " +
           "budgetStop, compactionLimitReached, toolsPerTurn, tracked, guard, journal, protocol, session?, limitations?} or a typed code " +
-          "(E_INPUT|E_NOT_FOUND|E_INTERNAL|E_NO_API|E_UNAVAILABLE|E_ABORTED).",
+          "(E_INPUT|E_NOT_FOUND|E_INTERNAL|E_NO_API|E_UNAVAILABLE|E_ABORTED|E_TIMEOUT).",
         input: SESSION_STATS_INPUT,
         options: { namespace: TOOL_NAMESPACE, codemode: true },
         execute: sessionStatsTool,
@@ -1669,9 +1862,14 @@ export async function registerAuditTools(
     if (disposed) return
     disposed = true
     subscription.abort()
-    // Persist the last recorded children before releasing the instance; the
-    // write is coalesced and fail-open, so a dead storage cannot hang unload.
-    await index.flush()
+    // Bounded drain of the subscription task: a host that ignores abort must
+    // not keep the loop (and a late storage write) alive after unload.
+    if (indexTask !== undefined) {
+      await boundedWait(indexTask, timeoutMs, "session index subscription").catch(() => undefined)
+    }
+    // Persist the last recorded children before releasing the instance; both the
+    // flush and its storage calls are bounded, so a dead storage cannot hang unload.
+    await boundedWait(index.flush(), timeoutMs, "session index flush").catch(() => undefined)
     await toolsRegistration.dispose()
   }
 }

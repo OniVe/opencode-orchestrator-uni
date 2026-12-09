@@ -366,8 +366,17 @@ becomes `false` and the body adds `partial: true`, `truncated: true`,
 (no `partial`/`truncated`/`next`/`limits`). `totals.partial` is also `true` for a
 truncated recursive answer.
 
+The index loads and flushes under a per-key lock and merges the stored children
+with the local ones (union, local wins; a `session.deleted` child is a bounded
+tombstone), so a second instance or a reload cannot drop entries. A storage read
+that does not answer at setup is bounded (1 s by default): the index starts
+empty with `partial: true` instead of hanging plugin setup.
+
 `E_INPUT` for malformed arguments, `E_NOT_FOUND` when the parent session does not exist,
-`E_ABORTED` when the session is stopped.
+`E_ABORTED` when the session is stopped, `E_TIMEOUT` when `session.list` or
+`session.get` does not answer within the tool bound (1 s by default), and
+`E_INTERNAL` when the listing answer is malformed (no `data` array): a host that
+answers `{items: [...]}` is never reported as an authoritative empty list.
 
 ### `tools.orch_uni.session_stats`
 
@@ -453,6 +462,13 @@ document is capped at `maxBytes` (default 256 KiB) per session. The cumulative
 `pruned` counter stays in the document, and `events` dropping anything sets
 `partial: true` on the read (counts are unaffected). A read applies the current
 bounds to the view without writing; the next append persists the pruned document.
+Reads are bounded (1 s by default): a storage that does not answer returns
+`available: false` with `timeout: true`, and `session_stats` adds `partial: true`
+plus `timeouts: ["journal.read"]` instead of hanging. Appends are queued per
+session and serialized across the plugin instances of one process by a per-key
+lock with a bounded merge-retry; the event consumer never awaits journaling or
+counter persistence, so a hung storage call cannot stop events of other sessions
+(the unload flush stays bounded).
 The journal lives in plugin storage under
 `orchestrator.uni/session-journal/v1/<sessionID>`; it contains only whitelisted
 primitives — never prompt text, tool arguments, paths or report bodies — and
@@ -470,9 +486,17 @@ merged with max/OR semantics (never added twice) before the first hook of that
 session. `persisted` says a stored record was merged, `instanceCount` is the
 number of plugin instances that contributed (the last eight are kept), and
 `partial` means persistence was unavailable or a read/write failed — the
-counters are then instance-local only.
+counters are then instance-local only. A read-merge-write cycle for one key is
+serialized across the plugin instances of one process (a per-key lock) and
+verified with a bounded merge-retry; a conflict that cannot be repaired marks the
+counters `partial`. A second OS process is not covered by that lock: cross-process
+writes stay best-effort (the merged document is re-read, but the storage API has
+no compare-and-swap), so multi-process counters are diagnostic unless
+`partial:false`. `session.deleted` removes the document and bumps a per-session
+generation: a load that was already in flight is discarded instead of resurrecting
+the state, and a re-created session starts clean.
 The document holds numbers and message ids only: no prompt text, tool arguments
-or paths. `session.deleted` removes it; a re-created session starts clean.
+or paths.
 `tracked` is `true` once any event or hook observed the session (or a stored
 record was loaded); a `session.deleted` event forgets it.
 **In-memory bounds.** The guard keeps at most 2000 session states
@@ -665,8 +689,11 @@ plus a compaction-event subscription:
   disables itself with a warning (fail-open: results are untouched). The PID in
   the prefix lets setup sweep other `opencode-tool-output-*` roots older than
   `toolOutputGuard.tempRootMaxAgeHours` (default **24**; `0` disables): the
-  current root, every root whose PID is alive, fresh roots and symlinks/junctions
-  (checked with `lstat`, never followed) are kept. A sweep or cleanup failure is
+  current root, roots whose PID belongs to another live process, fresh roots and
+  symlinks/junctions (checked with `lstat`, never followed) are kept. A root
+  that carries this process's PID but is not the current root is a leftover of
+  an earlier instance and follows the age rule, so it cannot survive every
+  sweep. A sweep or cleanup failure is
   a warning, never a setup failure; a root left by a failed cleanup is removed by
   the next sweep. Session directories (`s-<uuid>`) and files
   (`c-<uuid>.txt`, written with `wx`) are random, and each `realpath` is proven
@@ -965,14 +992,21 @@ maxArtifactEntries: 500 }`.
 - Both scans are incremental. A `parentID → children` index fed by
   `session.created` (and by a later `session.get` that learns a parent) makes
   every loop classification visit only the root's children, not all known
-  sessions. The artifact scan is cached per directory for 1 s with a directory
+  sessions. The write total of a root is maintained incrementally as well
+  (`rootWrites`): a classification is one map lookup, and `diagnostics()` reports
+  `writesRootScanEntries` = `0`. The artifact scan is cached per directory for 1 s with a directory
   mtime signature; an edit, a move or `session.deleted` invalidates the entry,
   and an out-of-band write changes the signature, so a cached "no artifacts"
   answer cannot hide a handoff that appeared before delivery. The cache also
   short-circuits the `audit-*` listing when the root already has both
   handoff/state files (three listings instead of 3 + N). `guard.diagnostics()`
-  exposes `loopVisits`, `artifactScans`, `artifactCacheHits` and
-  `childLinks` for tests; `session_stats` does not expose paths.
+  exposes `loopVisits`, `artifactScans`, `artifactCacheHits`, `childLinks`, the
+  bounded map sizes and the eviction counters (`sessionsEvicted`,
+  `rootsEvicted`, `artifactCacheEvicted`, `writesEntries`, `roots`,
+  `rootWriteEntries`) for tests; `session_stats` does not expose paths. The maps
+  are bounded (20 000 sessions and write entries, 2 000 root snapshots, 128
+  artifact-cache directories), so a long-lived server cannot grow them without
+  bound.
 - `tools.orch_uni.session_stats` returns the latest snapshot as `protocol` (or
   `null` before the first root idle); the event journal keeps `loop` and
   `artifact` events.

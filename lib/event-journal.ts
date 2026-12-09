@@ -23,13 +23,19 @@
  * Everything here is fail-open. A storage failure produces one warning (never a
  * throw), the journal stops writing for the rest of the plugin instance, and
  * `read()` reports `available: false` instead of breaking the session. Writes
- * to one session are serialized through a promise chain, so two events in the
- * same turn cannot lose each other through a read-modify-write race; different
- * sessions are independent. `flush()` awaits every queued write. `read()` returns
- * `available: false` when journaling is off, storage failed, or the session has
- * no journal document yet.
+ * to one session are serialized through a promise chain and a process-wide
+ * per-key lock, so two events in the same turn (or two plugin instances in one
+ * process) cannot lose each other through a read-modify-write race; a bounded
+ * merge-retry repairs a stale cross-process write, and an unrepaired one
+ * disables the journal with a warning. `flush()` awaits every queued write,
+ * bounded. `read()` is bounded as well: a storage that does not answer returns
+ * `available: false` with `timeout: true` rather than hanging the caller.
+ * `read()` returns `available: false` when journaling is off, storage failed,
+ * or the session has no journal document yet.
  */
 import type { Plugin } from "@opencode/plugin"
+import { boundedWait, isTimeoutError } from "./bounded"
+import { withStorageLock } from "./storage-lock"
 
 /** Storage key prefix; the session id is appended verbatim. */
 export const JOURNAL_KEY_PREFIX = "orchestrator.uni/session-journal/v1/"
@@ -53,6 +59,9 @@ export const MAX_JOURNAL_BYTES = 1024 * 1024
 
 /** Default bound on `flush()`: plugin unload must not hang on a dead storage. */
 export const DEFAULT_JOURNAL_FLUSH_TIMEOUT_MS = 2000
+
+/** Default bound on `read()`: `session_stats` must answer even on a dead storage. */
+export const DEFAULT_JOURNAL_READ_TIMEOUT_MS = 1000
 
 export interface SessionJournalConfig {
   readonly enabled: boolean
@@ -151,6 +160,8 @@ export interface JournalSnapshot {
    * is still the all-time aggregate, but `events` is not the full history.
    */
   readonly partial?: boolean
+  /** `true` when the read hit its bound: storage did not answer in time. */
+  readonly timeout?: boolean
 }
 
 type Warn = (message: string) => void
@@ -437,21 +448,41 @@ export class EventJournal {
   }
 
   private async commit(sessionID: string, event: JournalEvent): Promise<void> {
+    const key = journalKey(sessionID)
     try {
-      const raw = await this.storage.get(journalKey(sessionID))
-      const document = parseDocument(raw) ?? emptyDocument()
-      const counts = { ...document.counts }
-      counts[event.kind] = (counts[event.kind] ?? 0) + 1
-      const appended = [...document.events, event]
-      const pruned = pruneEvents(appended, counts, this.config, this.now())
-      await this.storage.set(journalKey(sessionID), {
-        v: 1,
-        counts,
-        events: pruned.events,
-        pruned: (document.pruned ?? 0) + pruned.dropped,
+      // Process-wide per-key lock: two journal instances sharing one storage
+      // must not read the same document and overwrite each other's counts.
+      await withStorageLock(`journal:${key}`, async () => {
+        const document = parseDocument(await this.storage.get(key)) ?? emptyDocument()
+        let next = this.appended(document, event)
+        await this.storage.set(key, next as unknown as Parameters<Plugin.Context["storage"]["set"]>[1])
+        // Merge-retry against a stale cross-process writer: if the stored count
+        // for this kind went backwards, our event was overwritten; merge the
+        // stored document and write once more (bounded).
+        for (let attempt = 0; attempt < 2; attempt += 1) {
+          const stored = parseDocument(await this.storage.get(key))
+          if (stored === undefined) return
+          if ((stored.counts[event.kind] ?? 0) >= (next.counts[event.kind] ?? 0)) return
+          next = this.appended(stored, event)
+          await this.storage.set(key, next as unknown as Parameters<Plugin.Context["storage"]["set"]>[1])
+        }
+        this.fail(new Error("session journal write was overwritten by a concurrent writer"))
       })
     } catch (error) {
       this.fail(error)
+    }
+  }
+
+  /** New document after appending one event (counts, ring/age/size bounds). */
+  private appended(document: JournalDocument, event: JournalEvent): JournalDocument {
+    const counts = { ...document.counts }
+    counts[event.kind] = (counts[event.kind] ?? 0) + 1
+    const pruned = pruneEvents([...document.events, event], counts, this.config, this.now())
+    return {
+      v: 1,
+      counts,
+      events: pruned.events,
+      pruned: (document.pruned ?? 0) + pruned.dropped,
     }
   }
 
@@ -468,31 +499,39 @@ export class EventJournal {
   }
 
   /** Current journal of one session, after every write already queued. Never throws. */
-  async read(sessionID: string): Promise<JournalSnapshot> {
-    const empty: JournalSnapshot = { available: false, counts: {}, events: [] }
-    if (!this.enabled || this.failed) return empty
+  async read(sessionID: string, timeoutMs: number = DEFAULT_JOURNAL_READ_TIMEOUT_MS): Promise<JournalSnapshot> {
+    if (!this.enabled || this.failed) return { available: false, counts: {}, events: [] }
     try {
-      await this.chains.get(sessionID)
-      const raw = await this.storage.get(journalKey(sessionID))
-      // No key yet (no facts recorded) is reported as "no journal", not as an
-      // error: `available` means there is a readable journal document.
-      if (raw === undefined) return empty
-      const document = parseDocument(raw)
-      if (document === undefined) return empty
-      // Apply the current bounds to the view as well: a journal written under a
-      // larger budget must not hand old events to a caller. The stored document
-      // is pruned on the next append; reading never writes.
-      const view = pruneEvents(document.events, document.counts, this.config, this.now())
-      const partial = view.dropped > 0 || (document.pruned ?? 0) > 0
-      return {
-        available: true,
-        counts: document.counts,
-        events: view.events,
-        ...(partial ? { partial: true } : {}),
-      }
+      return await boundedWait(this.readOnce(sessionID), timeoutMs, "journal read")
     } catch (error) {
+      if (isTimeoutError(error)) {
+        // A dead storage must not hang the caller: an unavailable, explicitly
+        // timed-out snapshot is the honest answer.
+        return { available: false, counts: {}, events: [], timeout: true }
+      }
       this.fail(error)
-      return empty
+      return { available: false, counts: {}, events: [] }
+    }
+  }
+
+  private async readOnce(sessionID: string): Promise<JournalSnapshot> {
+    await this.chains.get(sessionID)
+    const raw = await this.storage.get(journalKey(sessionID))
+    // No key yet (no facts recorded) is reported as "no journal", not as an
+    // error: `available` means there is a readable journal document.
+    if (raw === undefined) return { available: false, counts: {}, events: [] }
+    const document = parseDocument(raw)
+    if (document === undefined) return { available: false, counts: {}, events: [] }
+    // Apply the current bounds to the view as well: a journal written under a
+    // larger budget must not hand old events to a caller. The stored document
+    // is pruned on the next append; reading never writes.
+    const view = pruneEvents(document.events, document.counts, this.config, this.now())
+    const partial = view.dropped > 0 || (document.pruned ?? 0) > 0
+    return {
+      available: true,
+      counts: document.counts,
+      events: view.events,
+      ...(partial ? { partial: true } : {}),
     }
   }
 
@@ -501,8 +540,11 @@ export class EventJournal {
     if (!this.enabled || this.failed) return Promise.resolve()
     if (typeof sessionID !== "string" || sessionID === "") return Promise.resolve()
     return this.enqueue(sessionID, async () => {
+      const key = journalKey(sessionID)
       try {
-        await this.storage.remove(journalKey(sessionID))
+        // Serialized with commits on the same key: a clear cannot land in the
+        // middle of another instance's read-merge-write cycle.
+        await withStorageLock(`journal:${key}`, () => this.storage.remove(key))
       } catch (error) {
         this.fail(error)
       }

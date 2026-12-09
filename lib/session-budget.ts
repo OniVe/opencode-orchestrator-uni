@@ -54,7 +54,13 @@
  * session it tries to protect. Counters are in-memory and scoped to one plugin
  * instance, then merged with a per-session `ctx.storage` document on a reload
  * (max/OR, never added), so `budgetStop`/compaction/usage survive a restart
- * without double counting. `tools.orch_uni.session_stats` exposes them to the
+ * without double counting. The event consumer never awaits storage: journal
+ * appends and counter removes are fire-and-forget and the flush on unload is
+ * bounded, so one hung `storage` call cannot stop the events of other sessions.
+ * A per-key in-process lock serializes the read-merge-write cycles of the
+ * persisted document; a cross-process conflict is repaired by a bounded
+ * merge-retry and otherwise marks the counters `partial`.
+ * `tools.orch_uni.session_stats` exposes them to the
  * orchestrator, including `blockedTools` and the `persisted`/`instanceCount`/
  * `partial` view.
  */
@@ -65,6 +71,7 @@ import path from "node:path"
 import type { Plugin } from "@opencode/plugin"
 import type { Locale } from "../index"
 import type { EventJournal } from "./event-journal"
+import { withStorageLock } from "./storage-lock"
 import { decideEdit } from "./write-guard"
 
 /**
@@ -2113,10 +2120,12 @@ function isProcessAlive(pid: number): boolean {
 /**
  * Remove stale private roots at setup. Only direct children of `os.tmpdir()`
  * whose name starts with `opencode-tool-output-` are considered; symlinks and
- * junctions are skipped (never dereferenced), a root owned by a live PID is kept
- * whatever its age, and the current instance's root is always kept. Failures are
- * reported per name, never thrown: a leftover temp directory must not break
- * setup.
+ * junctions are skipped (never dereferenced), a root owned by another live PID is
+ * kept whatever its age, and the current instance's root is always kept. A root
+ * carrying this process's PID but not the current root is a leftover of an
+ * earlier instance: it is swept once it is older than the limit (the same rule
+ * as any other dead owner). Failures are reported per name, never thrown: a
+ * leftover temp directory must not break setup.
  */
 export async function sweepStaleOutputRoots(options: OutputRootSweepOptions = {}): Promise<OutputRootSweepResult> {
   const maxAgeMs = options.maxAgeMs ?? DEFAULT_OUTPUT_ROOT_MAX_AGE_MS
@@ -2145,9 +2154,12 @@ export async function sweepStaleOutputRoots(options: OutputRootSweepOptions = {}
       continue
     }
     // A live PID (including this process) owns the root; PID reuse can only
-    // delay a sweep, never delete a live root.
+    // delay a sweep, never delete a live root. The current instance's root is
+    // resolved above; another root carrying this PID is a leftover of an earlier
+    // instance and follows the age rule below (otherwise a stale same-PID root
+    // would survive every sweep, contradicting the docs).
     const pid = outputRootPid(entry.name)
-    if (pid !== undefined && (pid === process.pid || alive(pid))) {
+    if (pid !== undefined && pid !== process.pid && alive(pid)) {
       kept += 1
       continue
     }
@@ -3086,13 +3098,28 @@ export async function createSessionBudget(
   /** Ids whose `session.deleted` was observed: late events/hooks must not resurrect them. */
   const deletedSessions = new Set<string>()
   const deletedOrder: string[] = []
+  /**
+   * Per-session generation counter. A load started before a delete/re-create
+   * must not merge its stale document into the fresh state: it compares the
+   * generation after `storage.get` and discards a result for a session that was
+   * deleted or re-created while the read was in flight.
+   */
+  const sessionEpochs = new Map<string, number>()
+  const currentEpoch = (sessionID: string): number => sessionEpochs.get(sessionID) ?? 0
+  const bumpEpoch = (sessionID: string): void => {
+    sessionEpochs.set(sessionID, currentEpoch(sessionID) + 1)
+  }
   const rememberDeleted = (sessionID: string): void => {
+    bumpEpoch(sessionID)
     if (deletedSessions.has(sessionID)) return
     deletedSessions.add(sessionID)
     deletedOrder.push(sessionID)
     while (deletedOrder.length > memoryBounds.maxDeletedSessions) {
       const oldest = deletedOrder.shift()
-      if (oldest !== undefined) deletedSessions.delete(oldest)
+      if (oldest !== undefined) {
+        deletedSessions.delete(oldest)
+        sessionEpochs.delete(oldest)
+      }
     }
   }
   let compactionSource: CompactionSource = "hook"
@@ -3180,6 +3207,11 @@ export async function createSessionBudget(
    * Load one session's stored counters once and merge them (max/OR only). A
    * storage failure marks the state partial and disables persistence with one
    * warning; it never rejects — a guard must stay fail-open.
+   *
+   * A `session.deleted` (or a re-create) observed while the read is in flight
+   * bumps the session generation: the stale document is discarded instead of
+   * resurrecting the state. The event consumer calls this fire-and-forget, so a
+   * hung read blocks nothing.
    */
   const ensureLoaded = (sessionID: string): Promise<void> => {
     const pending = stateLoads.get(sessionID)
@@ -3189,22 +3221,28 @@ export async function createSessionBudget(
       loadedSessions.add(sessionID)
       return Promise.resolve()
     }
-    const promise = (async () => {
+    const epoch = currentEpoch(sessionID)
+    const holder: { promise: Promise<void> } = { promise: Promise.resolve() }
+    holder.promise = (async () => {
       try {
         const raw = await storage.get(`${SESSION_STATE_KEY_PREFIX}${sessionID}`)
+        // The session was deleted, or deleted and re-created, while the read was
+        // in flight: drop the document, never merge it or create a state.
+        if (currentEpoch(sessionID) !== epoch || deletedSessions.has(sessionID)) return
         const document = parsePersistedState(raw)
         if (document !== undefined)
           mergePersistedIntoState(stateFor(sessionID), document, memoryBounds.maxMessagesPerSession)
         loadedSessions.add(sessionID)
       } catch (error) {
+        if (deletedSessions.has(sessionID)) return
         stateFor(sessionID).partial = true
         failPersistence(error)
       } finally {
-        stateLoads.delete(sessionID)
+        if (stateLoads.get(sessionID) === holder.promise) stateLoads.delete(sessionID)
       }
     })()
-    stateLoads.set(sessionID, promise)
-    return promise
+    stateLoads.set(sessionID, holder.promise)
+    return holder.promise
   }
 
   /**
@@ -3227,16 +3265,42 @@ export async function createSessionBudget(
     }
   }
 
+  /** Stable structural equality of two persisted documents (same constructor order). */
+  const persistedEqual = (left: PersistedSessionState, right: PersistedSessionState): boolean =>
+    JSON.stringify(left) === JSON.stringify(right)
+
   const writeState = async (sessionID: string): Promise<void> => {
     if (storage === undefined || !persistenceAvailable || deletedSessions.has(sessionID)) return
     const state = states.get(sessionID)
     if (state === undefined) return
     const key = `${SESSION_STATE_KEY_PREFIX}${sessionID}`
-    const existing = parsePersistedState(await storage.get(key))
-    // `session.deleted` may have been observed while the read was in flight.
-    if (deletedSessions.has(sessionID)) return
-    const document = mergePersistedDocuments(existing, persistedFromState(state, instanceID))
-    await storage.set(key, document as unknown as Parameters<CounterStorage["set"]>[1])
+    // One read-merge-write cycle per key across every plugin instance of this
+    // process: a second instance cannot write back the snapshot it read before
+    // the first instance wrote `budgetStop`.
+    await withStorageLock(`session-state:${key}`, async () => {
+      // `session.deleted` may have been observed while this write was queued.
+      if (deletedSessions.has(sessionID)) return
+      const existing = parsePersistedState(await storage.get(key))
+      if (deletedSessions.has(sessionID)) return
+      let document = mergePersistedDocuments(existing, persistedFromState(state, instanceID))
+      await storage.set(key, document as unknown as Parameters<CounterStorage["set"]>[1])
+      // Merge-retry against a stale writer from another process: re-read and
+      // merge until the stored document carries every sticky counter this
+      // instance observed. Bounded; an unresolved conflict marks the counters
+      // partial (the docs state that cross-process writes are best-effort).
+      for (let attempt = 0; attempt < 2; attempt += 1) {
+        const stored = parsePersistedState(await storage.get(key))
+        if (stored === undefined) return
+        const merged = mergePersistedDocuments(stored, document)
+        if (persistedEqual(merged, stored)) return
+        document = merged
+        await storage.set(key, document as unknown as Parameters<CounterStorage["set"]>[1])
+      }
+      const stored = parsePersistedState(await storage.get(key))
+      if (stored !== undefined && !persistedEqual(mergePersistedDocuments(stored, document), stored)) {
+        state.partial = true
+      }
+    })
   }
 
   /**
@@ -3266,8 +3330,11 @@ export async function createSessionBudget(
   /** Remove one session's stored counters; a pending write cannot resurrect it. */
   const removePersistedState = (sessionID: string): Promise<void> => {
     if (storage === undefined) return Promise.resolve()
+    const key = `${SESSION_STATE_KEY_PREFIX}${sessionID}`
     const previous = stateWrites.get(sessionID) ?? Promise.resolve()
-    const next = previous.catch(() => undefined).then(() => storage.remove(`${SESSION_STATE_KEY_PREFIX}${sessionID}`))
+    const next = previous
+      .catch(() => undefined)
+      .then(() => withStorageLock(`session-state:${key}`, () => storage.remove(key)))
     stateWrites.set(sessionID, next)
     return next
       .catch((error) => {
@@ -3363,7 +3430,13 @@ export async function createSessionBudget(
                 sessionDirectories.delete(sessionID)
                 loadedSessions.delete(sessionID)
                 rememberDeleted(sessionID)
-                await Promise.all([journal?.clear(sessionID), removePersistedState(sessionID)])
+                // The event consumer must never wait for storage: a hung
+                // `remove` would stop every other session's events. Both
+                // operations are fail-open (they swallow their errors) and the
+                // unload flush/states drain stays bounded; the tombstone above
+                // already blocks writes of a late event.
+                void journal?.clear(sessionID).catch(() => undefined)
+                void removePersistedState(sessionID)
                 continue
               }
               if (deletedSessions.has(sessionID)) {
@@ -3371,6 +3444,12 @@ export async function createSessionBudget(
                 deletedSessions.delete(sessionID)
                 const deletedIndex = deletedOrder.indexOf(sessionID)
                 if (deletedIndex >= 0) deletedOrder.splice(deletedIndex, 1)
+                // A re-created session starts clean: drop any state a load that
+                // raced the delete may have created and bump the generation so a
+                // still-pending load cannot merge the old document.
+                bumpEpoch(sessionID)
+                states.delete(sessionID)
+                sessionDirectories.delete(sessionID)
                 loadedSessions.delete(sessionID)
                 evictedSessionIDs.delete(sessionID)
                 const evictedIndex = evictedSessionOrder.indexOf(sessionID)
@@ -3381,7 +3460,9 @@ export async function createSessionBudget(
               // `session.usage.updated` is kept for terminal settlement even when
               // its numbers are unusable.
               if (type === "message.updated" && asRecord(record.data?.info)?.role !== "assistant") continue
-              await loadForHook(sessionID)
+              // Fire-and-forget: the stored counters merge later with max/OR
+              // semantics, so a hung `storage.get` cannot stop the stream.
+              void ensureLoaded(sessionID)
               const state = stateFor(sessionID)
               try {
                 if (type === "message.updated") {
@@ -3409,7 +3490,9 @@ export async function createSessionBudget(
                   state.pendingConfirmed = state.compactions
                   state.tentative = false
                   requestPersist(sessionID)
-                  await journal?.append(sessionID, {
+                  // Fire-and-forget: journaling is fail-open and must not block
+                  // the event stream on a hung storage.
+                  void journal?.append(sessionID, {
                     kind: "compaction",
                     count: state.compactions,
                     limitReached: compactionLimitReached(config, state.compactions),
@@ -3422,7 +3505,7 @@ export async function createSessionBudget(
                   // slot; a confirmed compaction still waiting for delivery is kept.
                   state.tentative = false
                   requestPersist(sessionID)
-                  await journal?.append(sessionID, {
+                  void journal?.append(sessionID, {
                     kind: "compaction",
                     count: state.compactions,
                     failed: true,

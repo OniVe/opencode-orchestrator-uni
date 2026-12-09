@@ -53,6 +53,8 @@ export interface HarnessOptions {
   readonly maxIndexEntries?: number
   /** Warning sink for the tool registration. */
   readonly warn?: (message: string) => void
+  /** Bound for one tool-side storage/session call (test seam). */
+  readonly timeoutMs?: number
 }
 
 export interface Harness {
@@ -169,6 +171,7 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
   const stream = new EventStream()
   const index = new SessionIndex(memoryStorage(storage), {
     ...(options.maxIndexEntries === undefined ? {} : { maxEntries: options.maxIndexEntries }),
+    ...(options.timeoutMs === undefined ? {} : { timeoutMs: options.timeoutMs }),
     flushDelayMs: 0,
   })
   let subscriptionSignal: AbortSignal | undefined
@@ -227,6 +230,7 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
     ...(options.protocolGuard === undefined ? {} : { protocolGuard: options.protocolGuard }),
     ...(options.journal === undefined ? {} : { journal: options.journal }),
     ...(options.warn === undefined ? {} : { warn: options.warn }),
+    ...(options.timeoutMs === undefined ? {} : { timeoutMs: options.timeoutMs }),
   })
 
   return {
