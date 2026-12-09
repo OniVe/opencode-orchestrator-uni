@@ -441,7 +441,7 @@ reload не теряет записи. Чтение хранилища, не о�
     }
   },
   "limits": { "promptTokensSoft": 150000, "hardPromptTokens": 200000, "maxCompactions": 1,
-              "hardStopMode": "note", "hardStopEnforced": false,
+              "hardStopMode": "note", "hardStopEnforced": false, "scope": "slice",
               "maxToolOutputChars": 20000,
               "maxCharsPerSession": 0, "sessionMode": "note", "advisoryChars": 50000,
               "sessionOutputStopEnforced": false,
@@ -463,6 +463,9 @@ reload не теряет записи. Чтение хранилища, не о�
   "compactionLimitReached": true, "toolsPerTurn": 2.58,
   "tracked": true,
   "sessionIndex": { "size": 3, "maxEntries": 5000, "evicted": 0, "partial": false, "truncated": false },
+  "slice": { "root": "ses_root", "sessionIDs": ["ses_root", "ses_child"], "partial": false,
+             "promptTokensLast": 181000, "promptTokensMax": 195000,
+             "budgetStop": false, "scope": "slice" },
   "guard": { "available": true, "hooksRegistered": true, "sessionEnabled": true,
              "toolOutputEnabled": true,
              "toolOutputTools": ["shell", "bash", "webfetch", "grep", "websearch"],
@@ -506,6 +509,17 @@ path-safe сегмент ключа); в нём только whitelisted
 `session.deleted` удаляет его вместе со счётчиками. Если журнал выключен,
 запись в хранилище упала или у сессии ещё нет журнала, `available` равен `false`,
 а поле остаётся нормальной success-формой; это никогда не `E_NOT_FOUND`.
+
+`slice` — бюджетное представление среза root+descendants для запрошенной
+сессии: `root`, `sessionIDs` (root плюс известные потомки, не более 64),
+`partial` (срез усечён лимитом, поэтому totals покрывают только первые
+члены), `promptTokensLast`/`promptTokensMax` (суммы по загруженным членам),
+`budgetStop` (sticky-стоп любого загруженного члена или взведённый total
+среза) и `scope` (`slice`|`session`). Поле равно `null` с записью в
+`limitations`, когда действующий scope — `"slice"`, но дерево сессий guard'у
+не подключено (тогда guard откатывается к подсчёту по сессии); при
+`"session"` оно `null` без limitation. `limits.scope` повторяет действующий
+scope.
 
 `sessionID` может называть **любую сессию на этом сервере**, не только дочернюю
 вызывающего; это осознанно — по отчёту оркестратор контролирует все свои срезы.
@@ -759,7 +773,16 @@ Runtime-часть — четыре хука (`session.context`, `session.compac
 **200k**; `0` выключает) при
 `estimateTokens(system + messages + tools) >= порога` выставляет
 `counters.budgetStop=true` и один раз ставит system-note к следующему запросу.
-`sessionGuard.hardStopMode` задаёт поведение:
+`sessionGuard.scope` (по умолчанию `"slice"`) решает, что измеряет порог:
+`"slice"` суммирует `promptTokensLast` по root-сессии и всем потомкам,
+известным session index (питается событиями `session.created`, не более 64
+членов на агрегацию), поэтому жёсткий note и отказ `block`/`handoff`
+действуют для **любого** члена среза; `"session"` сохраняет подсчёт по одной
+сессии. Без подключённого дерева сессий guard откатывается к подсчёту по
+сессии. Индекс — не живой список сессий: сессии, созданные до загрузки этого
+инстанса плагина, и хост, который не присылает `session.created` с `parentID`,
+в нём отсутствуют, поэтому срез может совпасть с одной сессией — это
+`not_verified` на живом хосте. `sessionGuard.hardStopMode` задаёт поведение:
 
 - `"note"` (по умолчанию, поведение v0.9) — note говорит: «останови сбор,
   запиши handoff/state, верни итог; не начинай новые tool-циклы». Инструменты не
@@ -897,6 +920,7 @@ v0.9: напоминание — единственное действие. `tru
           "hardPromptTokens": 200000,
           "maxCompactions": 1,
           "hardStopMode": "note",
+          "scope": "slice",
           "autoCompact": false
         },
         "toolOutputGuard": {

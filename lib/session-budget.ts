@@ -85,6 +85,14 @@ import { ARTIFACT_FILE, decideEdit, SOURCE_ROOTS } from "./write-guard"
 export type HardStopMode = "note" | "block" | "handoff"
 
 /**
+ * What `sessionGuard.hardPromptTokens` measures: `slice` (default) sums the
+ * estimated prompt tokens of the root session and every descendant known to the
+ * session index; `session` keeps the per-session estimate of earlier versions.
+ * Without a wired session tree the guard falls back to per-session accounting.
+ */
+export type SessionGuardScope = "session" | "slice"
+
+/**
  * How a reached session output budget is handled: `note` queues one system note
  * and keeps every tool usable; `stop` additionally refuses expensive tools
  * through the same `tool.execute.before` policy as the hard stop (`orch_uni.*`,
@@ -99,6 +107,8 @@ export const DEFAULT_SESSION_GUARD = {
   hardPromptTokens: 200_000,
   maxCompactions: 1,
   hardStopMode: "note",
+  /** `slice` (default) sums root + indexed descendants; `session` keeps per-session accounting. */
+  scope: "slice",
   /** Request one host compaction when the soft band is first crossed; opt-in (no API → note only). */
   autoCompact: false,
 } as const
@@ -164,6 +174,8 @@ export interface SessionGuardConfig {
   readonly maxCompactions: number
   /** `note` (default), `block` or `handoff`; see `readSessionBudgetOptions`. */
   readonly hardStopMode: HardStopMode
+  /** `slice` (default) or `session`; see `SessionGuardScope`. */
+  readonly scope: SessionGuardScope
   /** Request one host compaction when the soft band is first crossed. */
   readonly autoCompact: boolean
 }
@@ -530,6 +542,37 @@ export interface HardStopView {
   readonly enforced: boolean
 }
 
+/** Bound on the sessions one slice aggregation reads (root included). */
+export const MAX_SLICE_MEMBERS = 64
+
+/**
+ * Structural view of the child-session tree. The plugin passes its
+ * `SessionIndex`; the interface lives here (not in `lib/tools`) so the budget
+ * never imports the tools module and the two stay acyclic.
+ */
+export interface SessionTreeLookup {
+  /** Root of the known parent chain; an unknown parent returns the current id. */
+  rootOf(sessionID: string): string
+  /** Known descendants of `root` without the root itself, duplicate-free. */
+  descendantsOf(root: string): string[]
+}
+
+/** Root+descendants budget view of one session, exposed by `session_stats.slice`. */
+export interface SessionSlice {
+  readonly root: string
+  /** Root plus known descendants, at most `MAX_SLICE_MEMBERS` ids. */
+  readonly sessionIDs: readonly string[]
+  /** `true` when the slice was cut at the cap; the totals cover the first members only. */
+  readonly partial: boolean
+  /** Sum of `promptTokensLast` over the loaded members (the value the hard stop compares). */
+  readonly promptTokensLast: number
+  /** Sum of `promptTokensMax` over the loaded members. */
+  readonly promptTokensMax: number
+  /** A loaded member's sticky stop, or the slice total at/above the hard threshold. */
+  readonly budgetStop: boolean
+  readonly scope: SessionGuardScope
+}
+
 /** Read-only view handed to the tools; keeps the hook state private. */
 export interface SessionBudgetReport {
   readonly available: boolean
@@ -542,6 +585,8 @@ export interface SessionBudgetReport {
   readonly hardStop?: () => HardStopView
   readonly autoCompact?: () => { readonly enabled: boolean; readonly available: boolean }
   readonly persistence?: () => { readonly available: boolean }
+  /** Root+descendants budget view; `undefined` without a tree or under `scope: "session"`. */
+  readonly slice?: (sessionID: string) => Promise<SessionSlice | undefined>
   /** Runtime cost policy (warnings only; never changes a model). */
   readonly costPolicy?: CostPolicyView
   /** `true` once any event or hook observed this session; `session.deleted` forgets it. */
@@ -582,6 +627,12 @@ export interface SessionBudgetRuntime {
    * request model uses variant `#max`; the model is never changed.
    */
   readonly costPolicy?: CostPolicyView
+  /**
+   * Child-session tree for slice accounting. The plugin entry passes its one
+   * `SessionIndex`; tests may pass a structural stub. Without it `scope:
+   * "slice"` falls back to the historical per-session budget.
+   */
+  readonly tree?: SessionTreeLookup
   /**
    * Test seam for the in-memory map bounds. Production keeps
    * `DEFAULT_MEMORY_BOUNDS`; a small cap lets a test witness eviction and the
@@ -783,6 +834,17 @@ function readHardStopMode(value: unknown, warn: Warn): HardStopMode {
   return DEFAULT_SESSION_GUARD.hardStopMode
 }
 
+/** `options.sessionGuard.scope`: `slice` (default) or `session`. */
+function readSessionGuardScope(value: unknown, warn: Warn): SessionGuardScope {
+  if (value === undefined) return DEFAULT_SESSION_GUARD.scope
+  if (value === "slice" || value === "session") return value
+  warn(
+    `options.sessionGuard.scope: expected slice|session, got ${safeJson(value)}, ` +
+      `using ${DEFAULT_SESSION_GUARD.scope}`,
+  )
+  return DEFAULT_SESSION_GUARD.scope
+}
+
 /** `options.toolOutputGuard.sessionMode`: `note` (default) or `stop`. */
 function readSessionOutputMode(value: unknown, warn: Warn): SessionOutputMode {
   if (value === undefined) return DEFAULT_TOOL_OUTPUT_GUARD.sessionMode
@@ -866,6 +928,7 @@ export function readSessionBudgetOptions(options: unknown, warn: Warn): SessionB
       ),
     ),
     hardStopMode: readHardStopMode(sessionRaw?.hardStopMode, warn),
+    scope: readSessionGuardScope(sessionRaw?.scope, warn),
     autoCompact: booleanOption(
       sessionRaw?.autoCompact,
       DEFAULT_SESSION_GUARD.autoCompact,
@@ -3545,6 +3608,91 @@ export async function createSessionBudget(
     }
   }
 
+  /**
+   * Root plus known descendants of `sessionID`, capped at `MAX_SLICE_MEMBERS`.
+   * `undefined` under `scope: "session"` or when no tree was wired: the guard
+   * then keeps the historical per-session accounting.
+   */
+  const sliceMembers = (
+    sessionID: string,
+  ): { readonly root: string; readonly ids: readonly string[]; readonly partial: boolean } | undefined => {
+    const tree = runtime.tree
+    if (config.session.scope !== "slice" || tree === undefined) return undefined
+    const root = tree.rootOf(sessionID)
+    const all: string[] = []
+    const seen = new Set<string>()
+    for (const id of [root, ...tree.descendantsOf(root)]) {
+      if (typeof id !== "string" || id === "" || seen.has(id)) continue
+      seen.add(id)
+      all.push(id)
+    }
+    return {
+      root,
+      ids: all.slice(0, MAX_SLICE_MEMBERS),
+      partial: all.length > MAX_SLICE_MEMBERS,
+    }
+  }
+
+  /**
+   * Best-effort load of the slice members. Each read is bounded by
+   * `loadForHook`, and the members are loaded in parallel, so a dead storage
+   * costs one wait, not one per member. The current session is already loaded
+   * by the caller.
+   */
+  const loadSliceMembers = async (ids: readonly string[], skip: string): Promise<void> => {
+    // allSettled: a single member's unexpected rejection must not fail the
+    // request hook; an unloaded member simply contributes zero.
+    await Promise.allSettled(ids.map((id) => (id === skip ? Promise.resolve() : loadForHook(id))))
+  }
+
+  /** Sums the loaded members; an unknown/unloaded member contributes zero. */
+  const sliceTotals = (
+    ids: readonly string[],
+  ): { readonly last: number; readonly max: number; readonly stop: boolean } => {
+    let last = 0
+    let max = 0
+    let stop = false
+    for (const id of ids) {
+      const member = states.get(id)
+      if (member === undefined) continue
+      last += member.promptTokensLast
+      max += member.promptTokensMax
+      stop = stop || member.budgetStop
+    }
+    return { last, max, stop }
+  }
+
+  /**
+   * Slice total the hard stop must compare: the per-session estimate unless a
+   * tree-backed slice exists, in which case the sum over root+descendants after
+   * a bounded best-effort load. The current state's `promptTokensLast` must
+   * already be the current request's estimate.
+   */
+  const slicePromptTokens = async (sessionID: string): Promise<number | undefined> => {
+    const members = sliceMembers(sessionID)
+    if (members === undefined) return undefined
+    await loadSliceMembers(members.ids, sessionID)
+    return sliceTotals(members.ids).last
+  }
+
+  /** `session_stats.slice`: the same aggregation, reported as data. */
+  const sliceView = async (sessionID: string): Promise<SessionSlice | undefined> => {
+    const members = sliceMembers(sessionID)
+    if (members === undefined) return undefined
+    await loadSliceMembers(members.ids, sessionID)
+    const totals = sliceTotals(members.ids)
+    const armed = config.session.hardPromptTokens > 0 && totals.last >= config.session.hardPromptTokens
+    return {
+      root: members.root,
+      sessionIDs: members.ids,
+      partial: members.partial,
+      promptTokensLast: totals.last,
+      promptTokensMax: totals.max,
+      budgetStop: totals.stop || armed,
+      scope: config.session.scope,
+    }
+  }
+
   /** Stable structural equality of two persisted documents (same constructor order). */
   const persistedEqual = (left: PersistedSessionState, right: PersistedSessionState): boolean =>
     JSON.stringify(left) === JSON.stringify(right)
@@ -3908,8 +4056,13 @@ export async function createSessionBudget(
           if (config.session.enabled) {
             // Hard slice budget: one note, the counter is sticky even when the
             // push fails; `block`/`handoff` add refusal of expensive tools in a
-            // separate before-hook, `note` keeps the v0.9 behaviour.
-            if (config.session.hardPromptTokens > 0 && tokens >= config.session.hardPromptTokens) {
+            // separate before-hook, `note` keeps the v0.9 behaviour. Under
+            // `scope: "slice"` the threshold is checked against the sum over the
+            // root+descendants slice; without a tree the value is the session's
+            // own estimate (the historical behaviour).
+            const sliceTokens = await slicePromptTokens(sessionID)
+            const budgetTokens = sliceTokens ?? tokens
+            if (config.session.hardPromptTokens > 0 && budgetTokens >= config.session.hardPromptTokens) {
               if (!state.budgetStop) persistNeeded = true
               state.budgetStop = true
               if (!state.hardStopWarned && !state.pendingHardStop) persistNeeded = true
@@ -4102,7 +4255,13 @@ export async function createSessionBudget(
                   count: state.usage.coldMissCount,
                   costUsd: state.usage.coldMissCostUsd,
                 })
-              const hardArmed = hardStopConfigured && (state.budgetStop || coldLimit)
+              // Any member of an over-budget slice is blocked, not only the
+              // session whose own context crossed the threshold.
+              const sliceArmed =
+                hardStopConfigured &&
+                config.session.hardPromptTokens > 0 &&
+                ((await slicePromptTokens(sessionID)) ?? 0) >= config.session.hardPromptTokens
+              const hardArmed = hardStopConfigured && (state.budgetStop || coldLimit || sliceArmed)
               const outputStop = state.sessionOutputStop
               if (!hardArmed && !outputStop) return
               const tool = String(payload.tool ?? "")
@@ -4407,6 +4566,7 @@ export async function createSessionBudget(
     guard,
     ensureLoaded,
     flush: flushStates,
+    slice: sliceView,
     hardStop: () => ({ mode: config.session.hardStopMode, enforced: hardStopEnforced }),
     autoCompact: () => ({ enabled: config.session.autoCompact, available: compactSession !== undefined }),
     persistence: () => ({ available: persistenceAvailable }),

@@ -153,7 +153,11 @@ All options are optional and live on the plugin entry:
   compaction limit. `hardStopMode: "note" | "block" | "handoff"` (default
   `"note"`) opts into refusing expensive tools after the stop; `autoCompact`
   (default `false`) requests one host compaction at the soft threshold when the
-  host exposes `ctx.session.compact`. Counters are persisted per session and
+  host exposes `ctx.session.compact`. `scope: "slice" | "session"` (default
+  `"slice"`) sums the hard prompt budget over the root session and its indexed
+  descendants (`"session"` restores per-session accounting); sessions created
+  before the plugin loaded are not in that index (`not_verified` on a live
+  host). Counters are persisted per session and
   merged on reload.
 - `costPolicy` — warning-only model-variant policy: `max` is expected for
   `orchestrator`/`arbiter`/`redteam`; mechanical agents should use `default`.
@@ -271,7 +275,7 @@ npm run lint
 npm run lint:fix
 ```
 
-`npm test` scans only `./test/` and now runs **751 tests in 15 files** — 750 pass
+`npm test` scans only `./test/` and now runs **764 tests in 15 files** — 763 pass
 and 1 skip. A bare `bun test` from the root is red by design: it also picks up
 intentionally failing fixtures under `eval/cases/` and drafts under `lab/`; use
 `npm test`.

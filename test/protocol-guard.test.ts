@@ -981,6 +981,7 @@ describe("protocol guard: session_stats protocol field", () => {
           hardPromptTokens: 200_000,
           maxCompactions: 1,
           hardStopMode: "note" as const,
+          scope: "slice" as const,
           autoCompact: true,
         },
         toolOutput: {

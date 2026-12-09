@@ -49,6 +49,7 @@ import {
   closeIteratorQuietly,
   compactionLimitReached,
   type SessionBudgetReport,
+  type SessionSlice,
 } from "./session-budget"
 import { DEFAULT_EXCLUDE, DEFAULT_LIMITS, isSnapshotFailure, snapshotTree } from "./snapshot"
 import { withStorageLock } from "./storage-lock"
@@ -901,6 +902,54 @@ export class SessionIndex {
     return result
   }
 
+  /**
+   * Root of `sessionID`'s known parent chain. An unknown parent (a session the
+   * index never saw, or an entry evicted by the cap) ends the walk at the
+   * current node; `seen` cuts a parent cycle. The walk is bounded by
+   * `maxEntries`, so a hostile or corrupted chain cannot loop.
+   */
+  rootOf(sessionID: string): string {
+    let current = sessionID
+    const seen = new Set<string>([current])
+    for (let depth = 0; depth < this.maxEntries; depth += 1) {
+      const parent = this.entries.get(current)
+      if (parent === undefined || parent === "") return current
+      if (seen.has(parent)) return current
+      seen.add(parent)
+      current = parent
+    }
+    return current
+  }
+
+  /**
+   * Every known descendant of `root` (the root itself is not included), in
+   * BFS order over insertion-ordered children, without duplicates. Parents are
+   * grouped in one pass, so the walk is linear in the index size; `seen` cuts
+   * cycles and the result can never exceed the bounded entry count.
+   */
+  descendantsOf(root: string): string[] {
+    const byParent = new Map<string, string[]>()
+    for (const [child, parent] of this.entries) {
+      const bucket = byParent.get(parent)
+      if (bucket === undefined) byParent.set(parent, [child])
+      else bucket.push(child)
+    }
+    const result: string[] = []
+    const seen = new Set<string>([root])
+    const queue = [root]
+    while (queue.length > 0) {
+      const current = queue.shift() as string
+      for (const child of byParent.get(current) ?? []) {
+        if (seen.has(child)) continue
+        seen.add(child)
+        result.push(child)
+        if (seen.size > this.maxEntries) return result
+        queue.push(child)
+      }
+    }
+    return result
+  }
+
   get size(): number {
     return this.entries.size
   }
@@ -1619,6 +1668,26 @@ export async function registerAuditTools(
     if (!loaded) timeouts.push("session.load")
     const tracked = budget.tracked(target)
     const counters = budget.stats(target)
+    // Root+descendants view of the hard budget. The guard computes it from the
+    // session tree it was wired with; without the tree (or under `scope:
+    // "session"`) the view is null and the report carries a limitation instead
+    // of inventing a one-session slice.
+    let slice: SessionSlice | null = null
+    if (budget.slice !== undefined) {
+      try {
+        slice = (await budget.slice(target)) ?? null
+      } catch {
+        timeouts.push("slice")
+      }
+    }
+    const limitations: string[] = []
+    const getFn = sessionMethod<SessionGetFn>(session, "get")
+    if (getFn === undefined) limitations.push("session.get is unavailable in this build")
+    if (slice === null && budget.config.session.scope === "slice") {
+      limitations.push(
+        "slice budgeting is unavailable: the guard has no session tree, so it falls back to per-session counters",
+      )
+    }
     const { session: sessionConfig, toolOutput } = budget.config
     const guard = budget.guard()
     const hardStop = budget.hardStop?.() ?? { mode: sessionConfig.hardStopMode, enforced: false }
@@ -1628,7 +1697,6 @@ export async function registerAuditTools(
     }
     const persistence = budget.persistence?.() ?? { available: false }
     const memory = budget.memory?.()
-    const getFn = sessionMethod<SessionGetFn>(session, "get")
     if (getFn === undefined && !tracked) {
       return failure(
         "E_NO_API",
@@ -1716,6 +1784,7 @@ export async function registerAuditTools(
         maxCompactions: sessionConfig.maxCompactions,
         hardStopMode: hardStop.mode,
         hardStopEnforced: hardStop.enforced,
+        scope: sessionConfig.scope,
         maxToolOutputChars: toolOutput.maxChars,
         maxCharsPerSession: guard.toolOutputMaxCharsPerSession,
         sessionMode: guard.toolOutputSessionMode,
@@ -1742,11 +1811,9 @@ export async function registerAuditTools(
       journal,
       protocol: protocol ?? null,
       sessionIndex: index.state,
-      ...(getFn === undefined
-        ? { session: null, limitations: ["session.get is unavailable in this build"] }
-        : info === undefined
-          ? {}
-          : { session: info }),
+      slice,
+      ...(getFn === undefined ? { session: null } : info === undefined ? {} : { session: info }),
+      ...(limitations.length === 0 ? {} : { limitations }),
     })
   }
 
@@ -1840,11 +1907,13 @@ export async function registerAuditTools(
           "`persisted`/`instanceCount`/`partial` (stored counters merged across plugin instances), " +
           "`evicted`/`evictedMessages`/`messagesTracked` (bounded in-memory maps; eviction makes the report partial), " +
           "`costPolicyWarnings`, and the configured limits (including `limits.hardPromptTokens`, " +
-          "`limits.maxCharsPerSession`, `limits.sessionMode`, `limits.advisoryChars`, " +
+          "`limits.scope` (slice|session), `limits.maxCharsPerSession`, `limits.sessionMode`, `limits.advisoryChars`, " +
           "`limits.costGuard`, `limits.auditBudget`, `limits.autoCompact`, `limits.persistence`, " +
           "`limits.memory` {maxSessions, trackedSessions, evictedSessions, maxMessagesPerSession, maxDeletedSessions, " +
           "deletedSessions}) and toolsPerTurn. `sessionIndex` reports the bounded child index " +
-          "({size, maxEntries, evicted, partial, truncated}). " +
+          "({size, maxEntries, evicted, partial, truncated}) and `slice` reports the root+descendants budget view " +
+          "({root, sessionIDs, partial, promptTokensLast, promptTokensMax, budgetStop, scope}) for the requested " +
+          "session, or null when no session tree is wired (the guard then falls back to per-session counters). " +
           "The optional `journal` field carries the persisted protocol events " +
           "({available, counts, events}); it is available:false when journaling is off or storage failed, never an " +
           "E_NOT_FOUND. The `protocol` field carries the loop/artifact snapshot of the protocol guard ({loop, writes, " +

@@ -56,7 +56,7 @@ import { registerKitCommands } from "./lib/commands"
 import { EventJournal, readSessionJournalOptions } from "./lib/event-journal"
 import { createProtocolGuard, readProtocolGuardOptions } from "./lib/protocol-guard"
 import { createSessionBudget, readSessionBudgetOptions, safeJson } from "./lib/session-budget"
-import { registerAuditTools } from "./lib/tools"
+import { registerAuditTools, SessionIndex } from "./lib/tools"
 import { createWriteGuard } from "./lib/write-guard"
 
 /** Stable plugin id: diagnostics, enable/disable selectors, storage scope. */
@@ -651,20 +651,35 @@ async function createInstance(ctx: Plugin.Context): Promise<Plugin.Cleanup> {
     warn,
     onEvaluate: protocolGuard.recordWrite,
   })
+  // One session index owns the child→parent tree. The guard uses it for slice
+  // accounting (`sessionGuard.scope: "slice"`), and the audit tools reuse the
+  // same instance, so the event stream has exactly one index subscription and
+  // `session_stats` reports the same tree the hard stop enforces. Loading is
+  // bounded by the index timeout and starts empty on a dead storage.
+  const sessionIndex = new SessionIndex(ctx.storage)
+  await sessionIndex.ensureLoaded()
   const sessionBudget = await createSessionBudget(ctx, readSessionBudgetOptions(ctx.options, warn), locale, warn, {
     journal,
     costPolicy,
+    tree: sessionIndex,
   })
   let toolsCleanup: Plugin.Cleanup
   try {
-    toolsCleanup = await registerAuditTools(ctx, { sessionBudget, journal, protocolGuard, warn })
+    toolsCleanup = await registerAuditTools(ctx, { sessionBudget, journal, protocolGuard, warn, sessionIndex })
   } catch (error) {
     try {
-      await sessionBudget.cleanup()
-      await writeGuard.cleanup()
-      await protocolGuard.cleanup()
+      // `registerAuditTools` owns the index only after a successful
+      // registration; on a failed transform it aborted the subscription but
+      // never returned a cleanup, so the creator flushes it here (bounded).
+      await sessionIndex.close()
     } finally {
-      await disposeTransforms()
+      try {
+        await sessionBudget.cleanup()
+        await writeGuard.cleanup()
+        await protocolGuard.cleanup()
+      } finally {
+        await disposeTransforms()
+      }
     }
     throw error
   }

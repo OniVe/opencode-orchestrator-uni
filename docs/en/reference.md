@@ -444,7 +444,7 @@ answers `{items: [...]}` is never reported as an authoritative empty list.
     }
   },
   "limits": { "promptTokensSoft": 150000, "hardPromptTokens": 200000, "maxCompactions": 1,
-              "hardStopMode": "note", "hardStopEnforced": false,
+              "hardStopMode": "note", "hardStopEnforced": false, "scope": "slice",
               "maxToolOutputChars": 20000,
               "maxCharsPerSession": 0, "sessionMode": "note", "advisoryChars": 50000,
               "sessionOutputStopEnforced": false,
@@ -466,6 +466,9 @@ answers `{items: [...]}` is never reported as an authoritative empty list.
   "compactionLimitReached": true, "toolsPerTurn": 2.58,
   "tracked": true,
   "sessionIndex": { "size": 3, "maxEntries": 5000, "evicted": 0, "partial": false, "truncated": false },
+  "slice": { "root": "ses_root", "sessionIDs": ["ses_root", "ses_child"], "partial": false,
+             "promptTokensLast": 181000, "promptTokensMax": 195000,
+             "budgetStop": false, "scope": "slice" },
   "guard": { "available": true, "hooksRegistered": true, "sessionEnabled": true,
              "toolOutputEnabled": true,
              "toolOutputTools": ["shell", "bash", "webfetch", "grep", "websearch"],
@@ -508,6 +511,16 @@ primitives — never prompt text, tool arguments, paths or report bodies — and
 `session.deleted` removes it with the counters. If journaling is disabled, a
 storage write failed, or the session has no journal yet, `available` is `false`
 and the field stays a normal success shape; it is never `E_NOT_FOUND`.
+
+`slice` is the root+descendants budget view of the requested session: `root`,
+`sessionIDs` (root plus indexed descendants, at most 64), `partial` (the slice
+was cut at the cap, so the totals cover only the first members),
+`promptTokensLast`/`promptTokensMax` (sums over the loaded members), `budgetStop`
+(a loaded member's sticky stop or an armed slice total) and `scope`
+(`slice`|`session`). It is `null` with a `limitations` entry when the effective
+scope is `"slice"` but the guard has no session tree (the guard then falls back
+to per-session counters); under `"session"` it is `null` without a limitation.
+`limits.scope` repeats the effective scope.
 
 `sessionID` may name **any session on this server**, not only a child of the caller;
 that is deliberate — the orchestrator uses the report to control every slice it runs.
@@ -765,7 +778,17 @@ plus a compaction-event subscription:
 **Hard slice budget.** `sessionGuard.hardPromptTokens` (default **200k**; `0`
 disables it) sets `counters.budgetStop=true` when
 `estimateTokens(system + messages + tools) >= threshold` and queues one system
-note for the next request. `sessionGuard.hardStopMode` picks the behaviour:
+note for the next request. `sessionGuard.scope` (default `"slice"`) decides what
+the threshold measures: `"slice"` sums `promptTokensLast` over the root session
+and every descendant known to the session index (fed by `session.created`
+events, at most 64 members per aggregation), so the hard note and the
+`block`/`handoff` refusal apply to **any** member of that slice; `"session"`
+keeps the per-session estimate. Without a wired session tree the guard falls
+back to per-session accounting. The index is not a live session listing:
+sessions created before this plugin instance loaded, and a host that never
+reports `session.created` with `parentID`, are absent, so a slice may equal one
+session — this is `not_verified` on a live host. `sessionGuard.hardStopMode`
+picks the behaviour:
 
 - `"note"` (default, v0.9 behaviour) — the note says "stop collecting, write
   handoff/state, return the result; do not start new tool cycles". Tools are not
@@ -904,6 +927,7 @@ part can be disabled with its `enabled` flag:
           "hardPromptTokens": 200000,
           "maxCompactions": 1,
           "hardStopMode": "note",
+          "scope": "slice",
           "autoCompact": false
         },
         "toolOutputGuard": {

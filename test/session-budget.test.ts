@@ -47,6 +47,7 @@ import {
   estimateToolsTokens,
   formatThreshold,
   MAX_CAPPED_OUTPUT_PATHS,
+  MAX_SLICE_MEMBERS,
   matchesToolPattern,
   OUTPUT_ROOT_PREFIX,
   readSessionBudgetOptions,
@@ -55,6 +56,7 @@ import {
   type SessionBudgetConfig,
   type SessionBudgetCounters,
   type SessionBudgetReport,
+  type SessionTreeLookup,
   createSessionBudget as startSessionBudget,
   sweepStaleOutputRoots,
   toolInputChars,
@@ -4174,6 +4176,8 @@ describe("orch_uni_session_stats", () => {
       promptTokensSoft: 150_000,
       hardPromptTokens: 200_000,
       maxCompactions: 1,
+      hardStopMode: "note",
+      scope: "slice",
       maxCharsPerSession: 0,
       sessionMode: "note",
       advisoryChars: 50_000,
@@ -4213,6 +4217,26 @@ describe("orch_uni_session_stats", () => {
     const harness = await createHarness({ sessionBudget: custom })
     const body = await runTool(harness, "orch_uni_session_stats", { sessionID: "ses_test" })
     expect((body.limits as Record<string, unknown>).hardPromptTokens).toBe(120_000)
+    harness.dispose()
+  })
+
+  test("slice is null with a limitation when the guard has no session tree", async () => {
+    const harness = await createHarness({ sessionBudget: report() })
+    const body = await runTool(harness, "orch_uni_session_stats", { sessionID: "ses_test" })
+    expect(body.slice).toBeNull()
+    expect(body.limitations).toEqual([
+      "slice budgeting is unavailable: the guard has no session tree, so it falls back to per-session counters",
+    ])
+    harness.dispose()
+  })
+
+  test("scope: session reports slice null without a limitation", async () => {
+    const scoped = report({ config: config({ session: { ...DEFAULT_SESSION_GUARD, scope: "session" } }) })
+    const harness = await createHarness({ sessionBudget: scoped })
+    const body = await runTool(harness, "orch_uni_session_stats", { sessionID: "ses_test" })
+    expect((body.limits as Record<string, unknown>).scope).toBe("session")
+    expect(body.slice).toBeNull()
+    expect(body.limitations).toBeUndefined()
     harness.dispose()
   })
 
@@ -4482,7 +4506,10 @@ describe("orch_uni_session_stats", () => {
     ) as Record<string, unknown>
     expect(tracked.ok).toBe(true)
     expect(tracked.session).toBeNull()
-    expect(tracked.limitations).toEqual(["session.get is unavailable in this build"])
+    expect(tracked.limitations).toEqual([
+      "session.get is unavailable in this build",
+      "slice budgeting is unavailable: the guard has no session tree, so it falls back to per-session counters",
+    ])
     harness.dispose()
   })
 
@@ -6131,6 +6158,7 @@ describe("R2 hardening", () => {
       hardPromptTokens: 200_000,
       maxCompactions: 1,
       hardStopMode: "note",
+      scope: "slice",
       autoCompact: false,
     })
     expect(parsed.toolOutput).toEqual({
@@ -6305,5 +6333,155 @@ describe("R2 hardening", () => {
       before({ sessionID: s, tool: "write", input: { filePath: path.join(moved, "src", "x.ts") } }),
     ).rejects.toThrow(/blocked/)
     await budget.cleanup()
+  })
+})
+
+describe("slice budget: root + descendants", () => {
+  const root = "ses_slice_root"
+  const childA = "ses_slice_child_a"
+  const childB = "ses_slice_child_b"
+  const tree: SessionTreeLookup = {
+    rootOf: (id) => (id === childA || id === childB ? root : id),
+    descendantsOf: (id) => (id === root ? [childA, childB] : []),
+  }
+  // ~70k estimated tokens per request: each session is far below the 200k
+  // hard stop, while the three-session sum is above it.
+  const highChars = 230_000
+  const hardNote = (input: { readonly system: { readonly text: string }[] }): boolean =>
+    input.system.some((part) => part.text.includes("Жёсткий бюджет среза"))
+
+  test("the hard note fires when the slice total crosses the threshold, once per session", async () => {
+    const harness = createBudgetHarness()
+    const budget = await createSessionBudget(harness.ctx, config(), "ru", () => {}, { tree })
+    const hook = harness.hooks.get("session.context") as HookCallback
+
+    const rootInput = contextInput(root, highChars)
+    await hook(rootInput)
+    expect(hardNote(rootInput)).toBe(false)
+    const aInput = contextInput(childA, highChars)
+    await hook(aInput)
+    expect(hardNote(aInput)).toBe(false)
+
+    const bInput = contextInput(childB, highChars)
+    await hook(bInput)
+    expect(hardNote(bInput)).toBe(true)
+    expect(budget.stats(childB).budgetStop).toBe(true)
+    // The root's own estimate never crossed; only the slice total did.
+    expect(budget.stats(root).budgetStop).toBe(false)
+
+    const repeat = contextInput(childB, highChars)
+    await hook(repeat)
+    expect(hardNote(repeat)).toBe(false)
+    await budget.cleanup()
+  })
+
+  test("block mode refuses tools of any slice member once the slice is over budget", async () => {
+    const harness = createBudgetHarness()
+    const budget = await createSessionBudget(
+      harness.ctx,
+      config({ session: { ...DEFAULT_SESSION_GUARD, hardStopMode: "block" } }),
+      "ru",
+      () => {},
+      { tree },
+    )
+    const hook = harness.hooks.get("session.context") as HookCallback
+    await hook(contextInput(root, highChars))
+    await hook(contextInput(childA, highChars))
+    await hook(contextInput(childB, highChars))
+
+    const before = harness.hooks.get("tool.execute.before") as HookCallback
+    await expect(before({ sessionID: root, tool: "shell", input: {} })).rejects.toThrow(/заблокирован/)
+    expect(budget.stats(root).blockedTools).toBe(1)
+    await budget.cleanup()
+  })
+
+  test("scope: session keeps per-session accounting and does not arm the slice", async () => {
+    const harness = createBudgetHarness()
+    const budget = await createSessionBudget(
+      harness.ctx,
+      config({ session: { ...DEFAULT_SESSION_GUARD, scope: "session", hardStopMode: "block" } }),
+      "ru",
+      () => {},
+      { tree },
+    )
+    const hook = harness.hooks.get("session.context") as HookCallback
+    for (const id of [root, childA, childB]) await hook(contextInput(id, highChars))
+
+    expect(budget.stats(childB).budgetStop).toBe(false)
+    const before = harness.hooks.get("tool.execute.before") as HookCallback
+    await expect(before({ sessionID: childB, tool: "shell", input: {} })).resolves.toBeUndefined()
+    await budget.cleanup()
+  })
+
+  test("without a tree the slice view is undefined and the per-session stop still fires", async () => {
+    const harness = createBudgetHarness()
+    const budget = await createSessionBudget(harness.ctx, config(), "ru")
+    const hook = harness.hooks.get("session.context") as HookCallback
+    const input = contextInput("ses_no_tree", 700_000) // ~212k tokens
+    await hook(input)
+    expect(hardNote(input)).toBe(true)
+    expect(await budget.slice?.("ses_no_tree")).toBeUndefined()
+    await budget.cleanup()
+  })
+
+  test("a slice wider than the cap reports partial and aggregates the first 64 members", async () => {
+    const wideRoot = "ses_wide_root"
+    const children = Array.from({ length: MAX_SLICE_MEMBERS + 6 }, (_, index) => `ses_wide_child_${index}`)
+    const childSet = new Set(children)
+    const wideTree: SessionTreeLookup = {
+      rootOf: (id) => (childSet.has(id) ? wideRoot : id),
+      descendantsOf: (id) => (id === wideRoot ? children : []),
+    }
+    const harness = createBudgetHarness()
+    const budget = await createSessionBudget(harness.ctx, config(), "ru", () => {}, { tree: wideTree })
+    const hook = harness.hooks.get("session.context") as HookCallback
+    await hook(contextInput(children[0]!, 400_000))
+    await hook(contextInput(children[1]!, 400_000))
+
+    const slice = await budget.slice?.(wideRoot)
+    expect(slice).toBeDefined()
+    expect(slice?.partial).toBe(true)
+    expect(slice?.sessionIDs).toHaveLength(MAX_SLICE_MEMBERS)
+    expect(slice?.sessionIDs[0]).toBe(wideRoot)
+    expect(slice?.promptTokensLast).toBeGreaterThanOrEqual(200_000)
+    await budget.cleanup()
+  })
+
+  test("session_stats.slice reports root+descendants totals and limits.scope", async () => {
+    const harness = createBudgetHarness()
+    const budget = await createSessionBudget(harness.ctx, config(), "ru", () => {}, { tree })
+    const hook = harness.hooks.get("session.context") as HookCallback
+    for (const id of [root, childA, childB]) await hook(contextInput(id, highChars))
+
+    const toolsHarness = await createHarness({ sessionBudget: budget })
+    const body = await runTool(toolsHarness, "orch_uni_session_stats", { sessionID: childA })
+    expect((body.limits as Record<string, unknown>).scope).toBe("slice")
+    expect(body.slice).toMatchObject({
+      root,
+      sessionIDs: [root, childA, childB],
+      partial: false,
+      scope: "slice",
+      budgetStop: true,
+    })
+    const slice = body.slice as { promptTokensLast: number; promptTokensMax: number }
+    expect(slice.promptTokensLast).toBeGreaterThanOrEqual(200_000)
+    expect(slice.promptTokensMax).toBe(slice.promptTokensLast)
+    toolsHarness.dispose()
+    await budget.cleanup()
+  })
+
+  test("scope is parsed with the safe default; a typo warns and falls back to slice", () => {
+    const warnings: string[] = []
+    const defaults = readSessionBudgetOptions(undefined, (message) => warnings.push(message))
+    expect(defaults.session.scope).toBe("slice")
+    expect(warnings).toEqual([])
+
+    const explicit = readSessionBudgetOptions({ sessionGuard: { scope: "session" } }, () => {})
+    expect(explicit.session.scope).toBe("session")
+
+    const typo: string[] = []
+    const fallback = readSessionBudgetOptions({ sessionGuard: { scope: "root" } }, (message) => typo.push(message))
+    expect(fallback.session.scope).toBe("slice")
+    expect(typo.some((line) => line.includes("options.sessionGuard.scope"))).toBe(true)
   })
 })
