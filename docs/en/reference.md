@@ -347,7 +347,14 @@ tokens). Without `recursive` there is no `totals` field.
     "promptTokensMedian": 148900, "band": 1, "budgetStop": false, "compactions": 1,
     "compactionAttempts": 1, "compactionFailures": 0, "compactionSource": "event",
     "reminders": 2, "toolCalls": 31, "outputsCapped": 1,
-    "outputCharsSaved": 18422, "blockedTools": 0, "hardStopUnknown": 0,
+    "outputCharsSaved": 18422, "outputCharsSavedEstimate": 18422,
+    "toolOutputChars": 412000,
+    "toolOutputCharsByTool": { "shell": 210000, "read": 180000, "grep": 22000 },
+    "toolInputCharsByTool": { "shell": 4100, "read": 900, "grep": 200 },
+    "toolOutputAdvisories": 1, "toolOutputAdvisoryByTool": { "read": 1 },
+    "stubReads": 0, "stubReadByTool": {},
+    "sessionOutputStop": false, "sessionOutputBlocked": 0,
+    "blockedTools": 0, "hardStopUnknown": 0,
     "compactionRequests": 0, "estimatePartial": false,
     "persisted": false, "instanceCount": 1, "partial": false,
     "costPolicyWarnings": 0, "errors": 0,
@@ -364,6 +371,8 @@ tokens). Without `recursive` there is no `totals` field.
   "limits": { "promptTokensSoft": 150000, "hardPromptTokens": 200000, "maxCompactions": 1,
               "hardStopMode": "note", "hardStopEnforced": false,
               "maxToolOutputChars": 20000,
+              "maxCharsPerSession": 0, "sessionMode": "note", "advisoryChars": 50000,
+              "sessionOutputStopEnforced": false,
               "costGuard": { "enabled": true, "coldMissInputTokens": 130000,
                              "coldMissCacheTokens": 20000, "coldMissPromptTokens": 150000,
                              "maxColdMisses": 3, "maxColdCostUsd": 0.05 },
@@ -374,11 +383,16 @@ tokens). Without `recursive` there is no `totals` field.
               "costPolicy": { "enabled": true,
                               "maxVariantAgents": ["orchestrator", "arbiter", "redteam"] } },
   "overBudget": true, "budgetStop": false, "hardStopMode": "note", "blockedTools": 0,
+  "sessionOutputStop": false, "sessionOutputBlocked": 0, "toolOutputChars": 412000,
   "compactionLimitReached": true, "toolsPerTurn": 2.58,
   "tracked": true,
   "guard": { "available": true, "hooksRegistered": true, "sessionEnabled": true,
              "toolOutputEnabled": true,
-             "toolOutputTools": ["shell", "bash", "webfetch"],
+             "toolOutputTools": ["shell", "bash", "webfetch", "grep", "websearch"],
+             "toolOutputMaxCharsPerSession": 0,
+             "toolOutputSessionMode": "note",
+             "toolOutputAdvisoryChars": 50000,
+             "sessionOutputStopEnforced": false,
              "compactionSource": "event", "eventLive": true,
              "streamFailures": 0, "unkeyedCalls": 0 },
   "journal": { "available": true,
@@ -427,7 +441,18 @@ median over the last 256 requests; `toolCalls` and the per-tool counters include
 nested Code Mode calls; `toolCallsByTool` and `toolOutputsCappedByTool` split calls
 and capped outputs by the normalized tool name (namespace stripped, lower-case);
 `outputCharsSaved` is a character count, not bytes, and an upper estimate (the
-injected stub is subtracted). `compactions` counts confirmed
+injected stub is subtracted); `outputCharsSavedEstimate` is the same value under
+the metric name used by new reports. `toolOutputChars` and
+`toolOutputCharsByTool` count **every completed tool result** (capped or not),
+while `toolInputCharsByTool` counts the characters of the input arguments when
+the after-hook payload carries them (a missing input adds no characters; every
+called tool still has a zero entry). `toolOutputAdvisories` /
+`toolOutputAdvisoryByTool` count advisory notes for protected tools (one per
+tool per session), `stubReads` / `stubReadByTool` count `read` calls that opened
+a path this guard capped (by the producing tool), `sessionOutputStop` is the
+sticky flag of a reached `sessionMode: "stop"` budget, and
+`sessionOutputBlocked` counts calls refused because of it (they also increment
+`blockedTools`). `compactions` counts confirmed
 `session.compaction.ended` events only; `compactionAttempts` counts every
 `session.compaction` hook call, so on a host with a dead or absent event stream
 attempts keep growing while `compactions` and `compactionLimitReached` stay put (a
@@ -456,6 +481,12 @@ request is enabled and whether this host exposes `ctx.session.compact`,
 constructed by the plugin entry. `limits.hardStopEnforced` is `true` only when
 `tool.execute.before` is actually registered; on a host without it the mode stays
 configured but degrades to `note` with a warning (never silently).
+`limits.maxCharsPerSession`, `limits.sessionMode` and `limits.advisoryChars`
+mirror the effective tool-output policy; `limits.sessionOutputStopEnforced` is
+`true` only when the hook that enforces `sessionMode: "stop"` is registered.
+`guard.toolOutputMaxCharsPerSession`, `guard.toolOutputSessionMode` and
+`guard.toolOutputAdvisoryChars` repeat the effective values in the live-wiring
+view.
 
 `usage` is cost telemetry. Sources (`usage.source`):
 
@@ -561,8 +592,10 @@ plus a compaction-event subscription:
   (the per-session `errors` stays `0` — this is neither a hook nor a terminal
   `session.get`); the hook keeps counting attempts, but no
   confirmed compaction and no false "limit reached" is invented on that path.
-- `tool.execute.after` — for `shell`, `bash`, `webfetch` it caps output over
-  `maxChars`: the full text goes to a private per-process root
+- `tool.execute.after` — for `shell`, `bash`, `webfetch`, `grep` and `websearch`
+  by default (configurable exact names and trailing-`*` prefixes such as
+  `browse_*` or `mcp.*`) it caps output over `maxChars`: the full text goes to a
+  private per-process root
   `os.tmpdir()/opencode-tool-output-<random>/` (POSIX 0700 for the root and the
   session directory, 0600 for the file). Windows ignores mode (measured: 0666),
   so privacy there rests on the ACL of `os.tmpdir()` and is not checked by code.
@@ -577,9 +610,13 @@ plus a compaction-event subscription:
   counters describe the same string. Residual risk accepted: a same-user attacker
   can still swap a session directory between `realpath` and `writeFile` (Node has
   no `openat`). If `TMPDIR` points inside the workspace, the files land there
-  instead. `read`, `write`, `edit`, `execute` and the kit's own tools are not
-  capped, and a kit tool named without its namespace (`session_stats`) is refused
-  in the config with a warning.
+  instead. `read`, `write`, `edit`, `execute`, `subagent` and the kit's own tools
+  are not capped, and a kit tool named without its namespace (`session_stats`) is
+  refused in the config with a warning. A protected tool (or a pattern that would
+  match one, such as `read*`) is refused by the parser and re-checked at runtime,
+  so a hand-built config cannot cap it either. The same hook counts the whole
+  completed output of every tool for the session budget and the per-tool metrics,
+  and queues the advisory/read-back notes described below.
 
 **Hard slice budget.** `sessionGuard.hardPromptTokens` (default **200k**; `0`
 disables it) sets `counters.budgetStop=true` when
@@ -619,6 +656,43 @@ and reports `limits.hardStopEnforced: false` with one warning: the mode never
 silently pretends to block. The refusal is an ordinary hook error, so it is the
 host that aborts the call; the guard still writes the block/unknown counters and
 stays fail-open on its own errors.
+
+**Session output budget, advisories and read-backs.**
+`toolOutputGuard.maxCharsPerSession` (default **0**, off; recommended 2–4 million)
+counts every completed tool result — capped, protected or untouched — and queues
+one system note on the next request when the cumulative
+`toolOutputChars >= maxCharsPerSession`. `toolOutputGuard.sessionMode` (default
+`"note"`) picks the behaviour: `note` only reminds; `stop` also arms the same
+`tool.execute.before` policy as the hard stop, so `shell`, `read`, `execute`,
+`subagent`, MCP/browse and non-artifact writes are refused while `orch_uni.*`,
+`question` and artifact writes stay available for a handoff. `sessionOutputStop`
+is sticky, `sessionOutputBlocked` counts the refusals (they also increment
+`blockedTools`), and `limits.sessionOutputStopEnforced` says whether this host
+could register the hook; without it the mode degrades to the note. The budget is
+opt-in: the default config leaves every tool call allowed.
+
+`toolOutputGuard.advisoryChars` (default **50 000**, `0` off) covers the protected
+tools `read`, `execute` and `subagent`: an output above the threshold queues one
+advisory note per tool per session ("use limit/offset or a narrower target") and
+increments `toolOutputAdvisories` / `toolOutputAdvisoryByTool`. Their contract is
+never changed and the output is never capped. `toolOutputGuard.tools` accepts
+exact names (normalized: namespace stripped, lower-case) and trailing-`*`
+prefixes (`browse_*`, `mcp.*`, `server_*`); a `*` anywhere but the end is
+rejected, and a pattern that resolves to a protected or kit tool (`read*`,
+`orch_uni.*`) is refused with a warning. The defaults remain `shell`, `bash`,
+`webfetch`, `grep`, `websearch`; `browse_*` and MCP tools are opt-in through the
+config. This is a v0.10.0 minor change: `grep`/`websearch` now share the 20k
+per-call cap with `shell`/`bash`/`webfetch`, while the session budget stays off
+(`maxCharsPerSession: 0`), `sessionMode` stays `"note"` and the advisory is
+note-only (default 50k) unless configured. When a tool result is capped, its path is remembered (bounded, 128 newest
+per session); if a later `read` opens that path, `stubReads` /
+`stubReadByTool` grow and one note says the full output was read back. Detection
+needs the tool input path in the after-hook payload: without it the guard does
+nothing (fail-open, `not_verified` — no path is invented). All of these notes and
+counters are fail-open: a metric or note error increments `errors` and leaves the
+tool result untouched. The session budget, advisory one-shots and the 128-path
+window are instance-scoped: a plugin reload starts them from zero (unlike the
+persisted hard-stop/usage counters).
 
 **Auto-compaction.** `sessionGuard.autoCompact` (default `false`, opt-in)
 requests one host compaction via `ctx.session.compact({ sessionID })` when the
@@ -668,7 +742,10 @@ part can be disabled with its `enabled` flag:
           "enabled": true,
           "maxChars": 20000,
           "headChars": 4000,
-          "tools": ["shell", "bash", "webfetch"]
+          "maxCharsPerSession": 0,
+          "sessionMode": "note",
+          "advisoryChars": 50000,
+          "tools": ["shell", "bash", "webfetch", "grep", "websearch"]
         },
         "auditBudget": {
           "enabled": true,

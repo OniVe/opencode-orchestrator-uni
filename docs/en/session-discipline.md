@@ -73,13 +73,24 @@ the number of small steps.
 ## 4. Tool output
 
 - Anything over 20k chars goes to a file; context gets the head (4k) and the path.
-  The guard does this automatically for `shell`, `bash`, `webfetch`.
+  The guard does this automatically for `shell`, `bash`, `webfetch`, `grep` and
+  `websearch`; `browse_*`/MCP tools are opt-in (`toolOutputGuard.tools` accepts
+  trailing-`*` prefixes).
 - Screenshots and binary attachments are files plus a path, never base64 in
   context.
 - `execute` (Code Mode) is not capped by the guard: limit the result in the script
   itself — return a summary and a path, not hundreds of kilobytes of raw JSON.
+  Above `toolOutputGuard.advisoryChars` (default 50k) `read`, `execute` and
+  `subagent` get one advisory note per tool and session — the output itself is
+  never changed.
 - `read`, `write`, `edit` and the kit's own tools are not capped: they have their
   own contract, and losing content breaks the work.
+- The **session output budget** (`toolOutputGuard.maxCharsPerSession`, default 0
+  = off) counts every completed tool result. `sessionMode: "note"` queues one
+  note; `"stop"` also refuses expensive tools until the slice is closed. The
+  default config stays note-only and off.
+- Reading a cap file back into context is counted (`stubReads`): prefer
+  `limit`/`offset` or the original tool with a filter.
 
 ## 5. State in files
 
@@ -110,7 +121,7 @@ the number of small steps.
 | Estimated prompt (median) | ≤ 150k | `tools.orch_uni.session_stats` |
 | Compactions per slice | ≤ 1 | `tools.orch_uni.session_stats` |
 | Tools per turn (`toolCalls/requests`, reported as `toolsPerTurn`) | ≥ 2 | `tools.orch_uni.session_stats` |
-| Share of capped outputs among the tool's calls (`toolOutputsCappedByTool.shell / toolCallsByTool.shell`; likewise `bash`, `webfetch`) | < 5% | `tools.orch_uni.session_stats` |
+| Share of capped outputs among the tool's calls (`toolOutputsCappedByTool.shell / toolCallsByTool.shell`; likewise `bash`, `webfetch`, `grep`, `websearch`) | < 5% | `tools.orch_uni.session_stats` |
 | Handoff at slice end | present | working tree |
 
 `tools.orch_uni.session_stats` reports the current plugin instance's counters merged
@@ -176,7 +187,10 @@ Configuration (defaults):
     "enabled": true,
     "maxChars": 20000,
     "headChars": 4000,
-    "tools": ["shell", "bash", "webfetch"]
+    "maxCharsPerSession": 0,
+    "sessionMode": "note",
+    "advisoryChars": 50000,
+    "tools": ["shell", "bash", "webfetch", "grep", "websearch"]
   }
 }
 ```
@@ -184,28 +198,36 @@ Configuration (defaults):
 `maxCompactions: 0` disables the compaction limit. `guard.toolOutputEnabled` is
 `true` only when the private root exists **and** the effective tool list is not
 empty; `guard.toolOutputTools` is that list (normalized, protected and kit names
-removed) and `guard.unkeyedCalls` counts hook calls without a non-empty
-`sessionID` (such input is dropped, not bucketed under `""`). An empty `tools`
-list — explicit or after every entry was rejected — disables capping with a
-warning. Accepted limits: a session directory `s-<uuid>` lives until the plugin
-unloads — it is removed neither on `session.deleted` nor after a refused cap
-(a readonly result, for example) and is released with the root; lone-surrogate
-normalization relies on ES2024 `String.prototype.isWellFormed`/`toWellFormed`
-(the minimum runtime version is not pinned in `engines`, so on an old runtime the
-cap degrades fail-open: `errors` +1, the result is untouched).
+removed, trailing-`*` prefixes kept) and `guard.unkeyedCalls` counts hook calls
+without a non-empty `sessionID` (such input is dropped, not bucketed under `""`).
+An empty `tools` list — explicit or after every entry was rejected — disables
+capping with a warning. Accepted limits: a session directory `s-<uuid>` lives
+until the plugin unloads — it is removed neither on `session.deleted` nor after a
+refused cap (a readonly result, for example) and is released with the root;
+lone-surrogate normalization relies on ES2024
+`String.prototype.isWellFormed`/`toWellFormed` (the minimum runtime version is not
+pinned in `engines`, so on an old runtime the cap degrades fail-open: `errors` +1,
+the result is untouched).
 In the counters, `toolCalls`
 and the per-tool counters include nested Code Mode calls, and `outputCharsSaved`
-is an upper estimate in characters (the injected stub is subtracted).
-`toolCallsByTool` and `toolOutputsCappedByTool` split calls and capped outputs by
-the normalized tool name (namespace stripped, lower-case). Duplicate compaction
-events are counted once only when the host supplies `event.id` or a durable
-position; without either identity a re-delivered event may be counted again
-(fail-open in the direction of counting).
+is an upper estimate in characters (the injected stub is subtracted);
+`outputCharsSavedEstimate` is the same value. `toolOutputChars` /
+`toolOutputCharsByTool` count every completed result, `toolInputCharsByTool`
+counts argument characters when the payload carries them,
+`toolOutputAdvisories` / `toolOutputAdvisoryByTool` count protected-tool notes and
+`stubReads` / `stubReadByTool` count reads of a capped path (by the producing
+tool). `toolCallsByTool` and `toolOutputsCappedByTool` split calls and capped
+outputs by the normalized tool name (namespace stripped, lower-case). Duplicate
+compaction events are counted once only when the host supplies `event.id` or a
+durable position; without either identity a re-delivered event may be counted
+again (fail-open in the direction of counting).
 
 The guard is fail-open: a hook error neither breaks the request nor corrupts the
 tool result. It writes nothing to the working tree (except when `TMPDIR` points
-inside the workspace — see above) and blocks nothing — it only reminds and caps
-output. Either part can be disabled with its `enabled` flag.
+inside the workspace — see above). By default it only reminds and caps output;
+only an explicit `sessionGuard.hardStopMode: "block"|"handoff"` or
+`toolOutputGuard.sessionMode: "stop"` refuses tool calls. Either part can be
+disabled with its `enabled` flag.
 
 ## Handoff template
 

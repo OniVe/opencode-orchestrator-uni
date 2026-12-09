@@ -191,7 +191,7 @@ not_verified: <...>
 
 Before/after the same task in separate sessions:
 
-1. `tools.orch_uni.session_stats`: `promptTokensLast/Max/Median`, `toolCallsByTool.read/grep/shell`, `toolCalls`, `toolsPerTurn`.
+1. `tools.orch_uni.session_stats`: `promptTokensLast/Max/Median`, `toolCallsByTool.read/grep/shell`, `toolCalls`, `toolsPerTurn`, `toolOutputChars`/`toolOutputCharsByTool`, `toolOutputAdvisories` and `stubReads` (output volume and read-backs, not just call counts).
 2. Root and subagent session tokens (`tools.orch_uni.sessions`): the brief must not shift the whole volume onto the children.
 3. Goal: fewer `read/grep/shell` calls by the root and fewer root prompt tokens at the same brief quality.
 4. Routing: a narrow task — no child sessions; a broad task — one child with a brief ≤80 lines.

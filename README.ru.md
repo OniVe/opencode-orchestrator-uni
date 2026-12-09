@@ -161,7 +161,12 @@ opencode service restart
   Предупреждения покрывают kit- и host-агентов (`general`, `explore`) во время
   запроса; модель не переписывается. По умолчанию:
   `{ enabled: true, maxVariantAgents: ["orchestrator", "arbiter", "redteam"] }`.
-- `toolOutputGuard` — урезает большие выводы `shell`/`bash`/`webfetch`.
+- `toolOutputGuard` — урезает большие выводы `shell`/`bash`/`webfetch`/`grep`/
+  `websearch` (точные имена и prefix-шаблоны `browse_*`/`mcp.*` настраиваются),
+  считает каждый завершённый вывод в opt-in бюджете сессии
+  (`maxCharsPerSession`, по умолчанию `0` = выключен; `sessionMode: "note" |
+  "stop"`, по умолчанию `"note"`) и ставит один advisory на protected-вывод
+  `read`/`execute`/`subagent` выше `advisoryChars` (по умолчанию 50000).
 - `auditBudget` — одно мягкое напоминание `empiric`/`invariant` на 150
   tool-вызовов; инструменты не блокирует. `includeHostAgents: true` (по
   умолчанию `false`) добавляет `general`/`explore`/`fix-runner`. По умолчанию:

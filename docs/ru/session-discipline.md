@@ -73,12 +73,23 @@
 ## 4. Вывод инструментов
 
 - Всё, что больше 20k символов, — в файл; в контекст идёт голова (4k) и путь.
-  Это делает guard автоматически для `shell`, `bash`, `webfetch`.
+  Это делает guard автоматически для `shell`, `bash`, `webfetch`, `grep` и
+  `websearch`; `browse_*`/MCP включаются конфигом (`toolOutputGuard.tools`
+  принимает prefix-шаблоны с хвостовым `*`).
 - Скриншоты и бинарные вложения — файлом и путём, не base64 в контексте.
 - `execute` (Code Mode) guard не режет: ограничивай результат в самом скрипте —
-  возвращай сводку и путь, а не сырой JSON на сотни килобайт.
+  возвращай сводку и путь, а не сырой JSON на сотни килобайт. Выше
+  `toolOutputGuard.advisoryChars` (по умолчанию 50k) `read`, `execute` и
+  `subagent` получают один advisory-note на инструмент и сессию — сам вывод не
+  меняется.
 - `read`, `write`, `edit` и инструменты комплекта не урезаются: у них свой
   контракт, и потеря содержимого ломает работу.
+- **Бюджет вывода сессии** (`toolOutputGuard.maxCharsPerSession`, по умолчанию 0
+  = выключен) считает каждый завершённый вывод. `sessionMode: "note"` ставит один
+  note; `"stop"` дополнительно отклоняет дорогие инструменты до закрытия среза.
+  Дефолтный конфиг остаётся note-only и выключенным.
+- Чтение cap-файла обратно в контекст считается (`stubReads`): предпочитай
+  `limit`/`offset` или исходный инструмент с фильтром.
 
 ## 5. Состояние в файлах
 
@@ -108,7 +119,7 @@
 | Оценка промпта (медиана) | ≤ 150k | `tools.orch_uni.session_stats` |
 | Компакций на срез | ≤ 1 | `tools.orch_uni.session_stats` |
 | Инструментов на ход (`toolCalls/requests`, он же `toolsPerTurn`) | ≥ 2 | `tools.orch_uni.session_stats` |
-| Доля урезанных выводов среди вызовов инструмента (`toolOutputsCappedByTool.shell / toolCallsByTool.shell`; так же `bash`, `webfetch`) | < 5% | `tools.orch_uni.session_stats` |
+| Доля урезанных выводов среди вызовов инструмента (`toolOutputsCappedByTool.shell / toolCallsByTool.shell`; так же `bash`, `webfetch`, `grep`, `websearch`) | < 5% | `tools.orch_uni.session_stats` |
 | Handoff в конце среза | есть | рабочее дерево |
 
 `tools.orch_uni.session_stats` отдаёт счётчики текущего инстанса, слитые с
@@ -172,7 +183,10 @@ Guard — это хуки плагина и подписка на события
     "enabled": true,
     "maxChars": 20000,
     "headChars": 4000,
-    "tools": ["shell", "bash", "webfetch"]
+    "maxCharsPerSession": 0,
+    "sessionMode": "note",
+    "advisoryChars": 50000,
+    "tools": ["shell", "bash", "webfetch", "grep", "websearch"]
   }
 }
 ```
@@ -180,7 +194,8 @@ Guard — это хуки плагина и подписка на события
 `maxCompactions: 0` отключает лимит компакций. `guard.toolOutputEnabled` равен
 `true` только когда приватный корень создан **и** эффективный список инструментов
 непуст; `guard.toolOutputTools` — этот список (после нормализации и отбрасывания
-защищённых и kit-имён), `guard.unkeyedCalls` — число вызовов хуков без непустого
+защищённых и kit-имён, prefix-шаблоны с `*` сохраняются), `guard.unkeyedCalls` —
+число вызовов хуков без непустого
 `sessionID` (такой ввод отбрасывается, а не сливается в бакет `""`). Пустой
 `tools` — явный или после отбрасывания всех имён — выключает кап с warning.
 Принятые ограничения: каталог сессии `s-<uuid>` живёт до выгрузки плагина — он не
@@ -191,7 +206,13 @@ surrogate опирается на ES2024 `String.prototype.isWellFormed`/`toWell
 деградирует fail-open: `errors` +1, результат не тронут).
 В счётчиках `toolCalls` и
 per-tool счётчики включают вложенные вызовы Code Mode, а `outputCharsSaved` —
-верхняя оценка в символах (внедрённая заглушка вычитается). `toolCallsByTool` и
+верхняя оценка в символах (внедрённая заглушка вычитается);
+`outputCharsSavedEstimate` — то же значение. `toolOutputChars` /
+`toolOutputCharsByTool` считают каждый завершённый результат,
+`toolInputCharsByTool` — символы аргументов, когда они есть в payload,
+`toolOutputAdvisories` / `toolOutputAdvisoryByTool` — advisory protected-инструментов,
+`stubReads` / `stubReadByTool` — чтения cap-пути (по инструменту-источнику).
+`toolCallsByTool` и
 `toolOutputsCappedByTool` разносят вызовы и урезанные выводы по нормализованному
 имени инструмента (namespace снят, регистр нижний). Дубликаты событий компакции
 считаются один раз только при наличии `event.id` или durable-позиции; без
@@ -200,8 +221,9 @@ identity повторная доставка может пересчитать �
 
 Guard fail-open: ошибка хука не ломает запрос и не портит результат инструмента.
 Он не пишет в рабочее дерево (кроме случая `TMPDIR` внутри воркспейса — см.
-выше) и не блокирует действия — только напоминает и урезает вывод. Отключить
-можно любым из флагов `enabled`.
+выше). По умолчанию он только напоминает и урезает вывод; вызовы инструментов
+отклоняются только при явном `sessionGuard.hardStopMode: "block"|"handoff"` или
+`toolOutputGuard.sessionMode: "stop"`. Отключить можно любым из флагов `enabled`.
 
 ## Шаблон handoff
 

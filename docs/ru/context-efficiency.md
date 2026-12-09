@@ -191,7 +191,7 @@ not_verified: <...>
 
 До/после одной и той же задачи в отдельных сессиях:
 
-1. `tools.orch_uni.session_stats`: `promptTokensLast/Max/Median`, `toolCallsByTool.read/grep/shell`, `toolCalls`, `toolsPerTurn`.
+1. `tools.orch_uni.session_stats`: `promptTokensLast/Max/Median`, `toolCallsByTool.read/grep/shell`, `toolCalls`, `toolsPerTurn`, `toolOutputChars`/`toolOutputCharsByTool`, `toolOutputAdvisories` и `stubReads` (объём вывода и read-back, а не только число вызовов).
 2. Токены root-сессии и субагентов (`tools.orch_uni.sessions`): бриф не должен перекладывать весь объём в детей.
 3. Цель: меньше `read/grep/shell` у root и меньше prompt-токенов root при том же качестве брифа.
 4. Маршрутизация: узкая задача — без child-сессий; широкая — один child с брифом ≤80 строк.
