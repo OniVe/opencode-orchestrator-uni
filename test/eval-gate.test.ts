@@ -10,6 +10,7 @@ import {
   gateCompleteness,
   gateFailures,
   gateProvenanceFailures,
+  gateRunScopeFailures,
 } from "../eval/gate"
 
 const KIT_ROOT = path.resolve(import.meta.dir, "..")
@@ -280,24 +281,39 @@ describe("eval gate: exact baseline coverage (D1)", () => {
 
   test("exact 2/2 coverage passes with no failure and no warning", () => {
     expect(gateBaselineCoverage(BASELINE, BASELINE)).toEqual({ failures: [], warnings: [] })
+    expect(gateRunScopeFailures(2, 2, false, BASELINE, BASELINE)).toEqual({ failures: [], warnings: [] })
   })
 
   test("a current subset 1/2 fails by default with the missing baseline cell", () => {
     const coverage = gateBaselineCoverage(BASELINE, ["csv-split-line::empiric"])
     expect(coverage.warnings).toEqual([])
     expect(coverage.failures).toEqual(["baseline cell csv-split-line::invariant was not executed"])
+    // The gate scope composes completeness and coverage: a 1-case invocation
+    // covers its own plan but not the baseline, so the same cell fails it.
+    expect(gateRunScopeFailures(1, 1, false, BASELINE, ["csv-split-line::empiric"])).toEqual({
+      failures: ["baseline cell csv-split-line::invariant was not executed"],
+      warnings: [],
+    })
   })
 
   test("--allow-subset turns the missing cells into a warning; metrics may pass", () => {
     const coverage = gateBaselineCoverage(BASELINE, ["csv-split-line::empiric"], true)
     expect(coverage.failures).toEqual([])
     expect(coverage.warnings).toEqual(["baseline cells not executed: csv-split-line::invariant"])
+    expect(gateRunScopeFailures(1, 1, false, BASELINE, ["csv-split-line::empiric"], true)).toEqual({
+      failures: [],
+      warnings: ["baseline cells not executed: csv-split-line::invariant"],
+    })
     // The subset itself is not a metric regression: the warning is the only trace.
     expect(aggregateGateRuns([cell()], [cell()])).toEqual([])
   })
 
   test("an extra current cell is not coverage drift; the pair rule still fails it", () => {
     expect(gateBaselineCoverage([BASELINE[0]!], [...BASELINE, "merge-intervals::empiric"])).toEqual({
+      failures: [],
+      warnings: [],
+    })
+    expect(gateRunScopeFailures(2, 2, false, [BASELINE[0]!], [...BASELINE, "merge-intervals::empiric"])).toEqual({
       failures: [],
       warnings: [],
     })
@@ -310,6 +326,9 @@ describe("eval gate: exact baseline coverage (D1)", () => {
   test("a budget stop stays a completeness failure regardless of coverage", () => {
     expect(gateBaselineCoverage(BASELINE, BASELINE).failures).toEqual([])
     expect(gateCompleteness(2, 2, true).some((line) => line.includes("бюджет"))).toBe(true)
+    expect(gateRunScopeFailures(2, 2, true, BASELINE, BASELINE).failures.some((line) => line.includes("бюджет"))).toBe(
+      true,
+    )
   })
 })
 

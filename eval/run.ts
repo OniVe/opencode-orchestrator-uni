@@ -31,9 +31,9 @@ import {
   aggregateGateRuns,
   aggregateRuns,
   type GateRun,
-  gateBaselineCoverage,
   gateCompleteness,
   gateProvenanceFailures,
+  gateRunScopeFailures,
 } from "./gate"
 import type { CaseManifest, MatchResult } from "./matcher"
 import { mdTable, type ReportComparison, type ReportSummary, renderRunReport, runTableRows } from "./report"
@@ -898,7 +898,13 @@ async function main(): Promise<void> {
     // otherwise pass; the baseline key set makes the skipped cells explicit.
     const baselineCells = aggregateRuns((baseline.runs ?? []).map(toGateRun))
     const currentCells = aggregateRuns(records.map(toGateRun))
-    const coverage = gateBaselineCoverage(
+    // A gate over a subset compares a partial run: a budget stop or any missing
+    // planned cell (cases × roles × repeats) fails even when the measured cells
+    // look fine; the baseline key set catches cells this invocation never planned.
+    const scope = gateRunScopeFailures(
+      jobs.length,
+      records.length,
+      totals.budgetExceeded,
       baselineCells.map((run) => `${run.case}::${run.role}`),
       currentCells.map((run) => `${run.case}::${run.role}`),
       options.allowSubset,
@@ -906,20 +912,16 @@ async function main(): Promise<void> {
     const failures = [
       ...aggregateGateRuns(records.map(toGateRun), (baseline.runs ?? []).map(toGateRun)),
       ...provenanceCheck.failures,
-      ...coverage.failures,
-      // A gate over a subset compares a partial run: a budget stop or any
-      // missing planned cell (cases × roles × repeats) fails even when the
-      // measured cells look fine.
-      ...gateCompleteness(jobs.length, records.length, totals.budgetExceeded),
+      ...scope.failures,
     ]
     for (const warning of provenanceCheck.warnings) console.log(`provenance warning: ${warning}`)
-    for (const warning of coverage.warnings) console.log(`coverage warning: ${warning}`)
+    for (const warning of scope.warnings) console.log(`coverage warning: ${warning}`)
     if (failures.length === 0) {
       const warningParts: string[] = []
       if (provenanceCheck.warnings.length > 0) {
         warningParts.push(`provenance warning: ${provenanceCheck.warnings.join("; ")}`)
       }
-      if (coverage.warnings.length > 0) warningParts.push(`coverage warning: ${coverage.warnings.join("; ")}`)
+      if (scope.warnings.length > 0) warningParts.push(`coverage warning: ${scope.warnings.join("; ")}`)
       console.log(`gate: PASS${warningParts.length > 0 ? ` (${warningParts.join("; ")})` : ""}`)
     } else {
       console.log(`gate: FAIL (${failures.length})`)

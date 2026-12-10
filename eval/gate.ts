@@ -105,6 +105,27 @@ export function gateBaselineCoverage(
   return { failures: missing.map((cell) => `baseline cell ${cell} was not executed`), warnings: [] }
 }
 
+/**
+ * Scope checks of one `--gate` run: the run must cover its own plan
+ * (`gateCompleteness`) and every cell of the baseline (`gateBaselineCoverage`).
+ * `run.ts` feeds this helper, so the wiring of both rules is covered by the
+ * tests: dropping the coverage half is a test failure, not just a missing line.
+ */
+export function gateRunScopeFailures(
+  planned: number,
+  executed: number,
+  budgetExceeded: boolean,
+  baselineCells: readonly string[],
+  currentCells: readonly string[],
+  allowSubset = false,
+): BaselineCoverage {
+  const coverage = gateBaselineCoverage(baselineCells, currentCells, allowSubset)
+  return {
+    failures: [...gateCompleteness(planned, executed, budgetExceeded), ...coverage.failures],
+    warnings: coverage.warnings,
+  }
+}
+
 /** Plain-object view of an unknown provenance block (arrays and primitives are rejected). */
 function provenanceRecord(value: unknown): Record<string, unknown> | undefined {
   return typeof value === "object" && value !== null && !Array.isArray(value)
