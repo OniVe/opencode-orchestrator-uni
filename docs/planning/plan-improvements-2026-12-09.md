@@ -3,7 +3,7 @@
 - Дата: 2026-12-09
 - База: `324de05` (= tag `v0.10.0`), npm latest `0.10.0`
 - Основание: критический разбор проекта (сессия 2026-12-09)
-- Статус: W1–W9a и W8a–W8b-4 реализованы и проверены; W8c (runtime hooks), W6b-внешний-оракул и W9b benchmark — следующие срезы (см. `docs/planning/handoff-2026-12-09.md`)
+- Статус: W1–W9a, W8a–W8b-4, W6b external oracle и audit-loop реализованы; финальная пара `empiric ∥ invariant` — `ready` без MAJOR. Остаются W8c (runtime hooks), W9b benchmark, live CI auth и owner-решения по мержу/релизу (см. `docs/planning/handoff-2026-12-09.md`)
 
 ## 1. Цель
 
