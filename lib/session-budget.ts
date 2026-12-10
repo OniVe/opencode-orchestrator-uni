@@ -65,13 +65,13 @@
  * `partial` view.
  */
 import { randomUUID } from "node:crypto"
-import { lstat, mkdir, mkdtemp, readdir, realpath, rm, stat, writeFile } from "node:fs/promises"
+import { realpath, rm } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import path from "node:path"
 import type { Plugin } from "@opencode/plugin"
-import { decideArtifactShape } from "./artifact-path"
 import type { EventJournal } from "./event-journal"
 import type { Locale } from "./locale"
+import { ADVISORY_TOOLS, classifyHardStopTool, isAbsoluteToolPath, toolInputPath } from "./session-budget-hardstop"
 import {
   boundedDrain,
   boundedSessionGet,
@@ -140,11 +140,32 @@ import {
   stubReadText,
   tentativeCompactionText,
 } from "./session-budget-text"
+import {
+  assertPrivateRoot,
+  boundSessionDirectories,
+  cappedContent,
+  cappedStub,
+  createPrivateOutputRoot,
+  headOf,
+  registerActiveOutputRoots,
+  removeFileQuietly,
+  sessionOutputDirectory,
+  sweepStaleOutputRoots,
+  type ToolContent,
+  toolResultText,
+  unregisterActiveOutputRoots,
+  wellFormed,
+  writeCappedOutput,
+} from "./session-budget-tool-output"
 import { encodeStorageKeySegment } from "./storage-keys"
 import { withStorageLock } from "./storage-lock"
 import { addSaturated, asRecord, errorMessage } from "./util"
-import { decideEdit } from "./write-guard"
 
+export {
+  classifyHardStopTool,
+  isHardStopArtifactPath,
+  isHardStopWriterTool,
+} from "./session-budget-hardstop"
 export { DEFAULT_SESSION_GET_TIMEOUT_MS } from "./session-budget-host"
 export type {
   AuditBudgetConfig,
@@ -179,6 +200,12 @@ export type {
   SessionUsageSource,
   SessionUsageTokens,
 } from "./session-budget-state"
+export {
+  DEFAULT_OUTPUT_ROOT_MAX_AGE_MS,
+  OUTPUT_ROOT_PREFIX,
+  sweepStaleOutputRoots,
+  toolResultText,
+} from "./session-budget-tool-output"
 
 /** The guard's live wiring state, as exposed by `tools.orch_uni.session_stats`. */
 export interface SessionBudgetGuard {
@@ -418,212 +445,6 @@ async function settleTerminalUsage(
   if (usage.source === "steps") usage.sawIncomplete = true
 }
 
-/** Tools whose large outputs only get an advisory (their contract forbids capping). */
-const ADVISORY_TOOLS: ReadonlySet<string> = new Set(["read", "execute", "subagent"])
-
-/** Tools refused under `hardStopMode: "block"|"handoff"` (normalized names). */
-const HARD_STOP_TOOLS: ReadonlySet<string> = new Set(["shell", "bash", "read", "execute", "subagent"])
-
-/** Write-like tools whose path may still be an allowed artifact. */
-const HARD_STOP_WRITERS: ReadonlySet<string> = new Set(["write", "edit", "patch", "apply_patch"])
-
-/** `apply_patch` carries the destination inside the patch text: never inspectable, always refused. */
-const HARD_STOP_PATCH_TOOL = "apply_patch"
-
-/** Input keys that carry a write destination in the host builds seen so far. */
-const TOOL_PATH_KEYS = [
-  "filePath",
-  "file_path",
-  "filepath",
-  "path",
-  "filename",
-  "file",
-  "target",
-  "destination",
-] as const
-
-interface HardStopDecision {
-  readonly action: "allow" | "block"
-  /** Normalized tool name for diagnostics. */
-  readonly tool: string
-  /** A write-like call without a determinable path: allowed fail-open, counted. */
-  readonly unknownPath: boolean
-}
-
-/** First non-empty path-like string in a tool input; `undefined` when the shape is unknown. */
-function toolInputPath(input: unknown): string | undefined {
-  const record = asRecord(input)
-  if (record === undefined) return undefined
-  for (const key of TOOL_PATH_KEYS) {
-    const value = record[key]
-    if (typeof value === "string" && value.trim() !== "") return value
-  }
-  return undefined
-}
-
-/**
- * `true` when `candidate` is one of the artifact paths the agent needs for a
- * handoff. The decision reuses the write guard's path rules, so the hard stop
- * and the orchestrator's artifact-only edit contract cannot drift (reports,
- * planning Markdown under docs, `audit-*` locations, root case/risks/handoff/
- * decisions/state files, Windows case/trailing-dot folding).
- */
-export function isHardStopArtifactPath(candidate: string, locationDirectory: string): boolean {
-  const raw = candidate.trim()
-  if (raw === "") return false
-  return decideEdit(raw, locationDirectory) === "allow"
-}
-
-/** MCP/browse tool names are expensive: any external resource call is refused. */
-function isMcpOrBrowseTool(raw: string, normalized: string, mcpServers: readonly string[] = []): boolean {
-  if (normalized === "browse" || normalized.startsWith("browse_") || normalized.startsWith("browse.")) return true
-  if (raw === "browse" || raw.startsWith("browse_") || raw.startsWith("browse.")) return true
-  if (raw.startsWith("mcp.") || raw.startsWith("mcp_") || raw.startsWith("mcp__")) return true
-  if (raw.includes("__mcp__") || raw.includes(".mcp.")) return true
-  // OpenCode names an MCP tool `<server>_<tool>` (characters outside
-  // [A-Za-z0-9_-] are normalized to `_`); a configured server prefix catches
-  // names that do not carry `mcp` themselves.
-  return mcpServers.some((server) => server !== "" && raw.startsWith(`${server}_`))
-}
-
-/** `true` for write-like tools whose destination decides allow vs block under a hard stop. */
-export function isHardStopWriterTool(tool: string): boolean {
-  return HARD_STOP_WRITERS.has(normalizeToolName(tool.trim().toLowerCase()))
-}
-
-/**
- * Classify one tool call for the hard-stop policy. Kit tools, `question` and
- * artifact writes stay available so the agent can close the slice; expensive
- * local tools and every MCP/browse call are refused. Every other tool that
- * carries a path-like input is treated as a writer (fail-closed): the path must
- * be an artifact path. `apply_patch` cannot expose its destination and is
- * refused; the handoff goes through `write`. A write-like call whose path cannot
- * be determined at all is allowed fail-open and marked `unknownPath` (never
- * silently blocked).
- *
- * `locationKnown: false` means the bounded `session.get` location lookup failed
- * (moved/unreadable session): an absolute path is then checked by artifact shape
- * only and marked `unknownPath` (fail-open, counted in `hardStopUnknown`), so a
- * handoff in the moved location is not blocked by a lookup failure. Without the
- * session location only an artifact **location** qualifies (`reports/`,
- * `audit-*`, `docs/planning/*.md`) or an artifact file at the root of the
- * fallback location; `..` segments and artifact file names elsewhere are
- * refused because their location cannot be proven.
- */
-export function classifyHardStopTool(
-  tool: string,
-  input: unknown,
-  locationDirectory: string,
-  mcpServers: readonly string[] = [],
-  locationKnown = true,
-): HardStopDecision {
-  const raw = tool.trim().toLowerCase()
-  const name = normalizeToolName(raw)
-  if (raw.startsWith("orch_uni") || name.startsWith("orch_uni")) {
-    return { action: "allow", tool: name, unknownPath: false }
-  }
-  if (raw === "question" || name === "question") return { action: "allow", tool: name, unknownPath: false }
-  if (name === HARD_STOP_PATCH_TOOL) return { action: "block", tool: name, unknownPath: false }
-  const candidate = toolInputPath(input)
-  if (HARD_STOP_WRITERS.has(name)) {
-    if (candidate === undefined) return { action: "allow", tool: name, unknownPath: true }
-    return { tool: name, ...hardStopPathDecision(candidate, locationDirectory, locationKnown) }
-  }
-  if (HARD_STOP_TOOLS.has(name)) return { action: "block", tool: name, unknownPath: false }
-  if (isMcpOrBrowseTool(raw, name, mcpServers)) return { action: "block", tool: name, unknownPath: false }
-  // Unknown tools are not trusted to be read-only: a path-bearing call is a
-  // write-like candidate for the artifact gate (fail-closed); without a path the
-  // old fail-open allow stands.
-  if (candidate !== undefined) {
-    return { tool: name, ...hardStopPathDecision(candidate, locationDirectory, locationKnown) }
-  }
-  return { action: "allow", tool: name, unknownPath: false }
-}
-
-/** POSIX root or a Windows drive path (mirrors the write guard's `isAbsolute`). */
-function isAbsoluteToolPath(candidate: string): boolean {
-  const normalized = candidate.replaceAll("\\", "/")
-  return normalized.startsWith("/") || /^[A-Za-z]:\//.test(normalized)
-}
-
-/**
- * Artifact shape of an absolute path without a trusted session location (the
- * lookup failed and the setup location is the fallback).
- *
- * A candidate inside the fallback location is the write guard's own boundary:
- * the exact `decideEdit` contract decides there, so `reports/handoff.md` stays
- * writable even when the fallback path itself contains `src`
- * (`D:/src/myproject/reports/handoff.md`), while `src/reports/x` is refused. An
- * artifact file at the root of the fallback location (`state.md`) is allowed by
- * the same contract. A path outside it (a moved session) is checked by shape
- * only (`decideArtifactShape`). A `..` segment is refused outright:
- * `reports/../src/x.ts` names a source file while carrying an artifact
- * directory in front; a `.. `-style segment is refused for the same reason
- * (the host may resolve it as a parent link). This is the fail-open branch for a moved session: the
- * write guard still applies its own boundary, and the degraded allow is counted
- * in `hardStopUnknown`.
- */
-function isArtifactShapedAbsolutePath(candidate: string, locationDirectory: string): boolean {
-  const normalized = candidate.replaceAll("\\", "/")
-  if (normalized.split("/").includes("..")) return false
-  // The fallback location is the trusted boundary: inside it the write guard's
-  // exact contract applies (`reports/**` allowed, `src/reports/**` refused).
-  if (isInside(locationDirectory, candidate)) return isHardStopArtifactPath(candidate, locationDirectory)
-  if (decideArtifactShape(normalized, process.platform)) return true
-  // No artifact shape: a bare artifact file elsewhere (`src/state.md`, an
-  // external `state.md`) says nothing about its directory; the write guard's
-  // boundary decides and denies a path outside the fallback location.
-  return isHardStopArtifactPath(candidate, locationDirectory)
-}
-
-/** Path decision shared by known writers and path-bearing unknown tools. */
-function hardStopPathDecision(
-  candidate: string,
-  locationDirectory: string,
-  locationKnown: boolean,
-): Pick<HardStopDecision, "action" | "unknownPath"> {
-  if (!locationKnown && isAbsoluteToolPath(candidate)) {
-    return isArtifactShapedAbsolutePath(candidate, locationDirectory)
-      ? { action: "allow", unknownPath: true }
-      : { action: "block", unknownPath: false }
-  }
-  return { action: isHardStopArtifactPath(candidate, locationDirectory) ? "allow" : "block", unknownPath: false }
-}
-
-interface ToolContentText {
-  readonly type: "text"
-  readonly text: string
-}
-
-interface ToolContentFile {
-  readonly type: "file"
-  readonly uri: string
-  readonly mime: string
-  readonly name?: string
-}
-
-type ToolContent = ToolContentText | ToolContentFile
-
-/** Model-facing text of a tool result: a string or the text parts of an array. */
-export function toolResultText(content: string | ReadonlyArray<ToolContent> | undefined): string {
-  if (typeof content === "string") return content
-  if (!Array.isArray(content)) return ""
-  return content
-    .filter((part): part is ToolContentText => part.type === "text")
-    .map((part) => part.text)
-    .join("\n")
-}
-
-/** Replace the model-facing text, keeping file parts (images, attachments) intact. */
-function cappedContent(
-  content: string | ReadonlyArray<ToolContent>,
-  stub: string,
-): string | ReadonlyArray<ToolContent> {
-  if (typeof content === "string") return stub
-  const files = content.filter((part): part is ToolContentFile => part.type === "file")
-  return [{ type: "text", text: stub }, ...files]
-}
-
 /**
  * Characters of a tool's input arguments. `undefined` when the payload carries
  * no input at all; a hostile/cyclic value is also treated as unavailable
@@ -685,300 +506,11 @@ function cappedPathReadBack(state: MutableCounters, input: unknown): string | un
 }
 
 /**
- * Prefix of the private root; `mkdtemp` appends its own random suffix. The PID
- * is part of the name so a sweep can tell a live process from a crashed one.
- */
-export const OUTPUT_ROOT_PREFIX = "opencode-tool-output-"
-
-/** Default setup sweep age: roots older than 24 hours and owned by a dead instance. */
-export const DEFAULT_OUTPUT_ROOT_MAX_AGE_MS = 24 * 60 * 60 * 1000
-
-/** Platform-folded absolute key of one private root (registry and sweep compare it). */
-function outputRootKey(root: string): string {
-  const resolved = path.resolve(root)
-  return process.platform === "win32" ? resolved.toLowerCase() : resolved
-}
-
-/**
- * Roots created by live plugin instances **in this process**. A PID cannot tell
- * two instances of the same process apart (independent locations each get their
- * own instance), so the sweep consults this registry: a root stays while its
- * instance is live, and cleanup unregisters it. Without the registry a 24h-old
- * root of a second live instance would be swept as a leftover.
- */
-const ACTIVE_OUTPUT_ROOTS = new Set<string>()
-
-/** Register the roots of a live instance; returns the keys cleanup must unregister. */
-function registerActiveOutputRoots(...roots: readonly string[]): string[] {
-  const keys: string[] = []
-  for (const root of roots) {
-    const key = outputRootKey(root)
-    ACTIVE_OUTPUT_ROOTS.add(key)
-    keys.push(key)
-  }
-  return keys
-}
-
-function unregisterActiveOutputRoots(keys: readonly string[]): void {
-  for (const key of keys) ACTIVE_OUTPUT_ROOTS.delete(key)
-}
-
-/** Summary of one setup sweep; paths are bare names inside `os.tmpdir()`. */
-export interface OutputRootSweepResult {
-  readonly scanned: number
-  readonly removed: readonly string[]
-  readonly kept: number
-  readonly failed: readonly string[]
-  /** Set when the temp directory itself could not be listed. */
-  readonly readError?: string
-}
-
-export interface OutputRootSweepOptions {
-  /** Directory to scan; defaults to `os.tmpdir()`. */
-  readonly directory?: string
-  /** Root just created by this instance; never removed. */
-  readonly currentRoot?: string
-  /** Age above which an unowned root is stale; `0` disables the sweep. */
-  readonly maxAgeMs?: number
-  /** Clock seam for tests. */
-  readonly now?: number
-  /** Liveness seam for tests; production uses `process.kill(pid, 0)`. */
-  readonly isProcessAlive?: (pid: number) => boolean
-}
-
-/** PID encoded in a root name (`opencode-tool-output-<pid>-<random>`), if any. */
-function outputRootPid(name: string): number | undefined {
-  const match = /^opencode-tool-output-(\d+)-/.exec(name)
-  if (match === null) return undefined
-  const pid = Number(match[1])
-  return Number.isSafeInteger(pid) && pid > 0 ? pid : undefined
-}
-
-/**
- * `process.kill(pid, 0)` is the portable liveness probe on POSIX and Windows.
- * `EPERM` means the process exists but is not signalable by us: treat it as live
- * (a later sweep must not delete its root).
- */
-function isProcessAlive(pid: number): boolean {
-  try {
-    process.kill(pid, 0)
-    return true
-  } catch (error) {
-    return (error as NodeJS.ErrnoException).code === "EPERM"
-  }
-}
-
-/**
- * Remove stale private roots at setup. Only direct children of `os.tmpdir()`
- * whose name starts with `opencode-tool-output-` are considered; symlinks and
- * junctions are skipped (never dereferenced), a root owned by another live PID is
- * kept whatever its age, and a root registered by a live instance of this
- * process (the current one included) is always kept. A root carrying this
- * process's PID but not registered as active is a leftover of an earlier
- * instance: it is swept once it is older than the limit (the same rule as any
- * other dead owner). Failures are reported per name, never thrown: a leftover
- * temp directory must not break setup.
- */
-export async function sweepStaleOutputRoots(options: OutputRootSweepOptions = {}): Promise<OutputRootSweepResult> {
-  const maxAgeMs = options.maxAgeMs ?? DEFAULT_OUTPUT_ROOT_MAX_AGE_MS
-  if (!Number.isFinite(maxAgeMs) || maxAgeMs <= 0) return { scanned: 0, removed: [], kept: 0, failed: [] }
-  const directory = options.directory ?? tmpdir()
-  const now = options.now ?? Date.now()
-  const alive = options.isProcessAlive ?? isProcessAlive
-  const current = options.currentRoot === undefined ? undefined : path.resolve(options.currentRoot)
-  const removed: string[] = []
-  const failed: string[] = []
-  let scanned = 0
-  let kept = 0
-
-  const entries = await readdir(directory, { withFileTypes: true }).catch((error: unknown) => error)
-  if (!Array.isArray(entries)) {
-    // A missing/unreadable temp directory is not a setup failure; the caller
-    // reports it as a warning.
-    return { scanned, removed, kept, failed, readError: errorMessage(entries) }
-  }
-
-  for (const entry of entries) {
-    if (!entry.name.startsWith(OUTPUT_ROOT_PREFIX) || entry.name === "opencode-tool-output") continue
-    const candidate = path.join(directory, entry.name)
-    const candidateKey = outputRootKey(candidate)
-    if (current !== undefined && candidateKey === outputRootKey(current)) {
-      kept += 1
-      continue
-    }
-    // A root registered by a live instance of this process (another location's
-    // plugin instance may be old and idle) is kept; same-PID alone cannot stand
-    // in for that, because independent instances share the PID.
-    if (ACTIVE_OUTPUT_ROOTS.has(candidateKey)) {
-      kept += 1
-      continue
-    }
-    // A live foreign PID owns the root; PID reuse can only delay a sweep, never
-    // delete a live root. A same-PID root that is not registered is a leftover
-    // of an earlier instance and follows the age rule below (otherwise a stale
-    // same-PID root would survive every sweep, contradicting the docs).
-    const pid = outputRootPid(entry.name)
-    if (pid !== undefined && pid !== process.pid && alive(pid)) {
-      kept += 1
-      continue
-    }
-    scanned += 1
-    let info: Awaited<ReturnType<typeof lstat>>
-    try {
-      info = await lstat(candidate)
-    } catch {
-      // Raced with another sweep/unload: nothing left to do.
-      continue
-    }
-    // Never follow a link: a junction/symlink planted under the prefix could
-    // point at user data. Only a real directory older than the limit is removed.
-    if (info.isSymbolicLink() || !info.isDirectory()) {
-      kept += 1
-      continue
-    }
-    if (now - info.mtimeMs < maxAgeMs) {
-      kept += 1
-      continue
-    }
-    try {
-      // Re-check just before removal; `rm` on a symlink removes the link, not
-      // its target, but a directory swapped in after the first check is still
-      // refused.
-      const confirmed = await lstat(candidate)
-      if (confirmed.isSymbolicLink() || !confirmed.isDirectory()) {
-        kept += 1
-        continue
-      }
-      await rm(candidate, { recursive: true, force: true })
-      removed.push(entry.name)
-    } catch {
-      failed.push(entry.name)
-    }
-  }
-  return { scanned, removed, kept, failed }
-}
-
-/**
  * One path inside the root? `path.relative` also catches `..` escapes.
  */
 function isInside(root: string, target: string): boolean {
   const relative = path.relative(root, target)
   return relative === "" || (!relative.startsWith("..") && !path.isAbsolute(relative))
-}
-
-/**
- * Lone surrogates (a JSON string escaped as `\ud800`, a sliced UTF-16 buffer) are
- * not encodable as UTF-8: `writeFile` substitutes U+FFFD, so the file would not
- * match the text whose length the stub reports. Normalize once, up front, and use
- * the same string for the file, the head and the counters.
- */
-function wellFormed(text: string): string {
-  return text.isWellFormed() ? text : text.toWellFormed()
-}
-
-/** `headChars` code units, extended by one when the cut would split a surrogate pair. */
-function headOf(text: string, headChars: number): string {
-  if (headChars <= 0) return ""
-  if (headChars >= text.length) return text
-  const last = text.charCodeAt(headChars - 1)
-  const end = last >= 0xd800 && last <= 0xdbff ? headChars + 1 : headChars
-  return text.slice(0, end)
-}
-
-function cappedStub(head: string, text: string, file: string): string {
-  return `${head}\n\n[... ${text.length} chars total; showing first ${head.length}; full output: ${file}]\n`
-}
-
-/** Reject a symlink or an NTFS junction planted at a path the guard writes through. */
-async function assertNotLink(target: string, what: string): Promise<void> {
-  const entry = await lstat(target)
-  if (entry.isSymbolicLink()) {
-    throw new Error(`refusing to write a capped tool output: ${what} ${target} is a symlink/junction`)
-  }
-}
-
-/**
- * Create the per-process private root: a fresh directory under `os.tmpdir()`
- * with a random name (`mkdtemp` appends its own suffix, mode 0700 on POSIX).
- * The PID in the prefix is the liveness hint for roots of other processes; a
- * root of this process is protected by the active-root registry while its
- * instance is live. A pre-created `opencode-tool-output` directory or junction
- * is never looked at.
- */
-async function createPrivateOutputRoot(): Promise<string> {
-  return await mkdtemp(path.join(tmpdir(), `${OUTPUT_ROOT_PREFIX}${process.pid}-`))
-}
-
-/**
- * POSIX: the private root must belong to this user and be closed to group and
- * other. A root that fails the check is never used — the caller disables the
- * tool-output guard instead of writing through a shared directory. Windows has
- * no POSIX ownership/mode bits here, so the check is skipped there.
- */
-async function assertPrivateRoot(root: string): Promise<void> {
-  if (process.platform === "win32") return
-  const entry = await stat(root)
-  const uid = typeof process.getuid === "function" ? process.getuid() : undefined
-  if (uid !== undefined && entry.uid !== uid) {
-    throw new Error(`output root ${root} is owned by uid ${entry.uid}, expected ${uid}`)
-  }
-  if ((entry.mode & 0o077) !== 0) {
-    throw new Error(`output root ${root} mode ${(entry.mode & 0o777).toString(8)} grants group/other access`)
-  }
-}
-
-/**
- * Reuse the session directory from the cache or create one random 0700 directory
- * inside the root. The directory is `lstat`ed (a symlink/junction is refused) and
- * its `realpath` must stay inside the real root. The returned path is the written
- * one. Fail-open at the call site: a throw leaves the tool result untouched.
- */
-async function sessionOutputDirectory(
-  root: string,
-  sessionID: string,
-  cache: Map<string, string>,
-  runtime: SessionBudgetRuntime,
-): Promise<string> {
-  const cached = cache.get(sessionID)
-  if (cached !== undefined) return cached
-  const directory = path.join(root, `s-${randomUUID()}`)
-  await mkdir(directory, { mode: 0o700 })
-  await runtime.afterSessionDirectoryCreated?.(directory)
-  await assertNotLink(directory, "session directory")
-  const realDirectory = await realpath(directory)
-  if (!isInside(root, realDirectory)) {
-    throw new Error(`refusing to write a capped tool output outside ${root} (got ${realDirectory})`)
-  }
-  cache.set(sessionID, realDirectory)
-  return realDirectory
-}
-
-/** Best effort: a leftover temp file must never break the tool result. */
-async function removeFileQuietly(file: string): Promise<void> {
-  try {
-    await rm(file, { force: true })
-  } catch {
-    // best effort: nothing else to do with an orphaned temp file
-  }
-}
-
-/**
- * Write the full output under a random `c-<uuid>.txt` name with `wx` and mode
- * 0600. A name collision is practically impossible; one retry with a fresh random
- * name is kept as a fallback.
- */
-async function writeCappedOutput(directory: string, text: string): Promise<string> {
-  const attempt = async (): Promise<string> => {
-    const target = path.join(directory, `c-${randomUUID()}.txt`)
-    await writeFile(target, text, { encoding: "utf8", mode: 0o600, flag: "wx" })
-    return target
-  }
-  try {
-    return await attempt()
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error
-  }
-  return await attempt()
 }
 
 /** Median of a small sample window; `0` for an empty window. */
@@ -1402,14 +934,6 @@ export async function createSessionBudget(
   }
   /** `sessionID → realpath` of its private directory, evicted with `session.deleted`. */
   const sessionDirectories = new Map<string, string>()
-  /** Keep the directory cache bounded: a long-lived host can see many capped sessions. */
-  const boundSessionDirectories = (): void => {
-    while (sessionDirectories.size > memoryBounds.maxSessionDirectories) {
-      const oldest = sessionDirectories.keys().next().value
-      if (oldest === undefined) break
-      sessionDirectories.delete(oldest)
-    }
-  }
   /** Ids whose `session.deleted` was observed: late events/hooks must not resurrect them. */
   const deletedSessions = new Set<string>()
   const deletedOrder: string[] = []
@@ -2389,7 +1913,7 @@ export async function createSessionBudget(
             const root = outputRoot
             const writeOnce = async (): Promise<string> => {
               const directory = await sessionOutputDirectory(root, sessionID, sessionDirectories, runtime)
-              boundSessionDirectories()
+              boundSessionDirectories(sessionDirectories, memoryBounds.maxSessionDirectories)
               return await writeCappedOutput(directory, text)
             }
             let written: string
