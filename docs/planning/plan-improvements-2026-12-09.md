@@ -255,7 +255,7 @@ bun -e 'import {decideEdit} from "./lib/write-guard.ts"; console.log(decideEdit(
 
 - README: «что это / чем не является», security-модель, ограничения, стоимость/время, «когда не использовать», пример сессии, troubleshooting;
 - перенести принятые риски в README и в npm (`files`), с датой и ревизией;
-- опубликовать benchmark W9: 10–20 задач, 2–3 модели, A/B против single-agent и `oh-my-opencode`, cost/time/defects;
+- опубликовать benchmark W9 по протоколу из handoff: 20–30 задач (pilot 5), prereg с H1–H4 и порогами, исполнительный оракул, blinded scoring, парная статистика, raw data; 2–3 модели, A/B против single-agent и `oh-my-opencode`;
 - если преимущество не доказано — перепозиционировать в личный kit и убрать продуктовый язык;
 - bus factor: issue/PR templates, roadmap, good first issues, второй maintainer или явная пометка «personal».
 
@@ -264,6 +264,7 @@ bun -e 'import {decideEdit} from "./lib/write-guard.ts"; console.log(decideEdit(
 - [ ] новый пользователь проходит пример аудита < 10 минут;
 - [ ] README-обещания подтверждены тестами/eval;
 - [ ] benchmark воспроизводим и опубликован;
+- [ ] prereg закоммичен до прогона; raw data, CI и effect size опубликованы;
 - [ ] решение D1 зафиксировано.
 
 ## 7. Порядок и зависимости
