@@ -1,3 +1,11 @@
+## [0.11.1](https://github.com/OniVe/opencode-orchestrator-uni/compare/v0.11.0...v0.11.1) (2026-12-10)
+
+
+### Bug Fixes
+
+* **package:** exclude planning docs from the npm tarball ([275b97b](https://github.com/OniVe/opencode-orchestrator-uni/commit/275b97bb401c2aef98d570db451ac483b97bc086))
+* **release:** accept semantic-release H1 changelog sections ([c988525](https://github.com/OniVe/opencode-orchestrator-uni/commit/c988525fa50fa063653aa34ff455988b3db5a463))
+
 # [0.11.0](https://github.com/OniVe/opencode-orchestrator-uni/compare/v0.10.0...v0.11.0) (2026-12-10)
 
 
