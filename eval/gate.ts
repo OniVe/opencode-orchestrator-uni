@@ -12,7 +12,9 @@
  * - `recall` may drop by at most `recallDrop` (default 0.10) in absolute terms;
  * - `costUsd` may exceed `baseline.costUsd * costFactor + costSlackUsd`
  *   (defaults 1.25 and $0.05) only when both numbers are known;
- * - an empty baseline or an empty current run is a failure.
+ * - an empty baseline or an empty current run is a failure;
+ * - an incomplete run (a budget stop, fewer records than planned cells) is a
+ *   failure on its own (`gateCompleteness`).
  *
  * Repeated runs of one cell (`--repeats`, `RunRecord.repeat`) are aggregated by
  * `aggregateRuns` before the comparison: mean recall/cost, valid only when every
@@ -42,6 +44,23 @@ export interface GateOptions {
 }
 
 const cellKey = (run: GateRun): string => `${run.case}::${run.role}`
+
+/**
+ * Completeness rules: a gate over a partial run cannot prove that the metrics
+ * did not regress, because the missing cells were never measured. `planned` is
+ * `cases × roles × repeats`; a budget stop is a failure even if the row count
+ * happens to equal `planned` (the guard stopped before measuring a cell).
+ */
+export function gateCompleteness(planned: number, executed: number, budgetExceeded: boolean): string[] {
+  const failures: string[] = []
+  if (budgetExceeded) {
+    failures.push("прогон остановлен по бюджету (budget exceeded): gate требует полного прогона")
+  }
+  if (executed !== planned) {
+    failures.push(`исполнено ${executed} из ${planned} ячеек: gate требует полного прогона`)
+  }
+  return failures
+}
 
 const isNumber = (value: number | null | undefined): value is number =>
   typeof value === "number" && Number.isFinite(value)

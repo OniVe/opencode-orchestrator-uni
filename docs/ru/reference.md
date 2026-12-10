@@ -160,8 +160,10 @@ warning и пропускает алиас; шесть канонических 
 для `E_SCHEMA_MISMATCH`, первую ошибку для `E_INVALID` — при этом у каждого
 элемента `errors[]` есть свой `hint`. Список `errors[]` ограничен 50: при
 большем числе ставится `truncated: true`, а `message` несёт общее число и
-«first 50 shown». Вложенность документа выше 64 уровней — ошибка
-`maximum nesting depth 64 exceeded`.
+«first 50 shown». Сам валидатор прекращает сбор после 1000 ошибок, поэтому
+отчёт-массив не может исчерпать память (в `message` тогда «at least 1000»);
+дефект валидатора возвращается как `E_INTERNAL`, а не исключение. Вложенность
+документа выше 64 уровней — ошибка `maximum nesting depth 64 exceeded`.
 
 | Код                 | Значение                                                             |
 | ------------------- | -------------------------------------------------------------------- |
@@ -175,6 +177,7 @@ warning и пропускает алиас; шесть канонических 
 | `E_UNKNOWN_SCHEMA`  | Неизвестный ожидаемый id (preflight) или id отчёта не из комплекта (см. `available`) |
 | `E_SCHEMA_MISMATCH` | Отчёт называет схему, отличную от ожидаемой                          |
 | `E_INVALID`         | Документ не удовлетворяет своей схеме (см. `errors[].hint`)          |
+| `E_INTERNAL`        | Валидатор сам отказал; типизированный отказ, а не исключение          |
 | `E_SCHEMA_IO`       | Схемы комплекта недоступны или битые (см. `directory`, `file`)       |
 | `E_ABORTED`         | Сессия остановлена во время чтения отчёта                            |
 
@@ -463,7 +466,8 @@ reload не теряет записи. Чтение хранилища, не о�
   "compactionLimitReached": true, "toolsPerTurn": 2.58,
   "tracked": true,
   "sessionIndex": { "size": 3, "maxEntries": 5000, "evicted": 0, "partial": false, "truncated": false },
-  "slice": { "root": "ses_root", "sessionIDs": ["ses_root", "ses_child"], "partial": false,
+  "slice": { "root": "ses_root", "sessionIDs": ["ses_root", "ses_child"],
+             "unknownMembers": [], "partial": false,
              "promptTokensLast": 181000, "promptTokensMax": 195000,
              "budgetStop": false, "scope": "slice" },
   "guard": { "available": true, "hooksRegistered": true, "sessionEnabled": true,
@@ -512,10 +516,14 @@ path-safe сегмент ключа); в нём только whitelisted
 
 `slice` — бюджетное представление среза root+descendants для запрошенной
 сессии: `root`, `sessionIDs` (root плюс известные потомки, не более 64),
-`partial` (срез усечён лимитом, поэтому totals покрывают только первые
-члены), `promptTokensLast`/`promptTokensMax` (суммы по загруженным членам),
+`unknownMembers` (id, чьи счётчики не доказано загружены: состояния нет после
+bounded-загрузки или оно `partial`, поэтому их вклад — не измеренный ноль),
+`partial` (срез усечён лимитом **или** хотя бы один член неизвестен),
+`promptTokensLast`/`promptTokensMax` (суммы по загруженным членам),
 `budgetStop` (sticky-стоп любого загруженного члена или взведённый total
-среза) и `scope` (`slice`|`session`). Поле равно `null` с записью в
+среза) и `scope` (`slice`|`session`). Пока жёсткий стоп взведён, неизвестный
+член делает allow деградированным fail-open-решением и увеличивает
+`hardStopUnknown`; как измеренный ноль он не выдаётся. Поле равно `null` с записью в
 `limitations`, когда действующий scope — `"slice"`, но дерево сессий guard'у
 не подключено (тогда guard откатывается к подсчёту по сессии); при
 `"session"` оно `null` без limitation. `limits.scope` повторяет действующий
@@ -799,7 +807,10 @@ Runtime-часть — четыре хука (`session.context`, `session.compac
   `apply_patch` отклоняется всегда: цель находится внутри текста патча и
   неинспектируема; handoff идёт через `write`. Решение о пути переиспользует
   правила write guard, поэтому hard stop и
-  контракт правок не расходятся. Локация — **текущий** каталог сессии,
+  контракт правок не расходятся; path-bearing-запись дополнительно проверяется
+  на диске тем же **bounded realpath**-контролем, поэтому `reports/link -> src`
+  отклоняется, хотя лексически путь artifact (таймаут realpath — deny и
+  счётчик). Локация — **текущий** каталог сессии,
   прочитанный bounded `session.get` при проверке абсолютного пути после стопа
   (правило write guard для перемещённой сессии), поэтому перемещённая сессия
   может сделать handoff в новом каталоге. Отсутствующий или зависший lookup

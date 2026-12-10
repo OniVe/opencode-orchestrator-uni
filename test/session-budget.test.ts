@@ -4606,6 +4606,46 @@ describe("v0.10 hardening: A1 hard-stop modes", () => {
     await budget.cleanup()
   })
 
+  test.skipIf(linkStyle === undefined)(
+    "A5: the hard stop inherits the write guard's realpath check for path-bearing writes",
+    async () => {
+      const location = await mkdtemp(path.join(tmpdir(), "hardstop-realpath-"))
+      try {
+        await mkdir(path.join(location, "src"), { recursive: true })
+        await mkdir(path.join(location, "reports"), { recursive: true })
+        const link = path.join(location, "reports", "link")
+        if (linkStyle === "junction") {
+          const proc = Bun.spawnSync(["cmd", "/c", "mklink", "/J", link, path.join(location, "src")])
+          expect(proc.exitCode).toBe(0)
+        } else {
+          await symlink(path.join(location, "src"), link, "dir")
+        }
+        const harness = createBudgetHarness({ workspace: location })
+        const budget = await createSessionBudget(
+          harness.ctx,
+          config({ session: { ...DEFAULT_SESSION_GUARD, hardPromptTokens: 1000, hardStopMode: "block" } }),
+          "en",
+        )
+        const s = sessionFor("hardstop_realpath")
+        await (harness.hooks.get("session.context") as HookCallback)(contextInput(s, 10_000))
+        const before = harness.hooks.get("tool.execute.before") as HookCallback
+        // Lexically an artifact path; on disk it resolves into `src`.
+        await expect(before({ sessionID: s, tool: "write", input: { filePath: "reports/link/x.ts" } })).rejects.toThrow(
+          /blocked/,
+        )
+        expect(budget.stats(s).blockedTools).toBe(1)
+        expect(budget.stats(s).hardStopUnknown).toBe(1)
+        // A normal artifact write is still allowed.
+        await expect(
+          before({ sessionID: s, tool: "write", input: { filePath: "reports/handoff.md" } }),
+        ).resolves.toBeUndefined()
+        await budget.cleanup()
+      } finally {
+        await rm(location, { recursive: true, force: true })
+      }
+    },
+  )
+
   test("A1: configured MCP server prefixes are blocked at the hook", async () => {
     const harness = createBudgetHarness({ mcpServers: ["context7"] })
     const budget = await createSessionBudget(
@@ -6467,6 +6507,53 @@ describe("slice budget: root + descendants", () => {
     expect(slice.promptTokensLast).toBeGreaterThanOrEqual(200_000)
     expect(slice.promptTokensMax).toBe(slice.promptTokensLast)
     toolsHarness.dispose()
+    await budget.cleanup()
+  })
+
+  test("A7: an unknown slice member makes the slice partial and the hard-stop decision degraded", async () => {
+    const harness = createBudgetHarness()
+    const budget = await createSessionBudget(
+      harness.ctx,
+      config({ session: { ...DEFAULT_SESSION_GUARD, hardPromptTokens: 1_000_000, hardStopMode: "block" } }),
+      "en",
+      () => {},
+      { tree },
+    )
+    const hook = harness.hooks.get("session.context") as HookCallback
+    await hook(contextInput(root, highChars))
+    await hook(contextInput(childA, highChars))
+    // childB has no stored counters and no state: it must not be reported as 0.
+    const slice = await budget.slice?.(root)
+    expect(slice?.unknownMembers).toContain(childB)
+    expect(slice?.partial).toBe(true)
+    expect(slice?.promptTokensLast).toBeGreaterThan(0)
+
+    // The threshold is far above the known sum, so the allow below relies on an
+    // incomplete sum: the fail-open decision is counted, not hidden.
+    const before = harness.hooks.get("tool.execute.before") as HookCallback
+    await expect(
+      before({ sessionID: root, tool: "write", input: { filePath: "reports/x.md" } }),
+    ).resolves.toBeUndefined()
+    expect(budget.stats(root).hardStopUnknown).toBeGreaterThan(0)
+    await budget.cleanup()
+  })
+
+  test("A7: a failing storage marks the affected slice member unknown instead of zero", async () => {
+    const harness = createBudgetHarness()
+    const storage = (harness.ctx as unknown as { storage: { get: (key: string) => Promise<unknown> } }).storage
+    const originalGet = storage.get.bind(storage)
+    storage.get = async (key: string) => {
+      if (key.includes("child_a")) throw new Error("storage is down")
+      return originalGet(key)
+    }
+    const budget = await createSessionBudget(harness.ctx, config(), "en", () => {}, { tree })
+    const hook = harness.hooks.get("session.context") as HookCallback
+    await hook(contextInput(root, highChars))
+    const slice = await budget.slice?.(root)
+    // The failed member is reported, and the whole answer is partial: a zero
+    // would claim it was measured.
+    expect(slice?.unknownMembers).toContain(childA)
+    expect(slice?.partial).toBe(true)
     await budget.cleanup()
   })
 

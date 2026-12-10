@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test"
-import { mkdir, mkdtemp, rm, symlink } from "node:fs/promises"
+import { mkdir, mkdtemp, realpath, rm, symlink, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import path from "node:path"
 import { createWriteGuard, decideEdit, decideEditOnDisk, WRITE_GUARD_MESSAGE } from "../lib/write-guard"
@@ -33,6 +33,28 @@ async function detectLinkStyle(): Promise<"junction" | "symlink" | undefined> {
 }
 
 const linkStyle = await detectLinkStyle()
+
+/**
+ * File symlinks need developer mode on Windows; the test states the reason when
+ * the platform refuses to create one (EPERM/EACCES).
+ */
+async function detectFileLink(): Promise<boolean> {
+  const base = await mkdtemp(path.join(tmpdir(), "write-guard-file-link-probe-"))
+  const target = path.join(base, "target.txt")
+  const link = path.join(base, "link.txt")
+  try {
+    await writeFile(target, "x")
+    await symlink(target, link, "file")
+    return true
+  } catch {
+    return false
+  } finally {
+    await rm(link, { force: true })
+    await rm(base, { recursive: true, force: true })
+  }
+}
+
+const fileLinkStyle = await detectFileLink()
 
 async function makeDirLink(target: string, link: string): Promise<void> {
   if (linkStyle === "junction") {
@@ -280,6 +302,87 @@ describe("decideEditOnDisk", () => {
       }
     },
   )
+
+  test.skipIf(!fileLinkStyle)(
+    "a root artifact that is a file symlink to a source file is denied (skipped: file links unavailable)",
+    async () => {
+      const location = await mkdtemp(path.join(tmpdir(), "write-guard-root-link-"))
+      try {
+        await mkdir(path.join(location, "src"))
+        await writeFile(path.join(location, "src", "app.ts"), "export {}\n")
+        await symlink(path.join(location, "src", "app.ts"), path.join(location, "state.md"), "file")
+        // The target realpath stays inside the location, so the old containment
+        // check accepted it; a root artifact must be the file itself.
+        expect(await decideEditOnDisk("state.md", location)).toBe("deny")
+        // A missing root artifact keeps the exact lexical target and is allowed.
+        expect(await decideEditOnDisk("handoff-x.md", location)).toBe("allow")
+        // A regular root artifact file is allowed.
+        await writeFile(path.join(location, "case-x.md"), "# case\n")
+        expect(await decideEditOnDisk("case-x.md", location)).toBe("allow")
+      } finally {
+        await rm(location, { recursive: true, force: true })
+      }
+    },
+  )
+
+  test("a root artifact resolving to another file is denied (io seam)", async () => {
+    const location = await mkdtemp(path.join(tmpdir(), "write-guard-root-seam-"))
+    try {
+      await mkdir(path.join(location, "src"))
+      const decision = await decideEditOnDisk("state.md", location, process.platform, {
+        io: {
+          realpath: async (target) => {
+            if (path.basename(target) === "state.md") return path.join(location, "src", "app.ts")
+            return realpath(target)
+          },
+        },
+      })
+      expect(decision).toBe("deny")
+    } finally {
+      await rm(location, { recursive: true, force: true })
+    }
+  })
+
+  test("a never-settling realpath is denied within the bounded wait", async () => {
+    const location = await mkdtemp(path.join(tmpdir(), "write-guard-timeout-"))
+    try {
+      let warned = ""
+      const started = Date.now()
+      const decision = await decideEditOnDisk("reports/x.md", location, process.platform, {
+        warn: (message) => {
+          warned = message
+        },
+        io: { realpath: () => new Promise<string>(() => {}), timeoutMs: 25 },
+      })
+      expect(decision).toBe("deny")
+      expect(warned).toContain("timed out after")
+      expect(warned).toContain("denying the write")
+      // Bounded, not an unbounded await: far below a hanging probe.
+      expect(Date.now() - started).toBeLessThan(2_000)
+    } finally {
+      await rm(location, { recursive: true, force: true })
+    }
+  })
+
+  test("the io seam observes the normal realpath path", async () => {
+    const location = await mkdtemp(path.join(tmpdir(), "write-guard-io-"))
+    try {
+      await mkdir(path.join(location, "reports"))
+      let calls = 0
+      const decision = await decideEditOnDisk("reports/x.md", location, process.platform, {
+        io: {
+          realpath: async (target) => {
+            calls += 1
+            return realpath(target)
+          },
+        },
+      })
+      expect(decision).toBe("allow")
+      expect(calls).toBeGreaterThan(0)
+    } finally {
+      await rm(location, { recursive: true, force: true })
+    }
+  })
 })
 
 interface EvaluateEventDraft {

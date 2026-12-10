@@ -82,6 +82,15 @@ cleanups.
   instead of the shared U+FFFD replacement byte, so such ids no longer address
   the same persisted state/journal key.
 
+### Known release-tree drift
+
+- The historical `v0.10.0` tag tree (and the npm tarball built from it)
+  predates the release commit: its `package.json` is 0.1.0 and its README still
+  names 0.5.1. The working tree at HEAD is the corrected 0.10.0 tree; history is
+  not rewritten. `bun tools/release-truth.ts --release` now reads the tag tree
+  with `git show` and reports the mismatch, while the default HEAD check
+  verifies the working tree. Later tags are checked against their own tree.
+
 ### Not verified
 
 - Live OpenCode smoke: `tool.execute.before` refusal, `ctx.session.compact`,

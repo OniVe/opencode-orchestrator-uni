@@ -33,7 +33,9 @@
  * The hook only tightens an `edit` evaluation for the `orchestrator` agent: it
  * runs after the flat rules, so a local `edit: allow *` on the agent (a config
  * or a Markdown override) cannot bypass the guard. A failure anywhere in the
- * guard is fail-open — a broken guard must never break the session.
+ * guard is fail-open — a broken guard must never break the session — except a
+ * realpath probe that exceeds its 250 ms bound: a write whose destination
+ * cannot be proven is denied (one warning, never an unbounded await).
  */
 import { realpath } from "node:fs/promises"
 import path from "node:path"
@@ -57,6 +59,37 @@ export const WRITE_GUARD_MESSAGE = "root orchestrator may edit only audit/sessio
 
 /** Upper bound on the per-event session lookup; a hung store must not hold the edit open. */
 const SESSION_LOOKUP_TIMEOUT_MS = 250
+
+/**
+ * Upper bound on the realpath probe. A filesystem that never answers must not
+ * hold the permission event open; the write is denied (the fail-closed choice:
+ * a write whose destination cannot be proven is not an artifact write).
+ */
+export const REALPATH_TIMEOUT_MS = 250
+
+/** Raised when the bounded realpath wait expires; the caller maps it to a deny. */
+class RealpathTimeoutError extends Error {
+  constructor(label: string, timeoutMs: number) {
+    super(`realpath timed out after ${timeoutMs} ms (${label})`)
+    this.name = "RealpathTimeoutError"
+  }
+}
+
+/** Reject after `timeoutMs` instead of awaiting a probe that never settles. */
+async function withTimeout<T>(promise: Promise<T>, timeoutMs: number, label: string): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined
+  try {
+    return await Promise.race([
+      promise,
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(() => reject(new RealpathTimeoutError(label, timeoutMs)), timeoutMs)
+        ;(timer as { unref?: () => void }).unref?.()
+      }),
+    ])
+  } finally {
+    if (timer !== undefined) clearTimeout(timer)
+  }
+}
 
 /**
  * Decide whether the root orchestrator may write `resource` in `locationDirectory`.
@@ -116,12 +149,15 @@ function isInsidePath(root: string, target: string): boolean {
  * prefix and appending the still-missing suffix. `ENOENT` during the climb is
  * expected (a new artifact file); any other error is a refusal in the caller.
  */
-async function realpathNearest(target: string): Promise<string> {
+async function realpathNearest(
+  target: string,
+  resolveReal: (target: string) => Promise<string> = realpath,
+): Promise<string> {
   let current = path.resolve(target)
   const missing: string[] = []
   for (;;) {
     try {
-      const real = await realpath(current)
+      const real = await resolveReal(current)
       return missing.length === 0 ? real : path.join(real, ...missing)
     } catch (error) {
       if (errorCode(error) !== "ENOENT") throw error
@@ -136,6 +172,15 @@ async function realpathNearest(target: string): Promise<string> {
 export interface EditOnDiskOptions {
   /** Reports a realpath failure that forces a deny; the guard passes a once-wrapper. */
   readonly warn?: (message: string) => void
+  /**
+   * Test seam for the filesystem probe. Production uses `node:fs/promises`;
+   * a never-settling `realpath` witnesses the bounded wait. `timeoutMs`
+   * overrides `REALPATH_TIMEOUT_MS` for tests only.
+   */
+  readonly io?: {
+    readonly realpath?: (target: string) => Promise<string>
+    readonly timeoutMs?: number
+  }
 }
 
 /**
@@ -167,14 +212,33 @@ export async function decideEditOnDisk(
   if (rootSegments === undefined) return "deny"
   const raw = resource.replaceAll("\\", "/")
   const target = isAbsoluteArtifactPath(raw) ? path.resolve(resource) : path.resolve(locationDirectory, resource)
+  const resolveReal = options.io?.realpath ?? realpath
+  const configuredTimeout = options.io?.timeoutMs
+  const timeoutMs =
+    typeof configuredTimeout === "number" && Number.isFinite(configuredTimeout) && configuredTimeout > 0
+      ? configuredTimeout
+      : REALPATH_TIMEOUT_MS
+
+  // One budget for the whole realpath chain (location → artifact root →
+  // target), not one per call: a hung filesystem denies within ~250 ms total.
+  const deadline = Date.now() + timeoutMs
+  const remaining = (): number => Math.max(1, deadline - Date.now())
+  const probe = async (file: string): Promise<string> => withTimeout(resolveReal(file), remaining(), file)
+  const denyOnTimeout = (error: unknown): "deny" | undefined => {
+    if (!(error instanceof RealpathTimeoutError)) return undefined
+    options.warn?.(`write guard: ${error.message}; denying the write`)
+    return "deny"
+  }
 
   let locationReal: string
   try {
-    locationReal = await realpath(locationDirectory)
+    locationReal = await probe(locationDirectory)
   } catch (error) {
     // A fake/not-yet-created location (unit fixtures, a deleted workspace): the
     // lexical answer stands; nothing can be written below a missing directory.
     if (errorCode(error) === "ENOENT") return "allow"
+    const timeout = denyOnTimeout(error)
+    if (timeout !== undefined) return timeout
     options.warn?.(`write guard: cannot resolve the location directory ${locationDirectory}: ${String(error)}`)
     return "deny"
   }
@@ -182,7 +246,7 @@ export async function decideEditOnDisk(
     let expectedRoot = path.resolve(locationReal, ...rootSegments)
     if (rootSegments.length > 0) {
       try {
-        const rootReal = await realpath(expectedRoot)
+        const rootReal = await probe(expectedRoot)
         if (!samePath(rootReal, expectedRoot, platform)) {
           // The artifact root itself resolves elsewhere (junction/8.3/symlink):
           // everything below it would be written outside the intended location.
@@ -193,9 +257,21 @@ export async function decideEditOnDisk(
         if (errorCode(error) !== "ENOENT") throw error
       }
     }
-    const targetReal = await realpathNearest(target)
+    // The target may not exist yet (a new artifact): resolve the nearest
+    // existing prefix and append the missing suffix, all inside one bound.
+    const targetReal = await withTimeout(realpathNearest(target, resolveReal), remaining(), target)
+    if (rootSegments.length === 0) {
+      // Root artifact file (`state.md`): it must be the file itself, not a
+      // symlink that resolves to another file inside the location (the
+      // containment check alone would accept `state.md -> src/app.ts`).
+      const last = relative.at(-1)
+      if (last === undefined) return "deny"
+      return samePath(targetReal, path.join(locationReal, last), platform) ? "allow" : "deny"
+    }
     return isInsidePath(expectedRoot, targetReal) ? "allow" : "deny"
   } catch (error) {
+    const timeout = denyOnTimeout(error)
+    if (timeout !== undefined) return timeout
     options.warn?.(`write guard: cannot resolve ${resource}: ${String(error)}`)
     return "deny"
   }

@@ -162,8 +162,10 @@ the usual JSON mistakes for `E_PARSE`, the expected and reported ids plus
 `available` for `E_SCHEMA_MISMATCH`, and the first error for `E_INVALID` — where
 each `errors[]` entry has its own `hint`. The `errors[]` list is capped at 50:
 beyond that the report sets `truncated: true` and `message` carries the total and
-"first 50 shown". A document nested deeper than 64 levels fails with
-`maximum nesting depth 64 exceeded`.
+"first 50 shown". The validator itself stops collecting after 1000 errors, so a
+report-sized array cannot exhaust memory (the message then says "at least
+1000"); a validator defect is returned as `E_INTERNAL`, never thrown. A document
+nested deeper than 64 levels fails with `maximum nesting depth 64 exceeded`.
 
 | Code                | Meaning                                                          |
 | ------------------- | ---------------------------------------------------------------- |
@@ -177,6 +179,7 @@ beyond that the report sets `truncated: true` and `message` carries the total an
 | `E_UNKNOWN_SCHEMA`  | Unknown expected id (preflight) or a report id that is not shipped (see `available`) |
 | `E_SCHEMA_MISMATCH` | The report names another schema than the expected one            |
 | `E_INVALID`         | The document does not satisfy its schema (see `errors[].hint`)   |
+| `E_INTERNAL`        | The validator itself failed; a typed refusal, never an exception |
 | `E_SCHEMA_IO`       | `schemas/*.json` unreadable/malformed (see `directory`, `file`)  |
 | `E_ABORTED`         | The session was stopped while reading the report                 |
 
@@ -466,7 +469,8 @@ answers `{items: [...]}` is never reported as an authoritative empty list.
   "compactionLimitReached": true, "toolsPerTurn": 2.58,
   "tracked": true,
   "sessionIndex": { "size": 3, "maxEntries": 5000, "evicted": 0, "partial": false, "truncated": false },
-  "slice": { "root": "ses_root", "sessionIDs": ["ses_root", "ses_child"], "partial": false,
+  "slice": { "root": "ses_root", "sessionIDs": ["ses_root", "ses_child"],
+             "unknownMembers": [], "partial": false,
              "promptTokensLast": 181000, "promptTokensMax": 195000,
              "budgetStop": false, "scope": "slice" },
   "guard": { "available": true, "hooksRegistered": true, "sessionEnabled": true,
@@ -513,11 +517,15 @@ storage write failed, or the session has no journal yet, `available` is `false`
 and the field stays a normal success shape; it is never `E_NOT_FOUND`.
 
 `slice` is the root+descendants budget view of the requested session: `root`,
-`sessionIDs` (root plus indexed descendants, at most 64), `partial` (the slice
-was cut at the cap, so the totals cover only the first members),
+`sessionIDs` (root plus indexed descendants, at most 64), `unknownMembers` (ids
+whose counters could not be proven loaded: no state after the bounded load or a
+`partial` state, so their contribution is not a measured zero),
+`partial` (the slice was cut at the cap **or** at least one member is unknown),
 `promptTokensLast`/`promptTokensMax` (sums over the loaded members), `budgetStop`
 (a loaded member's sticky stop or an armed slice total) and `scope`
-(`slice`|`session`). It is `null` with a `limitations` entry when the effective
+(`slice`|`session`). While the hard stop is armed, an unknown member makes an
+allow a degraded fail-open decision and increments `hardStopUnknown`; it is
+never reported as a measured zero. It is `null` with a `limitations` entry when the effective
 scope is `"slice"` but the guard has no session tree (the guard then falls back
 to per-session counters); under `"session"` it is `null` without a limitation.
 `limits.scope` repeats the effective scope.
@@ -803,7 +811,10 @@ picks the behaviour:
   artifact paths — `reports/**`, `docs/planning/**/*.md`, artifact files inside an
   `audit-*` directory, and root-level `case-*`, `risks-*`, `handoff-*`,
   `decisions-*`, `state.md`. The path decision reuses the write guard's rules, so
-  the hard stop and the edit contract cannot disagree. `apply_patch` is always
+  the hard stop and the edit contract cannot disagree; a path-bearing write is
+  also checked on disk with the same **bounded realpath** containment, so
+  `reports/link -> src` is refused even though its lexical path is an artifact
+  (a realpath timeout denies and is counted). `apply_patch` is always
   refused: its destination lives inside the patch text and cannot be inspected;
   the handoff goes through `write`. The location is the
   session's **current** directory, read through a bounded `session.get` when an

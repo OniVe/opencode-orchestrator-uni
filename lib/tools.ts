@@ -1266,7 +1266,15 @@ export async function registerAuditTools(
       if (!(loaded instanceof Map)) return loaded
       schemas = loaded
     }
-    const report = checkReport(source, { ...(expectedSchema === undefined ? {} : { expectedSchema }), schemas })
+    let report: ReturnType<typeof checkReport>
+    try {
+      report = checkReport(source, { ...(expectedSchema === undefined ? {} : { expectedSchema }), schemas })
+    } catch (error) {
+      // `checkReport` is total by contract (it returns typed answers), but a
+      // future validator defect must still surface as a typed refusal: the
+      // public tool never throws.
+      return failure("E_INTERNAL", `validate_report could not validate the report: ${errorMessage(error)}`)
+    }
     await recordValidation(
       report.schema ?? expectedSchema ?? "unknown",
       report.valid,
@@ -1837,7 +1845,7 @@ export async function registerAuditTools(
           "Validate an SGR report: extract the single ```json block, resolve its schema, validate it and list prompt-level warnings. " +
           "Read-only. Returns JSON {valid, schema, errors, warnings, truncated?}; a failure body carries a code, a short hint, the error list " +
           "(each error has a hint; capped at 50, then truncated=true) and, for schema problems, the available schema ids. " +
-          "Typed codes: E_INPUT|E_NO_JSON|E_PARSE|E_MULTIPLE_BLOCKS|E_UNKNOWN_SCHEMA|E_SCHEMA_MISMATCH|E_INVALID|E_SCHEMA_IO|E_ABORTED.",
+          "Typed codes: E_INPUT|E_NO_JSON|E_PARSE|E_MULTIPLE_BLOCKS|E_UNKNOWN_SCHEMA|E_SCHEMA_MISMATCH|E_INVALID|E_INTERNAL|E_SCHEMA_IO|E_ABORTED.",
         input: VALIDATE_REPORT_INPUT,
         options: { namespace: TOOL_NAMESPACE, codemode: true },
         execute: validateReport,
@@ -1895,8 +1903,9 @@ export async function registerAuditTools(
           "`limits.memory` {maxSessions, trackedSessions, evictedSessions, maxMessagesPerSession, maxDeletedSessions, " +
           "deletedSessions}) and toolsPerTurn. `sessionIndex` reports the bounded child index " +
           "({size, maxEntries, evicted, partial, truncated}) and `slice` reports the root+descendants budget view " +
-          "({root, sessionIDs, partial, promptTokensLast, promptTokensMax, budgetStop, scope}) for the requested " +
-          "session, or null when no session tree is wired (the guard then falls back to per-session counters). " +
+          "({root, sessionIDs, unknownMembers, partial, promptTokensLast, promptTokensMax, budgetStop, scope}) for the " +
+          "requested session, or null when no session tree is wired (the guard then falls back to per-session counters); " +
+          "unknownMembers are counters that could not be proven loaded and partial is true at the cap or with any unknown member. " +
           "The optional `journal` field carries the persisted protocol events " +
           "({available, counts, events}); it is available:false when journaling is off or storage failed, never an " +
           "E_NOT_FOUND. The `protocol` field carries the loop/artifact snapshot of the protocol guard ({loop, writes, " +

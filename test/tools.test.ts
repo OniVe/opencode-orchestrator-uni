@@ -273,6 +273,23 @@ describe("orch_uni_validate_report", () => {
     harness.dispose()
   })
 
+  test("A1: a report-sized error list is a typed answer, not a thrown validator", async () => {
+    const harness = await createHarness()
+    const reports = Array.from({ length: 300_000 }, () => ({}))
+    const text = `\`\`\`json\n${JSON.stringify({
+      schema: "meta/v1",
+      verdict: "fail",
+      gate: "fail",
+      closing_list: [],
+      coverage_gaps: [],
+      reports,
+    })}\n\`\`\``
+    const result = await runTool(harness, "orch_uni_validate_report", { text })
+    expect(result).toMatchObject({ valid: false, code: "E_INVALID", truncated: true })
+    expect((result.errors as unknown[]).length).toBe(50)
+    harness.dispose()
+  })
+
   test("D8: validator errors and parse failures do not echo report fragments", async () => {
     const harness = await createHarness()
     const sentinel = "SENTINEL-REPORT-TEXT-7d2a"

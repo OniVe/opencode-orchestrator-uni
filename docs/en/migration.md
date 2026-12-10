@@ -88,3 +88,8 @@ unless marked otherwise; the default configuration keeps the v0.9 behaviour.
 - macOS/APFS, Windows reserved names/ADS/8.3, real 256 MiB snapshot corpus.
 - Publishing is done (npm/GitHub Releases 0.10.0); the outstanding release gate
   is the live smoke above.
+- The historical `v0.10.0` tag tree (and its npm tarball) is stale: its
+  `package.json` is 0.1.0 and its README still names 0.5.1. HEAD is the corrected
+  tree and history is not rewritten. `bun tools/release-truth.ts --release`
+  checks the tag tree and flags the mismatch; the next release is checked from
+  its own tag.

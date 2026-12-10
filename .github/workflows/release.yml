@@ -48,3 +48,7 @@ jobs:
           # A PAT, not GITHUB_TOKEN: semantic-release pushes release metadata to
           # refs/notes/*, which the Actions app token is not allowed to write.
           GITHUB_TOKEN: ${{ secrets.RELEASE_TOKEN }}
+      # Post-release: semantic-release has created the tag, so check the tree
+      # the npm artifact was built from. The pre-step above keeps the HEAD check.
+      - name: Release truth (tag tree)
+        run: bun tools/release-truth.ts --release --tag "$(git describe --tags --abbrev=0)"

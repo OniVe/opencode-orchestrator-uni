@@ -60,6 +60,7 @@ export type ValidationCode =
   | "E_UNKNOWN_SCHEMA"
   | "E_SCHEMA_MISMATCH"
   | "E_INVALID"
+  | "E_INTERNAL"
   | "E_INPUT"
 
 export interface SchemaError {
@@ -101,6 +102,14 @@ export const MAX_NESTING_DEPTH = 64
 
 /** Maximum number of validation errors kept in a report (`errors` is capped, `truncated` is set). */
 export const MAX_ERRORS = 50
+
+/**
+ * Internal ceiling on the errors `validateValue` collects before it stops
+ * descending. It bounds time and memory for a hostile or accidentally huge
+ * document (a report-sized array can produce hundreds of thousands of errors)
+ * and is far above `MAX_ERRORS`, so the user-facing cap is unchanged.
+ */
+export const MAX_VALIDATION_ERRORS = 1000
 
 function isPlainObject(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value)
@@ -164,10 +173,109 @@ function redacted(value: unknown): string {
   }
 }
 
+interface ValidationOutcome {
+  readonly errors: SchemaError[]
+  /** `true` when the internal ceiling stopped the walk before it finished. */
+  readonly truncated: boolean
+}
+
+/**
+ * Bounded core of `validateValue`. Errors go into one shared array instead of
+ * being returned and spread, so the walk stops at `cap` entries instead of
+ * materializing a report-sized error list (`RangeError` on a huge array was the
+ * defect this ceiling closes).
+ */
+function validateBounded(
+  value: unknown,
+  node: JsonSchemaNode,
+  path: string,
+  depth: number,
+  cap: number,
+): ValidationOutcome {
+  const errors: SchemaError[] = []
+  let truncated = false
+  const add = (error: SchemaError): void => {
+    if (errors.length >= cap) {
+      truncated = true
+      return
+    }
+    errors.push(error)
+  }
+  const full = (): boolean => {
+    if (errors.length < cap) return false
+    truncated = true
+    return true
+  }
+  const walk = (current: unknown, currentSchema: JsonSchemaNode, currentPath: string, currentDepth: number): void => {
+    // Depth grows on every array/object transition; a hostile or broken document
+    // must not drive unbounded recursion.
+    if (currentDepth > MAX_NESTING_DEPTH) {
+      add({ path: currentPath, message: `maximum nesting depth ${MAX_NESTING_DEPTH} exceeded` })
+      return
+    }
+    const types = normalizeTypes(currentSchema.type)
+    const actual = typeNameOf(current)
+    if (types && !types.includes(actual)) {
+      add({ path: currentPath, message: `expected type ${types.join("|")}, got ${actual}` })
+      return
+    }
+    if (currentSchema.const !== undefined && !deepEqual(current, currentSchema.const)) {
+      add({ path: currentPath, message: `expected const ${brief(currentSchema.const)}, got ${redacted(current)}` })
+      return
+    }
+    if (
+      currentSchema.enum !== undefined &&
+      !Array.isArray(current) &&
+      !currentSchema.enum.some((candidate) => deepEqual(current, candidate))
+    ) {
+      add({
+        path: currentPath,
+        message: `expected one of ${currentSchema.enum.map((item) => brief(item)).join(", ")}, got ${redacted(current)}`,
+      })
+    }
+    if (Array.isArray(current)) {
+      if (typeof currentSchema.minItems === "number" && current.length < currentSchema.minItems) {
+        add({ path: currentPath, message: `expected at least ${currentSchema.minItems} items, got ${current.length}` })
+      }
+      if (currentSchema.items) {
+        for (let index = 0; index < current.length; index += 1) {
+          if (full()) break
+          walk(current[index], currentSchema.items, `${currentPath}[${index}]`, currentDepth + 1)
+        }
+      }
+      return
+    }
+    if (isPlainObject(current)) {
+      const properties = currentSchema.properties ?? {}
+      for (const key of currentSchema.required ?? []) {
+        if (full()) return
+        if (!Object.hasOwn(current, key)) {
+          add({ path: `${currentPath}.${key}`, message: "required field is missing" })
+        }
+      }
+      for (const [key, child] of Object.entries(properties)) {
+        if (full()) return
+        if (Object.hasOwn(current, key)) walk(current[key], child, `${currentPath}.${key}`, currentDepth + 1)
+      }
+      if (currentSchema.additionalProperties === false) {
+        for (const key of Object.keys(current)) {
+          if (full()) return
+          if (!Object.hasOwn(properties, key)) {
+            add({ path: `${currentPath}.${key}`, message: "additional property is not allowed" })
+          }
+        }
+      }
+    }
+  }
+  walk(value, node, path, depth)
+  return { errors, truncated }
+}
+
 /**
  * Validate `value` against one schema node. Paths are JSON-pointer-ish and start
  * at `$`; the first failure at a node stops descending into it so a single
- * mistake does not flood the report.
+ * mistake does not flood the report. The walk is bounded by
+ * `MAX_VALIDATION_ERRORS`.
  */
 export function validateValue(
   value: unknown,
@@ -175,58 +283,7 @@ export function validateValue(
   path: string = ROOT,
   depth: number = 0,
 ): SchemaError[] {
-  // Depth grows on every array/object transition; a hostile or broken document
-  // must not drive unbounded recursion.
-  if (depth > MAX_NESTING_DEPTH) {
-    return [{ path, message: `maximum nesting depth ${MAX_NESTING_DEPTH} exceeded` }]
-  }
-  const errors: SchemaError[] = []
-  const types = normalizeTypes(node.type)
-  const actual = typeNameOf(value)
-  if (types && !types.includes(actual)) {
-    return [{ path, message: `expected type ${types.join("|")}, got ${actual}` }]
-  }
-  if (node.const !== undefined && !deepEqual(value, node.const)) {
-    return [{ path, message: `expected const ${brief(node.const)}, got ${redacted(value)}` }]
-  }
-  if (node.enum !== undefined && !Array.isArray(value) && !node.enum.some((candidate) => deepEqual(value, candidate))) {
-    errors.push({
-      path,
-      message: `expected one of ${node.enum.map((item) => brief(item)).join(", ")}, got ${redacted(value)}`,
-    })
-  }
-  if (Array.isArray(value)) {
-    if (typeof node.minItems === "number" && value.length < node.minItems) {
-      errors.push({ path, message: `expected at least ${node.minItems} items, got ${value.length}` })
-    }
-    if (node.items) {
-      value.forEach((item, index) => {
-        errors.push(...validateValue(item, node.items as JsonSchemaNode, `${path}[${index}]`, depth + 1))
-      })
-    }
-    return errors
-  }
-  if (isPlainObject(value)) {
-    const properties = node.properties ?? {}
-    for (const key of node.required ?? []) {
-      if (!Object.hasOwn(value, key)) {
-        errors.push({ path: `${path}.${key}`, message: "required field is missing" })
-      }
-    }
-    for (const [key, child] of Object.entries(properties)) {
-      if (Object.hasOwn(value, key)) {
-        errors.push(...validateValue(value[key], child, `${path}.${key}`, depth + 1))
-      }
-    }
-    if (node.additionalProperties === false) {
-      for (const key of Object.keys(value)) {
-        if (!Object.hasOwn(properties, key)) {
-          errors.push({ path: `${path}.${key}`, message: "additional property is not allowed" })
-        }
-      }
-    }
-  }
-  return errors
+  return validateBounded(value, node, path, depth, MAX_VALIDATION_ERRORS).errors
 }
 
 /**
@@ -687,8 +744,23 @@ export function checkReport(text: string, options: CheckReportOptions): Validati
       available,
     }
   }
-  const allErrors = validateValue(value, schema).map((error) => ({ ...error, hint: schemaErrorHint(error) }))
-  const truncated = allErrors.length > MAX_ERRORS
+  let outcome: ValidationOutcome
+  try {
+    outcome = validateBounded(value, schema, ROOT, 0, MAX_VALIDATION_ERRORS)
+  } catch (error) {
+    // A validator defect must stay a typed answer, never an exception escaping
+    // into the tool call (the public contract is "validate_report never throws").
+    return {
+      valid: false,
+      code: "E_INTERNAL",
+      schema: schemaId,
+      errors: [],
+      warnings: [],
+      message: `validator could not process the report: ${error instanceof Error ? error.message : String(error)}`,
+    }
+  }
+  const allErrors = outcome.errors.map((error) => ({ ...error, hint: schemaErrorHint(error) }))
+  const truncated = outcome.truncated || allErrors.length > MAX_ERRORS
   const errors = truncated ? allErrors.slice(0, MAX_ERRORS) : allErrors
   if (errors.length > 0 || !isPlainObject(value)) {
     const first = errors[0]
@@ -700,7 +772,7 @@ export function checkReport(text: string, options: CheckReportOptions): Validati
       warnings: [],
       ...(truncated ? { truncated: true } : {}),
       message: truncated
-        ? `report does not satisfy ${schemaId}: ${allErrors.length} validation error(s); first ${MAX_ERRORS} shown`
+        ? `report does not satisfy ${schemaId}: ${outcome.truncated ? "at least " : ""}${allErrors.length} validation error(s); first ${MAX_ERRORS} shown`
         : `report does not satisfy ${schemaId}: ${errors.length} validation error(s)`,
       ...(first === undefined ? {} : { hint: clipHint(`Fix ${first.path} first: ${first.hint ?? first.message}`) }),
     }

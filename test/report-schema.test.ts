@@ -173,6 +173,30 @@ describe("schema selection", () => {
     expect(small.truncated).toBeUndefined()
   })
 
+  test("a report-sized error list is bounded: 300k empty items do not throw and stay capped", () => {
+    // ~900 KB of `reports: [{}, {}, …]`: every item misses three required
+    // fields, so the raw error list would be ~900k entries. The validator must
+    // stop at its internal ceiling instead of collecting/spreading all of them.
+    const value = {
+      schema: "meta/v1",
+      verdict: "fail",
+      gate: "fail",
+      closing_list: [],
+      coverage_gaps: [],
+      reports: Array.from({ length: 300_000 }, () => ({})),
+    }
+    const text = fence(JSON.stringify(value))
+    let report: ReturnType<typeof checkReport> | undefined
+    expect(() => {
+      report = checkReport(text, { schemas })
+    }).not.toThrow()
+    expect(report?.valid).toBe(false)
+    expect(report?.code).toBe("E_INVALID")
+    expect(report?.errors).toHaveLength(50)
+    expect(report?.truncated).toBe(true)
+    expect(report?.message).toContain("at least 1000 validation error(s)")
+  })
+
   test("E_INVALID lists structured errors", () => {
     const value = { ...META_OK, verdict: "maybe", reports: [{ report: "x", result: "pass" }] }
     const report = checkReport(fence(JSON.stringify(value)), { schemas })

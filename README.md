@@ -292,8 +292,8 @@ npm run smoke:live
 npm run eval -- --gate --baseline eval/baselines/head-2026-12-09.json
 ```
 
-- `npm test` scans only `./test/` and runs **870 tests in 28 files** — 869 pass
-  and 1 skip. A bare `bun test` from the root is red by design: it also picks up
+- `npm test` scans only `./test/` and runs **888 tests in 28 files** — 886 pass
+  and 2 skip. A bare `bun test` from the root is red by design: it also picks up
   intentionally failing fixtures under `eval/cases/` and drafts under `lab/`;
   use `npm test`.
 - `npm run verify:kit` runs locale parity, release truth, the test suite,
@@ -375,6 +375,12 @@ acceptance; they are still LLM agents, not a formal verifier.
 - **Live CI needs auth.** The live-smoke workflow is opt-in and requires an
   authenticated runner plus `OPENCODE_LIVE_SMOKE=true`; without the CLI it exits
   rc=2 (skip).
+- **The historical `v0.10.0` tag tree is stale.** The tag (and the npm tarball
+  built from it) carries `package.json` 0.1.0 and a README that still names
+  0.5.1; the working tree at HEAD is the corrected 0.10.0 tree. History is not
+  rewritten. `bun tools/release-truth.ts --release` reads the tag tree and
+  reports the mismatch; the default HEAD check verifies the working tree, and
+  every later release is checked against its own tag.
 - **Prompt budget is a tested contract, not a runtime cap.** The test suite
   enforces orchestrator ≤ 2500 estimated tokens and the mandatory process docs
   ≤ 8000 combined; on-demand docs have separate ceilings.

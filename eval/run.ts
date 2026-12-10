@@ -27,7 +27,7 @@ import type { JsonSchemaNode } from "../lib/report-schema"
 import { loadSchemas } from "../lib/tools"
 import { resolveOpencodeBin } from "../tools/opencode-bin"
 import { deriveMetrics } from "./derive"
-import { aggregateGateRuns, aggregateRuns, type GateRun } from "./gate"
+import { aggregateGateRuns, aggregateRuns, type GateRun, gateCompleteness } from "./gate"
 import type { CaseManifest, MatchResult } from "./matcher"
 import { mdTable, type ReportComparison, type ReportSummary, renderRunReport, runTableRows } from "./report"
 import { type PluginSource, resolvePluginSource, writeSandboxConfig } from "./sandbox"
@@ -826,7 +826,13 @@ async function main(): Promise<void> {
     const baseline = JSON.parse(await readFile(resolveBaselinePath(options.baseline), "utf8")) as {
       runs?: GateRunSource[]
     }
-    const failures = aggregateGateRuns(records.map(toGateRun), (baseline.runs ?? []).map(toGateRun))
+    const failures = [
+      ...aggregateGateRuns(records.map(toGateRun), (baseline.runs ?? []).map(toGateRun)),
+      // A gate over a subset compares a partial run: a budget stop or any
+      // missing planned cell (cases × roles × repeats) fails even when the
+      // measured cells look fine.
+      ...gateCompleteness(jobs.length, records.length, totals.budgetExceeded),
+    ]
     if (failures.length === 0) {
       console.log("gate: PASS")
     } else {

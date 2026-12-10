@@ -883,7 +883,10 @@ describe("opencode-orchestrator-uni", () => {
     expect(body.slice).toMatchObject({
       root: "ses_live",
       sessionIDs: ["ses_live"],
-      partial: false,
+      // No context/tool event ran for this id yet, so its counters are unknown:
+      // the slice is partial instead of presenting an unmeasured zero.
+      unknownMembers: ["ses_live"],
+      partial: true,
       scope: "slice",
     })
     expect(body.limitations).toBeUndefined()

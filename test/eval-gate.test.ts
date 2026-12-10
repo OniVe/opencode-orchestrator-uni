@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test"
-import { aggregateGateRuns, aggregateRuns, type GateRun, gateFailures } from "../eval/gate"
+import { aggregateGateRuns, aggregateRuns, type GateRun, gateCompleteness, gateFailures } from "../eval/gate"
 
 /** One baseline cell: a valid report, perfect recall and a known cost. */
 const cell = (overrides: Partial<GateRun> = {}): GateRun => ({
@@ -93,6 +93,32 @@ describe("eval gate: empty inputs", () => {
     const failures = failing([], [cell()])
     expect(failures.length).toBe(1)
     expect(failures[0]).toContain("текущий прогон пуст")
+  })
+})
+
+describe("eval gate: completeness", () => {
+  test("a full run passes the completeness check", () => {
+    expect(gateCompleteness(2, 2, false)).toEqual([])
+  })
+
+  test("a subset run fails with the executed/planned count", () => {
+    const failures = gateCompleteness(4, 2, false)
+    expect(failures).toHaveLength(1)
+    expect(failures[0]).toContain("исполнено 2 из 4 ячеек")
+  })
+
+  test("a budget stop fails even when the gate could compare the measured cells", () => {
+    const failures = gateCompleteness(4, 3, true)
+    expect(failures.some((line) => line.includes("бюджет"))).toBe(true)
+    expect(failures.some((line) => line.includes("исполнено 3 из 4"))).toBe(true)
+    // A budget stop with no missing cell is still a failure.
+    expect(gateCompleteness(4, 4, true).some((line) => line.includes("бюджет"))).toBe(true)
+  })
+
+  test("completeness is independent of the metric comparison", () => {
+    // The metric comparison passes (same cell) while the run was a subset.
+    expect(aggregateGateRuns([cell()], [cell()])).toEqual([])
+    expect(gateCompleteness(2, 1, false)).toHaveLength(1)
   })
 })
 

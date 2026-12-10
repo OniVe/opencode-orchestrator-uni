@@ -71,7 +71,13 @@ import path from "node:path"
 import type { Plugin } from "@opencode/plugin"
 import type { EventJournal } from "./event-journal"
 import type { Locale } from "./locale"
-import { ADVISORY_TOOLS, classifyHardStopTool, isAbsoluteToolPath, toolInputPath } from "./session-budget-hardstop"
+import {
+  ADVISORY_TOOLS,
+  classifyHardStopTool,
+  isAbsoluteToolPath,
+  isHardStopWriterTool,
+  toolInputPath,
+} from "./session-budget-hardstop"
 import {
   boundedDrain,
   boundedSessionGet,
@@ -160,6 +166,7 @@ import {
 import { encodeStorageKeySegment } from "./storage-keys"
 import { withStorageLock } from "./storage-lock"
 import { addSaturated, asRecord, errorMessage } from "./util"
+import { decideEditOnDisk } from "./write-guard"
 
 export {
   classifyHardStopTool,
@@ -270,7 +277,9 @@ export interface SessionSlice {
   readonly root: string
   /** Root plus known descendants, at most `MAX_SLICE_MEMBERS` ids. */
   readonly sessionIDs: readonly string[]
-  /** `true` when the slice was cut at the cap; the totals cover the first members only. */
+  /** Members whose counters could not be proven loaded (state missing or `partial`). */
+  readonly unknownMembers: readonly string[]
+  /** `true` when the slice was cut at the cap or at least one member is unknown. */
   readonly partial: boolean
   /** Sum of `promptTokensLast` over the loaded members (the value the hard stop compares). */
   readonly promptTokensLast: number
@@ -1134,15 +1143,32 @@ export async function createSessionBudget(
    * Best-effort load of the slice members. Each read is bounded by
    * `loadForHook`, and the members are loaded in parallel, so a dead storage
    * costs one wait, not one per member. The current session is already loaded
-   * by the caller.
+   * by the caller. Returns the ids whose counters are not provably known: a
+   * missing state (no document, failed load) or a `partial` state (the stored
+   * counters could not be merged completely). Those members contribute zero to
+   * the sum, so the caller must report the slice as partial instead of
+   * presenting the zero as measured.
    */
-  const loadSliceMembers = async (ids: readonly string[], skip: string): Promise<void> => {
+  const loadSliceMembers = async (ids: readonly string[], skip: string): Promise<readonly string[]> => {
     // allSettled: a single member's unexpected rejection must not fail the
-    // request hook; an unloaded member simply contributes zero.
-    await Promise.allSettled(ids.map((id) => (id === skip ? Promise.resolve() : loadForHook(id))))
+    // request hook; the member is then reported unknown instead of zero.
+    const outcomes = await Promise.allSettled(
+      ids.map(async (id) => {
+        if (id !== skip) await loadForHook(id)
+        return id
+      }),
+    )
+    const unknown: string[] = []
+    for (let index = 0; index < ids.length; index += 1) {
+      const id = ids[index]!
+      const outcome = outcomes[index]!
+      const member = states.get(id)
+      if (outcome.status === "rejected" || member === undefined || member.partial) unknown.push(id)
+    }
+    return unknown
   }
 
-  /** Sums the loaded members; an unknown/unloaded member contributes zero. */
+  /** Sums the loaded members; an unknown/unloaded member contributes zero (reported separately). */
   const sliceTotals = (
     ids: readonly string[],
   ): { readonly last: number; readonly max: number; readonly stop: boolean } => {
@@ -1165,24 +1191,27 @@ export async function createSessionBudget(
    * a bounded best-effort load. The current state's `promptTokensLast` must
    * already be the current request's estimate.
    */
-  const slicePromptTokens = async (sessionID: string): Promise<number | undefined> => {
+  const slicePromptTokens = async (
+    sessionID: string,
+  ): Promise<{ readonly tokens: number; readonly unknown: readonly string[] } | undefined> => {
     const members = sliceMembers(sessionID)
     if (members === undefined) return undefined
-    await loadSliceMembers(members.ids, sessionID)
-    return sliceTotals(members.ids).last
+    const unknown = await loadSliceMembers(members.ids, sessionID)
+    return { tokens: sliceTotals(members.ids).last, unknown }
   }
 
   /** `session_stats.slice`: the same aggregation, reported as data. */
   const sliceView = async (sessionID: string): Promise<SessionSlice | undefined> => {
     const members = sliceMembers(sessionID)
     if (members === undefined) return undefined
-    await loadSliceMembers(members.ids, sessionID)
+    const unknownMembers = await loadSliceMembers(members.ids, sessionID)
     const totals = sliceTotals(members.ids)
     const armed = config.session.hardPromptTokens > 0 && totals.last >= config.session.hardPromptTokens
     return {
       root: members.root,
       sessionIDs: members.ids,
-      partial: members.partial,
+      unknownMembers,
+      partial: members.partial || unknownMembers.length > 0,
       promptTokensLast: totals.last,
       promptTokensMax: totals.max,
       budgetStop: totals.stop || armed,
@@ -1553,8 +1582,8 @@ export async function createSessionBudget(
             // `scope: "slice"` the threshold is checked against the sum over the
             // root+descendants slice; without a tree the value is the session's
             // own estimate (the historical behaviour).
-            const sliceTokens = await slicePromptTokens(sessionID)
-            const budgetTokens = sliceTokens ?? tokens
+            const slicePrompt = await slicePromptTokens(sessionID)
+            const budgetTokens = slicePrompt?.tokens ?? tokens
             if (config.session.hardPromptTokens > 0 && budgetTokens >= config.session.hardPromptTokens) {
               if (!state.budgetStop) persistNeeded = true
               state.budgetStop = true
@@ -1750,10 +1779,19 @@ export async function createSessionBudget(
                 })
               // Any member of an over-budget slice is blocked, not only the
               // session whose own context crossed the threshold.
+              const slicePrompt = hardStopConfigured ? await slicePromptTokens(sessionID) : undefined
               const sliceArmed =
                 hardStopConfigured &&
                 config.session.hardPromptTokens > 0 &&
-                ((await slicePromptTokens(sessionID)) ?? 0) >= config.session.hardPromptTokens
+                (slicePrompt?.tokens ?? 0) >= config.session.hardPromptTokens
+              // An unknown slice member contributes zero to the sum: the slice
+              // is partial, and an allow based on that sum is a degraded
+              // fail-open decision, counted instead of being presented as a
+              // measured zero.
+              if (hardStopConfigured && slicePrompt !== undefined && slicePrompt.unknown.length > 0 && !sliceArmed) {
+                state.hardStopUnknown += 1
+                requestPersist(sessionID)
+              }
               const hardArmed = hardStopConfigured && (state.budgetStop || coldLimit || sliceArmed)
               const outputStop = state.sessionOutputStop
               if (!hardArmed && !outputStop) return
@@ -1768,6 +1806,31 @@ export async function createSessionBudget(
                   : { directory: setupLocation, known: true }
               const decision = classifyHardStopTool(tool, payload.input, location.directory, mcpServers, location.known)
               if (decision.action === "allow") {
+                // A lexical artifact path is not enough for a path-bearing
+                // writer: `reports/link -> src` resolves outside the artifact
+                // root. The write guard's realpath check (bounded, A6) is
+                // inherited here, so the hard stop cannot be bypassed by a
+                // junction. Kit tools, `question`, read-only calls without a
+                // path and a failed location lookup keep the documented
+                // fail-open path.
+                const rawTool = tool.trim().toLowerCase()
+                const kitTool = rawTool.startsWith("orch_uni") || normalizeToolName(rawTool).startsWith("orch_uni")
+                const pathBearingWrite =
+                  candidatePath !== undefined &&
+                  !kitTool &&
+                  rawTool !== "question" &&
+                  (isHardStopWriterTool(tool) || decision.unknownPath === false)
+                if (hardArmed && location.known && pathBearingWrite) {
+                  const onDisk = await decideEditOnDisk(candidatePath, location.directory, process.platform, {
+                    warn: warnHardStopLocationOnce,
+                  })
+                  if (onDisk === "deny") {
+                    state.blockedTools += 1
+                    state.hardStopUnknown += 1
+                    requestPersist(sessionID)
+                    throw new Error(hardStopBlockText(locale, decision.tool, config.session.hardStopMode))
+                  }
+                }
                 // Fail-open by contract: a write whose destination cannot be
                 // determined is allowed, but the degraded decision is counted
                 // only while the hard stop itself is armed (an output stop is a

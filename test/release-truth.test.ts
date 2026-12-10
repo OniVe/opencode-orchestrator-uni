@@ -1,5 +1,8 @@
 import { describe, expect, test } from "bun:test"
-import { type ReleaseTruthInput, releaseTruthIssues } from "../tools/release-truth"
+import path from "node:path"
+import { parseReleaseTruthArgs, type ReleaseTruthInput, releaseTruthIssues } from "../tools/release-truth"
+
+const KIT_ROOT = path.resolve(import.meta.dir, "..")
 
 const CHANGELOG = "# Changelog\n\n## [0.10.0] - 2026-12-09\n\n### Added\n\n- A thing.\n"
 
@@ -70,5 +73,67 @@ describe("release truth", () => {
     expect(releaseTruthIssues(consistentInput({ tag: null }))).toEqual([
       "no release tag found: `git describe --tags --abbrev=0` failed in this checkout",
     ])
+  })
+
+  test("tag-tree mode accepts a consistent tag tree", () => {
+    expect(releaseTruthIssues(consistentInput({ mode: "release" }))).toEqual([])
+  })
+
+  test("tag-tree mode fails a historical inconsistent tag tree", () => {
+    // The v0.10.0 shape: package.json 0.1.0, CHANGELOG without 0.10.0, README
+    // pinned to 0.5.1, migration notes "not published".
+    const issues = releaseTruthIssues(
+      consistentInput({
+        mode: "release",
+        packageVersion: "0.1.0",
+        changelog: "# Changelog\n\n## [Unreleased]\n",
+        readmes: [
+          {
+            name: "README.md",
+            text: "Pin a version with `opencode-orchestrator-uni@0.5.1`.\nThe current published release is **0.5.1**.\n",
+          },
+          { name: "README.ru.md", text: "Текущий опубликованный релиз — **0.5.1**.\nСерия не опубликована.\n" },
+        ],
+      }),
+    )
+    expect(issues.some((line) => line.includes("package.json version 0.1.0"))).toBe(true)
+    expect(issues.some((line) => line.includes('no "## [0.10.0]" section'))).toBe(true)
+    expect(issues.some((line) => line.includes("README.md still pins 0.5.1"))).toBe(true)
+    expect(issues.some((line) => line.includes("README.md claims the published release is 0.5.1"))).toBe(true)
+    expect(issues.some((line) => line.includes("README.ru.md claims the published release is 0.5.1"))).toBe(true)
+    expect(issues.some((line) => line.includes("README.ru.md claims the series is not published"))).toBe(true)
+  })
+
+  test("tag-tree mode reports files missing from the tag", () => {
+    const issues = releaseTruthIssues(consistentInput({ mode: "release", unreadable: ["docs/en/migration.md"] }))
+    expect(issues).toEqual(["docs/en/migration.md cannot be read from tag v0.10.0"])
+  })
+})
+
+describe("release truth CLI flags", () => {
+  test("--release and --tag select tag-tree mode; no flags keeps HEAD mode", () => {
+    expect(parseReleaseTruthArgs([])).toEqual({ mode: "head", tag: null, help: false })
+    expect(parseReleaseTruthArgs(["--release"])).toEqual({ mode: "release", tag: null, help: false })
+    expect(parseReleaseTruthArgs(["--tag", "v0.11.0"])).toEqual({ mode: "release", tag: "v0.11.0", help: false })
+    expect(parseReleaseTruthArgs(["--release", "--tag", "v0.11.0"])).toEqual({
+      mode: "release",
+      tag: "v0.11.0",
+      help: false,
+    })
+    expect(parseReleaseTruthArgs(["--help"])).toMatchObject({ help: true })
+    expect(() => parseReleaseTruthArgs(["--tag"])).toThrow("--tag")
+    expect(() => parseReleaseTruthArgs(["--nope"])).toThrow("unknown argument")
+  })
+
+  test("the CLI help lists both modes and exits 0", () => {
+    const result = Bun.spawnSync([process.execPath, "tools/release-truth.ts", "--help"], {
+      cwd: KIT_ROOT,
+      stdout: "pipe",
+      stderr: "pipe",
+    })
+    expect(result.exitCode).toBe(0)
+    const output = result.stdout.toString()
+    expect(output).toContain("--release")
+    expect(output).toContain("--tag")
   })
 })
