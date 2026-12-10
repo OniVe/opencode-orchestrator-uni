@@ -200,10 +200,10 @@ all-invalid (`E_UNKNOWN_SCHEMA`). Команда явно сообщает об 
 
 ## Базовый замер
 
-`baselines/deepseek-2026-10-15.json` = `results/20261015-122730/` — 3 кейса × 2 роли,
-модель `deepseek/deepseek-flash`, по одному прогону на ячейку, без ретраев.
-Исторический baseline из одного прогона на ячейку агрегируется в себя, поэтому
-`--repeats` можно сравнивать с ним напрямую (см. «Повторы и агрегация»).
+`baselines/deepseek-2026-10-15.json` = `results/20261015-122730/` — 3 исторических
+кейса × 2 роли, модель `deepseek/deepseek-flash`, по одному прогону на ячейку, без
+ретраев. Исторический baseline из одного прогона на ячейку агрегируется в себя,
+поэтому `--repeats` можно сравнивать с ним напрямую (см. «Повторы и агрегация»).
 
 Все три базлайна (`deepseek-2026-10-15`, `fresh-orig-2026-10-15`, `fresh-uni-2026-10-15`) —
 **исторические прогоны до переименования ролей** (`audit-empiric`/`audit-invariant` →
@@ -231,6 +231,27 @@ boolean `relabeled` сторожит `test/consistency.test.ts` (блок баз
 переносит `provenance` из прежнего baseline, если в пересчитанном `run.json` его нет
 (см. выше); поэтому старые `run.json` и baseline того же прогона могут отличаться
 наличием поля — это норма контракта, а не расхождение.
+
+## W6b external oracle (2026-12-10)
+
+Стенд покрывает 4 кейса: 3 исторических (`csv-split-line`, `parse-duration`,
+`normalize-tags`) и 1 authored-кейс `merge-intervals` (ключ `reference-defects.md`
+написан 2026-12-10 из `spec.md`, не из отчётов ролей). Матрица прогнана на
+`merge-intervals` × 2 роли × 2 повтора × 2 модели:
+
+| модель | роли | повторы | valid | recall | recall MAJOR | стоимость |
+| --- | --- | --- | --- | --- | --- | --- |
+| `deepseek/deepseek-flash` | `empiric`, `invariant` | 2 | 4/4 | 1.00 | 1.00 | $0.1045 |
+| `deepseek/deepseek-v4-pro` | `empiric`, `invariant` | 2 | 4/4 | 1.00 | 1.00 | $0.2542 |
+
+Baselines: `eval/baselines/merge-flash-2026-12-10.json` (tag `w6b-merge-flash`) и
+`eval/baselines/merge-v4pro-2026-12-10.json` (tag `w6b-merge-v4pro`). Gate-повтор
+flash-матрицы против flash-baseline: 4/4 valid, recall 1.00, `gate: PASS`, $0.1038
+(tag `w6b-merge-flash-gate`, run `eval/results/20261210-092140`).
+
+Честная рамка: ключ написан maintainer'ом из спеки — это не независимый третий; один
+кейс, 2 повтора и 2 модели проверяют стенд и ключ end-to-end, но не являются
+доказательством качества на реальных задачах.
 
 ## Gate
 

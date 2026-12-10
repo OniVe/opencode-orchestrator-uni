@@ -360,10 +360,13 @@ acceptance; they are still LLM agents, not a formal verifier.
 
 ## Limitations And Accepted Risks
 
-- **The eval is a smoke/regression stand, not proof of quality.** It covers 3
-  educational cases × 2 roles on one model (`deepseek/deepseek-flash`); the
-  `parse-duration` S5 finding is uncovered in both roles (recall 0.83). There is
-  no external oracle or independent key yet.
+- **The eval is a smoke/regression stand, not proof of quality.** It covers 4
+  cases (3 historical + 1 authored external oracle) × 2 roles. The historical
+  `parse-duration` S5 is still uncovered (recall 0.83); the authored
+  `merge-intervals` oracle (2 roles × 2 repeats × 2 models) scored recall/MAJOR
+  1.00 in all 8 runs: $0.1045 (flash) and $0.2542 (v4-pro), gate PASS at $0.1038.
+  The key is maintainer-written from the spec, not an independent third party;
+  one case and two repeats are not proof on real tasks.
 - **Results depend on the model and host.** Prompts, model variants, host
   versions, and event shapes change behaviour; the kit records provenance for
   eval runs but cannot make an LLM deterministic.
@@ -416,10 +419,11 @@ rewritten.
 
 ## Cost
 
-The table is a regression baseline, not a price list. It comes from
-`eval/baselines/head-2026-12-09.json`: 3 cases × 2 roles, model
+The table is a regression baseline, not a price list. Its historical part comes
+from `eval/baselines/head-2026-12-09.json`: 3 historical cases × 2 roles, model
 `deepseek/deepseek-flash`, run on the 0.10.0 tree (commit `0eb6a59`),
-2026-12-09.
+2026-12-09. The stand now covers 4 cases (3 historical + 1 authored external
+oracle).
 
 | Case             | Role      | Recall | Recall MAJOR | Cost (USD) |
 | ---------------- | --------- | ------ | ------------ | ---------- |
@@ -435,6 +439,13 @@ stop limit. The `parse-duration` cells miss S5 in both roles; MAJOR recall is
 1.00 because S5 is not MAJOR in the key. A prompt-diet rerun on the current HEAD
 (`eval/results/20261209-221914`) kept 6/6 valid and cost $0.1161; the same gate
 rules pass against this baseline.
+
+The `merge-intervals` oracle matrix (2 roles × 2 repeats, 2026-12-10) scored
+recall/recall MAJOR 1.00 in all 8 runs for $0.1045 on `deepseek/deepseek-flash`
+(`merge-flash-2026-12-10.json`) and $0.2542 on `deepseek/deepseek-v4-pro`
+(`merge-v4pro-2026-12-10.json`); a gate repeat against the flash baseline passed
+at $0.1038. One authored case with a maintainer-written key — evidence for the
+stand, not a quality benchmark on real tasks.
 
 The live smoke is one short prompt (roughly $0.002 on the smoke model), not a
 stored measurement. A real audit on a real project — many files, several

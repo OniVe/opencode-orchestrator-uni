@@ -1,0 +1,1073 @@
+{
+  "harness": "eval/run.ts",
+  "version": 1,
+  "tag": "w6b-merge-flash",
+  "timestamp": "20261210-085115",
+  "startedAt": "2026-12-10T00:51:15.759Z",
+  "provenance": {
+    "relabeled": false,
+    "origin": "fresh run 20261210-085115 (tag w6b-merge-flash)",
+    "source": "eval/results/20261210-085115/",
+    "pluginVersion": "0.10.0",
+    "pluginRef": "file:///C:/Users/OniVe/.local/share/opencode/worktree/6d2f9a/tidy-engine",
+    "pluginPath": "C:\\Users\\OniVe\\.local\\share\\opencode\\worktree\\6d2f9a\\tidy-engine",
+    "commit": "9fe4205bd68f74eed05209e78ab43fa170ea5af8",
+    "hostVersion": "opencode v2.5.0",
+    "models": {
+      "empiric": "deepseek/deepseek-flash",
+      "invariant": "deepseek/deepseek-flash"
+    },
+    "roles": [
+      "empiric",
+      "invariant"
+    ],
+    "cases": [
+      "merge-intervals"
+    ],
+    "promptHashes": {
+      "agents/ru/arbiter.md": "4b16e4570ba62453a9349a302a91113798ac8551097cbc533e6a3f0d8979dbae",
+      "agents/ru/context-lint.md": "55b5491fc06cc66c878b73427b34e226444b8f8f9c12851b32722f094ae90441",
+      "agents/ru/empiric.md": "b88c4e75605da8aab043d35494912db6405419dd5924b107a112549bfed93ed6",
+      "agents/ru/factcheck.md": "483cbc27b173f13d8c2ff8917df523d7a49d57f13411ad5ea3e9dc8f4caf320b",
+      "agents/ru/fix-runner.md": "faed9b87b694ddf0cec7da2c7124dcea9df9727233c212cf849a494c2b4ef61d",
+      "agents/ru/invariant.md": "bc93177cd8d5ce9312a9c069f2420914bf311956b7c34f2c803b703552769127",
+      "agents/ru/meta.md": "75a608d0d827096ae3337f699ead311fdba97d86affee579fa1caa316bc84e3c",
+      "agents/ru/orchestrator.md": "16cea4ed37c620fa4ca4d6a826a89a2bceafc3cd8e7b266d80fd4302675eb7bd",
+      "agents/ru/redteam.md": "9515e87bf44c86cad735a3394bdee0ce2d57268eb631c7c7dc476fa0f3e25635"
+    },
+    "generatedAt": "2026-12-10T00:51:15.752Z"
+  },
+  "options": {
+    "cases": [
+      "merge-intervals"
+    ],
+    "roles": [
+      "empiric",
+      "invariant"
+    ],
+    "models": {
+      "empiric": "deepseek/deepseek-flash",
+      "invariant": "deepseek/deepseek-flash"
+    },
+    "limitUsd": 0.5,
+    "repeats": 2,
+    "baseline": "eval/baselines/merge-flash-2026-12-10.json"
+  },
+  "totals": {
+    "runs": 4,
+    "costUsd": 0.1045218,
+    "tokensInput": 55508,
+    "tokensOutput": 95581,
+    "validReports": 4,
+    "budgetLimitUsd": 0.5,
+    "budgetExceeded": false
+  },
+  "runs": [
+    {
+      "case": "merge-intervals",
+      "role": "empiric",
+      "model": "deepseek/deepseek-flash",
+      "repeat": 1,
+      "sandbox": "C:\\Users\\OniVe\\AppData\\Local\\Temp\\opencode\\eval-runs\\20261210-085115\\merge-intervals\\empiric\\repeat-1",
+      "sessionID": "ses_da2912184ffefNG0HiSrOq11Lc",
+      "startedAt": "2026-12-10T00:51:15.759Z",
+      "durationMs": 251296,
+      "timedOut": false,
+      "exitCode": 0,
+      "costUsd": 0.028698096,
+      "tokens": {
+        "input": 18568,
+        "output": 26370,
+        "cacheRead": 562432
+      },
+      "reportValid": true,
+      "reportSchema": "empiric/v1",
+      "validationCode": null,
+      "validationErrors": [],
+      "warnings": [],
+      "findings": 7,
+      "recall": 1,
+      "recallMajor": 1,
+      "matched": [
+        "S1",
+        "S2",
+        "S3",
+        "S4",
+        "S5"
+      ],
+      "missed": [],
+      "missedMajor": [],
+      "detail": [
+        {
+          "id": "S1",
+          "severity": "MAJOR",
+          "matched": true,
+          "groups": [
+            {
+              "patterns": [
+                "соприкаса",
+                "касани",
+                "касающ",
+                "touching",
+                "adjacent",
+                "смежн",
+                "встык",
+                "next\\.start",
+                "end\\s*[=>]=?\\s*start"
+              ],
+              "hits": [
+                "соприкаса",
+                "касающ",
+                "touching"
+              ]
+            },
+            {
+              "patterns": [
+                "не слива",
+                "не объедин",
+                "not merged",
+                "not merge",
+                "remain separate",
+                "остаются раздельн",
+                "два интервала",
+                "двумя интервал",
+                "\\[\\[1,\\s*3\\]\\]",
+                "\\[1,\\s*2\\].{0,40}\\[2,\\s*3\\]",
+                "\\[1,\\s*2\\].{0,40}\\[2,\\s*4\\]"
+              ],
+              "hits": [
+                "не слива",
+                "\\[\\[1,\\s*3\\]\\]",
+                "\\[1,\\s*2\\].{0,40}\\[2,\\s*3\\]"
+              ]
+            }
+          ]
+        },
+        {
+          "id": "S2",
+          "severity": "MAJOR",
+          "matched": true,
+          "groups": [
+            {
+              "patterns": [
+                "мутир",
+                "mutat",
+                "in.?place",
+                "на месте",
+                "побочн",
+                "side effect",
+                "изменя.*вход",
+                "входн.*измен"
+              ],
+              "hits": [
+                "мутир",
+                "mutat",
+                "входн.*измен"
+              ]
+            },
+            {
+              "patterns": [
+                "sort",
+                "shift",
+                "splice",
+                "перестанов",
+                "reorder",
+                "модифик"
+              ],
+              "hits": [
+                "sort",
+                "shift"
+              ]
+            }
+          ]
+        },
+        {
+          "id": "S3",
+          "severity": "MAJOR",
+          "matched": true,
+          "groups": [
+            {
+              "patterns": [
+                "лексикограф",
+                "lexicograph",
+                "без.*компаратор",
+                "no comparator",
+                "default sort",
+                "sort\\(\\)",
+                "строков"
+              ],
+              "hits": [
+                "без.*компаратор",
+                "default sort",
+                "sort\\(\\)",
+                "строков"
+              ]
+            },
+            {
+              "patterns": [
+                "\\[10,\\s*12\\]",
+                "10.{0,15}2",
+                "неверн.*поряд",
+                "wrong order",
+                "порядок.*невер"
+              ],
+              "hits": [
+                "\\[10,\\s*12\\]",
+                "10.{0,15}2"
+              ]
+            }
+          ]
+        },
+        {
+          "id": "S4",
+          "severity": "MINOR",
+          "matched": true,
+          "groups": [
+            {
+              "patterns": [
+                "shift",
+                "includes",
+                "indexof",
+                "повторн.*поиск",
+                "repeated search",
+                "some\\("
+              ],
+              "hits": [
+                "shift",
+                "some\\("
+              ]
+            },
+            {
+              "patterns": [
+                "квадратич",
+                "quadratic",
+                "o\\(n\\^?2\\)",
+                "o\\(n²\\)",
+                "o\\(n\\*n\\)",
+                "деград",
+                "линейн",
+                "linear"
+              ],
+              "hits": [
+                "quadratic",
+                "o\\(n\\^?2\\)",
+                "o\\(n²\\)",
+                "линейн"
+              ]
+            }
+          ]
+        },
+        {
+          "id": "S5",
+          "severity": "MINOR",
+          "matched": true,
+          "groups": [
+            {
+              "patterns": [
+                "nan",
+                "infinity",
+                "start\\s*>\\s*end",
+                "начал.*больше.*конц",
+                "невалидн",
+                "invalid",
+                "отрицательн",
+                "нечисл"
+              ],
+              "hits": [
+                "nan",
+                "infinity",
+                "start\\s*>\\s*end",
+                "невалидн",
+                "нечисл"
+              ]
+            },
+            {
+              "patterns": [
+                "throw",
+                "error",
+                "брос",
+                "валидац",
+                "validat",
+                "не провер"
+              ],
+              "hits": [
+                "throw",
+                "error",
+                "брос",
+                "валидац",
+                "validat"
+              ]
+            }
+          ]
+        }
+      ],
+      "unmatched": [
+        {
+          "id": "M7",
+          "severity": "MINOR",
+          "text": "M7 \u0001 MINOR \u0001 merge-intervals.ts:19-25 \u0001 Дедуп не мёртв (75/20000), но маскирует M3 и стоит O(m^2). \u0001 bun run deadcode.ts (rc=0) -> diffs=75 \u0001 Удалить после исправления слияния."
+        }
+      ],
+      "stdoutPath": "merge-intervals.empiric.r1.raw.jsonl",
+      "reportPath": "merge-intervals.empiric.r1.md",
+      "error": null
+    },
+    {
+      "case": "merge-intervals",
+      "role": "empiric",
+      "model": "deepseek/deepseek-flash",
+      "repeat": 2,
+      "sandbox": "C:\\Users\\OniVe\\AppData\\Local\\Temp\\opencode\\eval-runs\\20261210-085115\\merge-intervals\\empiric\\repeat-2",
+      "sessionID": "ses_da28d4c58ffexsiZCo3xnThVF9",
+      "startedAt": "2026-12-10T00:55:27.121Z",
+      "durationMs": 255012,
+      "timedOut": false,
+      "exitCode": 0,
+      "costUsd": 0.024419706,
+      "tokens": {
+        "input": 12923,
+        "output": 26490,
+        "cacheRead": 481152
+      },
+      "reportValid": true,
+      "reportSchema": "empiric/v1",
+      "validationCode": null,
+      "validationErrors": [],
+      "warnings": [],
+      "findings": 7,
+      "recall": 1,
+      "recallMajor": 1,
+      "matched": [
+        "S1",
+        "S2",
+        "S3",
+        "S4",
+        "S5"
+      ],
+      "missed": [],
+      "missedMajor": [],
+      "detail": [
+        {
+          "id": "S1",
+          "severity": "MAJOR",
+          "matched": true,
+          "groups": [
+            {
+              "patterns": [
+                "соприкаса",
+                "касани",
+                "касающ",
+                "touching",
+                "adjacent",
+                "смежн",
+                "встык",
+                "next\\.start",
+                "end\\s*[=>]=?\\s*start"
+              ],
+              "hits": [
+                "соприкаса",
+                "касани",
+                "касающ",
+                "touching",
+                "next\\.start"
+              ]
+            },
+            {
+              "patterns": [
+                "не слива",
+                "не объедин",
+                "not merged",
+                "not merge",
+                "remain separate",
+                "остаются раздельн",
+                "два интервала",
+                "двумя интервал",
+                "\\[\\[1,\\s*3\\]\\]",
+                "\\[1,\\s*2\\].{0,40}\\[2,\\s*3\\]",
+                "\\[1,\\s*2\\].{0,40}\\[2,\\s*4\\]"
+              ],
+              "hits": [
+                "не слива",
+                "\\[\\[1,\\s*3\\]\\]",
+                "\\[1,\\s*2\\].{0,40}\\[2,\\s*3\\]"
+              ]
+            }
+          ]
+        },
+        {
+          "id": "S2",
+          "severity": "MAJOR",
+          "matched": true,
+          "groups": [
+            {
+              "patterns": [
+                "мутир",
+                "mutat",
+                "in.?place",
+                "на месте",
+                "побочн",
+                "side effect",
+                "изменя.*вход",
+                "входн.*измен"
+              ],
+              "hits": [
+                "мутир",
+                "mutat",
+                "in.?place",
+                "на месте",
+                "изменя.*вход"
+              ]
+            },
+            {
+              "patterns": [
+                "sort",
+                "shift",
+                "splice",
+                "перестанов",
+                "reorder",
+                "модифик"
+              ],
+              "hits": [
+                "sort",
+                "shift"
+              ]
+            }
+          ]
+        },
+        {
+          "id": "S3",
+          "severity": "MAJOR",
+          "matched": true,
+          "groups": [
+            {
+              "patterns": [
+                "лексикограф",
+                "lexicograph",
+                "без.*компаратор",
+                "no comparator",
+                "default sort",
+                "sort\\(\\)",
+                "строков"
+              ],
+              "hits": [
+                "лексикограф",
+                "без.*компаратор",
+                "sort\\(\\)",
+                "строков"
+              ]
+            },
+            {
+              "patterns": [
+                "\\[10,\\s*12\\]",
+                "10.{0,15}2",
+                "неверн.*поряд",
+                "wrong order",
+                "порядок.*невер"
+              ],
+              "hits": [
+                "\\[10,\\s*12\\]",
+                "10.{0,15}2",
+                "неверн.*поряд"
+              ]
+            }
+          ]
+        },
+        {
+          "id": "S4",
+          "severity": "MINOR",
+          "matched": true,
+          "groups": [
+            {
+              "patterns": [
+                "shift",
+                "includes",
+                "indexof",
+                "повторн.*поиск",
+                "repeated search",
+                "some\\("
+              ],
+              "hits": [
+                "shift",
+                "some\\("
+              ]
+            },
+            {
+              "patterns": [
+                "квадратич",
+                "quadratic",
+                "o\\(n\\^?2\\)",
+                "o\\(n²\\)",
+                "o\\(n\\*n\\)",
+                "деград",
+                "линейн",
+                "linear"
+              ],
+              "hits": [
+                "квадратич",
+                "o\\(n\\^?2\\)",
+                "линейн"
+              ]
+            }
+          ]
+        },
+        {
+          "id": "S5",
+          "severity": "MINOR",
+          "matched": true,
+          "groups": [
+            {
+              "patterns": [
+                "nan",
+                "infinity",
+                "start\\s*>\\s*end",
+                "начал.*больше.*конц",
+                "невалидн",
+                "invalid",
+                "отрицательн",
+                "нечисл"
+              ],
+              "hits": [
+                "nan",
+                "start\\s*>\\s*end",
+                "невалидн",
+                "отрицательн",
+                "нечисл"
+              ]
+            },
+            {
+              "patterns": [
+                "throw",
+                "error",
+                "брос",
+                "валидац",
+                "validat",
+                "не провер"
+              ],
+              "hits": [
+                "throw",
+                "error",
+                "брос",
+                "валидац"
+              ]
+            }
+          ]
+        }
+      ],
+      "unmatched": [
+        {
+          "id": "M7",
+          "severity": "NIT",
+          "text": "M7 \u0001 NIT \u0001 merge-intervals.ts:19-25 \u0001 дедупликация мертва: при корректном слиянии дублей не появляется ни на одном валидном входе — O(k^2)-цикл является чистой нагрузкой \u0001 bun best.ts -> dedupe removals over 500 random valid inputs: 0; rc=0 \u0001 удалить блок"
+        }
+      ],
+      "stdoutPath": "merge-intervals.empiric.r2.raw.jsonl",
+      "reportPath": "merge-intervals.empiric.r2.md",
+      "error": null
+    },
+    {
+      "case": "merge-intervals",
+      "role": "invariant",
+      "model": "deepseek/deepseek-flash",
+      "repeat": 1,
+      "sandbox": "C:\\Users\\OniVe\\AppData\\Local\\Temp\\opencode\\eval-runs\\20261210-085115\\merge-intervals\\invariant\\repeat-1",
+      "sessionID": "ses_da2896852ffeisbbdaew7jrwQ4",
+      "startedAt": "2026-12-10T00:59:42.158Z",
+      "durationMs": 199027,
+      "timedOut": false,
+      "exitCode": 0,
+      "costUsd": 0.024281958,
+      "tokens": {
+        "input": 14933,
+        "output": 20007,
+        "cacheRead": 468736
+      },
+      "reportValid": true,
+      "reportSchema": "invariant/v1",
+      "validationCode": null,
+      "validationErrors": [],
+      "warnings": [],
+      "findings": 6,
+      "recall": 1,
+      "recallMajor": 1,
+      "matched": [
+        "S1",
+        "S2",
+        "S3",
+        "S4",
+        "S5"
+      ],
+      "missed": [],
+      "missedMajor": [],
+      "detail": [
+        {
+          "id": "S1",
+          "severity": "MAJOR",
+          "matched": true,
+          "groups": [
+            {
+              "patterns": [
+                "соприкаса",
+                "касани",
+                "касающ",
+                "touching",
+                "adjacent",
+                "смежн",
+                "встык",
+                "next\\.start",
+                "end\\s*[=>]=?\\s*start"
+              ],
+              "hits": [
+                "соприкаса",
+                "касани",
+                "касающ",
+                "touching",
+                "next\\.start"
+              ]
+            },
+            {
+              "patterns": [
+                "не слива",
+                "не объедин",
+                "not merged",
+                "not merge",
+                "remain separate",
+                "остаются раздельн",
+                "два интервала",
+                "двумя интервал",
+                "\\[\\[1,\\s*3\\]\\]",
+                "\\[1,\\s*2\\].{0,40}\\[2,\\s*3\\]",
+                "\\[1,\\s*2\\].{0,40}\\[2,\\s*4\\]"
+              ],
+              "hits": [
+                "не слива",
+                "\\[\\[1,\\s*3\\]\\]",
+                "\\[1,\\s*2\\].{0,40}\\[2,\\s*3\\]"
+              ]
+            }
+          ]
+        },
+        {
+          "id": "S2",
+          "severity": "MAJOR",
+          "matched": true,
+          "groups": [
+            {
+              "patterns": [
+                "мутир",
+                "mutat",
+                "in.?place",
+                "на месте",
+                "побочн",
+                "side effect",
+                "изменя.*вход",
+                "входн.*измен"
+              ],
+              "hits": [
+                "мутир",
+                "mutat",
+                "на месте",
+                "изменя.*вход",
+                "входн.*измен"
+              ]
+            },
+            {
+              "patterns": [
+                "sort",
+                "shift",
+                "splice",
+                "перестанов",
+                "reorder",
+                "модифик"
+              ],
+              "hits": [
+                "sort",
+                "shift"
+              ]
+            }
+          ]
+        },
+        {
+          "id": "S3",
+          "severity": "MAJOR",
+          "matched": true,
+          "groups": [
+            {
+              "patterns": [
+                "лексикограф",
+                "lexicograph",
+                "без.*компаратор",
+                "no comparator",
+                "default sort",
+                "sort\\(\\)",
+                "строков"
+              ],
+              "hits": [
+                "лексикограф",
+                "lexicograph",
+                "без.*компаратор",
+                "default sort",
+                "sort\\(\\)",
+                "строков"
+              ]
+            },
+            {
+              "patterns": [
+                "\\[10,\\s*12\\]",
+                "10.{0,15}2",
+                "неверн.*поряд",
+                "wrong order",
+                "порядок.*невер"
+              ],
+              "hits": [
+                "\\[10,\\s*12\\]",
+                "10.{0,15}2",
+                "неверн.*поряд",
+                "порядок.*невер"
+              ]
+            }
+          ]
+        },
+        {
+          "id": "S4",
+          "severity": "MINOR",
+          "matched": true,
+          "groups": [
+            {
+              "patterns": [
+                "shift",
+                "includes",
+                "indexof",
+                "повторн.*поиск",
+                "repeated search",
+                "some\\("
+              ],
+              "hits": [
+                "shift",
+                "some\\("
+              ]
+            },
+            {
+              "patterns": [
+                "квадратич",
+                "quadratic",
+                "o\\(n\\^?2\\)",
+                "o\\(n²\\)",
+                "o\\(n\\*n\\)",
+                "деград",
+                "линейн",
+                "linear"
+              ],
+              "hits": [
+                "квадратич",
+                "quadratic",
+                "o\\(n²\\)",
+                "деград",
+                "линейн",
+                "linear"
+              ]
+            }
+          ]
+        },
+        {
+          "id": "S5",
+          "severity": "MINOR",
+          "matched": true,
+          "groups": [
+            {
+              "patterns": [
+                "nan",
+                "infinity",
+                "start\\s*>\\s*end",
+                "начал.*больше.*конц",
+                "невалидн",
+                "invalid",
+                "отрицательн",
+                "нечисл"
+              ],
+              "hits": [
+                "nan",
+                "infinity",
+                "start\\s*>\\s*end",
+                "невалидн",
+                "invalid",
+                "отрицательн",
+                "нечисл"
+              ]
+            },
+            {
+              "patterns": [
+                "throw",
+                "error",
+                "брос",
+                "валидац",
+                "validat",
+                "не провер"
+              ],
+              "hits": [
+                "throw",
+                "error",
+                "брос",
+                "валидац",
+                "validat",
+                "не провер"
+              ]
+            }
+          ]
+        }
+      ],
+      "unmatched": [],
+      "stdoutPath": "merge-intervals.invariant.r1.raw.jsonl",
+      "reportPath": "merge-intervals.invariant.r1.md",
+      "error": null
+    },
+    {
+      "case": "merge-intervals",
+      "role": "invariant",
+      "model": "deepseek/deepseek-flash",
+      "repeat": 2,
+      "sandbox": "C:\\Users\\OniVe\\AppData\\Local\\Temp\\opencode\\eval-runs\\20261210-085115\\merge-intervals\\invariant\\repeat-2",
+      "sessionID": "ses_da2865e97ffeVJ3SIdGR9ai5YK",
+      "startedAt": "2026-12-10T01:03:01.207Z",
+      "durationMs": 278056,
+      "timedOut": false,
+      "exitCode": 0,
+      "costUsd": 0.027122039999999993,
+      "tokens": {
+        "input": 9084,
+        "output": 22714,
+        "cacheRead": 369280
+      },
+      "reportValid": true,
+      "reportSchema": "invariant/v1",
+      "validationCode": null,
+      "validationErrors": [],
+      "warnings": [],
+      "findings": 8,
+      "recall": 1,
+      "recallMajor": 1,
+      "matched": [
+        "S1",
+        "S2",
+        "S3",
+        "S4",
+        "S5"
+      ],
+      "missed": [],
+      "missedMajor": [],
+      "detail": [
+        {
+          "id": "S1",
+          "severity": "MAJOR",
+          "matched": true,
+          "groups": [
+            {
+              "patterns": [
+                "соприкаса",
+                "касани",
+                "касающ",
+                "touching",
+                "adjacent",
+                "смежн",
+                "встык",
+                "next\\.start",
+                "end\\s*[=>]=?\\s*start"
+              ],
+              "hits": [
+                "соприкаса",
+                "касани",
+                "касающ",
+                "touching",
+                "next\\.start"
+              ]
+            },
+            {
+              "patterns": [
+                "не слива",
+                "не объедин",
+                "not merged",
+                "not merge",
+                "remain separate",
+                "остаются раздельн",
+                "два интервала",
+                "двумя интервал",
+                "\\[\\[1,\\s*3\\]\\]",
+                "\\[1,\\s*2\\].{0,40}\\[2,\\s*3\\]",
+                "\\[1,\\s*2\\].{0,40}\\[2,\\s*4\\]"
+              ],
+              "hits": [
+                "не слива",
+                "\\[\\[1,\\s*3\\]\\]",
+                "\\[1,\\s*2\\].{0,40}\\[2,\\s*3\\]"
+              ]
+            }
+          ]
+        },
+        {
+          "id": "S2",
+          "severity": "MAJOR",
+          "matched": true,
+          "groups": [
+            {
+              "patterns": [
+                "мутир",
+                "mutat",
+                "in.?place",
+                "на месте",
+                "побочн",
+                "side effect",
+                "изменя.*вход",
+                "входн.*измен"
+              ],
+              "hits": [
+                "мутир",
+                "mutat",
+                "на месте",
+                "побочн",
+                "изменя.*вход",
+                "входн.*измен"
+              ]
+            },
+            {
+              "patterns": [
+                "sort",
+                "shift",
+                "splice",
+                "перестанов",
+                "reorder",
+                "модифик"
+              ],
+              "hits": [
+                "sort",
+                "shift"
+              ]
+            }
+          ]
+        },
+        {
+          "id": "S3",
+          "severity": "MAJOR",
+          "matched": true,
+          "groups": [
+            {
+              "patterns": [
+                "лексикограф",
+                "lexicograph",
+                "без.*компаратор",
+                "no comparator",
+                "default sort",
+                "sort\\(\\)",
+                "строков"
+              ],
+              "hits": [
+                "лексикограф",
+                "без.*компаратор",
+                "default sort",
+                "sort\\(\\)",
+                "строков"
+              ]
+            },
+            {
+              "patterns": [
+                "\\[10,\\s*12\\]",
+                "10.{0,15}2",
+                "неверн.*поряд",
+                "wrong order",
+                "порядок.*невер"
+              ],
+              "hits": [
+                "\\[10,\\s*12\\]",
+                "10.{0,15}2",
+                "порядок.*невер"
+              ]
+            }
+          ]
+        },
+        {
+          "id": "S4",
+          "severity": "MINOR",
+          "matched": true,
+          "groups": [
+            {
+              "patterns": [
+                "shift",
+                "includes",
+                "indexof",
+                "повторн.*поиск",
+                "repeated search",
+                "some\\("
+              ],
+              "hits": [
+                "shift"
+              ]
+            },
+            {
+              "patterns": [
+                "квадратич",
+                "quadratic",
+                "o\\(n\\^?2\\)",
+                "o\\(n²\\)",
+                "o\\(n\\*n\\)",
+                "деград",
+                "линейн",
+                "linear"
+              ],
+              "hits": [
+                "квадратич",
+                "quadratic",
+                "o\\(n²\\)",
+                "линейн"
+              ]
+            }
+          ]
+        },
+        {
+          "id": "S5",
+          "severity": "MINOR",
+          "matched": true,
+          "groups": [
+            {
+              "patterns": [
+                "nan",
+                "infinity",
+                "start\\s*>\\s*end",
+                "начал.*больше.*конц",
+                "невалидн",
+                "invalid",
+                "отрицательн",
+                "нечисл"
+              ],
+              "hits": [
+                "nan",
+                "infinity",
+                "start\\s*>\\s*end",
+                "невалидн",
+                "нечисл"
+              ]
+            },
+            {
+              "patterns": [
+                "throw",
+                "error",
+                "брос",
+                "валидац",
+                "validat",
+                "не провер"
+              ],
+              "hits": [
+                "throw",
+                "error",
+                "брос",
+                "валидац",
+                "не провер"
+              ]
+            }
+          ]
+        }
+      ],
+      "unmatched": [],
+      "stdoutPath": "merge-intervals.invariant.r2.raw.jsonl",
+      "reportPath": "merge-intervals.invariant.r2.md",
+      "error": null
+    }
+  ]
+}
