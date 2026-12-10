@@ -27,7 +27,14 @@ import type { JsonSchemaNode } from "../lib/report-schema"
 import { loadSchemas } from "../lib/tools"
 import { resolveOpencodeBin } from "../tools/opencode-bin"
 import { deriveMetrics } from "./derive"
-import { aggregateGateRuns, aggregateRuns, type GateRun, gateCompleteness, gateProvenanceFailures } from "./gate"
+import {
+  aggregateGateRuns,
+  aggregateRuns,
+  type GateRun,
+  gateBaselineCoverage,
+  gateCompleteness,
+  gateProvenanceFailures,
+} from "./gate"
 import type { CaseManifest, MatchResult } from "./matcher"
 import { mdTable, type ReportComparison, type ReportSummary, renderRunReport, runTableRows } from "./report"
 import {
@@ -68,6 +75,8 @@ interface Options {
   tag: string
   dry: boolean
   gate: boolean
+  /** Explicit opt-in: a subset of the baseline cells may be gated (warning only). */
+  allowSubset: boolean
   /** Explicit opt-in for a historical baseline with stale `locale`/`promptHashes`. */
   allowStaleProvenance: boolean
   repeats: number
@@ -91,6 +100,7 @@ function usage(): never {
       "  --plugin <path|spec>           плагин под тестом (по умолчанию этот checkout; EVAL_PLUGIN_PATH)",
       "  --locale <ru|en>               локаль промптов и окружения песочницы (по умолчанию ru)",
       "  --gate                         после прогона сравнить с baseline и выйти с rc=1 при регрессии",
+      "  --allow-subset                 с --gate: неисполненные ячейки baseline — warning, не fail",
       "  --allow-stale-provenance       с --gate: расхождение provenance исторического baseline — warning, не fail",
       "  --dry                          напечатать план и выйти",
     ].join("\n"),
@@ -108,6 +118,7 @@ function parseArgs(argv: string[]): Options {
     tag: "",
     dry: false,
     gate: false,
+    allowSubset: false,
     allowStaleProvenance: false,
     repeats: 1,
     plugin: process.env.EVAL_PLUGIN_PATH?.trim() || KIT_ROOT,
@@ -185,6 +196,9 @@ function parseArgs(argv: string[]): Options {
       }
       case "--gate":
         options.gate = true
+        break
+      case "--allow-subset":
+        options.allowSubset = true
         break
       case "--allow-stale-provenance":
         options.allowStaleProvenance = true
@@ -577,6 +591,9 @@ async function main(): Promise<void> {
   if (options.allowStaleProvenance && !options.gate) {
     console.warn("eval/run.ts: --allow-stale-provenance без --gate игнорируется")
   }
+  if (options.allowSubset && !options.gate) {
+    console.warn("eval/run.ts: --allow-subset без --gate игнорируется")
+  }
   if (options.gate) {
     if (options.dry) {
       console.error("eval/run.ts: --gate несовместим с --dry: сравнивать нечего, прогон не выполняется")
@@ -876,19 +893,34 @@ async function main(): Promise<void> {
     // record them; `--allow-stale-provenance` turns a mismatch of a historical
     // baseline into a warning instead of a failure (explicit opt-in).
     const provenanceCheck = gateProvenanceFailures(provenance, baseline.provenance, options.allowStaleProvenance)
+    // Coverage: `--gate` must re-measure every baseline cell. `gateCompleteness`
+    // only knows the planned cells of **this** invocation, so a subset run would
+    // otherwise pass; the baseline key set makes the skipped cells explicit.
+    const baselineCells = aggregateRuns((baseline.runs ?? []).map(toGateRun))
+    const currentCells = aggregateRuns(records.map(toGateRun))
+    const coverage = gateBaselineCoverage(
+      baselineCells.map((run) => `${run.case}::${run.role}`),
+      currentCells.map((run) => `${run.case}::${run.role}`),
+      options.allowSubset,
+    )
     const failures = [
       ...aggregateGateRuns(records.map(toGateRun), (baseline.runs ?? []).map(toGateRun)),
       ...provenanceCheck.failures,
+      ...coverage.failures,
       // A gate over a subset compares a partial run: a budget stop or any
       // missing planned cell (cases × roles × repeats) fails even when the
       // measured cells look fine.
       ...gateCompleteness(jobs.length, records.length, totals.budgetExceeded),
     ]
     for (const warning of provenanceCheck.warnings) console.log(`provenance warning: ${warning}`)
+    for (const warning of coverage.warnings) console.log(`coverage warning: ${warning}`)
     if (failures.length === 0) {
-      const stale =
-        provenanceCheck.warnings.length > 0 ? ` (provenance warning: ${provenanceCheck.warnings.join("; ")})` : ""
-      console.log(`gate: PASS${stale}`)
+      const warningParts: string[] = []
+      if (provenanceCheck.warnings.length > 0) {
+        warningParts.push(`provenance warning: ${provenanceCheck.warnings.join("; ")}`)
+      }
+      if (coverage.warnings.length > 0) warningParts.push(`coverage warning: ${coverage.warnings.join("; ")}`)
+      console.log(`gate: PASS${warningParts.length > 0 ? ` (${warningParts.join("; ")})` : ""}`)
     } else {
       console.log(`gate: FAIL (${failures.length})`)
       for (const failure of failures) console.log(`  - ${failure}`)

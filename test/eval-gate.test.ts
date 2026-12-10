@@ -6,6 +6,7 @@ import {
   aggregateGateRuns,
   aggregateRuns,
   type GateRun,
+  gateBaselineCoverage,
   gateCompleteness,
   gateFailures,
   gateProvenanceFailures,
@@ -234,6 +235,18 @@ describe("eval run CLI: stale provenance flag", () => {
     const proc = runCli("--gate", "--dry")
     expect(proc.exitCode).toBe(1)
   })
+
+  test("--allow-subset without --gate is ignored, a dry plan still exits 0", () => {
+    const proc = runCli("--allow-subset", "--dry")
+    expect(proc.exitCode).toBe(0)
+    expect(proc.stdout.toString()).toContain("dry-run")
+    expect(proc.stderr.toString()).toContain("--allow-subset без --gate игнорируется")
+  })
+
+  test("--allow-subset does not relax the --gate --dry rejection", () => {
+    const proc = runCli("--allow-subset", "--gate", "--dry")
+    expect(proc.exitCode).toBe(1)
+  })
 })
 
 describe("eval gate: completeness", () => {
@@ -259,6 +272,44 @@ describe("eval gate: completeness", () => {
     // The metric comparison passes (same cell) while the run was a subset.
     expect(aggregateGateRuns([cell()], [cell()])).toEqual([])
     expect(gateCompleteness(2, 1, false)).toHaveLength(1)
+  })
+})
+
+describe("eval gate: exact baseline coverage (D1)", () => {
+  const BASELINE = ["csv-split-line::empiric", "csv-split-line::invariant"]
+
+  test("exact 2/2 coverage passes with no failure and no warning", () => {
+    expect(gateBaselineCoverage(BASELINE, BASELINE)).toEqual({ failures: [], warnings: [] })
+  })
+
+  test("a current subset 1/2 fails by default with the missing baseline cell", () => {
+    const coverage = gateBaselineCoverage(BASELINE, ["csv-split-line::empiric"])
+    expect(coverage.warnings).toEqual([])
+    expect(coverage.failures).toEqual(["baseline cell csv-split-line::invariant was not executed"])
+  })
+
+  test("--allow-subset turns the missing cells into a warning; metrics may pass", () => {
+    const coverage = gateBaselineCoverage(BASELINE, ["csv-split-line::empiric"], true)
+    expect(coverage.failures).toEqual([])
+    expect(coverage.warnings).toEqual(["baseline cells not executed: csv-split-line::invariant"])
+    // The subset itself is not a metric regression: the warning is the only trace.
+    expect(aggregateGateRuns([cell()], [cell()])).toEqual([])
+  })
+
+  test("an extra current cell is not coverage drift; the pair rule still fails it", () => {
+    expect(gateBaselineCoverage([BASELINE[0]!], [...BASELINE, "merge-intervals::empiric"])).toEqual({
+      failures: [],
+      warnings: [],
+    })
+    const failures = aggregateGateRuns([cell(), cell({ case: "merge-intervals" })], [cell({ case: "csv-split-line" })])
+    expect(
+      failures.some((line) => line.includes("merge-intervals::empiric") && line.includes("нет пары в baseline")),
+    ).toBe(true)
+  })
+
+  test("a budget stop stays a completeness failure regardless of coverage", () => {
+    expect(gateBaselineCoverage(BASELINE, BASELINE).failures).toEqual([])
+    expect(gateCompleteness(2, 2, true).some((line) => line.includes("бюджет"))).toBe(true)
   })
 })
 

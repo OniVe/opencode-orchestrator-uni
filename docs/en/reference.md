@@ -817,9 +817,10 @@ picks the behaviour:
   (a realpath timeout denies and is counted). `apply_patch` is always
   refused: its destination lives inside the patch text and cannot be inspected;
   the handoff goes through `write`. The location is the
-  session's **current** directory, read through a bounded `session.get` when an
-  absolute path is checked after the stop (the write guard's moved-session
-  rule), so a moved session can hand off in its new location. A missing or
+  session's **current** directory, read through a bounded `session.get` for a
+  path-bearing write after the stop (a relative or absolute path; the write
+  guard's moved-session rule), so a moved session can hand off in its new
+  location. A missing or
   timed-out lookup falls back to the setup location with one warning; an absolute
   path inside the fallback location is then decided by the write guard's own
   contract (`reports/**` and a root `state.md` stay writable even when the

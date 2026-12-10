@@ -1789,15 +1789,17 @@ export async function createSessionBudget(
               const outputStop = state.sessionOutputStop
               if (!hardArmed && !outputStop) return
               const tool = String(payload.tool ?? "")
-              // Only an absolute path needs the session's current directory; a
-              // relative artifact path is decided by its shape alone. A read-only
-              // tool without a path never triggers the lookup.
               const candidatePath = toolInputPath(payload.input)
-              const location =
-                candidatePath !== undefined && isAbsoluteToolPath(candidatePath)
-                  ? await hardStopLocationFor(sessionID)
-                  : { directory: setupLocation, known: true }
-              const decision = classifyHardStopTool(tool, payload.input, location.directory, mcpServers, location.known)
+              const absolutePath = candidatePath !== undefined && isAbsoluteToolPath(candidatePath)
+              // Only a path-bearing call needs the session's current directory; a
+              // call without a path, a kit tool and `question` never trigger the
+              // lookup. For a relative path the first classification only needs
+              // the artifact shape; the current directory is read below when the
+              // write guard's realpath check needs it.
+              let location = absolutePath
+                ? await hardStopLocationFor(sessionID)
+                : { directory: setupLocation, known: true }
+              let decision = classifyHardStopTool(tool, payload.input, location.directory, mcpServers, location.known)
               if (decision.action === "allow") {
                 // A lexical artifact path is not enough for a path-bearing
                 // writer: `reports/link -> src` resolves outside the artifact
@@ -1813,26 +1815,39 @@ export async function createSessionBudget(
                   !kitTool &&
                   rawTool !== "question" &&
                   (isHardStopWriterTool(tool) || decision.unknownPath === false)
-                if (hardArmed && location.known && pathBearingWrite) {
-                  const onDisk = await decideEditOnDisk(candidatePath, location.directory, process.platform, {
-                    warn: warnHardStopLocationOnce,
-                  })
-                  if (onDisk === "deny") {
-                    state.blockedTools += 1
+                // A relative artifact path is resolved by the host against the
+                // session's **current** directory, not the setup one (N2): when
+                // `session.get` exists, re-read the location so the decision and
+                // the realpath guard check the same root the write will land in.
+                // A host without `session.get` keeps the previous setup-root
+                // behaviour (the write guard's own fallback); a failed lookup is
+                // fail-open (`known: false`), exactly like an absolute path.
+                if (pathBearingWrite && !absolutePath && sessionGet !== undefined) {
+                  location = await hardStopLocationFor(sessionID)
+                  decision = classifyHardStopTool(tool, payload.input, location.directory, mcpServers, location.known)
+                }
+                if (decision.action === "allow") {
+                  if (hardArmed && location.known && pathBearingWrite) {
+                    const onDisk = await decideEditOnDisk(candidatePath, location.directory, process.platform, {
+                      warn: warnHardStopLocationOnce,
+                    })
+                    if (onDisk === "deny") {
+                      state.blockedTools += 1
+                      state.hardStopUnknown += 1
+                      requestPersist(sessionID)
+                      throw new Error(hardStopBlockText(locale, decision.tool, config.session.hardStopMode))
+                    }
+                  }
+                  // Fail-open by contract: a write whose destination cannot be
+                  // determined is allowed, but the degraded decision is counted
+                  // only while the hard stop itself is armed (an output stop is a
+                  // different policy and must not inflate `hardStopUnknown`).
+                  if (decision.unknownPath && hardArmed) {
                     state.hardStopUnknown += 1
                     requestPersist(sessionID)
-                    throw new Error(hardStopBlockText(locale, decision.tool, config.session.hardStopMode))
                   }
+                  return
                 }
-                // Fail-open by contract: a write whose destination cannot be
-                // determined is allowed, but the degraded decision is counted
-                // only while the hard stop itself is armed (an output stop is a
-                // different policy and must not inflate `hardStopUnknown`).
-                if (decision.unknownPath && hardArmed) {
-                  state.hardStopUnknown += 1
-                  requestPersist(sessionID)
-                }
-                return
               }
               state.blockedTools += 1
               if (outputStop) state.sessionOutputBlocked += 1

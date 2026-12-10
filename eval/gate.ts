@@ -15,6 +15,11 @@
  * - an empty baseline or an empty current run is a failure;
  * - an incomplete run (a budget stop, fewer records than planned cells) is a
  *   failure on its own (`gateCompleteness`);
+ * - every cell the baseline measured must be executed again
+ *   (`gateBaselineCoverage`): a shorter current run is a failure by default
+ *   because the missing cells were not re-measured; `allowSubset`
+ *   (CLI `--allow-subset`) turns the missing cells into a warning and lets the
+ *   metric rules decide;
  * - the run provenance must match the baseline when both sides record it
  *   (`locale`, `promptHashes`): a different locale or prompt hash is a failure
  *   (`gateProvenanceFailures`). `allowStale` (CLI `--allow-stale-provenance`)
@@ -65,6 +70,39 @@ export function gateCompleteness(planned: number, executed: number, budgetExceed
     failures.push(`исполнено ${executed} из ${planned} ячеек: gate требует полного прогона`)
   }
   return failures
+}
+
+/** Baseline-coverage result split into gate failures and `--allow-subset` warnings. */
+export interface BaselineCoverage {
+  /** Missing baseline cells: a failure unless `allowSubset` was requested. */
+  readonly failures: string[]
+  /** Missing baseline cells tolerated by `allowSubset`; never fail the gate. */
+  readonly warnings: string[]
+}
+
+/**
+ * Baseline coverage: every cell (`case::role`) the baseline measured must be
+ * executed in the current run. `planned` in `gateCompleteness` is derived from
+ * the arguments of **this** run, so a subset invocation (`--cases one`) makes
+ * `planned === executed` and cannot notice that baseline cells were skipped.
+ * Comparing the baseline key set closes that hole: by default a missing cell
+ * fails (`baseline cell <id> was not executed`), because an unmeasured cell
+ * cannot prove the absence of a regression. `allowSubset` (CLI
+ * `--allow-subset`) is the explicit opt-in: the missing cells become one
+ * warning (`baseline cells not executed: ...`) and the metric rules still run.
+ * An extra current cell is not a coverage problem here; `gateFailures` already
+ * fails it as having no baseline pair.
+ */
+export function gateBaselineCoverage(
+  baselineCells: readonly string[],
+  executedCells: readonly string[],
+  allowSubset = false,
+): BaselineCoverage {
+  const executed = new Set(executedCells)
+  const missing = [...new Set(baselineCells)].filter((cell) => !executed.has(cell)).sort()
+  if (missing.length === 0) return { failures: [], warnings: [] }
+  if (allowSubset) return { failures: [], warnings: [`baseline cells not executed: ${missing.join(", ")}`] }
+  return { failures: missing.map((cell) => `baseline cell ${cell} was not executed`), warnings: [] }
 }
 
 /** Plain-object view of an unknown provenance block (arrays and primitives are rejected). */

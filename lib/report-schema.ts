@@ -507,7 +507,10 @@ const INVARIANT_LINES: readonly { readonly label: string; readonly keywords: rea
   { label: "МОНОТОННОСТЬ МЕТОК", keywords: ["монотон", "эпох", "верси", "счётчик", "счетчик", "monoton"] },
   { label: "ВРАЖДЕБНЫЙ ВВОД", keywords: ["враждебн", "hostile", "инъекц", "quoting"] },
   { label: "ПОЛНОТА КЛАССА", keywords: ["полнота класса", "полнот", "однотипн", "class completeness"] },
-  { label: "КОНТРАКТЫ «НЕИЗВЕСТНО»", keywords: ["неизвестно", "contract", "контракт", "unknown"] },
+  {
+    label: "КОНТРАКТЫ «НЕИЗВЕСТНО»",
+    keywords: ["contracts of unknown", 'contracts of "unknown"', "контракты неизвестно", "unknown result", "неизвестн"],
+  },
   {
     label: "ЖИЗНЕННЫЙ ЦИКЛ ПРОЦЕССА",
     keywords: ["жизненный цикл", "shutdown", "сигнал", "лок", "pid", "lifecycle"],

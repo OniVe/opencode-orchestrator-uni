@@ -4834,6 +4834,52 @@ describe("v0.10 hardening: A1 hard-stop modes", () => {
     await budget.cleanup()
   })
 
+  test.skipIf(linkStyle === undefined)(
+    "N2: a moved session checks a relative artifact write against its current location",
+    async () => {
+      const setup = await mkdtemp(path.join(tmpdir(), "hardstop-rel-setup-"))
+      const moved = await mkdtemp(path.join(tmpdir(), "hardstop-rel-moved-"))
+      try {
+        await mkdir(path.join(setup, "reports"), { recursive: true })
+        await mkdir(path.join(moved, "src"), { recursive: true })
+        await mkdir(path.join(moved, "reports"), { recursive: true })
+        const link = path.join(moved, "reports", "link")
+        if (linkStyle === "junction") {
+          const proc = Bun.spawnSync(["cmd", "/c", "mklink", "/J", link, path.join(moved, "src")])
+          expect(proc.exitCode).toBe(0)
+        } else {
+          await symlink(path.join(moved, "src"), link, "dir")
+        }
+        const harness = createBudgetHarness({
+          workspace: setup,
+          sessionGet: async () => ({ location: { directory: moved } }),
+        })
+        const budget = await createSessionBudget(
+          harness.ctx,
+          config({ session: { ...DEFAULT_SESSION_GUARD, hardPromptTokens: 1000, hardStopMode: "block" } }),
+          "en",
+        )
+        const s = sessionFor("hardstop_moved_relative")
+        await (harness.hooks.get("session.context") as HookCallback)(contextInput(s, 10_000))
+        const before = harness.hooks.get("tool.execute.before") as HookCallback
+        // The relative path resolves in the moved session; the setup root has no
+        // link, so checking it there would let the write escape into `src`.
+        await expect(before({ sessionID: s, tool: "write", input: { filePath: "reports/link/x.ts" } })).rejects.toThrow(
+          /blocked/,
+        )
+        // A normal artifact write in the moved session stays allowed.
+        await expect(
+          before({ sessionID: s, tool: "write", input: { filePath: "reports/handoff.md" } }),
+        ).resolves.toBeUndefined()
+        expect(budget.stats(s).blockedTools).toBe(1)
+        await budget.cleanup()
+      } finally {
+        await rm(setup, { recursive: true, force: true })
+        await rm(moved, { recursive: true, force: true })
+      }
+    },
+  )
+
   test("A1: a timed-out session lookup falls back to the setup location and warns once", async () => {
     const setup = path.join(tmpdir(), `hardstop-timeout-${randomUUID()}`)
     const harness = createBudgetHarness({

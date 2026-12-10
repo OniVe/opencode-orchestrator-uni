@@ -78,6 +78,10 @@ bun eval/run.ts --cases merge-intervals \
   --model empiric=deepseek/deepseek-v4-pro --model invariant=deepseek/deepseek-v4-pro \
   --gate --allow-stale-provenance --baseline eval/baselines/merge-v4pro-2026-12-10.json
 
+# осознанное подмножество baseline: неисполненные ячейки — warning, не fail
+bun eval/run.ts --cases csv-split-line --gate --allow-subset \
+  --baseline eval/baselines/head-2026-12-09.json
+
 # другая модель для роли (например, резервный провайдер)
 bun eval/run.ts --cases all --model invariant=deepseek/deepseek-flash
 
@@ -94,14 +98,23 @@ bun eval/recompute.ts eval/results/20261015-122730
 (можно повторять; `*` — модель для всех ролей), `--limit-usd <n>` (по умолчанию `0.30`),
 `--repeats <n>` (целое `1..5`, по умолчанию `1`), `--tag <name>`, `--baseline <path>`,
 `--plugin <path|spec>`, `--locale <ru|en>` (по умолчанию `ru`), `--gate`,
-`--allow-stale-provenance`, `--dry`.
+`--allow-subset`, `--allow-stale-provenance`, `--dry`.
 
 `--gate` требует `--baseline` с **существующим** файлом (проверяется до живого
 прогона) и несовместим с `--dry`: после прогона он печатает `gate: PASS` или
 `gate: FAIL` с причинами и завершает процесс с rc=1 при регрессии. Gate
 **требует полного прогона**: `totals.budgetExceeded` или
 `records.length !== cases × roles × repeats` — самостоятельный fail (метрики
-подмножества не доказывают отсутствие регрессии). Без `--gate` поведение прежнее.
+подмножества не доказывают отсутствие регрессии). Дополнительно gate сверяет
+**покрытие baseline**: каждая ячейка `case::role`, измеренная baseline, обязана
+исполниться в текущем прогоне; иначе fail
+`baseline cell <id> was not executed` — сравнение подмножества не доказывает
+отсутствие регрессии по пропущенным ячейкам. `--allow-subset` — явный opt-in
+для осознанного подмножества: пропущенные ячейки печатаются как
+`coverage warning: baseline cells not executed: ...`, а вердикт решают метрики
+(итоговая строка — `gate: PASS (coverage warning: ...)` или `gate: FAIL`).
+Флаг действует только вместе с `--gate`; без него он игнорируется с
+предупреждением. Без `--gate` поведение прежнее.
 Gate сравнивает ячейки: baseline `head-2026-12-09.json` содержит 3 исторических
 кейса (`csv-split-line`, `parse-duration`, `normalize-tags`), поэтому `--cases all`
 против него — ожидаемый fail «нет пары в baseline» по `merge-intervals`; запускайте
@@ -306,6 +319,8 @@ flash-матрицы против flash-baseline: 4/4 valid, recall 1.00, `gate:
 
 `--gate` — консервативная проверка регрессии относительно baseline. Каждая ячейка
 текущего прогона (`<кейс>::<роль>`) обязана иметь пару в baseline; иначе gate падает.
+Обратное тоже верно: каждая ячейка baseline обязана исполниться в текущем прогоне
+(иначе fail `baseline cell <id> was not executed`; с `--allow-subset` — warning).
 Пороги:
 
 | правило | порог |
@@ -317,6 +332,7 @@ flash-матрицы против flash-baseline: 4/4 valid, recall 1.00, `gate:
 | стоимость | не выше `baseline.costUsd × 1.25 + $0.05` (если оба числа известны) |
 | provenance | `locale` и `promptHashes` совпадают с baseline, если обе стороны их задали; иначе fail (с `--allow-stale-provenance` расхождение — warning, отсутствие `provenance` — fail) |
 | полнота прогона | `records.length = cases × roles × repeats` и `budgetExceeded = false`; иначе fail |
+| покрытие baseline | каждая ячейка `case::role` из baseline исполнена в текущем прогоне; иначе fail (с `--allow-subset` — warning) |
 | пустой baseline / пустой текущий прогон | fail |
 
 Пороги живут в чистой функции `gateFailures` (`eval/gate.ts`) и покрыты

@@ -415,6 +415,40 @@ describe("prompt-level warnings", () => {
     expect(covered.some((line) => line.includes("ЖИЗНЕННЫЙ ЦИКЛ ПРОЦЕССА"))).toBe(false)
   })
 
+  test("M14/NIT: a bare 'unknown' does not cover the contracts line; RU/EN labels and phrases do", () => {
+    const otherLines = [
+      { line: "ОТМЕНА/ТАЙМАУТЫ" },
+      { line: "СОГЛАСОВАННОСТЬ ПРОИЗВОДНЫХ ДАННЫХ" },
+      { line: "МОНОТОННОСТЬ МЕТОК" },
+      { line: "ВРАЖДЕБНЫЙ ВВОД" },
+      { line: "ПОЛНОТА КЛАССА" },
+      { line: "ЖИЗНЕННЫЙ ЦИКЛ ПРОЦЕССА" },
+      { line: "ТОЧНОСТЬ ДЕТЕКТОРОВ" },
+      { line: "«ИЗВЕСТНЫЕ ФАКТЫ / УЖЕ УЧТЕНО»" },
+    ]
+    const contractsWarning = 'lines_checked: mandatory line "КОНТРАКТЫ «НЕИЗВЕСТНО»" is not covered'
+    // The broad keyword `unknown` used to close the line by itself.
+    expect(reportWarnings("invariant/v1", { lines_checked: [...otherLines, { line: "unknown" }] })).toEqual([
+      contractsWarning,
+    ])
+    // The RU wording without the typographic label and the EN label still cover it.
+    expect(
+      reportWarnings("invariant/v1", {
+        lines_checked: [...otherLines, { line: "контракты неизвестно: причины различаются" }],
+      }),
+    ).toEqual([])
+    expect(
+      reportWarnings("invariant/v1", {
+        lines_checked: [...otherLines, { line: 'CONTRACTS OF "UNKNOWN": causes are distinguished' }],
+      }),
+    ).toEqual([])
+    expect(
+      reportWarnings("invariant/v1", {
+        lines_checked: [...otherLines, { line: "contracts of unknown: an unknown result is not an error" }],
+      }),
+    ).toEqual([])
+  })
+
   test("meta: verdict is a synonym of gate", () => {
     expect(reportWarnings("meta/v1", { gate: "pass", verdict: "fail" })[0]).toContain("differs from gate")
     expect(reportWarnings("meta/v1", { gate: "fail", verdict: "fail" })).toEqual([])
