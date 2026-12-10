@@ -65,15 +65,18 @@ bun eval/run.ts --cases csv-split-line,parse-duration,normalize-tags \
 # повторы: каждая ячейка (кейс × роль) запускается n раз (1..5)
 bun eval/run.ts --cases merge-intervals --roles empiric,invariant --repeats 2
 
-# gate: тот же прогон, но rc=1 при регрессии относительно baseline
+# gate: тот же прогон, но rc=1 при регрессии относительно baseline.
+# Исторический baseline снят до правок промптов B5/B11 → явный opt-in
 bun eval/run.ts --cases csv-split-line,parse-duration,normalize-tags \
-  --gate --baseline eval/baselines/deepseek-2026-10-15.json
+  --gate --allow-stale-provenance --baseline eval/baselines/head-2026-12-09.json
 
-# authored 4-й кейс гейтится своим baseline; модель должна совпадать с baseline
-bun eval/run.ts --cases merge-intervals --gate --baseline eval/baselines/merge-flash-2026-12-10.json
+# authored 4-й кейс гейтится своим baseline; модель должна совпадать с baseline;
+# эти baseline тоже исторические — тот же opt-in
+bun eval/run.ts --cases merge-intervals --gate --allow-stale-provenance \
+  --baseline eval/baselines/merge-flash-2026-12-10.json
 bun eval/run.ts --cases merge-intervals \
   --model empiric=deepseek/deepseek-v4-pro --model invariant=deepseek/deepseek-v4-pro \
-  --gate --baseline eval/baselines/merge-v4pro-2026-12-10.json
+  --gate --allow-stale-provenance --baseline eval/baselines/merge-v4pro-2026-12-10.json
 
 # другая модель для роли (например, резервный провайдер)
 bun eval/run.ts --cases all --model invariant=deepseek/deepseek-flash
@@ -90,7 +93,8 @@ bun eval/recompute.ts eval/results/20261015-122730
 Флаги: `--cases <ids|all>`, `--roles <r1,r2>`, `--model <role>=<provider/model>`
 (можно повторять; `*` — модель для всех ролей), `--limit-usd <n>` (по умолчанию `0.30`),
 `--repeats <n>` (целое `1..5`, по умолчанию `1`), `--tag <name>`, `--baseline <path>`,
-`--plugin <path|spec>`, `--locale <ru|en>` (по умолчанию `ru`), `--gate`, `--dry`.
+`--plugin <path|spec>`, `--locale <ru|en>` (по умолчанию `ru`), `--gate`,
+`--allow-stale-provenance`, `--dry`.
 
 `--gate` требует `--baseline` с **существующим** файлом (проверяется до живого
 прогона) и несовместим с `--dry`: после прогона он печатает `gate: PASS` или
@@ -104,9 +108,20 @@ Gate сравнивает ячейки: baseline `head-2026-12-09.json` соде
 `--cases csv-split-line,parse-duration,normalize-tags`. Authored 4-й кейс
 `merge-intervals` гейтится своими baseline (`merge-flash-2026-12-10.json`,
 `merge-v4pro-2026-12-10.json`) с `--cases merge-intervals` и совпадающей моделью.
-Правка промптов инвалидирует старый baseline по `promptHashes` (fail-closed): после
-изменения `agents/*` снимите новый baseline, иначе прежний gate честно падает на
-provenance, а не на метриках.
+Правка промптов инвалидирует старый baseline по `promptHashes` (fail-closed по
+умолчанию): после изменения `agents/*` снимите новый baseline, иначе прежний gate
+честно падает на provenance, а не на метриках.
+
+`--allow-stale-provenance` — явный opt-in для исторических baseline, снятых до
+правок промптов B5/B11 (`head-2026-12-09.json`, `merge-flash-2026-12-10.json`,
+`merge-v4pro-2026-12-10.json`): расхождение `locale`/`promptHashes` не валит gate,
+а печатается как `provenance warning: ...`; итоговая строка —
+`gate: PASS (provenance warning: ...)`. По умолчанию то же расхождение — FAIL:
+флаг не скрывает различие, а делает устаревшее сравнение осознанным. Флаг
+действует только вместе с `--gate`; без него он игнорируется с предупреждением.
+Baseline без блока `provenance` — FAIL даже с флагом: флаг допускает устаревшее
+сравнение, но не непроверяемое. Новый baseline снимается с текущих промптов и
+флага не требует.
 
 ### Повторы и агрегация (`--repeats`)
 
@@ -154,7 +169,9 @@ Baseline ключуется парой `<кейс>::<роль>` — модель
 `agents/ru/...` или `agents/en/...`). Gate сверяет `locale` и `promptHashes` с
 baseline, когда обе стороны их записали: расхождение — fail (иначе сравнивались
 бы метрики двух разных наборов промптов); исторические baseline без этих полей
-гейтятся как раньше.
+гейтятся как раньше. Для baseline, снятого до правки промптов, расхождение можно
+явно понизить до warning флагом `--allow-stale-provenance` (см. «Gate»);
+отсутствие блока `provenance` остаётся fail при любом флаге.
 
 ### Плагин под тестом
 
@@ -298,7 +315,7 @@ flash-матрицы против flash-baseline: 4/4 valid, recall 1.00, `gate:
 | recall MAJOR | не ниже baseline (любое падение — fail) |
 | recall | не ниже `baseline.recall − 0.10` |
 | стоимость | не выше `baseline.costUsd × 1.25 + $0.05` (если оба числа известны) |
-| provenance | `locale` и `promptHashes` совпадают с baseline, если обе стороны их задали; иначе fail |
+| provenance | `locale` и `promptHashes` совпадают с baseline, если обе стороны их задали; иначе fail (с `--allow-stale-provenance` расхождение — warning, отсутствие `provenance` — fail) |
 | полнота прогона | `records.length = cases × roles × repeats` и `budgetExceeded = false`; иначе fail |
 | пустой baseline / пустой текущий прогон | fail |
 

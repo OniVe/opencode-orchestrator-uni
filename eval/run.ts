@@ -68,6 +68,8 @@ interface Options {
   tag: string
   dry: boolean
   gate: boolean
+  /** Explicit opt-in for a historical baseline with stale `locale`/`promptHashes`. */
+  allowStaleProvenance: boolean
   repeats: number
   baseline?: string
   plugin: string
@@ -89,6 +91,7 @@ function usage(): never {
       "  --plugin <path|spec>           плагин под тестом (по умолчанию этот checkout; EVAL_PLUGIN_PATH)",
       "  --locale <ru|en>               локаль промптов и окружения песочницы (по умолчанию ru)",
       "  --gate                         после прогона сравнить с baseline и выйти с rc=1 при регрессии",
+      "  --allow-stale-provenance       с --gate: расхождение provenance исторического baseline — warning, не fail",
       "  --dry                          напечатать план и выйти",
     ].join("\n"),
   )
@@ -105,6 +108,7 @@ function parseArgs(argv: string[]): Options {
     tag: "",
     dry: false,
     gate: false,
+    allowStaleProvenance: false,
     repeats: 1,
     plugin: process.env.EVAL_PLUGIN_PATH?.trim() || KIT_ROOT,
     locale: "ru",
@@ -181,6 +185,9 @@ function parseArgs(argv: string[]): Options {
       }
       case "--gate":
         options.gate = true
+        break
+      case "--allow-stale-provenance":
+        options.allowStaleProvenance = true
         break
       case "--dry":
         options.dry = true
@@ -565,6 +572,11 @@ function withProvenance(summary: ReportSummary, provenance: Record<string, unkno
 async function main(): Promise<void> {
   const options = parseArgs(Bun.argv.slice(2))
   const plugin = resolvePluginSource(options.plugin)
+  // The flag only relaxes the gate's provenance rule: outside `--gate` it has
+  // nothing to relax, so it is reported and ignored instead of changing a run.
+  if (options.allowStaleProvenance && !options.gate) {
+    console.warn("eval/run.ts: --allow-stale-provenance без --gate игнорируется")
+  }
   if (options.gate) {
     if (options.dry) {
       console.error("eval/run.ts: --gate несовместим с --dry: сравнивать нечего, прогон не выполняется")
@@ -860,18 +872,23 @@ async function main(): Promise<void> {
       runs?: GateRunSource[]
       provenance?: unknown
     }
+    // Provenance: locale/prompt hashes must match the baseline when both sides
+    // record them; `--allow-stale-provenance` turns a mismatch of a historical
+    // baseline into a warning instead of a failure (explicit opt-in).
+    const provenanceCheck = gateProvenanceFailures(provenance, baseline.provenance, options.allowStaleProvenance)
     const failures = [
       ...aggregateGateRuns(records.map(toGateRun), (baseline.runs ?? []).map(toGateRun)),
-      // Provenance: locale/prompt hashes must match the baseline when both sides
-      // record them; a mismatch means the metrics compare two different prompts.
-      ...gateProvenanceFailures(provenance, baseline.provenance),
+      ...provenanceCheck.failures,
       // A gate over a subset compares a partial run: a budget stop or any
       // missing planned cell (cases × roles × repeats) fails even when the
       // measured cells look fine.
       ...gateCompleteness(jobs.length, records.length, totals.budgetExceeded),
     ]
+    for (const warning of provenanceCheck.warnings) console.log(`provenance warning: ${warning}`)
     if (failures.length === 0) {
-      console.log("gate: PASS")
+      const stale =
+        provenanceCheck.warnings.length > 0 ? ` (provenance warning: ${provenanceCheck.warnings.join("; ")})` : ""
+      console.log(`gate: PASS${stale}`)
     } else {
       console.log(`gate: FAIL (${failures.length})`)
       for (const failure of failures) console.log(`  - ${failure}`)

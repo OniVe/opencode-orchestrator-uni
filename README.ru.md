@@ -295,14 +295,16 @@ opt-in: см. [Стоимость](#стоимость), прежде чем н�
 npm test
 npm run verify:kit
 npm run smoke:live
-# исторический baseline: 3 ячейки, на которых он снят
-npm run eval -- --cases csv-split-line,parse-duration,normalize-tags --gate --baseline eval/baselines/head-2026-12-09.json
-# authored 4-й кейс: собственные baseline (модель должна совпадать с baseline)
-npm run eval -- --cases merge-intervals --gate --baseline eval/baselines/merge-flash-2026-12-10.json
-npm run eval -- --cases merge-intervals --model empiric=deepseek/deepseek-v4-pro --model invariant=deepseek/deepseek-v4-pro --gate --baseline eval/baselines/merge-v4pro-2026-12-10.json
+# исторический baseline: 3 ячейки, на которых он снят; его promptHashes сняты
+# до правок промптов B5/B11, поэтому нужен явный --allow-stale-provenance
+npm run eval -- --cases csv-split-line,parse-duration,normalize-tags --gate --allow-stale-provenance --baseline eval/baselines/head-2026-12-09.json
+# authored 4-й кейс: собственные baseline (модель должна совпадать с baseline;
+# эти файлы тоже исторические — тот же opt-in)
+npm run eval -- --cases merge-intervals --gate --allow-stale-provenance --baseline eval/baselines/merge-flash-2026-12-10.json
+npm run eval -- --cases merge-intervals --model empiric=deepseek/deepseek-v4-pro --model invariant=deepseek/deepseek-v4-pro --gate --allow-stale-provenance --baseline eval/baselines/merge-v4pro-2026-12-10.json
 ```
 
-- `npm test` сканирует только `./test/` и насчитывает **902 теста в 28 файлах** — 900 проходят, 2 пропущены. Голый `bun test` из корня красный по
+- `npm test` сканирует только `./test/` и насчитывает **909 тестов в 28 файлах** — 907 проходят, 2 пропущены. Голый `bun test` из корня красный по
   замыслу: он подхватывает и специально падающие фикстуры в `eval/cases/`, и
   черновики в `lab/`; используйте `npm test`.
 - `npm run verify:kit` прогоняет locale parity, release truth, тесты, Biome и
@@ -319,8 +321,17 @@ npm run eval -- --cases merge-intervals --model empiric=deepseek/deepseek-v4-pro
   authored 4-й кейс `merge-intervals` имеет собственные baseline
   (`merge-flash-2026-12-10.json`, `merge-v4pro-2026-12-10.json`), поэтому
   гейтится отдельно с `--cases merge-intervals` и соответствующей `--model`.
-  Правка промптов инвалидирует старый baseline по `promptHashes` (fail-closed):
-  перед использованием как регрессионного gate снимите новый baseline.
+  Правка промптов инвалидирует старый baseline по `promptHashes` (по умолчанию
+  fail-closed): перед использованием как регрессионного gate снимите новый
+  baseline или осознанно передайте `--allow-stale-provenance`. Три исторических
+  gate-baseline (`head-2026-12-09.json`, `merge-flash-2026-12-10.json`,
+  `merge-v4pro-2026-12-10.json`) сняты до правок промптов B5/B11, поэтому их
+  `promptHashes` устарели относительно текущих `agents/*`. С флагом расхождение
+  `locale`/`promptHashes` печатается как `provenance warning: ...`, а gate
+  по-прежнему проверяет все метрики и полноту прогона
+  (`gate: PASS (provenance warning: ...)`); без флага то же расхождение даёт
+  rc=1. Baseline, снятый с текущих промптов, флага не требует; baseline без
+  блока `provenance` падает даже с флагом.
   Каждая песочница eval получает `opencode.json` со ссылкой на этот чекаут
   (`--plugin` / `EVAL_PLUGIN_PATH` меняют источник), поэтому глобальный конфиг
   не подменит опубликованный пакет.

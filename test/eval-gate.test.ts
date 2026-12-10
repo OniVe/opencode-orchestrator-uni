@@ -1,4 +1,7 @@
 import { describe, expect, test } from "bun:test"
+import { createHash } from "node:crypto"
+import { readdir, readFile } from "node:fs/promises"
+import path from "node:path"
 import {
   aggregateGateRuns,
   aggregateRuns,
@@ -7,6 +10,8 @@ import {
   gateFailures,
   gateProvenanceFailures,
 } from "../eval/gate"
+
+const KIT_ROOT = path.resolve(import.meta.dir, "..")
 
 /** One baseline cell: a valid report, perfect recall and a known cost. */
 const cell = (overrides: Partial<GateRun> = {}): GateRun => ({
@@ -105,41 +110,129 @@ describe("eval gate: empty inputs", () => {
 
 describe("eval gate: provenance", () => {
   const hashes = { "agents/ru/empiric.md": "hash-a", "agents/ru/invariant.md": "hash-b" }
+  const baseline = { locale: "ru", promptHashes: hashes }
+  const staleHash = { locale: "ru", promptHashes: { ...hashes, "agents/ru/empiric.md": "hash-changed" } }
 
   test("matching locale and prompt hashes pass", () => {
-    expect(
-      gateProvenanceFailures({ locale: "ru", promptHashes: hashes }, { locale: "ru", promptHashes: hashes }),
-    ).toEqual([])
+    expect(gateProvenanceFailures({ locale: "ru", promptHashes: hashes }, baseline)).toEqual({
+      failures: [],
+      warnings: [],
+    })
   })
 
   test("a different locale fails", () => {
-    const failures = gateProvenanceFailures(
+    const { failures, warnings } = gateProvenanceFailures(
       { locale: "en", promptHashes: { "agents/en/empiric.md": "hash-a" } },
-      { locale: "ru", promptHashes: hashes },
+      baseline,
     )
+    expect(warnings).toEqual([])
     expect(failures.some((line) => line.startsWith("locale:"))).toBe(true)
   })
 
   test("a changed prompt hash fails", () => {
-    const failures = gateProvenanceFailures(
-      { locale: "ru", promptHashes: { ...hashes, "agents/ru/empiric.md": "hash-changed" } },
-      { locale: "ru", promptHashes: hashes },
-    )
+    const { failures } = gateProvenanceFailures(staleHash, baseline)
     expect(failures).toHaveLength(1)
     expect(failures[0]).toContain("agents/ru/empiric.md")
   })
 
   test("a prompt present on one side only fails (no silent key-set drift)", () => {
-    const failures = gateProvenanceFailures(
+    const { failures } = gateProvenanceFailures(
       { locale: "ru", promptHashes: { ...hashes, "agents/ru/extra.md": "hash-c" } },
-      { locale: "ru", promptHashes: hashes },
+      baseline,
     )
     expect(failures.some((line) => line.includes("agents/ru/extra.md") && line.includes("отсутствует"))).toBe(true)
   })
 
   test("historical provenance without locale/promptHashes is not checked", () => {
-    expect(gateProvenanceFailures({ relabeled: true }, { relabeled: true })).toEqual([])
-    expect(gateProvenanceFailures({ promptHashes: hashes }, { relabeled: true })).toEqual([])
+    expect(gateProvenanceFailures({ relabeled: true }, { relabeled: true })).toEqual({
+      failures: [],
+      warnings: [],
+    })
+    expect(gateProvenanceFailures({ promptHashes: hashes }, { relabeled: true })).toEqual({
+      failures: [],
+      warnings: [],
+    })
+  })
+
+  test("a mismatch without the flag fails (fail-closed default)", () => {
+    const { failures, warnings } = gateProvenanceFailures(staleHash, baseline)
+    expect(failures).toHaveLength(1)
+    expect(warnings).toEqual([])
+  })
+
+  test("allowStale moves a prompt-hash mismatch to a warning", () => {
+    const { failures, warnings } = gateProvenanceFailures(staleHash, baseline, true)
+    expect(failures).toEqual([])
+    expect(warnings).toHaveLength(1)
+    expect(warnings[0]).toContain("agents/ru/empiric.md")
+  })
+
+  test("allowStale moves a locale mismatch to a warning", () => {
+    const { failures, warnings } = gateProvenanceFailures(
+      { locale: "en", promptHashes: { "agents/en/empiric.md": "hash-a" } },
+      baseline,
+      true,
+    )
+    expect(failures).toEqual([])
+    expect(warnings.some((line) => line.startsWith("locale:"))).toBe(true)
+  })
+
+  test("a missing provenance block fails even with allowStale (unverifiable is not stale)", () => {
+    const noBaseline = gateProvenanceFailures(baseline, undefined, true)
+    expect(noBaseline.failures.some((line) => line.includes("baseline не содержит provenance"))).toBe(true)
+    expect(noBaseline.warnings).toEqual([])
+    const noCurrent = gateProvenanceFailures(undefined, baseline, true)
+    expect(noCurrent.failures.some((line) => line.includes("текущий прогон не содержит provenance"))).toBe(true)
+  })
+})
+
+describe("eval gate: historical baselines and --allow-stale-provenance", () => {
+  // The three historical gate baselines were captured before the B5/B11 prompt
+  // edits, so their `promptHashes` are stale against the current tree. README
+  // gate commands rely on the explicit opt-in to keep working; this test binds
+  // the documented behaviour to the real files without live models.
+  const HISTORICAL = ["head-2026-12-09.json", "merge-flash-2026-12-10.json", "merge-v4pro-2026-12-10.json"]
+
+  test("allowStale never fails provenance against the historical gate baselines", async () => {
+    const directory = path.join(KIT_ROOT, "agents", "ru")
+    const promptHashes: Record<string, string> = {}
+    for (const name of (await readdir(directory)).filter((entry) => entry.endsWith(".md")).sort()) {
+      promptHashes[`agents/ru/${name}`] = createHash("sha256")
+        .update(await readFile(path.join(directory, name)))
+        .digest("hex")
+    }
+    for (const file of HISTORICAL) {
+      const baseline = JSON.parse(await readFile(path.join(KIT_ROOT, "eval", "baselines", file), "utf8")) as {
+        provenance?: unknown
+      }
+      const current = { locale: "ru", promptHashes }
+      const strict = gateProvenanceFailures(current, baseline.provenance)
+      const stale = gateProvenanceFailures(current, baseline.provenance, true)
+      expect(stale.failures, `${file}: allowStale never fails provenance`).toEqual([])
+      // The flag hides nothing: every strict failure is still reported as a warning.
+      expect(stale.warnings, `${file}: warnings mirror strict failures`).toEqual(strict.failures)
+    }
+  })
+})
+
+describe("eval run CLI: stale provenance flag", () => {
+  const runCli = (...args: string[]) =>
+    Bun.spawnSync([process.execPath, path.join(KIT_ROOT, "eval", "run.ts"), ...args], {
+      cwd: KIT_ROOT,
+      stdout: "pipe",
+      stderr: "pipe",
+    })
+
+  test("--allow-stale-provenance without --gate is ignored, a dry plan still exits 0", () => {
+    const proc = runCli("--allow-stale-provenance", "--dry")
+    expect(proc.exitCode).toBe(0)
+    expect(proc.stdout.toString()).toContain("dry-run")
+    expect(proc.stderr.toString()).toContain("--allow-stale-provenance без --gate игнорируется")
+  })
+
+  test("--gate --dry still exits 1 (a gate needs a real run)", () => {
+    const proc = runCli("--gate", "--dry")
+    expect(proc.exitCode).toBe(1)
   })
 })
 

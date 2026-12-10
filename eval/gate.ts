@@ -17,7 +17,9 @@
  *   failure on its own (`gateCompleteness`);
  * - the run provenance must match the baseline when both sides record it
  *   (`locale`, `promptHashes`): a different locale or prompt hash is a failure
- *   (`gateProvenanceFailures`).
+ *   (`gateProvenanceFailures`). `allowStale` (CLI `--allow-stale-provenance`)
+ *   moves such a mismatch to a warning for historical baselines captured before
+ *   a prompt edit, while a missing provenance block stays a failure.
  *
  * Repeated runs of one cell (`--repeats`, `RunRecord.repeat`) are aggregated by
  * `aggregateRuns` before the comparison: mean recall/cost, valid only when every
@@ -81,23 +83,42 @@ function stringRecord(value: unknown): Record<string, string> | undefined {
   return out
 }
 
+/** Provenance comparison split into gate failures and tolerated stale-provenance warnings. */
+export interface ProvenanceCheck {
+  /** Violations that must fail the gate (strict mode, or a missing provenance block). */
+  readonly failures: string[]
+  /** Stale-provenance mismatches tolerated by `allowStale`; never fail the gate. */
+  readonly warnings: string[]
+}
+
 /**
  * Provenance rules: a gate run must measure the same prompts as the baseline.
  * Both sides are compared only when the field is present, so historical
  * baselines without `locale`/`promptHashes` keep gating. A different locale or
  * a prompt hash that differs (including a prompt present on one side only) is a
  * failure: the metric comparison would silently mix two different prompt sets.
+ *
+ * `allowStale` (CLI `--allow-stale-provenance`) is the explicit opt-in for a
+ * historical baseline captured before a prompt edit: a `locale`/`promptHashes`
+ * mismatch is returned as a warning instead of a failure. A missing provenance
+ * block on either side is always a failure — the flag tolerates a stale
+ * comparison, not an unverifiable one.
  */
-export function gateProvenanceFailures(current: unknown, baseline: unknown): string[] {
+export function gateProvenanceFailures(current: unknown, baseline: unknown, allowStale = false): ProvenanceCheck {
   const cur = provenanceRecord(current)
   const old = provenanceRecord(baseline)
-  if (cur === undefined || old === undefined) return []
+  if (cur === undefined || old === undefined) {
+    const missing: string[] = []
+    if (cur === undefined) missing.push("текущий прогон не содержит provenance: сравнение промптов невозможно")
+    if (old === undefined) missing.push("baseline не содержит provenance: сравнение промптов невозможно")
+    return { failures: missing, warnings: [] }
+  }
 
-  const failures: string[] = []
+  const problems: string[] = []
   const curLocale = typeof cur.locale === "string" && cur.locale !== "" ? cur.locale : undefined
   const oldLocale = typeof old.locale === "string" && old.locale !== "" ? old.locale : undefined
   if (curLocale !== undefined && oldLocale !== undefined && curLocale !== oldLocale) {
-    failures.push(`locale: текущий ${curLocale} ≠ baseline ${oldLocale}`)
+    problems.push(`locale: текущий ${curLocale} ≠ baseline ${oldLocale}`)
   }
 
   const curHashes = stringRecord(cur.promptHashes)
@@ -108,13 +129,13 @@ export function gateProvenanceFailures(current: unknown, baseline: unknown): str
       const a = curHashes[key]
       const b = oldHashes[key]
       if (a === undefined || b === undefined) {
-        failures.push(`promptHashes: ${key} отсутствует ${a === undefined ? "в текущем прогоне" : "в baseline"}`)
+        problems.push(`promptHashes: ${key} отсутствует ${a === undefined ? "в текущем прогоне" : "в baseline"}`)
       } else if (a !== b) {
-        failures.push(`promptHashes: ${key} различается с baseline`)
+        problems.push(`promptHashes: ${key} различается с baseline`)
       }
     }
   }
-  return failures
+  return allowStale ? { failures: [], warnings: problems } : { failures: problems, warnings: [] }
 }
 
 const isNumber = (value: number | null | undefined): value is number =>
