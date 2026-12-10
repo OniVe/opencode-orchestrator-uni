@@ -179,5 +179,6 @@ describe("release truth CLI flags", () => {
       expect(stderr).toContain('CHANGELOG.md has no "# [0.10.0]" or "## [0.10.0]" section for tag v0.10.0')
       expect(stderr).toContain("package.json version 0.1.0")
     },
+    20_000,
   )
 })

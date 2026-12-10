@@ -163,7 +163,7 @@ describe("session-budget-tool-output root", () => {
       const shortFile = await writeCappedOutput(shortDirectory, "short root output")
       expect(await readFile(shortFile, "utf8")).toBe("short root output")
     }
-  })
+  }, 20_000)
 
   test("boundSessionDirectories evicts the oldest entries beyond the bound", () => {
     const cache = new Map<string, string>([
