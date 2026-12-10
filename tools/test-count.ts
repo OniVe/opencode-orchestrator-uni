@@ -2,8 +2,8 @@
 /**
  * tools/test-count.ts — the shipped test-count contract as pure functions.
  *
- * The READMEs pin the suite size (`**918 tests in 28 files**` /
- * `**918 тестов в 28 файлах**`) so a round that adds or removes tests cannot
+ * The READMEs pin the suite size (`**<N> tests in <M> files**` /
+ * `**<N> тестов в <M> файлах**`) so a round that adds or removes tests cannot
  * leave the docs stale. The pin alone is a second copy maintained by hand; this
  * module closes the loop by parsing the actual `bun test` summary
  * (`Ran N tests across M files`) and returning machine-readable issues when the
