@@ -9,6 +9,8 @@
 export interface ReportRun {
   readonly case: string
   readonly role: string
+  /** 1-based repeat number; absent in historical run.json (means 1). */
+  readonly repeat?: number
   readonly reportValid: boolean
   readonly validationCode: string | null
   readonly costUsd: number | null
@@ -54,6 +56,8 @@ export interface ReportSummary {
     readonly roles: readonly string[]
     readonly models: Readonly<Record<string, string>>
     readonly limitUsd: number
+    /** Repeats per cell (`--repeats`, default 1); absent in historical run.json. */
+    readonly repeats?: number
     /** Путь к baseline, если прогон сравнивался/сохранялся (иначе null/undefined). */
     readonly baseline?: string | null
   }
@@ -68,11 +72,12 @@ export function mdTable(headers: readonly string[], rows: readonly (readonly str
   return [head, sep, ...rows.map((row) => `| ${row.join(" | ")} |`)].join("\n")
 }
 
-/** Строка таблицы прогона: кейс, роль, валидность, cost, время, recall, missed, кандидаты. */
+/** Строка таблицы прогона: кейс, роль, повтор, валидность, cost, время, recall, missed, кандидаты. */
 export function runTableRows(runs: readonly ReportRun[]): string[][] {
   return runs.map((run) => [
     run.case,
     run.role,
+    String(run.repeat ?? 1),
     run.reportValid ? "да" : `нет${run.validationCode ? ` (${run.validationCode})` : ""}`,
     run.costUsd === null ? "?" : `$${run.costUsd.toFixed(4)}`,
     `${Math.round(run.durationMs / 1000)}s${run.timedOut ? " (timeout)" : ""}`,
@@ -87,6 +92,7 @@ export function runTableRows(runs: readonly ReportRun[]): string[][] {
 export const RUN_TABLE_HEADERS = [
   "кейс",
   "роль",
+  "повтор",
   "отчёт валиден",
   "cost",
   "время",

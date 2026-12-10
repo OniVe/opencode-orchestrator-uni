@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test"
-import { type GateRun, gateFailures } from "../eval/gate"
+import { aggregateGateRuns, aggregateRuns, type GateRun, gateFailures } from "../eval/gate"
 
 /** One baseline cell: a valid report, perfect recall and a known cost. */
 const cell = (overrides: Partial<GateRun> = {}): GateRun => ({
@@ -93,5 +93,47 @@ describe("eval gate: empty inputs", () => {
     const failures = failing([], [cell()])
     expect(failures.length).toBe(1)
     expect(failures[0]).toContain("текущий прогон пуст")
+  })
+})
+
+describe("eval gate: repeat aggregation", () => {
+  test("mean recall, recallMajor and cost over repeats", () => {
+    const aggregated = aggregateRuns([
+      cell({ recall: 1, recallMajor: 1, costUsd: 0.02 }),
+      cell({ recall: 0.5, recallMajor: 1, costUsd: 0.04 }),
+      cell({ recall: 0.9, recallMajor: 0.4, costUsd: 0.03 }),
+    ])
+    expect(aggregated).toHaveLength(1)
+    expect(aggregated[0]!.recall).toBeCloseTo(0.8)
+    expect(aggregated[0]!.recallMajor).toBeCloseTo(0.8)
+    expect(aggregated[0]!.costUsd).toBeCloseTo(0.03)
+  })
+
+  test("a cell is valid only when every repeat is valid", () => {
+    const aggregated = aggregateRuns([cell(), cell({ reportValid: false })])
+    expect(aggregated[0]!.reportValid).toBe(false)
+  })
+
+  test("a single repeat aggregates to the same cell", () => {
+    expect(aggregateRuns([cell()])).toEqual([cell()])
+  })
+
+  test("aggregated repeats compare against a one-run baseline", () => {
+    const current = [cell(), cell({ recall: 0.92, costUsd: 0.03 })]
+    expect(aggregateGateRuns(current, [cell()])).toEqual([])
+  })
+
+  test("gate compares means: a weak repeat beyond the drop fails", () => {
+    const failures = aggregateGateRuns([cell(), cell({ recall: 0.7 })], [cell()])
+    expect(failures.length).toBe(1)
+    expect(failures[0]).toContain("recall 0.85")
+  })
+
+  test("cost policy: mean of known costs; any unknown cost makes the aggregate unknown", () => {
+    const known = aggregateRuns([cell({ costUsd: 0.02 }), cell({ costUsd: 0.04 })])
+    expect(known[0]!.costUsd).toBeCloseTo(0.03)
+    const unknown = aggregateRuns([cell({ costUsd: 0.02 }), cell({ costUsd: null })])
+    expect(unknown[0]!.costUsd).toBeUndefined()
+    expect(aggregateGateRuns([cell({ costUsd: 0.02 }), cell({ costUsd: null })], [cell()])).toEqual([])
   })
 })

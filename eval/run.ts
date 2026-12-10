@@ -27,7 +27,7 @@ import type { JsonSchemaNode } from "../lib/report-schema"
 import { loadSchemas } from "../lib/tools"
 import { resolveOpencodeBin } from "../tools/opencode-bin"
 import { deriveMetrics } from "./derive"
-import { type GateRun, gateFailures } from "./gate"
+import { aggregateGateRuns, aggregateRuns, type GateRun } from "./gate"
 import type { CaseManifest, MatchResult } from "./matcher"
 import { mdTable, type ReportComparison, type ReportSummary, renderRunReport, runTableRows } from "./report"
 import { type PluginSource, resolvePluginSource, writeSandboxConfig } from "./sandbox"
@@ -60,6 +60,7 @@ interface Options {
   tag: string
   dry: boolean
   gate: boolean
+  repeats: number
   baseline?: string
   plugin: string
 }
@@ -72,6 +73,7 @@ function usage(): never {
       "  --roles <r1,r2>                роли через запятую (по умолчанию empiric,invariant)",
       "  --model <role>=<provider/model> переопределить модель роли (можно несколько раз)",
       "  --limit-usd <n>                стоп-предохранитель по суммарной стоимости (по умолчанию 0.30)",
+      "  --repeats <n>                  повторов на ячейку (целое 1..5, по умолчанию 1)",
       "  --tag <name>                   метка прогона",
       "  --baseline <path>              сохранить (файла нет) или сравнить (файл есть) JSON-итог",
       "  --plugin <path|spec>           плагин под тестом (по умолчанию этот checkout; EVAL_PLUGIN_PATH)",
@@ -92,6 +94,7 @@ function parseArgs(argv: string[]): Options {
     tag: "",
     dry: false,
     gate: false,
+    repeats: 1,
     plugin: process.env.EVAL_PLUGIN_PATH?.trim() || KIT_ROOT,
   }
   for (let i = 0; i < argv.length; i += 1) {
@@ -135,6 +138,15 @@ function parseArgs(argv: string[]): Options {
           usage()
         }
         options.limitUsd = value
+        break
+      }
+      case "--repeats": {
+        const value = Number(next())
+        if (!Number.isInteger(value) || value < 1 || value > 5) {
+          console.error(`eval/run.ts: --repeats ожидает целое число 1..5`)
+          usage()
+        }
+        options.repeats = value
         break
       }
       case "--tag":
@@ -190,6 +202,11 @@ function modelFor(options: Options, role: string): string {
 /** Baseline path as written in `--baseline`: absolute stays, relative resolves from the kit root. */
 function resolveBaselinePath(value: string): string {
   return path.isAbsolute(value) ? value : path.join(EVAL_DIR, "..", value)
+}
+
+/** Sandbox of one repeat: the repeat number is part of the path, so repeats never share state. */
+function sandboxPath(runRoot: string, caseId: string, role: string, repeat: number): string {
+  return path.join(runRoot, caseId, role, `repeat-${repeat}`)
 }
 
 /** `package.json` version of the kit under test. */
@@ -318,6 +335,7 @@ interface RunRecord {
   findings: number
   recall: number
   recallMajor: number
+  repeat: number
   matched: string[]
   missed: string[]
   missedMajor: string[]
@@ -336,6 +354,27 @@ interface RunTotals {
   validReports: number
   budgetLimitUsd: number
   budgetExceeded: boolean
+}
+
+/** Loose run record as stored in `run.json`/baseline (history may lack fields). */
+interface GateRunSource {
+  readonly case?: unknown
+  readonly role?: unknown
+  readonly reportValid?: unknown
+  readonly recall?: unknown
+  readonly recallMajor?: unknown
+  readonly costUsd?: unknown
+}
+
+function toGateRun(run: GateRunSource): GateRun {
+  return {
+    case: String(run.case),
+    role: String(run.role),
+    reportValid: run.reportValid === true,
+    recall: typeof run.recall === "number" ? run.recall : 0,
+    recallMajor: typeof run.recallMajor === "number" ? run.recallMajor : 0,
+    costUsd: typeof run.costUsd === "number" ? run.costUsd : undefined,
+  }
 }
 
 /**
@@ -363,7 +402,13 @@ interface SpawnResult {
   durationMs: number
 }
 
-async function runOpencode(dir: string, role: string, model: string, prompt: string): Promise<SpawnResult> {
+async function runOpencode(
+  dir: string,
+  role: string,
+  model: string,
+  prompt: string,
+  title: string,
+): Promise<SpawnResult> {
   const started = Date.now()
   const proc = Bun.spawn(
     [
@@ -382,7 +427,7 @@ async function runOpencode(dir: string, role: string, model: string, prompt: str
       "--format",
       "json",
       "--title",
-      `eval ${role}`,
+      title,
       prompt,
     ],
     {
@@ -537,13 +582,16 @@ async function main(): Promise<void> {
   console.log(`  кейсы:      ${caseIds.join(", ")}`)
   console.log(`  роли:       ${options.roles.join(", ")}`)
   console.log(`  модели:     ${options.roles.map((r) => `${r}=${modelFor(options, r)}`).join(", ")}`)
+  console.log(`  повторы:    ${options.repeats}`)
   console.log(`  лимит:      $${options.limitUsd}`)
   console.log(`  песочницы:  ${runRoot}`)
   console.log(`  результатов: ${path.join(RESULTS_DIR, ts)}`)
   for (const id of caseIds) {
     for (const role of options.roles) {
-      const sandbox = path.join(runRoot, id, role)
-      console.log(`  план: ${id} × ${role} → ${sandbox}`)
+      for (let repeat = 1; repeat <= options.repeats; repeat += 1) {
+        const sandbox = sandboxPath(runRoot, id, role, repeat)
+        console.log(`  план: ${id} × ${role} (повтор ${repeat}/${options.repeats}) → ${sandbox}`)
+      }
     }
   }
   if (options.dry) {
@@ -592,6 +640,7 @@ async function main(): Promise<void> {
           roles: options.roles,
           models: Object.fromEntries(options.roles.map((r) => [r, modelFor(options, r)])),
           limitUsd: options.limitUsd,
+          repeats: options.repeats,
           baseline: options.baseline ?? null,
         },
         totals,
@@ -606,103 +655,110 @@ async function main(): Promise<void> {
     await writeFile(runJsonPath, JSON.stringify(buildSummary(), null, 2), "utf8")
   }
 
+  const jobs: { id: string; role: string; repeat: number }[] = []
   for (const id of caseIds) {
-    const manifest = manifests.get(id)!
     for (const role of options.roles) {
-      if (totals.costUsd >= options.limitUsd) {
-        totals.budgetExceeded = true
-        console.warn(
-          `бюджет $${options.limitUsd} исчерпан (потрачено $${totals.costUsd.toFixed(4)}); прогоны остановлены`,
-        )
-        break
-      }
-      const model = modelFor(options, role)
-      const sandbox = path.join(runRoot, id, role)
-      const record: RunRecord = {
-        case: id,
-        role,
-        model,
-        sandbox,
-        sessionID: null,
-        startedAt: new Date().toISOString(),
-        durationMs: 0,
-        timedOut: false,
-        exitCode: null,
-        costUsd: null,
-        tokens: null,
-        reportValid: false,
-        reportSchema: null,
-        validationCode: null,
-        validationErrors: [],
-        warnings: [],
-        findings: 0,
-        recall: 0,
-        recallMajor: 0,
-        matched: [],
-        missed: [],
-        missedMajor: [],
-        detail: [],
-        unmatched: [],
-        stdoutPath: null,
-        reportPath: null,
-        error: null,
-      }
-      console.log(`\n=== ${id} × ${role} (${model}) ===`)
-      try {
-        await rm(sandbox, { recursive: true, force: true })
-        await copySandbox(manifest, sandbox, plugin)
-        const brief = await readFile(path.join(sandbox, "case.md"), "utf8")
-        const run = await runOpencode(sandbox, role, model, brief)
-        record.durationMs = run.durationMs
-        record.timedOut = run.timedOut
-        record.exitCode = run.exitCode
-
-        const stdoutPath = path.join(resultsDir, `${id}.${role}.raw.jsonl`)
-        await writeFile(stdoutPath, run.stdout, "utf8")
-        record.stdoutPath = path.basename(stdoutPath)
-        if (run.stderr.trim())
-          console.warn(`  stderr (${run.stderr.length} символов): ${run.stderr.trim().slice(0, 400)}`)
-
-        const parsed = parseEventStream(run.stdout)
-        record.sessionID = parsed.sessionID
-        if (parsed.errors.length > 0) record.error = `agent error: ${parsed.errors.join(" | ").slice(0, 500)}`
-
-        const reportPath = path.join(resultsDir, `${id}.${role}.md`)
-        await writeFile(reportPath, parsed.text, "utf8")
-        record.reportPath = path.basename(reportPath)
-
-        const derived = deriveMetrics(manifest, role, parsed.text, schemas)
-        Object.assign(record, derived)
-
-        if (db && parsed.sessionID) {
-          const stats = readSessionStats(db, parsed.sessionID)
-          if (stats) {
-            record.costUsd = stats.costUsd
-            record.tokens = { input: stats.tokensInput, output: stats.tokensOutput, cacheRead: stats.tokensCacheRead }
-            totals.costUsd += stats.costUsd
-            totals.tokensInput += stats.tokensInput
-            totals.tokensOutput += stats.tokensOutput
-          }
-        }
-        totals.runs += 1
-        if (record.reportValid) totals.validReports += 1
-
-        console.log(
-          `  session=${record.sessionID ?? "?"} exit=${record.exitCode} ${record.timedOut ? "TIMEOUT " : ""}` +
-            `valid=${record.reportValid}${record.validationCode ? ` (${record.validationCode})` : ""} ` +
-            `recall=${record.recall} major=${record.recallMajor} ` +
-            `cost=${record.costUsd === null ? "?" : `$${record.costUsd.toFixed(4)}`} ${Math.round(record.durationMs / 1000)}s`,
-        )
-        if (record.missed.length > 0) console.log(`  не покрыто: ${record.missed.join(", ")}`)
-      } catch (error) {
-        record.error = (error as Error).message
-        record.durationMs = 0
-        console.error(`  ошибка прогона ${id} × ${role}: ${record.error}`)
-        totals.runs += 1
-      }
-      records.push(record)
-      await persist()
+      for (let repeat = 1; repeat <= options.repeats; repeat += 1) jobs.push({ id, role, repeat })
     }
+  }
+
+  for (const { id, role, repeat } of jobs) {
+    if (totals.costUsd >= options.limitUsd) {
+      totals.budgetExceeded = true
+      console.warn(
+        `бюджет $${options.limitUsd} исчерпан (потрачено $${totals.costUsd.toFixed(4)}); прогоны остановлены`,
+      )
+      break
+    }
+    const manifest = manifests.get(id)!
+    const model = modelFor(options, role)
+    const sandbox = sandboxPath(runRoot, id, role, repeat)
+    const artifact = `${id}.${role}.r${repeat}`
+    const record: RunRecord = {
+      case: id,
+      role,
+      model,
+      repeat,
+      sandbox,
+      sessionID: null,
+      startedAt: new Date().toISOString(),
+      durationMs: 0,
+      timedOut: false,
+      exitCode: null,
+      costUsd: null,
+      tokens: null,
+      reportValid: false,
+      reportSchema: null,
+      validationCode: null,
+      validationErrors: [],
+      warnings: [],
+      findings: 0,
+      recall: 0,
+      recallMajor: 0,
+      matched: [],
+      missed: [],
+      missedMajor: [],
+      detail: [],
+      unmatched: [],
+      stdoutPath: null,
+      reportPath: null,
+      error: null,
+    }
+    console.log(`\n=== ${id} × ${role} (${model}) — повтор ${repeat}/${options.repeats} ===`)
+    try {
+      await rm(sandbox, { recursive: true, force: true })
+      await copySandbox(manifest, sandbox, plugin)
+      const brief = await readFile(path.join(sandbox, "case.md"), "utf8")
+      const run = await runOpencode(sandbox, role, model, brief, `eval ${role} r${repeat}/${options.repeats}`)
+      record.durationMs = run.durationMs
+      record.timedOut = run.timedOut
+      record.exitCode = run.exitCode
+
+      const stdoutPath = path.join(resultsDir, `${artifact}.raw.jsonl`)
+      await writeFile(stdoutPath, run.stdout, "utf8")
+      record.stdoutPath = path.basename(stdoutPath)
+      if (run.stderr.trim())
+        console.warn(`  stderr (${run.stderr.length} символов): ${run.stderr.trim().slice(0, 400)}`)
+
+      const parsed = parseEventStream(run.stdout)
+      record.sessionID = parsed.sessionID
+      if (parsed.errors.length > 0) record.error = `agent error: ${parsed.errors.join(" | ").slice(0, 500)}`
+
+      const reportPath = path.join(resultsDir, `${artifact}.md`)
+      await writeFile(reportPath, parsed.text, "utf8")
+      record.reportPath = path.basename(reportPath)
+
+      const derived = deriveMetrics(manifest, role, parsed.text, schemas)
+      Object.assign(record, derived)
+
+      if (db && parsed.sessionID) {
+        const stats = readSessionStats(db, parsed.sessionID)
+        if (stats) {
+          record.costUsd = stats.costUsd
+          record.tokens = { input: stats.tokensInput, output: stats.tokensOutput, cacheRead: stats.tokensCacheRead }
+          totals.costUsd += stats.costUsd
+          totals.tokensInput += stats.tokensInput
+          totals.tokensOutput += stats.tokensOutput
+        }
+      }
+      totals.runs += 1
+      if (record.reportValid) totals.validReports += 1
+
+      console.log(
+        `  session=${record.sessionID ?? "?"} exit=${record.exitCode} ${record.timedOut ? "TIMEOUT " : ""}` +
+          `valid=${record.reportValid}${record.validationCode ? ` (${record.validationCode})` : ""} ` +
+          `recall=${record.recall} major=${record.recallMajor} ` +
+          `cost=${record.costUsd === null ? "?" : `$${record.costUsd.toFixed(4)}`} ${Math.round(record.durationMs / 1000)}s`,
+      )
+      if (record.missed.length > 0) console.log(`  не покрыто: ${record.missed.join(", ")}`)
+    } catch (error) {
+      record.error = (error as Error).message
+      record.durationMs = 0
+      console.error(`  ошибка прогона ${id} × ${role} (повтор ${repeat}): ${record.error}`)
+      totals.runs += 1
+    }
+    records.push(record)
+    await persist()
   }
 
   let summary = buildSummary() as unknown as ReportSummary
@@ -713,10 +769,14 @@ async function main(): Promise<void> {
     const baselinePath = resolveBaselinePath(options.baseline)
     if (existsSync(baselinePath)) {
       const previous = JSON.parse(await readFile(baselinePath, "utf8")) as ReportSummary
-      const index = new Map(previous.runs.map((run) => [`${run.case}::${run.role}`, run]))
+      // Repeats compare as one mean cell, so a 2×3-repeat run still lines up with
+      // a one-run-per-cell baseline (and with an aggregated baseline).
+      const oldCells = aggregateRuns((previous.runs ?? []).map(toGateRun))
+      const currentCells = aggregateRuns(records.map(toGateRun))
+      const index = new Map(oldCells.map((run) => [`${run.case}::${run.role}`, run]))
       comparison = {
         baseline: options.baseline,
-        rows: records.map((run) => {
+        rows: currentCells.map((run) => {
           const old = index.get(`${run.case}::${run.role}`)
           const flip = (a: boolean, b: boolean): string =>
             a === b ? (b ? "valid" : "invalid") : `${b ? "valid" : "invalid"} → ${a ? "valid" : "invalid"}`
@@ -751,8 +811,8 @@ async function main(): Promise<void> {
   console.log("\n--- итог ---")
   console.log(
     mdTable(
-      ["кейс", "роль", "валиден", "cost", "время", "recall", "MAJOR", "непокрыто"],
-      rows.map((r) => [r[0]!, r[1]!, r[2]!, r[3]!, r[4]!, r[5]!, r[6]!, r[7]!]),
+      ["кейс", "роль", "повтор", "валиден", "cost", "время", "recall", "MAJOR", "непокрыто"],
+      rows.map((r) => [r[0]!, r[1]!, r[2]!, r[3]!, r[4]!, r[5]!, r[6]!, r[7]!, r[8]!]),
     ),
   )
   console.log(
@@ -763,26 +823,10 @@ async function main(): Promise<void> {
   // Gate (`--gate`): baseline уже проверен на существование до прогона; здесь
   // сравниваем фактические метрики и выходим rc=1 при любой регрессии.
   if (options.gate && options.baseline) {
-    interface GateRunSource {
-      readonly case?: unknown
-      readonly role?: unknown
-      readonly reportValid?: unknown
-      readonly recall?: unknown
-      readonly recallMajor?: unknown
-      readonly costUsd?: unknown
-    }
     const baseline = JSON.parse(await readFile(resolveBaselinePath(options.baseline), "utf8")) as {
       runs?: GateRunSource[]
     }
-    const toGateRun = (run: GateRunSource): GateRun => ({
-      case: String(run.case),
-      role: String(run.role),
-      reportValid: run.reportValid === true,
-      recall: typeof run.recall === "number" ? run.recall : 0,
-      recallMajor: typeof run.recallMajor === "number" ? run.recallMajor : 0,
-      costUsd: typeof run.costUsd === "number" ? run.costUsd : undefined,
-    })
-    const failures = gateFailures(records.map(toGateRun), (baseline.runs ?? []).map(toGateRun))
+    const failures = aggregateGateRuns(records.map(toGateRun), (baseline.runs ?? []).map(toGateRun))
     if (failures.length === 0) {
       console.log("gate: PASS")
     } else {

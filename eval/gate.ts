@@ -14,6 +14,11 @@
  *   (defaults 1.25 and $0.05) only when both numbers are known;
  * - an empty baseline or an empty current run is a failure.
  *
+ * Repeated runs of one cell (`--repeats`, `RunRecord.repeat`) are aggregated by
+ * `aggregateRuns` before the comparison: mean recall/cost, valid only when every
+ * repeat is valid (policy in `eval/README.md`). A one-run baseline aggregates to
+ * itself, so the historical baseline format keeps working unchanged.
+ *
  * The caller owns IO (reading the baseline file, mapping run records); keeping
  * this module pure lets `test/eval-gate.test.ts` cover every rule without models.
  */
@@ -82,4 +87,56 @@ export function gateFailures(
     }
   }
   return failures
+}
+
+const mean = (values: readonly number[]): number => values.reduce((sum, value) => sum + value, 0) / values.length
+
+/**
+ * Aggregate repeated runs of one cell (`case::role`) before gate comparison.
+ *
+ * Policy (documented in `eval/README.md`):
+ * - `recall` / `recallMajor` — arithmetic mean over the repeats;
+ * - `costUsd` — mean over the repeats, but only when every repeat reports a
+ *   finite cost; one unknown cost makes the aggregate unknown and the cost rule
+ *   is skipped instead of guessing (mean tracks the expected per-run budget;
+ *   the gate's 1.25× + $0.05 slack already covers single-run noise);
+ * - `reportValid` — true only when every repeat is valid.
+ *
+ * A cell with a single run (historical baseline) aggregates to itself.
+ */
+export function aggregateRuns(runs: readonly GateRun[]): GateRun[] {
+  const groups = new Map<string, GateRun[]>()
+  for (const run of runs) {
+    const key = cellKey(run)
+    const group = groups.get(key)
+    if (group === undefined) groups.set(key, [run])
+    else group.push(run)
+  }
+
+  const aggregated: GateRun[] = []
+  for (const group of groups.values()) {
+    const first = group[0]!
+    let costUsd: number | undefined
+    if (group.every((run) => isNumber(run.costUsd))) {
+      costUsd = mean(group.map((run) => run.costUsd as number))
+    }
+    aggregated.push({
+      case: first.case,
+      role: first.role,
+      reportValid: group.every((run) => run.reportValid),
+      recall: mean(group.map((run) => run.recall)),
+      recallMajor: mean(group.map((run) => run.recallMajor)),
+      costUsd,
+    })
+  }
+  return aggregated
+}
+
+/** Aggregate repeats on both sides, then apply the usual gate rules. */
+export function aggregateGateRuns(
+  current: readonly GateRun[],
+  baseline: readonly GateRun[],
+  opts: GateOptions = {},
+): string[] {
+  return gateFailures(aggregateRuns(current), aggregateRuns(baseline), opts)
 }

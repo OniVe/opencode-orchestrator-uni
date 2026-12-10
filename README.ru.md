@@ -298,7 +298,7 @@ npm run smoke:live
 npm run eval -- --gate --baseline eval/baselines/head-2026-12-09.json
 ```
 
-- `npm test` сканирует только `./test/` и насчитывает **864 теста в 28 файлах** — 863 проходят, 1 пропущен. Голый `bun test` из корня красный по
+- `npm test` сканирует только `./test/` и насчитывает **870 тестов в 28 файлах** — 869 проходят, 1 пропущен. Голый `bun test` из корня красный по
   замыслу: он подхватывает и специально падающие фикстуры в `eval/cases/`, и
   черновики в `lab/`; используйте `npm test`.
 - `npm run verify:kit` прогоняет locale parity, release truth, тесты, Biome и
