@@ -4,7 +4,32 @@ import { parseReleaseTruthArgs, type ReleaseTruthInput, releaseTruthIssues } fro
 
 const KIT_ROOT = path.resolve(import.meta.dir, "..")
 
+/** Run the CLI; the real-tag test needs the release tags in this checkout (`fetch-depth: 0`). */
+function runReleaseTruth(args: readonly string[]) {
+  return Bun.spawnSync([process.execPath, "tools/release-truth.ts", ...args], {
+    cwd: KIT_ROOT,
+    stdout: "pipe",
+    stderr: "pipe",
+  })
+}
+
+function hasTag(tag: string): boolean {
+  return (
+    Bun.spawnSync(["git", "rev-parse", "--verify", "--quiet", `refs/tags/${tag}`], {
+      cwd: KIT_ROOT,
+      stdout: "pipe",
+      stderr: "pipe",
+    }).exitCode === 0
+  )
+}
+
+const RELEASE_TAGS_PRESENT = hasTag("v0.11.0") && hasTag("v0.10.0")
+
 const CHANGELOG = "# Changelog\n\n## [0.10.0] - 2026-12-09\n\n### Added\n\n- A thing.\n"
+
+/** What `@semantic-release/changelog` writes: the release section is H1 with a compare link. */
+const CHANGELOG_H1 =
+  "# [0.10.0](https://github.com/x/y/compare/v0.9.0...v0.10.0) (2026-12-09)\n\n### Added\n\n- A thing.\n"
 
 /** A release story that agrees with tag `v0.10.0`. */
 function consistentInput(overrides: Partial<ReleaseTruthInput> = {}): ReleaseTruthInput {
@@ -35,9 +60,19 @@ describe("release truth", () => {
     expect(issues).toEqual(["package.json version 0.1.0 does not match tag v0.10.0 (expected 0.10.0)"])
   })
 
-  test("CHANGELOG must carry the released version section", () => {
-    const issues = releaseTruthIssues(consistentInput({ changelog: "# Changelog\n\n## [Unreleased]\n" }))
-    expect(issues).toEqual(['CHANGELOG.md has no "## [0.10.0]" section for tag v0.10.0'])
+  test("CHANGELOG accepts H1 and H2 release sections and rejects missing or wrong ones", () => {
+    // Hand-written section (H2) and semantic-release section (H1) both count.
+    expect(releaseTruthIssues(consistentInput())).toEqual([])
+    expect(releaseTruthIssues(consistentInput({ changelog: CHANGELOG_H1 }))).toEqual([])
+
+    const expected = 'CHANGELOG.md has no "# [0.10.0]" or "## [0.10.0]" section for tag v0.10.0'
+    // Unreleased-only changelog: no section for the tag.
+    expect(releaseTruthIssues(consistentInput({ changelog: "# Changelog\n\n## [Unreleased]\n" }))).toEqual([expected])
+    // Section for another version, in either heading shape.
+    expect(releaseTruthIssues(consistentInput({ changelog: "# Changelog\n\n## [0.9.0]\n" }))).toEqual([expected])
+    expect(releaseTruthIssues(consistentInput({ changelog: "# [0.9.0](https://x/compare)\n" }))).toEqual([expected])
+    // A deeper heading is a subsection, not the release section.
+    expect(releaseTruthIssues(consistentInput({ changelog: "# Changelog\n\n### [0.10.0]\n" }))).toEqual([expected])
   })
 
   test("READMEs must not claim a different published release in either locale", () => {
@@ -97,7 +132,7 @@ describe("release truth", () => {
       }),
     )
     expect(issues.some((line) => line.includes("package.json version 0.1.0"))).toBe(true)
-    expect(issues.some((line) => line.includes('no "## [0.10.0]" section'))).toBe(true)
+    expect(issues.some((line) => line.includes('no "# [0.10.0]" or "## [0.10.0]" section'))).toBe(true)
     expect(issues.some((line) => line.includes("README.md still pins 0.5.1"))).toBe(true)
     expect(issues.some((line) => line.includes("README.md claims the published release is 0.5.1"))).toBe(true)
     expect(issues.some((line) => line.includes("README.ru.md claims the published release is 0.5.1"))).toBe(true)
@@ -111,7 +146,7 @@ describe("release truth", () => {
 })
 
 describe("release truth CLI flags", () => {
-  test("--release and --tag select tag-tree mode; no flags keeps HEAD mode", () => {
+  test("--release and --tag select tag-tree mode; no flags keeps HEAD mode; help exits 0", () => {
     expect(parseReleaseTruthArgs([])).toEqual({ mode: "head", tag: null, help: false })
     expect(parseReleaseTruthArgs(["--release"])).toEqual({ mode: "release", tag: null, help: false })
     expect(parseReleaseTruthArgs(["--tag", "v0.11.0"])).toEqual({ mode: "release", tag: "v0.11.0", help: false })
@@ -123,17 +158,26 @@ describe("release truth CLI flags", () => {
     expect(parseReleaseTruthArgs(["--help"])).toMatchObject({ help: true })
     expect(() => parseReleaseTruthArgs(["--tag"])).toThrow("--tag")
     expect(() => parseReleaseTruthArgs(["--nope"])).toThrow("unknown argument")
-  })
 
-  test("the CLI help lists both modes and exits 0", () => {
-    const result = Bun.spawnSync([process.execPath, "tools/release-truth.ts", "--help"], {
-      cwd: KIT_ROOT,
-      stdout: "pipe",
-      stderr: "pipe",
-    })
+    const result = runReleaseTruth(["--help"])
     expect(result.exitCode).toBe(0)
     const output = result.stdout.toString()
     expect(output).toContain("--release")
     expect(output).toContain("--tag")
   })
+
+  test.skipIf(!RELEASE_TAGS_PRESENT)(
+    "the CLI proves the real tag trees: v0.11.0 passes, historical v0.10.0 fails",
+    () => {
+      const released = runReleaseTruth(["--release", "--tag", "v0.11.0"])
+      expect(released.exitCode).toBe(0)
+      expect(released.stdout.toString()).toContain("release-truth: OK (v0.11.0, release)")
+
+      const historical = runReleaseTruth(["--release", "--tag", "v0.10.0"])
+      expect(historical.exitCode).toBe(1)
+      const stderr = historical.stderr.toString()
+      expect(stderr).toContain('CHANGELOG.md has no "# [0.10.0]" or "## [0.10.0]" section for tag v0.10.0')
+      expect(stderr).toContain("package.json version 0.1.0")
+    },
+  )
 })

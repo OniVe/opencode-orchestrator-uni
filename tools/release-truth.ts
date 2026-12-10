@@ -8,7 +8,8 @@
  * Verifies that the repository tells one version story:
  * - `git describe --tags --abbrev=0` resolves the latest release tag;
  * - `package.json` version equals the tag without the leading `v`;
- * - `CHANGELOG.md` carries a `## [<version>]` section;
+ * - `CHANGELOG.md` carries a `# [<version>]` (semantic-release) or a
+ *   `## [<version>]` (hand-written) section;
  * - neither README claims a published release version different from the tag,
  *   and no README still tells readers to pin the stale 0.5.1 release;
  * - `CHANGELOG.md`, `docs/<locale>/migration.md` (and, in tag-tree mode, the
@@ -92,9 +93,12 @@ export function releaseTruthIssues(input: ReleaseTruthInput): string[] {
   if (input.packageVersion !== version) {
     issues.push(`package.json version ${input.packageVersion} does not match tag ${input.tag} (expected ${version})`)
   }
-  const changelogSection = new RegExp(`^## \\[${escapeRegExp(version)}\\]`, "m")
+  // `@semantic-release/changelog` writes the released section as H1
+  // (`# [0.11.0](compare-url)`), while hand-maintained changelogs use H2. Both
+  // are release sections; a deeper heading is a subsection, not a release.
+  const changelogSection = new RegExp(`^#{1,2} \\[${escapeRegExp(version)}\\]`, "m")
   if (!changelogSection.test(input.changelog)) {
-    issues.push(`CHANGELOG.md has no "## [${version}]" section for tag ${input.tag}`)
+    issues.push(`CHANGELOG.md has no "# [${version}]" or "## [${version}]" section for tag ${input.tag}`)
   }
   for (const readme of input.readmes) {
     for (const pattern of PUBLISHED_RELEASE_CLAIMS) {
