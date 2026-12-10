@@ -413,9 +413,9 @@ CI работает на Ubuntu и Windows. Live-smoke workflow — opt-in: ну
   следующий релиз проверяется по своему тегу.
 - **Prompt budget — проверяемый контракт, а не runtime-лимит.** Тесты требуют
   orchestrator ≤ 2450 оценочных токенов, call-mechanics ≤ 4250,
-  instruction-other-session ≤ 2250, а обязательные процессные документы
-  (orchestrator + call-mechanics + process-ready-loop) ≤ 7900 суммарно; у
-  on-demand документов свои потолки.
+  process-ready-loop ≤ 1127, root-runbook ≤ 3200, instruction-other-session
+  ≤ 2250, а обязательные процессные документы (orchestrator + call-mechanics +
+  process-ready-loop) ≤ 7900 суммарно; у on-demand документов свои потолки.
 - **Платформы:** CI покрывает Windows и Linux. macOS не заявлен и не
   тестируется.
 - **Один maintainer:** ревью и исправления могут занимать время; support-контракта

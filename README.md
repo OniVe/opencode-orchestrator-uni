@@ -406,9 +406,9 @@ acceptance; they are still LLM agents, not a formal verifier.
   every later release is checked against its own tag.
 - **Prompt budget is a tested contract, not a runtime cap.** The test suite
   enforces orchestrator ≤ 2450 estimated tokens, call-mechanics ≤ 4250,
-  instruction-other-session ≤ 2250, and the mandatory process docs
-  (orchestrator + call-mechanics + process-ready-loop) ≤ 7900 combined; on-demand
-  docs have separate ceilings.
+  process-ready-loop ≤ 1127, root-runbook ≤ 3200, instruction-other-session
+  ≤ 2250, and the mandatory process docs (orchestrator + call-mechanics +
+  process-ready-loop) ≤ 7900 combined; on-demand docs have separate ceilings.
 - **Platforms:** CI covers Windows and Linux. macOS is not claimed or tested.
 - **Single maintainer:** reviews and fixes may take time; there is no support
   contract.

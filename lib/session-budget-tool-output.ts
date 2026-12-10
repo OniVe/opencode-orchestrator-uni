@@ -295,9 +295,12 @@ export interface SessionOutputDirectoryRuntime {
 
 /**
  * Reuse the session directory from the cache or create one random 0700 directory
- * inside the root. The directory is `lstat`ed (a symlink/junction is refused) and
- * its `realpath` must stay inside the real root. The returned path is the written
- * one. Fail-open at the call site: a throw leaves the tool result untouched.
+ * inside the root. The root and the directory are `lstat`ed (a symlink/junction
+ * is refused), and the directory `realpath` must stay inside the root `realpath`
+ * captured before creation: a root swapped for a link mid-call is refused, while
+ * an 8.3 short root is accepted because both sides are resolved `realpath`s.
+ * The returned path is the written one. Fail-open at the call site: a throw
+ * leaves the tool result untouched.
  */
 export async function sessionOutputDirectory(
   root: string,
@@ -307,12 +310,19 @@ export async function sessionOutputDirectory(
 ): Promise<string> {
   const cached = cache.get(sessionID)
   if (cached !== undefined) return cached
+  await assertNotLink(root, "output root")
+  // Capture the real root before creating anything inside it: the seam below
+  // can replace the root with a link, and a later `realpath(root)` would then
+  // resolve to the attacker's target. `root` itself may be an 8.3 short path
+  // (`C:\Users\RUNNER~1\...` on Windows CI) while every `realpath` is long, so
+  // containment compares realpath against realpath.
+  const realRoot = await realpath(root)
   const directory = path.join(root, `s-${randomUUID()}`)
   await mkdir(directory, { mode: 0o700 })
   await runtime.afterSessionDirectoryCreated?.(directory)
   await assertNotLink(directory, "session directory")
   const realDirectory = await realpath(directory)
-  if (!isPathInside(root, realDirectory)) {
+  if (!isPathInside(realRoot, realDirectory)) {
     throw new Error(`refusing to write a capped tool output outside ${root} (got ${realDirectory})`)
   }
   cache.set(sessionID, realDirectory)

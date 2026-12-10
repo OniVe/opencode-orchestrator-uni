@@ -5,7 +5,8 @@
  * checks. A regression in capping must fail here, not only in the runtime suite.
  */
 import { afterEach, describe, expect, test } from "bun:test"
-import { mkdir, mkdtemp, readFile, rm, utimes } from "node:fs/promises"
+import { execFileSync } from "node:child_process"
+import { mkdir, mkdtemp, readFile, realpath, rm, utimes } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import path from "node:path"
 import type {
@@ -35,6 +36,38 @@ async function tempDir(): Promise<string> {
   const directory = await mkdtemp(path.join(tmpdir(), "w8b4-output-"))
   tempDirs.push(directory)
   return directory
+}
+
+/** Windows 8.3 short form of an existing directory, or `undefined` when the volume has none. */
+async function windowsShortPath(target: string): Promise<string | undefined> {
+  if (process.platform !== "win32") return undefined
+  try {
+    const folder = target.replace(/'/g, "''")
+    const script = `(New-Object -ComObject Scripting.FileSystemObject).GetFolder('${folder}').ShortPath`
+    const short = execFileSync("powershell", ["-NoProfile", "-NonInteractive", "-Command", script], {
+      encoding: "utf8",
+    }).trim()
+    return short === "" ? undefined : short
+  } catch {
+    return undefined
+  }
+}
+
+/**
+ * An existing directory addressed by its 8.3 short path, or `undefined` when the
+ * platform/volume has no short names (8.3 disabled, PowerShell absent). Covers
+ * both the Windows CI shape (`tmpdir()` itself is `C:\Users\RUNNER~1\...`) and a
+ * local volume where a long temp directory gets a short alias.
+ */
+async function shortNamedDirectory(): Promise<string | undefined> {
+  if (process.platform !== "win32") return undefined
+  const temp = tmpdir()
+  const realTemp = await realpath(temp)
+  if (temp.toLowerCase() !== realTemp.toLowerCase()) return temp
+  const probe = await tempDir()
+  const short = await windowsShortPath(probe)
+  if (short === undefined) return undefined
+  return short.toLowerCase() === (await realpath(probe)).toLowerCase() ? undefined : short
 }
 
 afterEach(async () => {
@@ -95,7 +128,7 @@ describe("session-budget-tool-output root", () => {
     expect(outputRootKey(root)).toBe(process.platform === "win32" ? root.toLowerCase() : root)
   })
 
-  test("writeCappedOutput writes the exact text; sessionOutputDirectory creates once and caches", async () => {
+  test("writeCappedOutput writes the exact text; sessionOutputDirectory creates once, caches, and accepts a short root", async () => {
     const root = await tempDir()
     let created = 0
     const runtime = {
@@ -114,6 +147,22 @@ describe("session-budget-tool-output root", () => {
     expect(path.basename(file).startsWith("c-")).toBe(true)
     expect(path.basename(file).endsWith(".txt")).toBe(true)
     expect(await readFile(file, "utf8")).toBe(text)
+
+    // R1: on Windows the caller's root can be an 8.3 short path
+    // (`C:\Users\RUNNER~1\...`) while `realpath` returns the long form; the
+    // containment check must compare the realpath of the root, not the lexical
+    // root. The block is skipped when the volume has no short names.
+    const shortRoot = await shortNamedDirectory()
+    if (shortRoot !== undefined) {
+      const realShortRoot = await realpath(shortRoot)
+      const shortDirectory = await sessionOutputDirectory(shortRoot, "session-short", new Map(), {})
+      tempDirs.push(shortDirectory)
+      const relative = path.relative(realShortRoot, shortDirectory)
+      expect(path.isAbsolute(relative)).toBe(false)
+      expect(relative === "" || (!relative.startsWith(`..${path.sep}`) && relative !== "..")).toBe(true)
+      const shortFile = await writeCappedOutput(shortDirectory, "short root output")
+      expect(await readFile(shortFile, "utf8")).toBe("short root output")
+    }
   })
 
   test("boundSessionDirectories evicts the oldest entries beyond the bound", () => {
