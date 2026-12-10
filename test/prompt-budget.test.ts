@@ -23,7 +23,7 @@ interface Budget {
 const BUDGETS: readonly Budget[] = [
   { file: "agents/{locale}/orchestrator.md", max: 2450, mandatory: true },
   { file: "docs/{locale}/call-mechanics.md", max: 4250, mandatory: true },
-  { file: "docs/{locale}/process-ready-loop.md", max: 1150, mandatory: true },
+  { file: "docs/{locale}/process-ready-loop.md", max: 1127, mandatory: true },
   { file: "docs/{locale}/root-runbook.md", max: 3200, mandatory: false },
   { file: "docs/{locale}/instruction-other-session.md", max: 2250, mandatory: false },
 ]

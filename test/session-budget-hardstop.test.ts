@@ -69,6 +69,14 @@ describe("session-budget-hardstop", () => {
       classifyHardStopTool("write", { filePath: path.join(OUTSIDE, "reports", "..", "src", "x.ts") }, DIR, [], false)
         .action,
     ).toBe("block")
+    // A relative path cannot be resolved against an unknown real root either:
+    // an allow is a degraded decision counted exactly like the absolute one.
+    expect(classifyHardStopTool("write", { filePath: "reports/x.md" }, DIR, [], false)).toEqual({
+      action: "allow",
+      tool: "write",
+      unknownPath: true,
+    })
+    expect(classifyHardStopTool("write", { filePath: "src/x.ts" }, DIR, [], false).action).toBe("block")
   })
 
   test("writer helper, input path extraction and absolute detection", () => {

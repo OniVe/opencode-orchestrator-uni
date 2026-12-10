@@ -78,8 +78,9 @@ bun eval/run.ts --cases merge-intervals \
   --model empiric=deepseek/deepseek-v4-pro --model invariant=deepseek/deepseek-v4-pro \
   --gate --allow-stale-provenance --baseline eval/baselines/merge-v4pro-2026-12-10.json
 
-# осознанное подмножество baseline: неисполненные ячейки — warning, не fail
-bun eval/run.ts --cases csv-split-line --gate --allow-subset \
+# осознанное подмножество baseline: неисполненные ячейки — warning, не fail;
+# baseline снят до правок промптов → обязателен и --allow-stale-provenance
+bun eval/run.ts --cases csv-split-line --gate --allow-subset --allow-stale-provenance \
   --baseline eval/baselines/head-2026-12-09.json
 
 # другая модель для роли (например, резервный провайдер)
@@ -114,7 +115,9 @@ bun eval/recompute.ts eval/results/20261015-122730
 `coverage warning: baseline cells not executed: ...`, а вердикт решают метрики
 (итоговая строка — `gate: PASS (coverage warning: ...)` или `gate: FAIL`).
 Флаг действует только вместе с `--gate`; без него он игнорируется с
-предупреждением. Без `--gate` поведение прежнее.
+предупреждением. Без `--gate` поведение прежнее. Исторический baseline требует
+ещё и `--allow-stale-provenance`: `--allow-subset` снимает только проверку
+покрытия, а расхождение `locale`/`promptHashes` без флага остаётся fail.
 Gate сравнивает ячейки: baseline `head-2026-12-09.json` содержит 3 исторических
 кейса (`csv-split-line`, `parse-duration`, `normalize-tags`), поэтому `--cases all`
 против него — ожидаемый fail «нет пары в baseline» по `merge-intervals`; запускайте

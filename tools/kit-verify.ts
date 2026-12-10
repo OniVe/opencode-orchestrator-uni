@@ -7,8 +7,9 @@
  *   bun tools/kit-verify.ts --proj <dir>   # a project copy: agents/docs ru↔en parity
  *
  * Default mode runs the kit's standard check set (locale parity, release truth,
- * `bun test`, `biome check`, `tsc --noEmit`), prints one `PASS/FAIL <step> (rc=N)`
- * line per step and `kit-verify: N/M ok`; the exit code is 1 when any step fails.
+ * `bun test`, the shipped test-count guard, `biome check`, `tsc --noEmit`),
+ * prints one `PASS/FAIL <step> (rc=N)` line per step and `kit-verify: N/M ok`;
+ * the exit code is 1 when any step fails.
  * The output carries no timings, so two runs on the same state are
  * byte-identical.
  * Project mode compares every `agents|docs/{ru,en}/*.md` pair under `<dir>` with
@@ -24,6 +25,7 @@ import { readdir, readFile } from "node:fs/promises"
 import path from "node:path"
 import { fileURLToPath } from "node:url"
 import { pairIssues } from "../test/support/locales"
+import { countIssues, parseReadmeCount, parseTestRun } from "./test-count"
 
 const KIT_ROOT = fileURLToPath(new URL("..", import.meta.url))
 
@@ -96,12 +98,35 @@ function kitSteps(): { readonly name: string; readonly command: readonly string[
   ]
 }
 
+/**
+ * The shipped test-count guard: the READMEs pin the suite size and the test step
+ * reports the real one. A drift, a missing declaration or a missing summary is a
+ * `FAIL test-count` — the pin is a contract, not documentation.
+ */
+async function testCountOutcome(testOutcome: StepOutcome | undefined): Promise<StepOutcome> {
+  const run = testOutcome === undefined ? undefined : parseTestRun(testOutcome.output)
+  const english = parseReadmeCount("en", await readFile(path.join(KIT_ROOT, "README.md"), "utf8").catch(() => ""))
+  const russian = parseReadmeCount("ru", await readFile(path.join(KIT_ROOT, "README.ru.md"), "utf8").catch(() => ""))
+  const issues = countIssues(run, english, russian)
+  return {
+    name: "test-count",
+    rc: issues.length === 0 ? 0 : 1,
+    output: issues.join("\n"),
+  }
+}
+
 async function runKitStand(): Promise<number> {
   const outcomes: StepOutcome[] = []
   for (const step of kitSteps()) {
     const outcome = await runStep(step.name, step.command)
     printStep(outcome)
     outcomes.push(outcome)
+    // The count guard reads the real test-step output, so it runs right after it.
+    if (step.name === "test") {
+      const count = await testCountOutcome(outcome)
+      printStep(count)
+      outcomes.push(count)
+    }
   }
   const failed = outcomes.filter((outcome) => outcome.rc !== 0).length
   console.log(`\nkit-verify: ${outcomes.length - failed}/${outcomes.length} ok`)

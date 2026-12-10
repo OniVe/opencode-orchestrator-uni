@@ -298,13 +298,14 @@ npm run eval -- --cases merge-intervals --gate --allow-stale-provenance --baseli
 npm run eval -- --cases merge-intervals --model empiric=deepseek/deepseek-v4-pro --model invariant=deepseek/deepseek-v4-pro --gate --allow-stale-provenance --baseline eval/baselines/merge-v4pro-2026-12-10.json
 ```
 
-- `npm test` scans only `./test/` and runs **909 tests in 28 files** — 907 pass
+- `npm test` scans only `./test/` and runs **923 tests in 29 files** — 921 pass
   and 2 skip. A bare `bun test` from the root is red by design: it also picks up
   intentionally failing fixtures under `eval/cases/` and drafts under `lab/`;
   use `npm test`.
-- `npm run verify:kit` runs locale parity, release truth, the test suite,
-  Biome, and `tsc --noEmit` (5/5 on this checkout). It needs a git checkout with
-  fetched tags; the npm package ships no `tools/` (`stand: unavailable`).
+- `npm run verify:kit` runs locale parity, release truth, the test suite plus
+  its shipped-count guard, Biome, and `tsc --noEmit` (6/6 on this checkout). It
+  needs a git checkout with fetched tags; the npm package ships no `tools/`
+  (`stand: unavailable`).
 - `npm run smoke:live` boots the real OpenCode CLI against this checkout as a
   `file://` plugin. It needs an authenticated CLI; rc=2 means the binary was not
   found and the smoke was skipped, not passed. `--keep` keeps the temp project.

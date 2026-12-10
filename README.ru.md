@@ -304,12 +304,13 @@ npm run eval -- --cases merge-intervals --gate --allow-stale-provenance --baseli
 npm run eval -- --cases merge-intervals --model empiric=deepseek/deepseek-v4-pro --model invariant=deepseek/deepseek-v4-pro --gate --allow-stale-provenance --baseline eval/baselines/merge-v4pro-2026-12-10.json
 ```
 
-- `npm test` сканирует только `./test/` и насчитывает **909 тестов в 28 файлах** — 907 проходят, 2 пропущены. Голый `bun test` из корня красный по
+- `npm test` сканирует только `./test/` и насчитывает **923 теста в 29 файлах** — 921 проходит, 2 пропущены. Голый `bun test` из корня красный по
   замыслу: он подхватывает и специально падающие фикстуры в `eval/cases/`, и
   черновики в `lab/`; используйте `npm test`.
-- `npm run verify:kit` прогоняет locale parity, release truth, тесты, Biome и
-  `tsc --noEmit` (5/5 на этом чекауте). Нужен git-чекаут с подтянутыми тегами;
-  в npm-пакете каталог `tools/` не поставляется (`stand: unavailable`).
+- `npm run verify:kit` прогоняет locale parity, release truth, тесты и их
+  count-guard, Biome и `tsc --noEmit` (6/6 на этом чекауте). Нужен git-чекаут с
+  подтянутыми тегами; в npm-пакете каталог `tools/` не поставляется
+  (`stand: unavailable`).
 - `npm run smoke:live` поднимает настоящий OpenCode CLI на этом чекауте как
   `file://`-плагин. Нужен авторизованный CLI; rc=2 означает, что бинарь не
   найден и смоук пропущен, а не пройден. `--keep` оставляет временный проект.

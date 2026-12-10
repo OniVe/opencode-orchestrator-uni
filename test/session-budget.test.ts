@@ -6236,6 +6236,106 @@ describe("R2 hardening", () => {
     await hard.cleanup()
   })
 
+  test("N4: an output stop never re-reads the session location for a relative write", async () => {
+    const setup = path.join(tmpdir(), `hardstop-n4-output-${randomUUID()}`)
+    let lookups = 0
+    const harness = createBudgetHarness({
+      workspace: setup,
+      // If the lookup were attempted, the bound would turn this hang into one
+      // warning within 25 ms; the test asserts the call itself never happens.
+      sessionGet: () => {
+        lookups += 1
+        return new Promise(() => {})
+      },
+    })
+    const warnings: string[] = []
+    const budget = await createSessionBudget(
+      harness.ctx,
+      config({
+        session: { ...DEFAULT_SESSION_GUARD, hardStopMode: "block" },
+        toolOutput: {
+          ...DEFAULT_TOOL_OUTPUT_GUARD,
+          maxChars: 1000,
+          headChars: 100,
+          maxCharsPerSession: 100,
+          sessionMode: "stop",
+        },
+      }),
+      "en",
+      (message) => warnings.push(message),
+      { sessionGetTimeoutMs: 25 },
+    )
+    const s = sessionFor("r5_output_relative")
+    const result: Record<string, unknown> = { content: "y".repeat(500), metadata: {} }
+    await (harness.hooks.get("tool.execute.after") as HookCallback)(toolCall(s, "call_r5_output", "shell", result))
+    expect(budget.stats(s).sessionOutputStop).toBe(true)
+    expect(budget.stats(s).budgetStop).toBe(false)
+    const before = harness.hooks.get("tool.execute.before") as HookCallback
+    // The output stop is a different policy: a relative artifact write keeps the
+    // setup-root classification and must not pay the hard-stop session lookup.
+    await expect(
+      before({ sessionID: s, tool: "write", input: { filePath: "reports/handoff.md" } }),
+    ).resolves.toBeUndefined()
+    expect(lookups).toBe(0)
+    expect(warnings.filter((line) => line.includes("cannot read the session directory"))).toHaveLength(0)
+    expect(budget.stats(s).hardStopUnknown).toBe(0)
+    await budget.cleanup()
+  })
+
+  test("N4: an armed hard stop counts a failed relative location lookup as a degraded allow", async () => {
+    const setup = path.join(tmpdir(), `hardstop-n4-armed-${randomUUID()}`)
+    let lookups = 0
+    const harness = createBudgetHarness({
+      workspace: setup,
+      sessionGet: async () => {
+        lookups += 1
+        throw new Error("session store unavailable")
+      },
+    })
+    const warnings: string[] = []
+    const budget = await createSessionBudget(
+      harness.ctx,
+      config({ session: { ...DEFAULT_SESSION_GUARD, hardPromptTokens: 1000, hardStopMode: "block" } }),
+      "en",
+      (message) => warnings.push(message),
+      { sessionGetTimeoutMs: 25 },
+    )
+    const s = sessionFor("r5_armed_relative")
+    await (harness.hooks.get("session.context") as HookCallback)(contextInput(s, 10_000))
+    const before = harness.hooks.get("tool.execute.before") as HookCallback
+    await expect(
+      before({ sessionID: s, tool: "write", input: { filePath: "reports/handoff.md" } }),
+    ).resolves.toBeUndefined()
+    expect(lookups).toBe(1)
+    expect(warnings.filter((line) => line.includes("cannot read the session directory"))).toHaveLength(1)
+    expect(budget.stats(s).hardStopUnknown).toBe(1)
+    await budget.cleanup()
+
+    // A successful lookup keeps the counted-degraded path at zero.
+    const moved = await mkdtemp(path.join(tmpdir(), "hardstop-n4-moved-"))
+    try {
+      const movedHarness = createBudgetHarness({
+        workspace: setup,
+        sessionGet: async () => ({ location: { directory: moved } }),
+      })
+      const movedBudget = await createSessionBudget(
+        movedHarness.ctx,
+        config({ session: { ...DEFAULT_SESSION_GUARD, hardPromptTokens: 1000, hardStopMode: "block" } }),
+        "en",
+      )
+      const movedSession = sessionFor("r5_moved_relative")
+      await (movedHarness.hooks.get("session.context") as HookCallback)(contextInput(movedSession, 10_000))
+      const movedBefore = movedHarness.hooks.get("tool.execute.before") as HookCallback
+      await expect(
+        movedBefore({ sessionID: movedSession, tool: "write", input: { filePath: "reports/handoff.md" } }),
+      ).resolves.toBeUndefined()
+      expect(movedBudget.stats(movedSession).hardStopUnknown).toBe(0)
+      await movedBudget.cleanup()
+    } finally {
+      await rm(moved, { recursive: true, force: true })
+    }
+  })
+
   test("E-M8: shipped defaults are pinned to literal values", () => {
     const parsed = readSessionBudgetOptions(undefined, () => {})
     expect(parsed.session).toEqual({

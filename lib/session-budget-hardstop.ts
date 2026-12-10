@@ -103,11 +103,13 @@ export function isHardStopWriterTool(tool: string): boolean {
  * `locationKnown: false` means the bounded `session.get` location lookup failed
  * (moved/unreadable session): an absolute path is then checked by artifact shape
  * only and marked `unknownPath` (fail-open, counted in `hardStopUnknown`), so a
- * handoff in the moved location is not blocked by a lookup failure. Without the
- * session location only an artifact **location** qualifies (`reports/`,
- * `audit-*`, `docs/planning/*.md`) or an artifact file at the root of the
- * fallback location; `..` segments and artifact file names elsewhere are
- * refused because their location cannot be proven.
+ * handoff in the moved location is not blocked by a lookup failure. A relative
+ * path cannot be resolved against the unknown real root either: an allowed
+ * relative artifact path is decided against the fallback root and marked
+ * `unknownPath` the same way. Without the session location only an artifact
+ * **location** qualifies (`reports/`, `audit-*`, `docs/planning/*.md`) or an
+ * artifact file at the root of the fallback location; `..` segments and artifact
+ * file names elsewhere are refused because their location cannot be proven.
  */
 export function classifyHardStopTool(
   tool: string,
@@ -175,14 +177,28 @@ function isArtifactShapedAbsolutePath(candidate: string, locationDirectory: stri
   return isHardStopArtifactPath(candidate, locationDirectory)
 }
 
-/** Path decision shared by known writers and path-bearing unknown tools. */
+/**
+ * Path decision shared by known writers and path-bearing unknown tools.
+ *
+ * With an unknown session location an absolute path is checked by artifact shape
+ * only, and a relative path cannot be resolved against the real root at all. In
+ * both cases a relative artifact-shaped path is decided against the fallback root
+ * (the write guard's exact contract) and an allow is a **degraded** fail-open
+ * decision, marked `unknownPath` exactly like an absolute one so the caller
+ * counts it in `hardStopUnknown`; a refused path is fail-closed and not counted.
+ */
 function hardStopPathDecision(
   candidate: string,
   locationDirectory: string,
   locationKnown: boolean,
 ): Pick<HardStopDecision, "action" | "unknownPath"> {
-  if (!locationKnown && isAbsoluteToolPath(candidate)) {
-    return isArtifactShapedAbsolutePath(candidate, locationDirectory)
+  if (!locationKnown) {
+    if (isAbsoluteToolPath(candidate)) {
+      return isArtifactShapedAbsolutePath(candidate, locationDirectory)
+        ? { action: "allow", unknownPath: true }
+        : { action: "block", unknownPath: false }
+    }
+    return isHardStopArtifactPath(candidate, locationDirectory)
       ? { action: "allow", unknownPath: true }
       : { action: "block", unknownPath: false }
   }

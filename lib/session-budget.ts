@@ -1816,13 +1816,17 @@ export async function createSessionBudget(
                   rawTool !== "question" &&
                   (isHardStopWriterTool(tool) || decision.unknownPath === false)
                 // A relative artifact path is resolved by the host against the
-                // session's **current** directory, not the setup one (N2): when
-                // `session.get` exists, re-read the location so the decision and
-                // the realpath guard check the same root the write will land in.
-                // A host without `session.get` keeps the previous setup-root
-                // behaviour (the write guard's own fallback); a failed lookup is
-                // fail-open (`known: false`), exactly like an absolute path.
-                if (pathBearingWrite && !absolutePath && sessionGet !== undefined) {
+                // session's **current** directory, not the setup one (N2): while
+                // the hard stop itself is armed, re-read the location so the
+                // decision and the realpath guard check the same root the write
+                // will land in. An output stop alone never pays this lookup
+                // (N4): it is a different policy, so a relative write keeps the
+                // setup-root classification. A host without `session.get` keeps
+                // the previous setup-root behaviour (the write guard's own
+                // fallback); a failed lookup is fail-open (`known: false`),
+                // exactly like an absolute path, and the degraded relative
+                // allow is counted in `hardStopUnknown`.
+                if (hardArmed && pathBearingWrite && !absolutePath && sessionGet !== undefined) {
                   location = await hardStopLocationFor(sessionID)
                   decision = classifyHardStopTool(tool, payload.input, location.directory, mcpServers, location.known)
                 }
