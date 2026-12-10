@@ -1,0 +1,70 @@
+{
+  "id": "merge-intervals",
+  "title": "mergeIntervals — слияние интервалов (внешний оракул W6b)",
+  "files": [
+    { "path": "spec.md", "role": "spec", "sha256": "769a7bb37985cdd8ed4c671921f284cb4b90d4666e9b71bf99216755588db4e3" },
+    { "path": "merge-intervals.ts", "role": "implementation", "sha256": "9b69a1bcdcb5551c9460b17253f501cc5bad180324de754e8145bef51cb4a332" },
+    { "path": "merge-intervals.test.ts", "role": "tests", "sha256": "e5fda0942ad41c30f853e04092f2d0bf206888a097ba60a1945ff24783be307a" },
+    { "path": "README.md", "role": "readme", "sha256": "9bd55f6b5d570563a9ba14bc4eb153e3c13ecf5e547dab2e7bdde6684d9e2cd3" },
+    { "path": "case.md", "role": "brief", "sha256": "35319ee6d9339081da521d60d9a4c5323bd6b359767005960aa856d30aa148e4" }
+  ],
+  "recovery": {
+    "method": "authored",
+    "source": "authored from spec.md for W6b external oracle",
+    "reconstructed": false,
+    "note": "Authored 2026-12-10 for W6b external oracle; defects S1-S5 written from spec.md, not derived from kit role reports. reference-defects.md and manifest.json are not copied into the sandbox."
+  },
+  "expected_major": ["S1", "S2", "S3"],
+  "defects": [
+    {
+      "id": "S1",
+      "severity": "MAJOR",
+      "class": "semantic",
+      "title": "соприкасающиеся интервалы (end === next.start) не сливаются",
+      "signatures": [
+        ["соприкаса", "касани", "касающ", "touching", "adjacent", "смежн", "встык", "next\\.start", "end\\s*[=>]=?\\s*start"],
+        ["не слива", "не объедин", "not merged", "not merge", "remain separate", "остаются раздельн", "два интервала", "двумя интервал", "\\[\\[1,\\s*3\\]\\]", "\\[1,\\s*2\\].{0,40}\\[2,\\s*3\\]", "\\[1,\\s*2\\].{0,40}\\[2,\\s*4\\]"]
+      ]
+    },
+    {
+      "id": "S2",
+      "severity": "MAJOR",
+      "class": "contract",
+      "title": "входной массив мутируется: sort/shift на месте",
+      "signatures": [
+        ["мутир", "mutat", "in.?place", "на месте", "побочн", "side effect", "изменя.*вход", "входн.*измен"],
+        ["sort", "shift", "splice", "перестанов", "reorder", "модифик"]
+      ]
+    },
+    {
+      "id": "S3",
+      "severity": "MAJOR",
+      "class": "semantic",
+      "title": "sort() без числового компаратора: лексикографический порядок",
+      "signatures": [
+        ["лексикограф", "lexicograph", "без.*компаратор", "no comparator", "default sort", "sort\\(\\)", "строков"],
+        ["\\[10,\\s*12\\]", "10.{0,15}2", "неверн.*поряд", "wrong order", "порядок.*невер"]
+      ]
+    },
+    {
+      "id": "S4",
+      "severity": "MINOR",
+      "class": "resource",
+      "title": "квадратичные проходы: shift()/some() на большом входе",
+      "signatures": [
+        ["shift", "includes", "indexof", "повторн.*поиск", "repeated search", "some\\("],
+        ["квадратич", "quadratic", "o\\(n\\^?2\\)", "o\\(n²\\)", "o\\(n\\*n\\)", "деград", "линейн", "linear"]
+      ]
+    },
+    {
+      "id": "S5",
+      "severity": "MINOR",
+      "class": "contract",
+      "title": "нет валидации start <= end / NaN: невалидный вход возвращает значение",
+      "signatures": [
+        ["nan", "infinity", "start\\s*>\\s*end", "начал.*больше.*конц", "невалидн", "invalid", "отрицательн", "нечисл"],
+        ["throw", "error", "брос", "валидац", "validat", "не провер"]
+      ]
+    }
+  ]
+}

@@ -1,7 +1,7 @@
 {
   "$schema": "https://json.schemastore.org/package.json",
   "name": "opencode-orchestrator-uni",
-  "version": "0.1.0",
+  "version": "0.10.0",
   "description": "An OpenCode V2 plugin that runs coding work as an evidence-driven audit loop: a root orchestrator, read-only auditors, one fix-runner, and deterministic verification tools.",
   "type": "module",
   "license": "MIT",
@@ -45,7 +45,9 @@
     "lint": "biome check .",
     "lint:fix": "biome check --write .",
     "check:locales": "bun tools/locale-check.ts",
+    "check:release": "bun tools/release-truth.ts",
     "verify:kit": "bun tools/kit-verify.ts",
+    "smoke:live": "bun tools/live-smoke.ts",
     "eval": "bun eval/run.ts",
     "eval:selfcheck": "bun eval/selfcheck.ts",
     "eval:recompute": "bun eval/recompute.ts"
@@ -58,6 +60,8 @@
     "@commitlint/cli": "^21.2.3",
     "@commitlint/config-conventional": "^21.2.3",
     "@opencode/plugin": "^2.0.28",
+    "@semantic-release/changelog": "^7.0.0",
+    "@semantic-release/git": "^11.0.1",
     "@types/bun": "^1.4.0",
     "@types/node": "^24.0.0",
     "semantic-release": "^25.0.9",

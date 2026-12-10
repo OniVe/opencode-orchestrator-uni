@@ -49,9 +49,11 @@ import {
   closeIteratorQuietly,
   compactionLimitReached,
   type SessionBudgetReport,
+  type SessionSlice,
 } from "./session-budget"
 import { DEFAULT_EXCLUDE, DEFAULT_LIMITS, isSnapshotFailure, snapshotTree } from "./snapshot"
 import { withStorageLock } from "./storage-lock"
+import { addSaturated, asRecord, errorMessage, isPathInside } from "./util"
 
 /** Tool namespace; canonical calls are `tools.orch_uni.<name>`. */
 export const TOOL_NAMESPACE = "orch_uni"
@@ -104,10 +106,6 @@ interface SchemaDocument {
 export interface SchemaEntry {
   readonly schema: JsonSchemaNode
   readonly example?: unknown
-}
-
-function errorMessage(error: unknown): string {
-  return error instanceof Error ? error.message : String(error)
 }
 
 /** Bound on the optional counter load before `session_stats` reports (fail-open). */
@@ -226,12 +224,6 @@ function json(value: unknown): { content: string } {
 
 function failure(code: string, message: string, extra: Record<string, unknown> = {}): { content: string } {
   return json({ ok: false, code, message, ...extra })
-}
-
-function asRecord(input: unknown): Record<string, unknown> | undefined {
-  return typeof input === "object" && input !== null && !Array.isArray(input)
-    ? (input as Record<string, unknown>)
-    : undefined
 }
 
 /**
@@ -376,7 +368,7 @@ const TOOL_CATALOG: readonly { readonly name: string; readonly call: string; rea
     name: "validate_report",
     call: 'tools.orch_uni.validate_report({ text: "<report>" }) or ({ path: "reports/x.md", schema: "empiric/v1" })',
     summary:
-      "Validate an SGR report: extract the last ```json block, resolve its schema, report errors, hints and warnings.",
+      "Validate an SGR report: extract exactly one schema ```json block (multiple → E_MULTIPLE_BLOCKS), resolve its schema, report errors, hints and warnings.",
   },
   {
     name: "context_lint",
@@ -457,14 +449,6 @@ function isoTime(value: number | null | undefined): string | null {
 
 /** Aggregates saturate at `Number.MAX_SAFE_INTEGER`, so a hostile/huge value stays a finite number. */
 const MAX_SAFE_SUM = Number.MAX_SAFE_INTEGER
-
-function addSaturated(current: number, delta: number): number {
-  if (!Number.isFinite(current)) return MAX_SAFE_SUM
-  if (!Number.isFinite(delta)) return current
-  const next = current + delta
-  if (!Number.isFinite(next) || next > MAX_SAFE_SUM) return MAX_SAFE_SUM
-  return next < 0 ? 0 : next
-}
 
 /** A usage number from the session store: a finite non-negative number capped at MAX_SAFE_SUM, or `0`. */
 function usageNumber(value: unknown): number {
@@ -901,6 +885,54 @@ export class SessionIndex {
     return result
   }
 
+  /**
+   * Root of `sessionID`'s known parent chain. An unknown parent (a session the
+   * index never saw, or an entry evicted by the cap) ends the walk at the
+   * current node; `seen` cuts a parent cycle. The walk is bounded by
+   * `maxEntries`, so a hostile or corrupted chain cannot loop.
+   */
+  rootOf(sessionID: string): string {
+    let current = sessionID
+    const seen = new Set<string>([current])
+    for (let depth = 0; depth < this.maxEntries; depth += 1) {
+      const parent = this.entries.get(current)
+      if (parent === undefined || parent === "") return current
+      if (seen.has(parent)) return current
+      seen.add(parent)
+      current = parent
+    }
+    return current
+  }
+
+  /**
+   * Every known descendant of `root` (the root itself is not included), in
+   * BFS order over insertion-ordered children, without duplicates. Parents are
+   * grouped in one pass, so the walk is linear in the index size; `seen` cuts
+   * cycles and the result can never exceed the bounded entry count.
+   */
+  descendantsOf(root: string): string[] {
+    const byParent = new Map<string, string[]>()
+    for (const [child, parent] of this.entries) {
+      const bucket = byParent.get(parent)
+      if (bucket === undefined) byParent.set(parent, [child])
+      else bucket.push(child)
+    }
+    const result: string[] = []
+    const seen = new Set<string>([root])
+    const queue = [root]
+    while (queue.length > 0) {
+      const current = queue.shift() as string
+      for (const child of byParent.get(current) ?? []) {
+        if (seen.has(child)) continue
+        seen.add(child)
+        result.push(child)
+        if (seen.size > this.maxEntries) return result
+        queue.push(child)
+      }
+    }
+    return result
+  }
+
   get size(): number {
     return this.entries.size
   }
@@ -994,18 +1026,6 @@ export function resolveRoot(directory: string, input: string): string {
 
 /** Default `validate_report.max_bytes`: 2 MB is far above any real SGR report. */
 export const DEFAULT_REPORT_MAX_BYTES = 2_000_000
-
-/** Windows paths are case-insensitive; the lexical boundary follows the platform. */
-function foldPath(target: string): string {
-  const resolved = path.resolve(target)
-  return process.platform === "win32" ? resolved.toLowerCase() : resolved
-}
-
-/** Lexical containment: `..`/absolute escapes are refused before any read. */
-function isPathInside(root: string, target: string): boolean {
-  const relative = path.relative(foldPath(root), foldPath(target))
-  return relative === "" || (!relative.startsWith("..") && !path.isAbsolute(relative))
-}
 
 /**
  * Authoritative containment through `realpath`: a symlink/junction inside the
@@ -1234,7 +1254,15 @@ export async function registerAuditTools(
       if (!(loaded instanceof Map)) return loaded
       schemas = loaded
     }
-    const report = checkReport(source, { ...(expectedSchema === undefined ? {} : { expectedSchema }), schemas })
+    let report: ReturnType<typeof checkReport>
+    try {
+      report = checkReport(source, { ...(expectedSchema === undefined ? {} : { expectedSchema }), schemas })
+    } catch (error) {
+      // `checkReport` is total by contract (it returns typed answers), but a
+      // future validator defect must still surface as a typed refusal: the
+      // public tool never throws.
+      return failure("E_INTERNAL", `validate_report could not validate the report: ${errorMessage(error)}`)
+    }
     await recordValidation(
       report.schema ?? expectedSchema ?? "unknown",
       report.valid,
@@ -1619,6 +1647,26 @@ export async function registerAuditTools(
     if (!loaded) timeouts.push("session.load")
     const tracked = budget.tracked(target)
     const counters = budget.stats(target)
+    // Root+descendants view of the hard budget. The guard computes it from the
+    // session tree it was wired with; without the tree (or under `scope:
+    // "session"`) the view is null and the report carries a limitation instead
+    // of inventing a one-session slice.
+    let slice: SessionSlice | null = null
+    if (budget.slice !== undefined) {
+      try {
+        slice = (await budget.slice(target)) ?? null
+      } catch {
+        timeouts.push("slice")
+      }
+    }
+    const limitations: string[] = []
+    const getFn = sessionMethod<SessionGetFn>(session, "get")
+    if (getFn === undefined) limitations.push("session.get is unavailable in this build")
+    if (slice === null && budget.config.session.scope === "slice") {
+      limitations.push(
+        "slice budgeting is unavailable: the guard has no session tree, so it falls back to per-session counters",
+      )
+    }
     const { session: sessionConfig, toolOutput } = budget.config
     const guard = budget.guard()
     const hardStop = budget.hardStop?.() ?? { mode: sessionConfig.hardStopMode, enforced: false }
@@ -1628,7 +1676,6 @@ export async function registerAuditTools(
     }
     const persistence = budget.persistence?.() ?? { available: false }
     const memory = budget.memory?.()
-    const getFn = sessionMethod<SessionGetFn>(session, "get")
     if (getFn === undefined && !tracked) {
       return failure(
         "E_NO_API",
@@ -1716,6 +1763,7 @@ export async function registerAuditTools(
         maxCompactions: sessionConfig.maxCompactions,
         hardStopMode: hardStop.mode,
         hardStopEnforced: hardStop.enforced,
+        scope: sessionConfig.scope,
         maxToolOutputChars: toolOutput.maxChars,
         maxCharsPerSession: guard.toolOutputMaxCharsPerSession,
         sessionMode: guard.toolOutputSessionMode,
@@ -1742,11 +1790,9 @@ export async function registerAuditTools(
       journal,
       protocol: protocol ?? null,
       sessionIndex: index.state,
-      ...(getFn === undefined
-        ? { session: null, limitations: ["session.get is unavailable in this build"] }
-        : info === undefined
-          ? {}
-          : { session: info }),
+      slice,
+      ...(getFn === undefined ? { session: null } : info === undefined ? {} : { session: info }),
+      ...(limitations.length === 0 ? {} : { limitations }),
     })
   }
 
@@ -1784,10 +1830,10 @@ export async function registerAuditTools(
         description:
           'Canonical call: tools.orch_uni.validate_report({ text: "<report>" }) or ' +
           '({ path: "reports/empiric-r1.md", schema: "empiric/v1" }). ' +
-          "Validate an SGR report: extract the last ```json block, resolve its schema, validate it and list prompt-level warnings. " +
-          "Read-only. Returns JSON {valid, schema, errors, warnings}; a failure body carries a code, a short hint, the error list " +
-          "(each error has a hint) and, for schema problems, the available schema ids. " +
-          "Typed codes: E_INPUT|E_NO_JSON|E_PARSE|E_UNKNOWN_SCHEMA|E_SCHEMA_MISMATCH|E_INVALID|E_SCHEMA_IO|E_ABORTED.",
+          "Validate an SGR report: extract the single ```json block, resolve its schema, validate it and list prompt-level warnings. " +
+          "Read-only. Returns JSON {valid, schema, errors, warnings, truncated?}; a failure body carries a code, a short hint, the error list " +
+          "(each error has a hint; capped at 50, then truncated=true) and, for schema problems, the available schema ids. " +
+          "Typed codes: E_INPUT|E_NO_JSON|E_PARSE|E_MULTIPLE_BLOCKS|E_UNKNOWN_SCHEMA|E_SCHEMA_MISMATCH|E_INVALID|E_INTERNAL|E_SCHEMA_IO|E_ABORTED.",
         input: VALIDATE_REPORT_INPUT,
         options: { namespace: TOOL_NAMESPACE, codemode: true },
         execute: validateReport,
@@ -1840,11 +1886,14 @@ export async function registerAuditTools(
           "`persisted`/`instanceCount`/`partial` (stored counters merged across plugin instances), " +
           "`evicted`/`evictedMessages`/`messagesTracked` (bounded in-memory maps; eviction makes the report partial), " +
           "`costPolicyWarnings`, and the configured limits (including `limits.hardPromptTokens`, " +
-          "`limits.maxCharsPerSession`, `limits.sessionMode`, `limits.advisoryChars`, " +
+          "`limits.scope` (slice|session), `limits.maxCharsPerSession`, `limits.sessionMode`, `limits.advisoryChars`, " +
           "`limits.costGuard`, `limits.auditBudget`, `limits.autoCompact`, `limits.persistence`, " +
           "`limits.memory` {maxSessions, trackedSessions, evictedSessions, maxMessagesPerSession, maxDeletedSessions, " +
           "deletedSessions}) and toolsPerTurn. `sessionIndex` reports the bounded child index " +
-          "({size, maxEntries, evicted, partial, truncated}). " +
+          "({size, maxEntries, evicted, partial, truncated}) and `slice` reports the root+descendants budget view " +
+          "({root, sessionIDs, unknownMembers, partial, promptTokensLast, promptTokensMax, budgetStop, scope}) for the " +
+          "requested session, or null when no session tree is wired (the guard then falls back to per-session counters); " +
+          "unknownMembers are counters that could not be proven loaded and partial is true at the cap or with any unknown member. " +
           "The optional `journal` field carries the persisted protocol events " +
           "({available, counts, events}); it is available:false when journaling is off or storage failed, never an " +
           "E_NOT_FOUND. The `protocol` field carries the loop/artifact snapshot of the protocol guard ({loop, writes, " +

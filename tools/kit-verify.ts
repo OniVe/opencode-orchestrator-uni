@@ -6,21 +6,26 @@
  *   bun tools/kit-verify.ts                # the kit: locales, tests, lint, types
  *   bun tools/kit-verify.ts --proj <dir>   # a project copy: agents/docs ru↔en parity
  *
- * Default mode runs the kit's standard check set (locale parity, `bun test`,
- * `biome check`, `tsc --noEmit`), prints one `PASS/FAIL <step> (rc=N)` line per
- * step and `kit-verify: N/M ok`; the exit code is 1 when any step fails. The
- * output carries no timings, so two runs on the same state are byte-identical.
+ * Default mode runs the kit's standard check set (locale parity, release truth,
+ * `bun test`, the shipped test-count guard, `biome check`, `tsc --noEmit`),
+ * prints one `PASS/FAIL <step> (rc=N)` line per step and `kit-verify: N/M ok`;
+ * the exit code is 1 when any step fails.
+ * The output carries no timings, so two runs on the same state are
+ * byte-identical.
  * Project mode compares every `agents|docs/{ru,en}/*.md` pair under `<dir>` with
  * the same contract as `tools/locale-check.ts` (the `pairIssues` helper), flags
  * a translated file with no reference sibling as `orphan translation`, does not
  * run the kit's tests, and exits 2 when `<dir>` has neither pairs nor orphans.
  *
- * Local binaries only (`node_modules/.bin`), no network.
+ * Local binaries only (`node_modules/.bin`), no network. Release truth needs a
+ * git checkout whose tags are fetched (`fetch-depth: 0` in CI).
  */
+import { existsSync } from "node:fs"
 import { readdir, readFile } from "node:fs/promises"
 import path from "node:path"
 import { fileURLToPath } from "node:url"
 import { pairIssues } from "../test/support/locales"
+import { countIssues, parseReadmeCount, parseTestRun } from "./test-count"
 
 const KIT_ROOT = fileURLToPath(new URL("..", import.meta.url))
 
@@ -37,9 +42,18 @@ interface StepOutcome {
 
 const WINDOWS = process.platform === "win32"
 
-/** Path of a local CLI shim under `node_modules/.bin` (relative to the kit root, never a network install). */
+/**
+ * Path of a local CLI shim under `node_modules/.bin` (relative to the kit root,
+ * never a network install). `npm install` writes `.cmd` shims on Windows while
+ * `bun install` writes `.exe` ones, so both are tried before the bare name.
+ */
 function localBinary(name: string): string {
-  return path.join("node_modules", ".bin", WINDOWS ? `${name}.cmd` : name)
+  const directory = path.join("node_modules", ".bin")
+  if (!WINDOWS) return path.join(directory, name)
+  for (const candidate of [`${name}.cmd`, `${name}.exe`, name]) {
+    if (existsSync(path.join(KIT_ROOT, directory, candidate))) return path.join(directory, candidate)
+  }
+  return path.join(directory, name)
 }
 
 /**
@@ -77,10 +91,28 @@ function printStep(outcome: StepOutcome): void {
 function kitSteps(): { readonly name: string; readonly command: readonly string[] }[] {
   return [
     { name: "locale-check", command: [process.execPath, "tools/locale-check.ts"] },
+    { name: "release-truth", command: [process.execPath, "tools/release-truth.ts"] },
     { name: "test", command: [process.execPath, "test", "./test/"] },
     { name: "biome", command: [localBinary("biome"), "check", "."] },
     { name: "tsc", command: [localBinary("tsc"), "--noEmit"] },
   ]
+}
+
+/**
+ * The shipped test-count guard: the READMEs pin the suite size and the test step
+ * reports the real one. A drift, a missing declaration or a missing summary is a
+ * `FAIL test-count` — the pin is a contract, not documentation.
+ */
+async function testCountOutcome(testOutcome: StepOutcome | undefined): Promise<StepOutcome> {
+  const run = testOutcome === undefined ? undefined : parseTestRun(testOutcome.output)
+  const english = parseReadmeCount("en", await readFile(path.join(KIT_ROOT, "README.md"), "utf8").catch(() => ""))
+  const russian = parseReadmeCount("ru", await readFile(path.join(KIT_ROOT, "README.ru.md"), "utf8").catch(() => ""))
+  const issues = countIssues(run, english, russian)
+  return {
+    name: "test-count",
+    rc: issues.length === 0 ? 0 : 1,
+    output: issues.join("\n"),
+  }
 }
 
 async function runKitStand(): Promise<number> {
@@ -89,6 +121,12 @@ async function runKitStand(): Promise<number> {
     const outcome = await runStep(step.name, step.command)
     printStep(outcome)
     outcomes.push(outcome)
+    // The count guard reads the real test-step output, so it runs right after it.
+    if (step.name === "test") {
+      const count = await testCountOutcome(outcome)
+      printStep(count)
+      outcomes.push(count)
+    }
   }
   const failed = outcomes.filter((outcome) => outcome.rc !== 0).length
   console.log(`\nkit-verify: ${outcomes.length - failed}/${outcomes.length} ok`)

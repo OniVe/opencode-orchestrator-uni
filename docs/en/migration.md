@@ -1,11 +1,12 @@
 # Migration notes (plugin hardening)
 
-These notes cover the plugin-hardening series (v0.9.1 → v0.11.0) and review
-rounds 1–5 (session-index, scan, degraded-artifact and acceptance fixes). The
-series is implemented in the working tree but **not published** yet:
-npm/tags/releases still point at v0.9.0, and live OpenCode smoke has not been
-run. Everything below is additive unless marked otherwise; the default
-configuration keeps the v0.9 behaviour.
+These notes cover the plugin-hardening series (published as v0.10.0) and review
+rounds 1–5 (session-index, scan, degraded-artifact and acceptance fixes). npm,
+tags and GitHub Releases point at 0.10.0. Live OpenCode smoke on the final HEAD
+remains outstanding. For HEAD, `bun tools/live-smoke.ts` is available (rc=2 =
+skip); it was not part of the 0.10.0 verification. Everything below is additive
+unless marked otherwise; the default configuration keeps the v0.9 behaviour,
+except `sessionGuard.scope` (default `"slice"`, see below).
 
 ## Configuration
 
@@ -24,6 +25,13 @@ configuration keeps the v0.9 behaviour.
   warning-only (no request model is rewritten).
 
 ## Behaviour changes to expect
+
+- `sessionGuard.scope` now defaults to `"slice"` (a change from v0.9): the hard
+  prompt budget sums `promptTokensLast` over the root session and its known
+  descendants (at most 64 members per aggregation; a capped slice or counters
+  that cannot be proven loaded are reported as `partial`/`unknownMembers`), and
+  the hard note plus `block`/`handoff` refusals apply to any member. Set
+  `sessionGuard.scope: "session"` to keep the v0.9 per-session accounting.
 
 - Under an armed hard stop (or `sessionMode: "stop"`), any tool that carries a
   path-like input and is not a known allowlisted tool is treated as write-like:
@@ -86,5 +94,10 @@ configuration keeps the v0.9 behaviour.
 - Live OpenCode smoke (before-hook refusal, `ctx.session.compact`,
   `ctx.mcp.list()`, moved-session `session.get`, long-lived 2990-session run).
 - macOS/APFS, Windows reserved names/ADS/8.3, real 256 MiB snapshot corpus.
-- Publishing (push/tag/npm) and the release notes on GitHub remain an owner
-  decision.
+- Publishing is done (npm/GitHub Releases 0.10.0); the outstanding release gate
+  is the live smoke above.
+- The historical `v0.10.0` tag tree (and its npm tarball) is stale: its
+  `package.json` is 0.1.0 and its README still names 0.5.1. HEAD is the corrected
+  tree and history is not rewritten. `bun tools/release-truth.ts --release`
+  checks the tag tree and flags the mismatch; the next release is checked from
+  its own tag.

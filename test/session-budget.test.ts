@@ -47,6 +47,7 @@ import {
   estimateToolsTokens,
   formatThreshold,
   MAX_CAPPED_OUTPUT_PATHS,
+  MAX_SLICE_MEMBERS,
   matchesToolPattern,
   OUTPUT_ROOT_PREFIX,
   readSessionBudgetOptions,
@@ -55,6 +56,7 @@ import {
   type SessionBudgetConfig,
   type SessionBudgetCounters,
   type SessionBudgetReport,
+  type SessionTreeLookup,
   createSessionBudget as startSessionBudget,
   sweepStaleOutputRoots,
   toolInputChars,
@@ -4174,6 +4176,8 @@ describe("orch_uni_session_stats", () => {
       promptTokensSoft: 150_000,
       hardPromptTokens: 200_000,
       maxCompactions: 1,
+      hardStopMode: "note",
+      scope: "slice",
       maxCharsPerSession: 0,
       sessionMode: "note",
       advisoryChars: 50_000,
@@ -4213,6 +4217,26 @@ describe("orch_uni_session_stats", () => {
     const harness = await createHarness({ sessionBudget: custom })
     const body = await runTool(harness, "orch_uni_session_stats", { sessionID: "ses_test" })
     expect((body.limits as Record<string, unknown>).hardPromptTokens).toBe(120_000)
+    harness.dispose()
+  })
+
+  test("slice is null with a limitation when the guard has no session tree", async () => {
+    const harness = await createHarness({ sessionBudget: report() })
+    const body = await runTool(harness, "orch_uni_session_stats", { sessionID: "ses_test" })
+    expect(body.slice).toBeNull()
+    expect(body.limitations).toEqual([
+      "slice budgeting is unavailable: the guard has no session tree, so it falls back to per-session counters",
+    ])
+    harness.dispose()
+  })
+
+  test("scope: session reports slice null without a limitation", async () => {
+    const scoped = report({ config: config({ session: { ...DEFAULT_SESSION_GUARD, scope: "session" } }) })
+    const harness = await createHarness({ sessionBudget: scoped })
+    const body = await runTool(harness, "orch_uni_session_stats", { sessionID: "ses_test" })
+    expect((body.limits as Record<string, unknown>).scope).toBe("session")
+    expect(body.slice).toBeNull()
+    expect(body.limitations).toBeUndefined()
     harness.dispose()
   })
 
@@ -4482,7 +4506,10 @@ describe("orch_uni_session_stats", () => {
     ) as Record<string, unknown>
     expect(tracked.ok).toBe(true)
     expect(tracked.session).toBeNull()
-    expect(tracked.limitations).toEqual(["session.get is unavailable in this build"])
+    expect(tracked.limitations).toEqual([
+      "session.get is unavailable in this build",
+      "slice budgeting is unavailable: the guard has no session tree, so it falls back to per-session counters",
+    ])
     harness.dispose()
   })
 
@@ -4578,6 +4605,46 @@ describe("v0.10 hardening: A1 hard-stop modes", () => {
     expect(budget.stats(s).hardStopUnknown).toBe(1)
     await budget.cleanup()
   })
+
+  test.skipIf(linkStyle === undefined)(
+    "A5: the hard stop inherits the write guard's realpath check for path-bearing writes",
+    async () => {
+      const location = await mkdtemp(path.join(tmpdir(), "hardstop-realpath-"))
+      try {
+        await mkdir(path.join(location, "src"), { recursive: true })
+        await mkdir(path.join(location, "reports"), { recursive: true })
+        const link = path.join(location, "reports", "link")
+        if (linkStyle === "junction") {
+          const proc = Bun.spawnSync(["cmd", "/c", "mklink", "/J", link, path.join(location, "src")])
+          expect(proc.exitCode).toBe(0)
+        } else {
+          await symlink(path.join(location, "src"), link, "dir")
+        }
+        const harness = createBudgetHarness({ workspace: location })
+        const budget = await createSessionBudget(
+          harness.ctx,
+          config({ session: { ...DEFAULT_SESSION_GUARD, hardPromptTokens: 1000, hardStopMode: "block" } }),
+          "en",
+        )
+        const s = sessionFor("hardstop_realpath")
+        await (harness.hooks.get("session.context") as HookCallback)(contextInput(s, 10_000))
+        const before = harness.hooks.get("tool.execute.before") as HookCallback
+        // Lexically an artifact path; on disk it resolves into `src`.
+        await expect(before({ sessionID: s, tool: "write", input: { filePath: "reports/link/x.ts" } })).rejects.toThrow(
+          /blocked/,
+        )
+        expect(budget.stats(s).blockedTools).toBe(1)
+        expect(budget.stats(s).hardStopUnknown).toBe(1)
+        // A normal artifact write is still allowed.
+        await expect(
+          before({ sessionID: s, tool: "write", input: { filePath: "reports/handoff.md" } }),
+        ).resolves.toBeUndefined()
+        await budget.cleanup()
+      } finally {
+        await rm(location, { recursive: true, force: true })
+      }
+    },
+  )
 
   test("A1: configured MCP server prefixes are blocked at the hook", async () => {
     const harness = createBudgetHarness({ mcpServers: ["context7"] })
@@ -4766,6 +4833,52 @@ describe("v0.10 hardening: A1 hard-stop modes", () => {
     ).rejects.toThrow(/blocked/)
     await budget.cleanup()
   })
+
+  test.skipIf(linkStyle === undefined)(
+    "N2: a moved session checks a relative artifact write against its current location",
+    async () => {
+      const setup = await mkdtemp(path.join(tmpdir(), "hardstop-rel-setup-"))
+      const moved = await mkdtemp(path.join(tmpdir(), "hardstop-rel-moved-"))
+      try {
+        await mkdir(path.join(setup, "reports"), { recursive: true })
+        await mkdir(path.join(moved, "src"), { recursive: true })
+        await mkdir(path.join(moved, "reports"), { recursive: true })
+        const link = path.join(moved, "reports", "link")
+        if (linkStyle === "junction") {
+          const proc = Bun.spawnSync(["cmd", "/c", "mklink", "/J", link, path.join(moved, "src")])
+          expect(proc.exitCode).toBe(0)
+        } else {
+          await symlink(path.join(moved, "src"), link, "dir")
+        }
+        const harness = createBudgetHarness({
+          workspace: setup,
+          sessionGet: async () => ({ location: { directory: moved } }),
+        })
+        const budget = await createSessionBudget(
+          harness.ctx,
+          config({ session: { ...DEFAULT_SESSION_GUARD, hardPromptTokens: 1000, hardStopMode: "block" } }),
+          "en",
+        )
+        const s = sessionFor("hardstop_moved_relative")
+        await (harness.hooks.get("session.context") as HookCallback)(contextInput(s, 10_000))
+        const before = harness.hooks.get("tool.execute.before") as HookCallback
+        // The relative path resolves in the moved session; the setup root has no
+        // link, so checking it there would let the write escape into `src`.
+        await expect(before({ sessionID: s, tool: "write", input: { filePath: "reports/link/x.ts" } })).rejects.toThrow(
+          /blocked/,
+        )
+        // A normal artifact write in the moved session stays allowed.
+        await expect(
+          before({ sessionID: s, tool: "write", input: { filePath: "reports/handoff.md" } }),
+        ).resolves.toBeUndefined()
+        expect(budget.stats(s).blockedTools).toBe(1)
+        await budget.cleanup()
+      } finally {
+        await rm(setup, { recursive: true, force: true })
+        await rm(moved, { recursive: true, force: true })
+      }
+    },
+  )
 
   test("A1: a timed-out session lookup falls back to the setup location and warns once", async () => {
     const setup = path.join(tmpdir(), `hardstop-timeout-${randomUUID()}`)
@@ -6123,6 +6236,106 @@ describe("R2 hardening", () => {
     await hard.cleanup()
   })
 
+  test("N4: an output stop never re-reads the session location for a relative write", async () => {
+    const setup = path.join(tmpdir(), `hardstop-n4-output-${randomUUID()}`)
+    let lookups = 0
+    const harness = createBudgetHarness({
+      workspace: setup,
+      // If the lookup were attempted, the bound would turn this hang into one
+      // warning within 25 ms; the test asserts the call itself never happens.
+      sessionGet: () => {
+        lookups += 1
+        return new Promise(() => {})
+      },
+    })
+    const warnings: string[] = []
+    const budget = await createSessionBudget(
+      harness.ctx,
+      config({
+        session: { ...DEFAULT_SESSION_GUARD, hardStopMode: "block" },
+        toolOutput: {
+          ...DEFAULT_TOOL_OUTPUT_GUARD,
+          maxChars: 1000,
+          headChars: 100,
+          maxCharsPerSession: 100,
+          sessionMode: "stop",
+        },
+      }),
+      "en",
+      (message) => warnings.push(message),
+      { sessionGetTimeoutMs: 25 },
+    )
+    const s = sessionFor("r5_output_relative")
+    const result: Record<string, unknown> = { content: "y".repeat(500), metadata: {} }
+    await (harness.hooks.get("tool.execute.after") as HookCallback)(toolCall(s, "call_r5_output", "shell", result))
+    expect(budget.stats(s).sessionOutputStop).toBe(true)
+    expect(budget.stats(s).budgetStop).toBe(false)
+    const before = harness.hooks.get("tool.execute.before") as HookCallback
+    // The output stop is a different policy: a relative artifact write keeps the
+    // setup-root classification and must not pay the hard-stop session lookup.
+    await expect(
+      before({ sessionID: s, tool: "write", input: { filePath: "reports/handoff.md" } }),
+    ).resolves.toBeUndefined()
+    expect(lookups).toBe(0)
+    expect(warnings.filter((line) => line.includes("cannot read the session directory"))).toHaveLength(0)
+    expect(budget.stats(s).hardStopUnknown).toBe(0)
+    await budget.cleanup()
+  })
+
+  test("N4: an armed hard stop counts a failed relative location lookup as a degraded allow", async () => {
+    const setup = path.join(tmpdir(), `hardstop-n4-armed-${randomUUID()}`)
+    let lookups = 0
+    const harness = createBudgetHarness({
+      workspace: setup,
+      sessionGet: async () => {
+        lookups += 1
+        throw new Error("session store unavailable")
+      },
+    })
+    const warnings: string[] = []
+    const budget = await createSessionBudget(
+      harness.ctx,
+      config({ session: { ...DEFAULT_SESSION_GUARD, hardPromptTokens: 1000, hardStopMode: "block" } }),
+      "en",
+      (message) => warnings.push(message),
+      { sessionGetTimeoutMs: 25 },
+    )
+    const s = sessionFor("r5_armed_relative")
+    await (harness.hooks.get("session.context") as HookCallback)(contextInput(s, 10_000))
+    const before = harness.hooks.get("tool.execute.before") as HookCallback
+    await expect(
+      before({ sessionID: s, tool: "write", input: { filePath: "reports/handoff.md" } }),
+    ).resolves.toBeUndefined()
+    expect(lookups).toBe(1)
+    expect(warnings.filter((line) => line.includes("cannot read the session directory"))).toHaveLength(1)
+    expect(budget.stats(s).hardStopUnknown).toBe(1)
+    await budget.cleanup()
+
+    // A successful lookup keeps the counted-degraded path at zero.
+    const moved = await mkdtemp(path.join(tmpdir(), "hardstop-n4-moved-"))
+    try {
+      const movedHarness = createBudgetHarness({
+        workspace: setup,
+        sessionGet: async () => ({ location: { directory: moved } }),
+      })
+      const movedBudget = await createSessionBudget(
+        movedHarness.ctx,
+        config({ session: { ...DEFAULT_SESSION_GUARD, hardPromptTokens: 1000, hardStopMode: "block" } }),
+        "en",
+      )
+      const movedSession = sessionFor("r5_moved_relative")
+      await (movedHarness.hooks.get("session.context") as HookCallback)(contextInput(movedSession, 10_000))
+      const movedBefore = movedHarness.hooks.get("tool.execute.before") as HookCallback
+      await expect(
+        movedBefore({ sessionID: movedSession, tool: "write", input: { filePath: "reports/handoff.md" } }),
+      ).resolves.toBeUndefined()
+      expect(movedBudget.stats(movedSession).hardStopUnknown).toBe(0)
+      await movedBudget.cleanup()
+    } finally {
+      await rm(moved, { recursive: true, force: true })
+    }
+  })
+
   test("E-M8: shipped defaults are pinned to literal values", () => {
     const parsed = readSessionBudgetOptions(undefined, () => {})
     expect(parsed.session).toEqual({
@@ -6131,6 +6344,7 @@ describe("R2 hardening", () => {
       hardPromptTokens: 200_000,
       maxCompactions: 1,
       hardStopMode: "note",
+      scope: "slice",
       autoCompact: false,
     })
     expect(parsed.toolOutput).toEqual({
@@ -6244,11 +6458,14 @@ describe("R2 hardening", () => {
         action: "block",
         unknownPath: false,
       })
-      // `.. ` is not the exact `..` parent link: the host drops it, and the
-      // degraded shape must agree with the known-location branch instead of
-      // turning it into a parent (R3-N1 is refuted).
+      // `.. ` is not the exact `..` parent link: Windows may resolve it as one
+      // or drop it, so both the degraded shape and the known-location branch
+      // refuse it (F2.2; R3-N1).
       const dotted = `${moved}/reports/.. /src/x.ts`
-      expect(shape(dotted).action).toBe(classifyHardStopTool("write", { filePath: dotted }, moved).action)
+      expect(shape(dotted)).toMatchObject({ action: "block", unknownPath: false })
+      expect(classifyHardStopTool("write", { filePath: dotted }, moved).action).toBe("block")
+      expect(shape(`${moved}/reports/.../x.md`)).toMatchObject({ action: "block", unknownPath: false })
+      expect(classifyHardStopTool("write", { filePath: `${moved}/reports/.../x.md` }, moved).action).toBe("block")
     }
     // Exact `..` stays refused; the known-location branch is untouched.
     expect(shape(`${moved}/reports/../src/x.ts`)).toMatchObject({ action: "block", unknownPath: false })
@@ -6302,5 +6519,202 @@ describe("R2 hardening", () => {
       before({ sessionID: s, tool: "write", input: { filePath: path.join(moved, "src", "x.ts") } }),
     ).rejects.toThrow(/blocked/)
     await budget.cleanup()
+  })
+})
+
+describe("slice budget: root + descendants", () => {
+  const root = "ses_slice_root"
+  const childA = "ses_slice_child_a"
+  const childB = "ses_slice_child_b"
+  const tree: SessionTreeLookup = {
+    rootOf: (id) => (id === childA || id === childB ? root : id),
+    descendantsOf: (id) => (id === root ? [childA, childB] : []),
+  }
+  // ~70k estimated tokens per request: each session is far below the 200k
+  // hard stop, while the three-session sum is above it.
+  const highChars = 230_000
+  const hardNote = (input: { readonly system: { readonly text: string }[] }): boolean =>
+    input.system.some((part) => part.text.includes("Жёсткий бюджет среза"))
+
+  test("the hard note fires when the slice total crosses the threshold, once per session", async () => {
+    const harness = createBudgetHarness()
+    const budget = await createSessionBudget(harness.ctx, config(), "ru", () => {}, { tree })
+    const hook = harness.hooks.get("session.context") as HookCallback
+
+    const rootInput = contextInput(root, highChars)
+    await hook(rootInput)
+    expect(hardNote(rootInput)).toBe(false)
+    const aInput = contextInput(childA, highChars)
+    await hook(aInput)
+    expect(hardNote(aInput)).toBe(false)
+
+    const bInput = contextInput(childB, highChars)
+    await hook(bInput)
+    expect(hardNote(bInput)).toBe(true)
+    expect(budget.stats(childB).budgetStop).toBe(true)
+    // The root's own estimate never crossed; only the slice total did.
+    expect(budget.stats(root).budgetStop).toBe(false)
+
+    const repeat = contextInput(childB, highChars)
+    await hook(repeat)
+    expect(hardNote(repeat)).toBe(false)
+    await budget.cleanup()
+  })
+
+  test("block mode refuses tools of any slice member once the slice is over budget", async () => {
+    const harness = createBudgetHarness()
+    const budget = await createSessionBudget(
+      harness.ctx,
+      config({ session: { ...DEFAULT_SESSION_GUARD, hardStopMode: "block" } }),
+      "ru",
+      () => {},
+      { tree },
+    )
+    const hook = harness.hooks.get("session.context") as HookCallback
+    await hook(contextInput(root, highChars))
+    await hook(contextInput(childA, highChars))
+    await hook(contextInput(childB, highChars))
+
+    const before = harness.hooks.get("tool.execute.before") as HookCallback
+    await expect(before({ sessionID: root, tool: "shell", input: {} })).rejects.toThrow(/заблокирован/)
+    expect(budget.stats(root).blockedTools).toBe(1)
+    await budget.cleanup()
+  })
+
+  test("scope: session keeps per-session accounting and does not arm the slice", async () => {
+    const harness = createBudgetHarness()
+    const budget = await createSessionBudget(
+      harness.ctx,
+      config({ session: { ...DEFAULT_SESSION_GUARD, scope: "session", hardStopMode: "block" } }),
+      "ru",
+      () => {},
+      { tree },
+    )
+    const hook = harness.hooks.get("session.context") as HookCallback
+    for (const id of [root, childA, childB]) await hook(contextInput(id, highChars))
+
+    expect(budget.stats(childB).budgetStop).toBe(false)
+    const before = harness.hooks.get("tool.execute.before") as HookCallback
+    await expect(before({ sessionID: childB, tool: "shell", input: {} })).resolves.toBeUndefined()
+    await budget.cleanup()
+  })
+
+  test("without a tree the slice view is undefined and the per-session stop still fires", async () => {
+    const harness = createBudgetHarness()
+    const budget = await createSessionBudget(harness.ctx, config(), "ru")
+    const hook = harness.hooks.get("session.context") as HookCallback
+    const input = contextInput("ses_no_tree", 700_000) // ~212k tokens
+    await hook(input)
+    expect(hardNote(input)).toBe(true)
+    expect(await budget.slice?.("ses_no_tree")).toBeUndefined()
+    await budget.cleanup()
+  })
+
+  test("a slice wider than the cap reports partial and aggregates the first 64 members", async () => {
+    const wideRoot = "ses_wide_root"
+    const children = Array.from({ length: MAX_SLICE_MEMBERS + 6 }, (_, index) => `ses_wide_child_${index}`)
+    const childSet = new Set(children)
+    const wideTree: SessionTreeLookup = {
+      rootOf: (id) => (childSet.has(id) ? wideRoot : id),
+      descendantsOf: (id) => (id === wideRoot ? children : []),
+    }
+    const harness = createBudgetHarness()
+    const budget = await createSessionBudget(harness.ctx, config(), "ru", () => {}, { tree: wideTree })
+    const hook = harness.hooks.get("session.context") as HookCallback
+    await hook(contextInput(children[0]!, 400_000))
+    await hook(contextInput(children[1]!, 400_000))
+
+    const slice = await budget.slice?.(wideRoot)
+    expect(slice).toBeDefined()
+    expect(slice?.partial).toBe(true)
+    expect(slice?.sessionIDs).toHaveLength(MAX_SLICE_MEMBERS)
+    expect(slice?.sessionIDs[0]).toBe(wideRoot)
+    expect(slice?.promptTokensLast).toBeGreaterThanOrEqual(200_000)
+    await budget.cleanup()
+  })
+
+  test("session_stats.slice reports root+descendants totals and limits.scope", async () => {
+    const harness = createBudgetHarness()
+    const budget = await createSessionBudget(harness.ctx, config(), "ru", () => {}, { tree })
+    const hook = harness.hooks.get("session.context") as HookCallback
+    for (const id of [root, childA, childB]) await hook(contextInput(id, highChars))
+
+    const toolsHarness = await createHarness({ sessionBudget: budget })
+    const body = await runTool(toolsHarness, "orch_uni_session_stats", { sessionID: childA })
+    expect((body.limits as Record<string, unknown>).scope).toBe("slice")
+    expect(body.slice).toMatchObject({
+      root,
+      sessionIDs: [root, childA, childB],
+      partial: false,
+      scope: "slice",
+      budgetStop: true,
+    })
+    const slice = body.slice as { promptTokensLast: number; promptTokensMax: number }
+    expect(slice.promptTokensLast).toBeGreaterThanOrEqual(200_000)
+    expect(slice.promptTokensMax).toBe(slice.promptTokensLast)
+    toolsHarness.dispose()
+    await budget.cleanup()
+  })
+
+  test("A7: an unknown slice member makes the slice partial and the hard-stop decision degraded", async () => {
+    const harness = createBudgetHarness()
+    const budget = await createSessionBudget(
+      harness.ctx,
+      config({ session: { ...DEFAULT_SESSION_GUARD, hardPromptTokens: 1_000_000, hardStopMode: "block" } }),
+      "en",
+      () => {},
+      { tree },
+    )
+    const hook = harness.hooks.get("session.context") as HookCallback
+    await hook(contextInput(root, highChars))
+    await hook(contextInput(childA, highChars))
+    // childB has no stored counters and no state: it must not be reported as 0.
+    const slice = await budget.slice?.(root)
+    expect(slice?.unknownMembers).toContain(childB)
+    expect(slice?.partial).toBe(true)
+    expect(slice?.promptTokensLast).toBeGreaterThan(0)
+
+    // The threshold is far above the known sum, so the allow below relies on an
+    // incomplete sum: the fail-open decision is counted, not hidden.
+    const before = harness.hooks.get("tool.execute.before") as HookCallback
+    await expect(
+      before({ sessionID: root, tool: "write", input: { filePath: "reports/x.md" } }),
+    ).resolves.toBeUndefined()
+    expect(budget.stats(root).hardStopUnknown).toBeGreaterThan(0)
+    await budget.cleanup()
+  })
+
+  test("A7: a failing storage marks the affected slice member unknown instead of zero", async () => {
+    const harness = createBudgetHarness()
+    const storage = (harness.ctx as unknown as { storage: { get: (key: string) => Promise<unknown> } }).storage
+    const originalGet = storage.get.bind(storage)
+    storage.get = async (key: string) => {
+      if (key.includes("child_a")) throw new Error("storage is down")
+      return originalGet(key)
+    }
+    const budget = await createSessionBudget(harness.ctx, config(), "en", () => {}, { tree })
+    const hook = harness.hooks.get("session.context") as HookCallback
+    await hook(contextInput(root, highChars))
+    const slice = await budget.slice?.(root)
+    // The failed member is reported, and the whole answer is partial: a zero
+    // would claim it was measured.
+    expect(slice?.unknownMembers).toContain(childA)
+    expect(slice?.partial).toBe(true)
+    await budget.cleanup()
+  })
+
+  test("scope is parsed with the safe default; a typo warns and falls back to slice", () => {
+    const warnings: string[] = []
+    const defaults = readSessionBudgetOptions(undefined, (message) => warnings.push(message))
+    expect(defaults.session.scope).toBe("slice")
+    expect(warnings).toEqual([])
+
+    const explicit = readSessionBudgetOptions({ sessionGuard: { scope: "session" } }, () => {})
+    expect(explicit.session.scope).toBe("session")
+
+    const typo: string[] = []
+    const fallback = readSessionBudgetOptions({ sessionGuard: { scope: "root" } }, (message) => typo.push(message))
+    expect(fallback.session.scope).toBe("slice")
+    expect(typo.some((line) => line.includes("options.sessionGuard.scope"))).toBe(true)
   })
 })

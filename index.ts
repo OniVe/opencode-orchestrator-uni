@@ -54,9 +54,11 @@ import type { Agent, Model, Plugin, Reference } from "@opencode/plugin"
 import matter from "gray-matter"
 import { registerKitCommands } from "./lib/commands"
 import { EventJournal, readSessionJournalOptions } from "./lib/event-journal"
+import { DEFAULT_LOCALE, type Locale, SUPPORTED_LOCALES } from "./lib/locale"
+import { warnUnknownPluginOptions } from "./lib/plugin-options"
 import { createProtocolGuard, readProtocolGuardOptions } from "./lib/protocol-guard"
 import { createSessionBudget, readSessionBudgetOptions, safeJson } from "./lib/session-budget"
-import { registerAuditTools } from "./lib/tools"
+import { registerAuditTools, SessionIndex } from "./lib/tools"
 import { createWriteGuard } from "./lib/write-guard"
 
 /** Stable plugin id: diagnostics, enable/disable selectors, storage scope. */
@@ -71,13 +73,13 @@ export const AGENTS_DIRECTORY = fileURLToPath(new URL("./agents/", import.meta.u
 /** Absolute path to the shipped process documents (`docs/<locale>/*.md`). */
 export const DOCS_DIRECTORY = fileURLToPath(new URL("./docs/", import.meta.url))
 
-/** Locales the kit ships; `DEFAULT_LOCALE` content is the fallback for others. */
-export const SUPPORTED_LOCALES = ["ru", "en"] as const
-
-export type Locale = (typeof SUPPORTED_LOCALES)[number]
-
-/** Fallback when no locale is configured or detected. */
-export const DEFAULT_LOCALE: Locale = "en"
+/**
+ * Locales the kit ships; `DEFAULT_LOCALE` content is the fallback for others.
+ * The definitions live in `lib/locale` so library modules (the session guard's
+ * text layer) can use the type without importing this entry point; this
+ * re-export keeps the public surface unchanged.
+ */
+export { DEFAULT_LOCALE, type Locale, SUPPORTED_LOCALES } from "./lib/locale"
 
 /** `<root>/<locale>/` — where one locale's content lives. */
 export function localeDirectory(root: string, locale: Locale): string {
@@ -546,6 +548,7 @@ async function setup(ctx: Plugin.Context): Promise<Plugin.Cleanup> {
 }
 
 async function createInstance(ctx: Plugin.Context): Promise<Plugin.Cleanup> {
+  warnUnknownPluginOptions(ctx.options, warn)
   const models = readModelOptions(ctx.options)
   const locale = readLocaleOptions(ctx.options) ?? pickLocale(localeCandidates())
   const agents = await loadKitAgents(locale)
@@ -651,20 +654,35 @@ async function createInstance(ctx: Plugin.Context): Promise<Plugin.Cleanup> {
     warn,
     onEvaluate: protocolGuard.recordWrite,
   })
+  // One session index owns the child→parent tree. The guard uses it for slice
+  // accounting (`sessionGuard.scope: "slice"`), and the audit tools reuse the
+  // same instance, so the event stream has exactly one index subscription and
+  // `session_stats` reports the same tree the hard stop enforces. Loading is
+  // bounded by the index timeout and starts empty on a dead storage.
+  const sessionIndex = new SessionIndex(ctx.storage)
+  await sessionIndex.ensureLoaded()
   const sessionBudget = await createSessionBudget(ctx, readSessionBudgetOptions(ctx.options, warn), locale, warn, {
     journal,
     costPolicy,
+    tree: sessionIndex,
   })
   let toolsCleanup: Plugin.Cleanup
   try {
-    toolsCleanup = await registerAuditTools(ctx, { sessionBudget, journal, protocolGuard, warn })
+    toolsCleanup = await registerAuditTools(ctx, { sessionBudget, journal, protocolGuard, warn, sessionIndex })
   } catch (error) {
     try {
-      await sessionBudget.cleanup()
-      await writeGuard.cleanup()
-      await protocolGuard.cleanup()
+      // `registerAuditTools` owns the index only after a successful
+      // registration; on a failed transform it aborted the subscription but
+      // never returned a cleanup, so the creator flushes it here (bounded).
+      await sessionIndex.close()
     } finally {
-      await disposeTransforms()
+      try {
+        await sessionBudget.cleanup()
+        await writeGuard.cleanup()
+        await protocolGuard.cleanup()
+      } finally {
+        await disposeTransforms()
+      }
     }
     throw error
   }

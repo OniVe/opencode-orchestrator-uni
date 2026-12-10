@@ -1,5 +1,7 @@
 # P1 accepted risks and coverage gaps
 
+> Historical register, accepted at `b2c2225eb6cb72935564166aadde72c7f5661996`; current release 0.10.0 (`324de05`), live HEAD smoke outstanding.
+
 - Code revision: `b2c2225eb6cb72935564166aadde72c7f5661996` (tree `f323a2887f2db9a06089f65897d8ca14b638a0d9`)
 - Base: `1bbaf55` (v0.8.0)
 - Owner instruction: publish current version (2026-12-04)

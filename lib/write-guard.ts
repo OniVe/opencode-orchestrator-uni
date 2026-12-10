@@ -33,33 +33,25 @@
  * The hook only tightens an `edit` evaluation for the `orchestrator` agent: it
  * runs after the flat rules, so a local `edit: allow *` on the agent (a config
  * or a Markdown override) cannot bypass the guard. A failure anywhere in the
- * guard is fail-open — a broken guard must never break the session.
+ * guard is fail-open — a broken guard must never break the session — except a
+ * realpath probe that exceeds its 250 ms bound: a write whose destination
+ * cannot be proven is denied (one warning, never an unbounded await).
  */
+import { realpath } from "node:fs/promises"
+import path from "node:path"
 import type { Plugin } from "@opencode/plugin"
+import {
+  AMBIGUOUS_PARENT_SEGMENT,
+  artifactRootSegments,
+  decideArtifactSegments,
+  type EditDecision,
+  foldsCase,
+  isAbsoluteArtifactPath,
+  relativeSegments,
+} from "./artifact-path"
 
-/** Source roots that hold project code or kit content; `docs` has its own branch in `decideSegments`. */
-export const SOURCE_ROOTS: ReadonlySet<string> = new Set([
-  "src",
-  "lib",
-  "test",
-  "tests",
-  "agents",
-  "tools",
-  "schemas",
-  "eval",
-  ".github",
-])
-
-/** Reserved artifact subtree: everything below it is an audit/state artifact. */
-const ARTIFACT_DIR = "reports"
-
-/** Artifact files allowed only in an artifact location (see `artifactLocation`). */
-export const ARTIFACT_FILE = /^(?:case-.*|risks-.*|handoff-.*|decisions-.*|state)\.md$/
-
-/** Ad-hoc audit workspace directory; any depth below it is an artifact location. */
-const AUDIT_DIR = /^audit-/
-
-const MARKDOWN_FILE = /\.md$/
+export type { EditDecision } from "./artifact-path"
+export { ARTIFACT_FILE, SOURCE_ROOTS } from "./artifact-path"
 
 /** Message attached to a denied evaluation; also shown to the model. */
 export const WRITE_GUARD_MESSAGE = "root orchestrator may edit only audit/session-state artifacts"
@@ -67,107 +59,35 @@ export const WRITE_GUARD_MESSAGE = "root orchestrator may edit only audit/sessio
 /** Upper bound on the per-event session lookup; a hung store must not hold the edit open. */
 const SESSION_LOOKUP_TIMEOUT_MS = 250
 
-export type EditDecision = "allow" | "deny"
-
 /**
- * Platforms whose filesystems resolve names case-insensitively by default:
- * NTFS on Windows and APFS/HFS+ on macOS.
+ * Upper bound on the realpath probe. A filesystem that never answers must not
+ * hold the permission event open; the write is denied (the fail-closed choice:
+ * a write whose destination cannot be proven is not an artifact write).
  */
-function foldsCase(platform: string): boolean {
-  return platform === "win32" || platform === "darwin"
-}
+export const REALPATH_TIMEOUT_MS = 250
 
-/** Case-fold one segment the way the host resolves paths on `platform`. */
-function fold(segment: string, platform: string): string {
-  return foldsCase(platform) ? segment.toLowerCase() : segment
-}
-
-/**
- * Windows drops trailing dots and spaces from every path component before the
- * filesystem sees it (`lib.` and `lib ` both resolve to `lib`). Dropping them
- * here keeps the guard on the same path the host actually writes; POSIX keeps
- * such names verbatim. `.`/`..` are handled before this call and never trimmed.
- */
-function trimWindowsTrailing(part: string): string {
-  return part.replace(/[. ]+$/, "")
-}
-
-/** Split a path into segments, collapsing `.`/`..` and unifying separators. */
-function normalizeSegments(input: string, platform: string): string[] {
-  const segments: string[] = []
-  for (const raw of input.replaceAll("\\", "/").split("/")) {
-    // Exact `.`/`..` are handled before trimming: stripping the dots of `..`
-    // would turn the parent link into an empty (skipped) segment.
-    if (raw === "" || raw === ".") continue
-    if (raw === "..") {
-      segments.pop()
-      continue
-    }
-    const part = platform === "win32" ? trimWindowsTrailing(raw) : raw
-    if (part === "..") {
-      segments.pop()
-      continue
-    }
-    // A component made only of trailing dots/spaces (`...`, `. .`) resolves to
-    // nothing on Windows; it must not become a segment of its own.
-    if (part === "" || part === ".") continue
-    segments.push(part)
+/** Raised when the bounded realpath wait expires; the caller maps it to a deny. */
+class RealpathTimeoutError extends Error {
+  constructor(label: string, timeoutMs: number) {
+    super(`realpath timed out after ${timeoutMs} ms (${label})`)
+    this.name = "RealpathTimeoutError"
   }
-  return segments
 }
 
-/** Whether a resource names an absolute path (POSIX root or a Windows drive). */
-function isAbsolute(resource: string): boolean {
-  const normalized = resource.replaceAll("\\", "/")
-  return normalized.startsWith("/") || /^[A-Za-z]:\//.test(normalized)
-}
-
-/** Drop the location prefix when `absolute` is inside it; `undefined` otherwise. */
-function stripLocation(
-  absolute: readonly string[],
-  location: readonly string[],
-  platform: string,
-): string[] | undefined {
-  if (location.length === 0 || location.length > absolute.length) return undefined
-  for (let index = 0; index < location.length; index += 1) {
-    if (fold(absolute[index]!, platform) !== fold(location[index]!, platform)) return undefined
+/** Reject after `timeoutMs` instead of awaiting a probe that never settles. */
+async function withTimeout<T>(promise: Promise<T>, timeoutMs: number, label: string): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined
+  try {
+    return await Promise.race([
+      promise,
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(() => reject(new RealpathTimeoutError(label, timeoutMs)), timeoutMs)
+        ;(timer as { unref?: () => void }).unref?.()
+      }),
+    ])
+  } finally {
+    if (timer !== undefined) clearTimeout(timer)
   }
-  return absolute.slice(location.length)
-}
-
-/** `reports/` and `docs/planning/` already allow earlier; roots and files are checked here. */
-function artifactLocation(segments: readonly string[], platform: string): boolean {
-  if (segments.length === 1) return true
-  return segments.slice(0, -1).some((segment) => AUDIT_DIR.test(fold(segment, platform)))
-}
-
-function decideSegments(segments: readonly string[], platform: string): EditDecision {
-  for (let index = 0; index < segments.length; index += 1) {
-    const segment = segments[index]!
-    const key = fold(segment, platform)
-    if (key === ARTIFACT_DIR) return "allow"
-    // `docs` is not part of SOURCE_ROOTS: this branch allows nested planning
-    // Markdown and denies every other `docs/` path.
-    if (key === "docs") {
-      const next = segments[index + 1]
-      const last = segments.at(-1)
-      if (
-        next !== undefined &&
-        fold(next, platform) === "planning" &&
-        last !== undefined &&
-        MARKDOWN_FILE.test(fold(last, platform))
-      ) {
-        return "allow"
-      }
-      return "deny"
-    }
-    if (SOURCE_ROOTS.has(key)) return "deny"
-  }
-  const last = segments.at(-1)
-  if (last !== undefined && ARTIFACT_FILE.test(fold(last, platform)) && artifactLocation(segments, platform)) {
-    return "allow"
-  }
-  return "deny"
 }
 
 /**
@@ -176,21 +96,184 @@ function decideSegments(segments: readonly string[], platform: string): EditDeci
  * A relative resource is resolved against the location directory; an absolute one
  * is used as is. The path is then reduced to its relative form: anything that stays
  * outside the location is denied (the location is the workspace boundary), and an
- * inside path is decided by its first segment.
+ * inside path is decided by its first segment. On Windows a `.. `-like segment is
+ * denied outright: the host may treat it as a parent link or drop it, so the
+ * lexical answer cannot be trusted. The decision itself is pure; the filesystem
+ * check (junctions/symlinks) lives in `decideEditOnDisk`.
  */
 export function decideEdit(
   resource: string,
   locationDirectory: string,
   platform: string = process.platform,
 ): EditDecision {
-  const location = normalizeSegments(locationDirectory, platform)
-  const raw = resource.replaceAll("\\", "/")
-  const resolved = isAbsolute(raw)
-    ? normalizeSegments(raw, platform)
-    : normalizeSegments(`${location.join("/")}/${raw}`, platform)
-  const relative = stripLocation(resolved, location, platform)
+  const ambiguous =
+    platform === "win32" &&
+    resource
+      .replaceAll("\\", "/")
+      .split("/")
+      .some((part) => AMBIGUOUS_PARENT_SEGMENT.test(part))
+  if (ambiguous) return "deny"
+  const relative = relativeSegments(resource, locationDirectory, platform)
   if (relative === undefined) return "deny"
-  return decideSegments(relative, platform)
+  return decideArtifactSegments(relative, platform)
+}
+
+/** Windows filesystem errors are plain objects with a string `code`. */
+function errorCode(error: unknown): string | undefined {
+  return typeof error === "object" && error !== null && "code" in error
+    ? String((error as { readonly code?: unknown }).code)
+    : undefined
+}
+
+/** Compare two host paths the way the platform's filesystem does. */
+function samePath(left: string, right: string, platform: string): boolean {
+  const a = left.replaceAll("\\", "/")
+  const b = right.replaceAll("\\", "/")
+  return foldsCase(platform) ? a.toLowerCase() === b.toLowerCase() : a === b
+}
+
+/**
+ * `path.relative` containment: a `..foo` child stays inside, an actual `..`
+ * segment or an absolute result means outside.
+ */
+function isInsidePath(root: string, target: string): boolean {
+  const relative = path.relative(root, target)
+  if (relative === "") return true
+  if (path.isAbsolute(relative)) return false
+  return relative.split(path.sep)[0] !== ".."
+}
+
+/**
+ * Real path of `target`, resolving symlinks/junctions in the longest existing
+ * prefix and appending the still-missing suffix. `ENOENT` during the climb is
+ * expected (a new artifact file); any other error is a refusal in the caller.
+ */
+async function realpathNearest(
+  target: string,
+  resolveReal: (target: string) => Promise<string> = realpath,
+): Promise<string> {
+  let current = path.resolve(target)
+  const missing: string[] = []
+  for (;;) {
+    try {
+      const real = await resolveReal(current)
+      return missing.length === 0 ? real : path.join(real, ...missing)
+    } catch (error) {
+      if (errorCode(error) !== "ENOENT") throw error
+      const parent = path.dirname(current)
+      if (parent === current) throw error
+      missing.unshift(path.basename(current))
+      current = parent
+    }
+  }
+}
+
+export interface EditOnDiskOptions {
+  /** Reports a realpath failure that forces a deny; the guard passes a once-wrapper. */
+  readonly warn?: (message: string) => void
+  /**
+   * Test seam for the filesystem probe. Production uses `node:fs/promises`;
+   * a never-settling `realpath` witnesses the bounded wait. `timeoutMs`
+   * overrides `REALPATH_TIMEOUT_MS` for tests only.
+   */
+  readonly io?: {
+    readonly realpath?: (target: string) => Promise<string>
+    readonly timeoutMs?: number
+  }
+}
+
+/**
+ * Filesystem-backed variant of `decideEdit` for the permission hook.
+ *
+ * The lexical decision runs first: a deny stays a deny, and a path outside the
+ * host platform or a location that does not exist falls back to the lexical
+ * answer (the write cannot land there anyway). For an allow, the artifact root
+ * is resolved on disk and the target's real path must stay inside it — a
+ * junction/symlink that leaves the root (`reports/link → src`, or `reports`
+ * itself linked into `src`) is denied, and an OS-level mismatch between the
+ * expected root and its real path (8.3 names, links) is denied. A realpath
+ * failure other than a missing component denies and is reported at most once
+ * per guard by the caller's `warn`.
+ */
+export async function decideEditOnDisk(
+  resource: string,
+  locationDirectory: string,
+  platform: string = process.platform,
+  options: EditOnDiskOptions = {},
+): Promise<EditDecision> {
+  const lexical = decideEdit(resource, locationDirectory, platform)
+  if (lexical === "deny") return "deny"
+  // Another platform's filesystem cannot be probed from this host.
+  if (platform !== process.platform) return "allow"
+  const relative = relativeSegments(resource, locationDirectory, platform)
+  if (relative === undefined) return "deny"
+  const rootSegments = artifactRootSegments(relative, platform)
+  if (rootSegments === undefined) return "deny"
+  const raw = resource.replaceAll("\\", "/")
+  const target = isAbsoluteArtifactPath(raw) ? path.resolve(resource) : path.resolve(locationDirectory, resource)
+  const resolveReal = options.io?.realpath ?? realpath
+  const configuredTimeout = options.io?.timeoutMs
+  const timeoutMs =
+    typeof configuredTimeout === "number" && Number.isFinite(configuredTimeout) && configuredTimeout > 0
+      ? configuredTimeout
+      : REALPATH_TIMEOUT_MS
+
+  // One budget for the whole realpath chain (location → artifact root →
+  // target), not one per call: a hung filesystem denies within ~250 ms total.
+  const deadline = Date.now() + timeoutMs
+  const remaining = (): number => Math.max(1, deadline - Date.now())
+  const probe = async (file: string): Promise<string> => withTimeout(resolveReal(file), remaining(), file)
+  const denyOnTimeout = (error: unknown): "deny" | undefined => {
+    if (!(error instanceof RealpathTimeoutError)) return undefined
+    options.warn?.(`write guard: ${error.message}; denying the write`)
+    return "deny"
+  }
+
+  let locationReal: string
+  try {
+    locationReal = await probe(locationDirectory)
+  } catch (error) {
+    // A fake/not-yet-created location (unit fixtures, a deleted workspace): the
+    // lexical answer stands; nothing can be written below a missing directory.
+    if (errorCode(error) === "ENOENT") return "allow"
+    const timeout = denyOnTimeout(error)
+    if (timeout !== undefined) return timeout
+    options.warn?.(`write guard: cannot resolve the location directory ${locationDirectory}: ${String(error)}`)
+    return "deny"
+  }
+  try {
+    let expectedRoot = path.resolve(locationReal, ...rootSegments)
+    if (rootSegments.length > 0) {
+      try {
+        const rootReal = await probe(expectedRoot)
+        if (!samePath(rootReal, expectedRoot, platform)) {
+          // The artifact root itself resolves elsewhere (junction/8.3/symlink):
+          // everything below it would be written outside the intended location.
+          return "deny"
+        }
+        expectedRoot = rootReal
+      } catch (error) {
+        if (errorCode(error) !== "ENOENT") throw error
+      }
+    }
+    // The target may not exist yet (a new artifact): resolve the nearest
+    // existing prefix and append the missing suffix, all inside one bound.
+    const targetReal = await withTimeout(realpathNearest(target, resolveReal), remaining(), target)
+    if (rootSegments.length === 0) {
+      // Root artifact file (`state.md`): it must be the file itself, not a
+      // symlink that resolves to another file inside the location (the
+      // containment check alone would accept `state.md -> src/app.ts`).
+      const last = relative.at(-1)
+      if (last === undefined) return "deny"
+      return samePath(targetReal, path.join(locationReal, last), platform) ? "allow" : "deny"
+    }
+    return isInsidePath(expectedRoot, targetReal) ? "allow" : "deny"
+  } catch (error) {
+    const timeout = denyOnTimeout(error)
+    if (timeout !== undefined) return timeout
+    options.warn?.(`write guard: cannot resolve ${resource}: ${String(error)}`)
+    return "deny"
+  }
 }
 
 export interface WriteGuardOptions {
@@ -315,6 +398,13 @@ export async function createWriteGuard(ctx: Plugin.Context, options: WriteGuardO
         options.warn(`write guard: the edit observer failed: ${error instanceof Error ? error.message : String(error)}`)
       }
     }
+    // A persistent realpath failure is reported once per guard, not per edit.
+    let fsWarned = false
+    const warnFsOnce = (message: string): void => {
+      if (fsWarned) return
+      fsWarned = true
+      options.warn(message)
+    }
     const registration = await permission.hook("evaluate", async (event: EvaluateEvent) => {
       try {
         if (event.action !== "edit") return
@@ -322,7 +412,17 @@ export async function createWriteGuard(ctx: Plugin.Context, options: WriteGuardO
           // The session may have been moved since setup: the host resolves the
           // resource against the session's current directory, so the guard must too.
           const locationDirectory = await locationFor(event.sessionID)
-          const denied = event.resources.some((resource) => decideEdit(resource, locationDirectory) === "deny")
+          let denied = false
+          for (const resource of event.resources) {
+            // Sequential: resources are few, and each lookup is bounded by the host.
+            const decision = await decideEditOnDisk(resource, locationDirectory, process.platform, {
+              warn: warnFsOnce,
+            })
+            if (decision === "deny") {
+              denied = true
+              break
+            }
+          }
           if (denied) {
             event.effect = "deny"
             event.message = WRITE_GUARD_MESSAGE

@@ -1,0 +1,67 @@
+/**
+ * session-budget-text: the extracted locale texts keep their markers and the
+ * enforcement wording; the runtime passes the same config, so a changed marker
+ * or a swapped locale is a visible behaviour change.
+ */
+import { describe, expect, test } from "bun:test"
+import { DEFAULT_CONFIG } from "../lib/session-budget-options"
+import {
+  compactionText,
+  hardStopBlockText,
+  hardStopText,
+  reminderText,
+  sessionOutputText,
+} from "../lib/session-budget-text"
+
+describe("session-budget-text", () => {
+  test("hard stop: ru/en markers and the enforcement clause", () => {
+    const ru = hardStopText("ru", 200_000, "handoff", true)
+    expect(ru).toContain("[Гигиена сессии]")
+    expect(ru).toContain("Жёсткий бюджет среза достигнут (200k токенов)")
+    expect(ru).toContain("Дорогие инструменты заблокированы")
+    expect(ru).toContain("handoff/state")
+
+    const en = hardStopText("en", 200_000, "block", false)
+    expect(en).toContain("[Session hygiene] Hard slice budget reached (200k tokens)")
+    expect(en).toContain("This host cannot block tools")
+
+    expect(hardStopBlockText("ru", "shell", "block")).toContain('вызов "shell" заблокирован')
+    expect(hardStopBlockText("en", "shell", "handoff")).toContain('"shell" is blocked')
+  })
+
+  test("reminder: band, handoff document and batching thresholds", () => {
+    const ru = reminderText("ru", 2, DEFAULT_CONFIG)
+    expect(ru).toContain("уровень 2×150k токенов")
+    expect(ru).toContain("session-discipline.md")
+    expect(ru).toContain("вывод больше 20000 символов")
+
+    const en = reminderText("en", 1, DEFAULT_CONFIG)
+    expect(en).toContain("level 1×150k tokens")
+    expect(en).toContain("output over 20000 chars")
+  })
+
+  test("compaction: count, limit and the lossy warning", () => {
+    const en = compactionText("en", 2, DEFAULT_CONFIG)
+    expect(en).toContain("Compaction #2 (limit 1)")
+    expect(en).toContain("Compaction is lossy")
+    expect(en).toContain("Limit reached — start a new session.")
+
+    const noLimit = {
+      ...DEFAULT_CONFIG,
+      session: { ...DEFAULT_CONFIG.session, maxCompactions: 0 },
+    }
+    const ru = compactionText("ru", 1, noLimit)
+    expect(ru).toContain("Компакция #1 (лимит отключён)")
+    expect(ru).not.toContain("Лимит исчерпан")
+  })
+
+  test("session output: note and stop wording follow the mode and enforcement", () => {
+    const en = sessionOutputText("en", 100, 50, "stop", true)
+    expect(en).toContain("Session output budget reached (100/50 chars)")
+    expect(en).toContain("Expensive tools are blocked")
+
+    const ru = sessionOutputText("ru", 100, 50, "note", false)
+    expect(ru).toContain("Вывод инструментов за сессию достиг 100 символов")
+    expect(ru).toContain("лимит 50")
+  })
+})

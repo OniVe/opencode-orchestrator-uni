@@ -1,0 +1,306 @@
+/**
+ * session-budget-persist: the extracted persisted document keeps its v1/v2
+ * parsing, max/OR merge and round-trip contract.
+ *
+ * The state factory is deliberately complete: the module mutates every counter
+ * field it persists, and a partial stub would let a renamed field pass silently.
+ */
+import { describe, expect, test } from "bun:test"
+import {
+  mergePersistedDocuments,
+  mergePersistedIntoState,
+  parsePersistedState,
+  persistedEqual,
+  persistedFromState,
+} from "../lib/session-budget-persist"
+import { emptyMutableUsage, type MutableCounters } from "../lib/session-budget-state"
+
+function mutableState(sessionID = "s"): MutableCounters {
+  return {
+    sessionID,
+    requests: 0,
+    promptTokensLast: 0,
+    promptTokensMax: 0,
+    samples: [],
+    band: 0,
+    budgetStop: false,
+    hardStopWarned: false,
+    pendingHardStop: false,
+    compactions: 0,
+    compactionAttempts: 0,
+    compactionFailures: 0,
+    pendingConfirmed: 0,
+    tentative: false,
+    reminders: 0,
+    toolCalls: 0,
+    auditBudgetWarned: false,
+    pendingAuditBudget: false,
+    outputsCapped: 0,
+    outputCharsSaved: 0,
+    toolOutputChars: 0,
+    toolOutputCharsByTool: {},
+    toolInputCharsByTool: {},
+    toolOutputAdvisories: 0,
+    toolOutputAdvisoryByTool: {},
+    stubReads: 0,
+    stubReadByTool: {},
+    cappedOutputPaths: new Map(),
+    sessionOutputStop: false,
+    sessionOutputBlocked: 0,
+    sessionOutputNoteWarned: false,
+    pendingSessionOutputNote: false,
+    pendingAdvisoryTools: new Set(),
+    stubReadNoteWarned: false,
+    pendingStubReadNote: false,
+    blockedTools: 0,
+    hardStopUnknown: 0,
+    compactionRequests: 0,
+    autoCompactionRequested: false,
+    estimatePartial: false,
+    persisted: false,
+    partial: false,
+    outputPartial: false,
+    persistQueued: false,
+    instances: new Set([sessionID]),
+    costPolicyWarnedAgents: new Set(),
+    costPolicyWarnings: 0,
+    errors: 0,
+    toolCallsByTool: {},
+    toolOutputsCappedByTool: {},
+    usage: emptyMutableUsage(),
+    costNoteWarned: false,
+    pendingCostNote: false,
+    seenCompactionEvents: new Set(),
+    lastUsed: 0,
+    evicted: false,
+  }
+}
+
+describe("session-budget-persist", () => {
+  test("parse v2 reads every persisted counter and normalizes hostile values", () => {
+    const doc = parsePersistedState({
+      v: 2,
+      instances: ["a", "a", "b", ""],
+      budgetStop: true,
+      hardStopWarned: 1,
+      pendingHardStop: true,
+      compactions: 2,
+      compactionAttempts: -1,
+      compactionRequests: 1,
+      autoCompactionRequested: true,
+      blockedTools: 3,
+      hardStopUnknown: 4,
+      output: {
+        sessionOutputStop: true,
+        toolOutputChars: 10,
+        sessionOutputBlocked: 2,
+        toolOutputAdvisories: 1,
+        stubReads: 5,
+      },
+      outputPersisted: true,
+      usage: {
+        costUsd: 1.5,
+        input: 100,
+        output: 20,
+        reasoning: 5,
+        cacheRead: 7,
+        cacheWrite: 3,
+        coldMissCount: 1,
+        coldMissInputTokens: 90,
+        coldMissCostUsd: 0.5,
+        hasNumbers: true,
+        hasCost: true,
+        hasTokens: true,
+        sawIncomplete: false,
+        source: "session",
+        messages: [
+          ["m1", { costUsd: 0.1, input: 10, output: 1, reasoning: 0, cacheRead: 2, cacheWrite: 1, cold: true }],
+          ["", { input: 1 }],
+        ],
+      },
+    })
+    expect(doc).toBeDefined()
+    expect(doc?.v).toBe(2)
+    expect(doc?.instances).toEqual(["a", "b"])
+    expect(doc?.budgetStop).toBe(true)
+    expect(doc?.hardStopWarned).toBe(false)
+    expect(doc?.compactions).toBe(2)
+    expect(doc?.compactionAttempts).toBe(0)
+    expect(doc?.output).toEqual({
+      sessionOutputStop: true,
+      toolOutputChars: 10,
+      sessionOutputBlocked: 2,
+      toolOutputAdvisories: 1,
+      stubReads: 5,
+    })
+    expect(doc?.outputPersisted).toBe(true)
+    expect(doc?.usage.source).toBe("session")
+    expect(doc?.usage.messages).toEqual([
+      ["m1", { costUsd: 0.1, input: 10, output: 1, reasoning: 0, cacheRead: 2, cacheWrite: 1, cold: true }],
+    ])
+  })
+
+  test("parse v1 merges but marks the output subset unproven; unknown versions are ignored", () => {
+    const legacy = parsePersistedState({ v: 1, budgetStop: true, output: { toolOutputChars: 5 } })
+    expect(legacy).toBeDefined()
+    expect(legacy?.outputPersisted).toBe(false)
+    expect(legacy?.output.toolOutputChars).toBe(5)
+    expect(parsePersistedState({ v: 3 })).toBeUndefined()
+    expect(parsePersistedState(undefined)).toBeUndefined()
+  })
+
+  test("mergePersistedIntoState is max/OR and a legacy document marks the view partial", () => {
+    const state = mutableState()
+    state.compactions = 5
+    state.usage.input = 40
+    const doc = parsePersistedState({
+      v: 1,
+      budgetStop: true,
+      hardStopWarned: true,
+      compactions: 2,
+      output: { toolOutputChars: 7, sessionOutputStop: true },
+      usage: { input: 50, source: "steps", messages: [] },
+    })
+    expect(doc).toBeDefined()
+    mergePersistedIntoState(state, doc!, 64)
+    expect(state.budgetStop).toBe(true)
+    expect(state.hardStopWarned).toBe(true)
+    expect(state.compactions).toBe(5)
+    expect(state.toolOutputChars).toBe(7)
+    expect(state.sessionOutputStop).toBe(true)
+    expect(state.usage.input).toBe(50)
+    expect(state.usage.source).toBe("steps")
+    expect(state.outputPartial).toBe(true)
+    expect(state.partial).toBe(true)
+    expect(state.persisted).toBe(true)
+  })
+
+  test("mergePersistedIntoState keeps an existing message snapshot and bounds the window", () => {
+    const state = mutableState()
+    state.usage.messages.set("old", {
+      costUsd: 1,
+      input: 1,
+      output: 1,
+      reasoning: 1,
+      cacheRead: 1,
+      cacheWrite: 1,
+      cold: true,
+    })
+    state.usage.messages.set("keep", {
+      costUsd: 9,
+      input: 9,
+      output: 9,
+      reasoning: 9,
+      cacheRead: undefined,
+      cacheWrite: 9,
+      cold: false,
+    })
+    const doc = parsePersistedState({
+      v: 2,
+      outputPersisted: true,
+      usage: {
+        source: "session",
+        messages: [
+          ["keep", { costUsd: 1, input: 1, output: 1, reasoning: 1, cacheWrite: 1, cold: true }],
+          ["new", { costUsd: 2, input: 2, output: 2, reasoning: 2, cacheWrite: 2, cold: true }],
+        ],
+      },
+    })
+    expect(doc).toBeDefined()
+    mergePersistedIntoState(state, doc!, 2)
+    expect([...state.usage.messages.keys()]).toEqual(["keep", "new"])
+    expect(state.usage.messages.get("keep")?.costUsd).toBe(9)
+    expect(state.usage.retiredMessages.has("old")).toBe(true)
+    expect(state.usage.evictedMessages).toBe(1)
+  })
+
+  test("persistedFromState round-trips through JSON and parse", () => {
+    const state = mutableState()
+    state.budgetStop = true
+    state.compactions = 3
+    state.sessionOutputStop = true
+    state.toolOutputChars = 42
+    state.outputPartial = true
+    state.instances = new Set(["i1", "i2"])
+    state.usage = {
+      ...emptyMutableUsage(),
+      costUsd: 1.25,
+      input: 10,
+      output: 2,
+      reasoning: 1,
+      cacheRead: 4,
+      cacheWrite: 3,
+      coldMissCount: 1,
+      coldMissInputTokens: 8,
+      coldMissCostUsd: 0.25,
+      hasNumbers: true,
+      hasCost: true,
+      hasTokens: true,
+      source: "steps",
+      messages: new Map([
+        ["m1", { costUsd: 0.5, input: 6, output: 1, reasoning: 1, cacheRead: 2, cacheWrite: 1, cold: true }],
+      ]),
+    }
+    const document = persistedFromState(state, "i3")
+    expect(document.v).toBe(2)
+    expect(document.instances).toEqual(["i1", "i2", "i3"])
+    expect(document.outputPersisted).toBe(false)
+    expect(document.usage.messages).toHaveLength(1)
+
+    const parsed = parsePersistedState(JSON.parse(JSON.stringify(document)))
+    expect(parsed).toBeDefined()
+    expect(persistedEqual(document, parsed!)).toBe(true)
+
+    const restored = mutableState()
+    mergePersistedIntoState(restored, parsed!, 64)
+    expect(restored.budgetStop).toBe(true)
+    expect(restored.compactions).toBe(3)
+    expect(restored.toolOutputChars).toBe(42)
+    expect(restored.outputPartial).toBe(true)
+    expect(restored.usage.input).toBe(10)
+    expect(restored.usage.cacheRead).toBe(4)
+    expect(restored.instances).toEqual(new Set(["s", "i1", "i2", "i3"]))
+    expect(restored.persisted).toBe(true)
+  })
+
+  test("mergePersistedDocuments merges instances, sticky flags and message maxima", () => {
+    const base = parsePersistedState({
+      v: 2,
+      instances: ["a"],
+      compactions: 1,
+      outputPersisted: true,
+      usage: {
+        input: 10,
+        costUsd: 1,
+        source: "steps",
+        messages: [["m", { costUsd: 1, input: 10, output: 0, reasoning: 0, cacheRead: 1, cacheWrite: 0, cold: false }]],
+      },
+    })
+    const next = parsePersistedState({
+      v: 2,
+      instances: ["b"],
+      budgetStop: true,
+      compactions: 2,
+      outputPersisted: false,
+      usage: {
+        input: 20,
+        costUsd: 0.5,
+        source: "session",
+        messages: [["m", { costUsd: 2, input: 5, output: 0, reasoning: 0, cacheRead: 2, cacheWrite: 0, cold: true }]],
+      },
+    })
+    expect(base).toBeDefined()
+    expect(next).toBeDefined()
+    const merged = mergePersistedDocuments(base, next!)
+    expect(merged.budgetStop).toBe(true)
+    expect(merged.compactions).toBe(2)
+    expect(merged.instances).toEqual(["a", "b"])
+    expect(merged.outputPersisted).toBe(false)
+    expect(merged.usage.costUsd).toBe(1)
+    expect(merged.usage.input).toBe(20)
+    expect(merged.usage.source).toBe("session")
+    expect(merged.usage.messages).toEqual([
+      ["m", { costUsd: 2, input: 10, output: 0, reasoning: 0, cacheRead: 2, cacheWrite: 0, cold: true }],
+    ])
+  })
+})

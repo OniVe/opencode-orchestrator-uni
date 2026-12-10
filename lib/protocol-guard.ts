@@ -44,6 +44,7 @@ import path from "node:path"
 import type { Plugin } from "@opencode/plugin"
 import type { EventJournal } from "./event-journal"
 import { asyncIteratorOf, closeIteratorQuietly, safeJson } from "./session-budget"
+import { asRecord, errorMessage } from "./util"
 import { decideEdit } from "./write-guard"
 
 /** Locales the guard can render its warning in. */
@@ -237,16 +238,6 @@ const STREAM_DRAIN_TIMEOUT_MS = 1000
 
 /** Short TTL of the artifact scan cache (one root terminal → its next context reuse). */
 export const DEFAULT_ARTIFACT_CACHE_TTL_MS = 1000
-
-function asRecord(value: unknown): Record<string, unknown> | undefined {
-  return typeof value === "object" && value !== null && !Array.isArray(value)
-    ? (value as Record<string, unknown>)
-    : undefined
-}
-
-function errorMessage(error: unknown): string {
-  return error instanceof Error ? error.message : String(error)
-}
 
 /**
  * Normalize an agent id: the kit's legacy `audit-` prefix and the historical

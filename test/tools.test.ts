@@ -273,6 +273,23 @@ describe("orch_uni_validate_report", () => {
     harness.dispose()
   })
 
+  test("A1: a report-sized error list is a typed answer, not a thrown validator", async () => {
+    const harness = await createHarness()
+    const reports = Array.from({ length: 300_000 }, () => ({}))
+    const text = `\`\`\`json\n${JSON.stringify({
+      schema: "meta/v1",
+      verdict: "fail",
+      gate: "fail",
+      closing_list: [],
+      coverage_gaps: [],
+      reports,
+    })}\n\`\`\``
+    const result = await runTool(harness, "orch_uni_validate_report", { text })
+    expect(result).toMatchObject({ valid: false, code: "E_INVALID", truncated: true })
+    expect((result.errors as unknown[]).length).toBe(50)
+    harness.dispose()
+  })
+
   test("D8: validator errors and parse failures do not echo report fragments", async () => {
     const harness = await createHarness()
     const sentinel = "SENTINEL-REPORT-TEXT-7d2a"
@@ -410,6 +427,12 @@ describe("orch_uni_list_tools", () => {
       expect(tool.call.startsWith("tools.orch_uni.")).toBe(true)
       expect(tool.summary.length).toBeGreaterThan(20)
     }
+    const validateSummary = (catalogue.tools as { name: string; summary: string }[]).find(
+      (tool) => tool.name === "validate_report",
+    )!.summary
+    expect(validateSummary).toContain("exactly one")
+    expect(validateSummary).toContain("E_MULTIPLE_BLOCKS")
+    expect(validateSummary).not.toContain("last")
     expect(catalogue.compatibility).toMatchObject({
       [COMPATIBILITY_VALIDATE_REPORT]: { preferred: "tools.orch_uni.validate_report" },
     })
@@ -1148,6 +1171,43 @@ describe("session index", () => {
     expect(index.size).toBe(10)
     expect(index.state.evicted).toBe(5)
     expect(index.childrenOf("ses_parent")).toEqual(Array.from({ length: 10 }, (_, i) => `ses_old_${5 + i}`))
+  })
+
+  test("tree API: rootOf climbs the chain and descendantsOf walks it in insertion order", async () => {
+    const harness = await createHarness({
+      index: { ses_a: "ses_root", ses_b: "ses_a", ses_c1: "ses_root", ses_c2: "ses_root" },
+    })
+    expect(harness.index.rootOf("ses_b")).toBe("ses_root")
+    expect(harness.index.rootOf("ses_a")).toBe("ses_root")
+    expect(harness.index.rootOf("ses_root")).toBe("ses_root")
+    expect(harness.index.rootOf("ses_unknown")).toBe("ses_unknown")
+    expect(harness.index.descendantsOf("ses_root")).toEqual(["ses_a", "ses_c1", "ses_c2", "ses_b"])
+    expect(harness.index.descendantsOf("ses_a")).toEqual(["ses_b"])
+    expect(harness.index.descendantsOf("ses_unknown")).toEqual([])
+    harness.dispose()
+  })
+
+  test("tree API terminates on a parent cycle", async () => {
+    const harness = await createHarness({ index: {} })
+    await harness.index.record("ses_x", "ses_y")
+    await harness.index.record("ses_y", "ses_x")
+    // The cycle has no true root: both endpoints are acceptable, but the walk
+    // must stop and the descendant list must not contain the starting node.
+    expect(["ses_x", "ses_y"]).toContain(harness.index.rootOf("ses_x"))
+    expect(harness.index.descendantsOf("ses_x")).toEqual(["ses_y"])
+    harness.dispose()
+  })
+
+  test("tree API is bounded: an evicted parent ends the walk at the current node", async () => {
+    const harness = await createHarness({ index: {}, maxIndexEntries: 2 })
+    await harness.index.record("ses_a", "ses_root")
+    await harness.index.record("ses_b", "ses_a")
+    await harness.index.record("ses_c", "ses_b") // evicts ses_a, so ses_b's parent is gone
+    expect(harness.index.rootOf("ses_c")).toBe("ses_a")
+    expect(harness.index.rootOf("ses_b")).toBe("ses_a")
+    expect(harness.index.descendantsOf("ses_root")).toEqual([])
+    expect(harness.index.descendantsOf("ses_c")).toEqual([])
+    harness.dispose()
   })
 
   test("the sessions tool flags a capped index with partial/truncated", async () => {

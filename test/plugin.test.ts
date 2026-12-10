@@ -870,6 +870,28 @@ describe("opencode-orchestrator-uni", () => {
     expect(subscriptionSignals).toHaveLength(3) // session index + compaction events + protocol guard
   })
 
+  test("session_stats exposes the slice view backed by the shared session index", async () => {
+    const { tools } = await runSetup({ locale: "en" })
+    const tool = tools.get("orch_uni.session_stats") as
+      | { execute: (input: unknown, context: unknown) => Promise<{ content: string }> }
+      | undefined
+    const response = await tool?.execute({}, { sessionID: "ses_live", signal: new AbortController().signal })
+    const body = JSON.parse(String(response?.content)) as Record<string, unknown>
+    expect((body.limits as Record<string, unknown>).scope).toBe("slice")
+    // A non-null slice proves the guard received the same index the tools use;
+    // without the tree the report would be `slice: null` plus a limitation.
+    expect(body.slice).toMatchObject({
+      root: "ses_live",
+      sessionIDs: ["ses_live"],
+      // No context/tool event ran for this id yet, so its counters are unknown:
+      // the slice is partial instead of presenting an unmeasured zero.
+      unknownMembers: ["ses_live"],
+      partial: true,
+      scope: "slice",
+    })
+    expect(body.limitations).toBeUndefined()
+  })
+
   test("a host without an event stream falls back to the compaction hook", async () => {
     const harness = createHarness({ locale: "ru" })
     delete (harness.ctx as unknown as { event?: unknown }).event

@@ -78,11 +78,19 @@ hook `permission.hook("evaluate")` в `lib/write-guard.ts` с path-root
   артефакт в новом каталоге тогда может получить deny (fail-closed для этого
   класса). Один флаг `sessionWarned` без счётчика — принято: сбои после первого
   warning молчат.
-- `shell` остаётся для git и проверок. Запись через shell и symlink/junction
-  (хост матчит нормализованный лексический путь, а не `realpath`) — принятые
-  риски, как и fail-open (сломанный guard не роняет сессию); ими управляет
-  промпт, а не песочница. Отказ инструмента — это правило роли, правка уходит
-  субагенту.
+- Для allow hook проверяет и ФС (`decideEditOnDisk`): realpath каталога
+  локации и артефактного корня (`reports`, `docs/planning`, `audit-*`), затем
+  realpath цели с достройкой несуществующего суффикса. Всё, что реально выходит
+  из артефактного корня (junction/symlink, включая сам корень `reports → src`),
+  — deny. Ошибка realpath — deny и один warning на guard; исключение —
+  несуществующая локация: там остаётся лексическое решение (fake-фикстуры,
+  удалённый workspace).
+- Сегмент вида `.. ` (`..` + только точки/пробелы, например `...`), который
+  Windows может разрешить как родителя или отбросить, на win32 — deny.
+- TOCTOU между realpath и записью остаётся принятым риском. `shell` остаётся
+  для git и проверок: запись через shell — документированный обход (протокол, а
+  не песочница). Fail-open (сломанный guard не роняет сессию) — тоже принятый
+  риск. Отказ инструмента — правило роли, правка уходит субагенту.
 
 ## Инструменты
 
@@ -133,8 +141,9 @@ warning и пропускает алиас; шесть канонических 
 само значение отчёта; ошибка разбора JSON сохраняет только числовую позицию.
 Неизвестный аргумент `schema` отклоняется кодом `E_UNKNOWN_SCHEMA` **до** чтения
 файла; тело несёт `available` (id из комплекта) и `hint`. Затем инструмент берёт
-**последний** fenced-блок ```` ```json ````, который парсится и несёт поле
-`schema`, разрешает схему по этому полю и валидирует документ.
+**ровно один** fenced-блок ```` ```json ```` с полем `schema`; несколько таких
+блоков — `E_MULTIPLE_BLOCKS`, ноль — последний распарсенный блок (или
+`E_PARSE`). Схема разрешается по полю `schema`, документ валидируется.
 
 ```jsonc
 { "valid": true, "schema": "empiric/v1", "errors": [], "warnings": [ … ] }
@@ -146,9 +155,15 @@ warning и пропускает алиас; шесть канонических 
 ```
 
 Тело любой ошибки несёт `hint` (≤300 символов): скелет fenced-блока для
-`E_NO_JSON`, типовые ошибки JSON для `E_PARSE`, ожидаемый и фактический id плюс
-`available` для `E_SCHEMA_MISMATCH`, первую ошибку для `E_INVALID` — при этом у
-каждого элемента `errors[]` есть свой `hint`.
+`E_NO_JSON`, подсказку «оставьте ровно один блок» для `E_MULTIPLE_BLOCKS`,
+типовые ошибки JSON для `E_PARSE`, ожидаемый и фактический id плюс `available`
+для `E_SCHEMA_MISMATCH`, первую ошибку для `E_INVALID` — при этом у каждого
+элемента `errors[]` есть свой `hint`. Список `errors[]` ограничен 50: при
+большем числе ставится `truncated: true`, а `message` несёт общее число и
+«first 50 shown». Сам валидатор прекращает сбор после 1000 ошибок, поэтому
+отчёт-массив не может исчерпать память (в `message` тогда «at least 1000»);
+дефект валидатора возвращается как `E_INTERNAL`, а не исключение. Вложенность
+документа выше 64 уровней — ошибка `maximum nesting depth 64 exceeded`.
 
 | Код                 | Значение                                                             |
 | ------------------- | -------------------------------------------------------------------- |
@@ -158,9 +173,11 @@ warning и пропускает алиас; шесть канонических 
 | `E_LIMIT_BYTES`     | Файл вырос за `max_bytes` во время чтения, либо inline-`text` больше лимита |
 | `E_NO_JSON`         | Fenced-блок ```` ```json ```` не найден; `hint` содержит скелет       |
 | `E_PARSE`           | Блок есть, но ни один не парсится как JSON                           |
+| `E_MULTIPLE_BLOCKS` | Больше одного fenced-блока с полем `schema`; отчёт — ровно один блок |
 | `E_UNKNOWN_SCHEMA`  | Неизвестный ожидаемый id (preflight) или id отчёта не из комплекта (см. `available`) |
 | `E_SCHEMA_MISMATCH` | Отчёт называет схему, отличную от ожидаемой                          |
 | `E_INVALID`         | Документ не удовлетворяет своей схеме (см. `errors[].hint`)          |
+| `E_INTERNAL`        | Валидатор сам отказал; типизированный отказ, а не исключение          |
 | `E_SCHEMA_IO`       | Схемы комплекта недоступны или битые (см. `directory`, `file`)       |
 | `E_ABORTED`         | Сессия остановлена во время чтения отчёта                            |
 
@@ -172,7 +189,9 @@ claim'а `empiric` с `method` = `run|measure|compare_base`, элементы `s
 `meta` (и `gate: "pass"` при отчёте с `result: "fail"` или непустыми
 `violations`), инварианты `closing_list`/`verdict` у `redteam`, а также id в
 `closing_list`, которых нет в `findings`, или повторяющиеся id. Это warnings, не
-schema-errors: старые отчёты остаются `valid: true`.
+schema-errors: старые отчёты остаются `valid: true`. У `invariant/v1` каждая
+находка `findings[]` обязана нести `evidence` (команда/цитата → результат) —
+это required-поле схемы, отчёт без него невалиден.
 
 Схемы лежат в `schemas/*.json` и выведены **строго** из SGR-секций
 `agents/*.md`, которые остаются источником истины: тестовый набор парсит
@@ -425,7 +444,7 @@ reload не теряет записи. Чтение хранилища, не о�
     }
   },
   "limits": { "promptTokensSoft": 150000, "hardPromptTokens": 200000, "maxCompactions": 1,
-              "hardStopMode": "note", "hardStopEnforced": false,
+              "hardStopMode": "note", "hardStopEnforced": false, "scope": "slice",
               "maxToolOutputChars": 20000,
               "maxCharsPerSession": 0, "sessionMode": "note", "advisoryChars": 50000,
               "sessionOutputStopEnforced": false,
@@ -447,6 +466,10 @@ reload не теряет записи. Чтение хранилища, не о�
   "compactionLimitReached": true, "toolsPerTurn": 2.58,
   "tracked": true,
   "sessionIndex": { "size": 3, "maxEntries": 5000, "evicted": 0, "partial": false, "truncated": false },
+  "slice": { "root": "ses_root", "sessionIDs": ["ses_root", "ses_child"],
+             "unknownMembers": [], "partial": false,
+             "promptTokensLast": 181000, "promptTokensMax": 195000,
+             "budgetStop": false, "scope": "slice" },
   "guard": { "available": true, "hooksRegistered": true, "sessionEnabled": true,
              "toolOutputEnabled": true,
              "toolOutputTools": ["shell", "bash", "webfetch", "grep", "websearch"],
@@ -490,6 +513,21 @@ path-safe сегмент ключа); в нём только whitelisted
 `session.deleted` удаляет его вместе со счётчиками. Если журнал выключен,
 запись в хранилище упала или у сессии ещё нет журнала, `available` равен `false`,
 а поле остаётся нормальной success-формой; это никогда не `E_NOT_FOUND`.
+
+`slice` — бюджетное представление среза root+descendants для запрошенной
+сессии: `root`, `sessionIDs` (root плюс известные потомки, не более 64),
+`unknownMembers` (id, чьи счётчики не доказано загружены: состояния нет после
+bounded-загрузки или оно `partial`, поэтому их вклад — не измеренный ноль),
+`partial` (срез усечён лимитом **или** хотя бы один член неизвестен),
+`promptTokensLast`/`promptTokensMax` (суммы по загруженным членам),
+`budgetStop` (sticky-стоп любого загруженного члена или взведённый total
+среза) и `scope` (`slice`|`session`). Пока жёсткий стоп взведён, неизвестный
+член делает allow деградированным fail-open-решением и увеличивает
+`hardStopUnknown`; как измеренный ноль он не выдаётся. Поле равно `null` с записью в
+`limitations`, когда действующий scope — `"slice"`, но дерево сессий guard'у
+не подключено (тогда guard откатывается к подсчёту по сессии); при
+`"session"` оно `null` без limitation. `limits.scope` повторяет действующий
+scope.
 
 `sessionID` может называть **любую сессию на этом сервере**, не только дочернюю
 вызывающего; это осознанно — по отчёту оркестратор контролирует все свои срезы.
@@ -743,7 +781,16 @@ Runtime-часть — четыре хука (`session.context`, `session.compac
 **200k**; `0` выключает) при
 `estimateTokens(system + messages + tools) >= порога` выставляет
 `counters.budgetStop=true` и один раз ставит system-note к следующему запросу.
-`sessionGuard.hardStopMode` задаёт поведение:
+`sessionGuard.scope` (по умолчанию `"slice"`) решает, что измеряет порог:
+`"slice"` суммирует `promptTokensLast` по root-сессии и всем потомкам,
+известным session index (питается событиями `session.created`, не более 64
+членов на агрегацию), поэтому жёсткий note и отказ `block`/`handoff`
+действуют для **любого** члена среза; `"session"` сохраняет подсчёт по одной
+сессии. Без подключённого дерева сессий guard откатывается к подсчёту по
+сессии. Индекс — не живой список сессий: сессии, созданные до загрузки этого
+инстанса плагина, и хост, который не присылает `session.created` с `parentID`,
+в нём отсутствуют, поэтому срез может совпасть с одной сессией — это
+`not_verified` на живом хосте. `sessionGuard.hardStopMode` задаёт поведение:
 
 - `"note"` (по умолчанию, поведение v0.9) — note говорит: «останови сбор,
   запиши handoff/state, верни итог; не начинай новые tool-циклы». Инструменты не
@@ -760,10 +807,13 @@ Runtime-часть — четыре хука (`session.context`, `session.compac
   `apply_patch` отклоняется всегда: цель находится внутри текста патча и
   неинспектируема; handoff идёт через `write`. Решение о пути переиспользует
   правила write guard, поэтому hard stop и
-  контракт правок не расходятся. Локация — **текущий** каталог сессии,
-  прочитанный bounded `session.get` при проверке абсолютного пути после стопа
-  (правило write guard для перемещённой сессии), поэтому перемещённая сессия
-  может сделать handoff в новом каталоге. Отсутствующий или зависший lookup
+  контракт правок не расходятся; path-bearing-запись дополнительно проверяется
+  на диске тем же **bounded realpath**-контролем, поэтому `reports/link -> src`
+  отклоняется, хотя лексически путь artifact (таймаут realpath — deny и
+  счётчик). Локация — **текущий** каталог сессии,
+  прочитанный bounded `session.get` для path-bearing-записи после стопа
+  (относительный или абсолютный путь; правило write guard для перемещённой
+  сессии), поэтому перемещённая сессия может сделать handoff в новом каталоге. Отсутствующий или зависший lookup
   откатывается на setup-локацию с одним warning; абсолютный путь внутри
   fallback-локации решается контрактом write guard (`reports/**` и корневой
   `state.md` остаются доступны, даже если сама fallback-локация лежит под
@@ -881,6 +931,7 @@ v0.9: напоминание — единственное действие. `tru
           "hardPromptTokens": 200000,
           "maxCompactions": 1,
           "hardStopMode": "note",
+          "scope": "slice",
           "autoCompact": false
         },
         "toolOutputGuard": {

@@ -56,9 +56,11 @@ export const SUPPORTED_KEYWORDS: ReadonlySet<string> = new Set([
 export type ValidationCode =
   | "E_NO_JSON"
   | "E_PARSE"
+  | "E_MULTIPLE_BLOCKS"
   | "E_UNKNOWN_SCHEMA"
   | "E_SCHEMA_MISMATCH"
   | "E_INVALID"
+  | "E_INTERNAL"
   | "E_INPUT"
 
 export interface SchemaError {
@@ -78,6 +80,8 @@ export interface ValidationReport {
   readonly warnings: readonly string[]
   /** Short human-readable summary; always set for extraction failures. */
   readonly message?: string
+  /** Set when the error list was capped at `MAX_ERRORS`; only the first errors are shown. */
+  readonly truncated?: boolean
   /** Repair hint for a typed failure (≤300 chars). */
   readonly hint?: string
   /** Schema ids the registry knows, set on `E_UNKNOWN_SCHEMA` / `E_SCHEMA_MISMATCH`. */
@@ -92,6 +96,20 @@ export interface CheckReportOptions {
 
 /** Root path used in `SchemaError.path` (`$.findings[0].severity`). */
 const ROOT = "$"
+
+/** Maximum nesting depth `validateValue` descends into; deeper documents are refused. */
+export const MAX_NESTING_DEPTH = 64
+
+/** Maximum number of validation errors kept in a report (`errors` is capped, `truncated` is set). */
+export const MAX_ERRORS = 50
+
+/**
+ * Internal ceiling on the errors `validateValue` collects before it stops
+ * descending. It bounds time and memory for a hostile or accidentally huge
+ * document (a report-sized array can produce hundreds of thousands of errors)
+ * and is far above `MAX_ERRORS`, so the user-facing cap is unchanged.
+ */
+export const MAX_VALIDATION_ERRORS = 1000
 
 function isPlainObject(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value)
@@ -155,59 +173,117 @@ function redacted(value: unknown): string {
   }
 }
 
+interface ValidationOutcome {
+  readonly errors: SchemaError[]
+  /** `true` when the internal ceiling stopped the walk before it finished. */
+  readonly truncated: boolean
+}
+
 /**
- * Validate `value` against one schema node. Paths are JSON-pointer-ish and start
- * at `$`; the first failure at a node stops descending into it so a single
- * mistake does not flood the report.
+ * Bounded core of `validateValue`. Errors go into one shared array instead of
+ * being returned and spread, so the walk stops at `cap` entries instead of
+ * materializing a report-sized error list (`RangeError` on a huge array was the
+ * defect this ceiling closes).
  */
-export function validateValue(value: unknown, node: JsonSchemaNode, path: string = ROOT): SchemaError[] {
+function validateBounded(
+  value: unknown,
+  node: JsonSchemaNode,
+  path: string,
+  depth: number,
+  cap: number,
+): ValidationOutcome {
   const errors: SchemaError[] = []
-  const types = normalizeTypes(node.type)
-  const actual = typeNameOf(value)
-  if (types && !types.includes(actual)) {
-    return [{ path, message: `expected type ${types.join("|")}, got ${actual}` }]
-  }
-  if (node.const !== undefined && !deepEqual(value, node.const)) {
-    return [{ path, message: `expected const ${brief(node.const)}, got ${redacted(value)}` }]
-  }
-  if (node.enum !== undefined && !Array.isArray(value) && !node.enum.some((candidate) => deepEqual(value, candidate))) {
-    errors.push({
-      path,
-      message: `expected one of ${node.enum.map((item) => brief(item)).join(", ")}, got ${redacted(value)}`,
-    })
-  }
-  if (Array.isArray(value)) {
-    if (typeof node.minItems === "number" && value.length < node.minItems) {
-      errors.push({ path, message: `expected at least ${node.minItems} items, got ${value.length}` })
+  let truncated = false
+  const add = (error: SchemaError): void => {
+    if (errors.length >= cap) {
+      truncated = true
+      return
     }
-    if (node.items) {
-      value.forEach((item, index) => {
-        errors.push(...validateValue(item, node.items as JsonSchemaNode, `${path}[${index}]`))
+    errors.push(error)
+  }
+  const full = (): boolean => {
+    if (errors.length < cap) return false
+    truncated = true
+    return true
+  }
+  const walk = (current: unknown, currentSchema: JsonSchemaNode, currentPath: string, currentDepth: number): void => {
+    // Depth grows on every array/object transition; a hostile or broken document
+    // must not drive unbounded recursion.
+    if (currentDepth > MAX_NESTING_DEPTH) {
+      add({ path: currentPath, message: `maximum nesting depth ${MAX_NESTING_DEPTH} exceeded` })
+      return
+    }
+    const types = normalizeTypes(currentSchema.type)
+    const actual = typeNameOf(current)
+    if (types && !types.includes(actual)) {
+      add({ path: currentPath, message: `expected type ${types.join("|")}, got ${actual}` })
+      return
+    }
+    if (currentSchema.const !== undefined && !deepEqual(current, currentSchema.const)) {
+      add({ path: currentPath, message: `expected const ${brief(currentSchema.const)}, got ${redacted(current)}` })
+      return
+    }
+    if (
+      currentSchema.enum !== undefined &&
+      !Array.isArray(current) &&
+      !currentSchema.enum.some((candidate) => deepEqual(current, candidate))
+    ) {
+      add({
+        path: currentPath,
+        message: `expected one of ${currentSchema.enum.map((item) => brief(item)).join(", ")}, got ${redacted(current)}`,
       })
     }
-    return errors
-  }
-  if (isPlainObject(value)) {
-    const properties = node.properties ?? {}
-    for (const key of node.required ?? []) {
-      if (!Object.hasOwn(value, key)) {
-        errors.push({ path: `${path}.${key}`, message: "required field is missing" })
+    if (Array.isArray(current)) {
+      if (typeof currentSchema.minItems === "number" && current.length < currentSchema.minItems) {
+        add({ path: currentPath, message: `expected at least ${currentSchema.minItems} items, got ${current.length}` })
       }
-    }
-    for (const [key, child] of Object.entries(properties)) {
-      if (Object.hasOwn(value, key)) {
-        errors.push(...validateValue(value[key], child, `${path}.${key}`))
+      if (currentSchema.items) {
+        for (let index = 0; index < current.length; index += 1) {
+          if (full()) break
+          walk(current[index], currentSchema.items, `${currentPath}[${index}]`, currentDepth + 1)
+        }
       }
+      return
     }
-    if (node.additionalProperties === false) {
-      for (const key of Object.keys(value)) {
-        if (!Object.hasOwn(properties, key)) {
-          errors.push({ path: `${path}.${key}`, message: "additional property is not allowed" })
+    if (isPlainObject(current)) {
+      const properties = currentSchema.properties ?? {}
+      for (const key of currentSchema.required ?? []) {
+        if (full()) return
+        if (!Object.hasOwn(current, key)) {
+          add({ path: `${currentPath}.${key}`, message: "required field is missing" })
+        }
+      }
+      for (const [key, child] of Object.entries(properties)) {
+        if (full()) return
+        if (Object.hasOwn(current, key)) walk(current[key], child, `${currentPath}.${key}`, currentDepth + 1)
+      }
+      if (currentSchema.additionalProperties === false) {
+        for (const key of Object.keys(current)) {
+          if (full()) return
+          if (!Object.hasOwn(properties, key)) {
+            add({ path: `${currentPath}.${key}`, message: "additional property is not allowed" })
+          }
         }
       }
     }
   }
-  return errors
+  walk(value, node, path, depth)
+  return { errors, truncated }
+}
+
+/**
+ * Validate `value` against one schema node. Paths are JSON-pointer-ish and start
+ * at `$`; the first failure at a node stops descending into it so a single
+ * mistake does not flood the report. The walk is bounded by
+ * `MAX_VALIDATION_ERRORS`.
+ */
+export function validateValue(
+  value: unknown,
+  node: JsonSchemaNode,
+  path: string = ROOT,
+  depth: number = 0,
+): SchemaError[] {
+  return validateBounded(value, node, path, depth, MAX_VALIDATION_ERRORS).errors
 }
 
 /**
@@ -271,6 +347,13 @@ function parseHint(): string {
   )
 }
 
+/** `E_MULTIPLE_BLOCKS`: a report is exactly one report block. */
+function multipleBlocksHint(): string {
+  return clipHint(
+    'More than one ```json block carries a "schema" field; keep exactly one report block and remove or merge the others.',
+  )
+}
+
 function availableHint(available: readonly string[]): string {
   return clipHint(
     `Available schemas: ${available.join(", ")}. Call tools.orch_uni.list_tools({tool:"validate_report"}) for minimal examples.`,
@@ -288,10 +371,11 @@ function mismatchHint(expected: string, reported: string, available: readonly st
  * An unterminated block is ignored; fences are matched per line so CRLF and LF
  * texts behave identically.
  *
- * The opening marker is recognised anywhere in a line, because the agent prompts
- * introduce their SGR template as "Один блок ```json по схеме: …" and models
- * copy that shape; the rest of such an inline line is prose and is dropped. A
- * closing fence must be a line of its own.
+ * An opening fence must start the line (leading spaces/tabs allowed) and the
+ * rest of that line must be a valid info string; an inline mention of the
+ * template (for example the prompts' "Один блок ```json по схеме: …") is prose
+ * and does not open a block, so it cannot swallow the real report block that
+ * follows. The closing fence must be a line of its own.
  */
 export function extractJsonBlocks(text: string): string[] {
   const blocks: string[] = []
@@ -299,7 +383,7 @@ export function extractJsonBlocks(text: string): string[] {
   let buffer: string[] = []
   for (const line of text.split(/\r?\n/)) {
     if (info === undefined) {
-      const open = /```+\s*([A-Za-z0-9_+.#-]*)/.exec(line)
+      const open = /^\s*```+\s*([A-Za-z0-9_+.#-]*)\s*$/.exec(line)
       if (open) {
         info = open[1] ?? ""
         buffer = []
@@ -329,22 +413,23 @@ function parseErrorSummary(error: unknown): string {
 }
 
 /**
- * Pick the report block: the last ```json block that parses and carries a
- * string `schema` field; failing that, the last one that parses at all.
+ * Pick the report block: exactly one ```json block that parses and carries a
+ * string `schema` field. More than one is ambiguous (a report is one block) and
+ * is refused; with none, the last block that parses at all is used.
  */
 export function selectReportJson(
   text: string,
 ):
   | { readonly ok: true; readonly value: unknown }
-  | { readonly ok: false; readonly code: "E_NO_JSON" | "E_PARSE"; readonly message: string } {
+  | { readonly ok: false; readonly code: "E_NO_JSON" | "E_PARSE" | "E_MULTIPLE_BLOCKS"; readonly message: string } {
   const blocks = extractJsonBlocks(text)
   if (blocks.length === 0) {
     return { ok: false, code: "E_NO_JSON", message: "no fenced ```json block found in the report" }
   }
   let lastParsed: unknown
   let hasParsed = false
-  let lastWithSchema: unknown
-  let hasWithSchema = false
+  let withSchema: unknown
+  let schemaBlocks = 0
   let firstError: string | undefined
   for (const block of blocks) {
     let value: unknown
@@ -357,11 +442,18 @@ export function selectReportJson(
     lastParsed = value
     hasParsed = true
     if (isPlainObject(value) && typeof value.schema === "string") {
-      lastWithSchema = value
-      hasWithSchema = true
+      schemaBlocks += 1
+      if (schemaBlocks === 1) withSchema = value
     }
   }
-  if (hasWithSchema) return { ok: true, value: lastWithSchema }
+  if (schemaBlocks > 1) {
+    return {
+      ok: false,
+      code: "E_MULTIPLE_BLOCKS",
+      message: `${schemaBlocks} fenced json blocks carry a "schema" field; keep exactly one report block`,
+    }
+  }
+  if (schemaBlocks === 1) return { ok: true, value: withSchema }
   if (hasParsed) return { ok: true, value: lastParsed }
   return {
     ok: false,
@@ -408,14 +500,26 @@ function coversKeyword(line: string, keyword: string): boolean {
 /** Mandatory lines of the `invariant` report (prompt wording → match keywords). */
 const INVARIANT_LINES: readonly { readonly label: string; readonly keywords: readonly string[] }[] = [
   { label: "ОТМЕНА/ТАЙМАУТЫ", keywords: ["отмен", "таймаут", "timeout", "cancel"] },
-  { label: "СОГЛАСОВАННОСТЬ ПРОИЗВОДНЫХ ДАННЫХ", keywords: ["производн", "согласован", "snapshot", "кэш", "cache"] },
-  { label: "МОНОТОННОСТЬ МЕТОК", keywords: ["монотон", "эпох", "верси", "счётчик", "счетчик"] },
+  {
+    label: "СОГЛАСОВАННОСТЬ ПРОИЗВОДНЫХ ДАННЫХ",
+    keywords: ["производн", "согласован", "snapshot", "кэш", "cache", "derived", "consistent"],
+  },
+  { label: "МОНОТОННОСТЬ МЕТОК", keywords: ["монотон", "эпох", "верси", "счётчик", "счетчик", "monoton"] },
   { label: "ВРАЖДЕБНЫЙ ВВОД", keywords: ["враждебн", "hostile", "инъекц", "quoting"] },
-  { label: "ПОЛНОТА КЛАССА", keywords: ["полнота класса", "полнот", "однотипн"] },
-  { label: "КОНТРАКТЫ «НЕИЗВЕСТНО»", keywords: ["неизвестно", "contract", "контракт"] },
-  { label: "ЖИЗНЕННЫЙ ЦИКЛ ПРОЦЕССА", keywords: ["жизненный цикл", "shutdown", "сигнал", "лок", "pid"] },
-  { label: "ТОЧНОСТЬ ДЕТЕКТОРОВ", keywords: ["детектор", "порог", "ложн"] },
-  { label: "«ИЗВЕСТНЫЕ ФАКТЫ / УЖЕ УЧТЕНО»", keywords: ["известные факты", "уже учтено"] },
+  { label: "ПОЛНОТА КЛАССА", keywords: ["полнота класса", "полнот", "однотипн", "class completeness"] },
+  {
+    label: "КОНТРАКТЫ «НЕИЗВЕСТНО»",
+    keywords: ["contracts of unknown", 'contracts of "unknown"', "контракты неизвестно", "unknown result", "неизвестн"],
+  },
+  {
+    label: "ЖИЗНЕННЫЙ ЦИКЛ ПРОЦЕССА",
+    keywords: ["жизненный цикл", "shutdown", "сигнал", "лок", "pid", "lifecycle"],
+  },
+  { label: "ТОЧНОСТЬ ДЕТЕКТОРОВ", keywords: ["детектор", "порог", "ложн", "detector"] },
+  {
+    label: "«ИЗВЕСТНЫЕ ФАКТЫ / УЖЕ УЧТЕНО»",
+    keywords: ["известные факты", "уже учтено", "known facts"],
+  },
 ]
 
 /** Self-check items the empiric prompt requires (приёмы 1–19). */
@@ -605,7 +709,12 @@ export function checkReport(text: string, options: CheckReportOptions): Validati
       errors: [],
       warnings: [],
       message: selected.message,
-      hint: selected.code === "E_NO_JSON" ? noJsonHint() : parseHint(),
+      hint:
+        selected.code === "E_NO_JSON"
+          ? noJsonHint()
+          : selected.code === "E_MULTIPLE_BLOCKS"
+            ? multipleBlocksHint()
+            : parseHint(),
     }
   }
   const value = selected.value
@@ -648,7 +757,24 @@ export function checkReport(text: string, options: CheckReportOptions): Validati
       available,
     }
   }
-  const errors = validateValue(value, schema).map((error) => ({ ...error, hint: schemaErrorHint(error) }))
+  let outcome: ValidationOutcome
+  try {
+    outcome = validateBounded(value, schema, ROOT, 0, MAX_VALIDATION_ERRORS)
+  } catch (error) {
+    // A validator defect must stay a typed answer, never an exception escaping
+    // into the tool call (the public contract is "validate_report never throws").
+    return {
+      valid: false,
+      code: "E_INTERNAL",
+      schema: schemaId,
+      errors: [],
+      warnings: [],
+      message: `validator could not process the report: ${error instanceof Error ? error.message : String(error)}`,
+    }
+  }
+  const allErrors = outcome.errors.map((error) => ({ ...error, hint: schemaErrorHint(error) }))
+  const truncated = outcome.truncated || allErrors.length > MAX_ERRORS
+  const errors = truncated ? allErrors.slice(0, MAX_ERRORS) : allErrors
   if (errors.length > 0 || !isPlainObject(value)) {
     const first = errors[0]
     return {
@@ -657,7 +783,10 @@ export function checkReport(text: string, options: CheckReportOptions): Validati
       schema: schemaId,
       errors,
       warnings: [],
-      message: `report does not satisfy ${schemaId}: ${errors.length} validation error(s)`,
+      ...(truncated ? { truncated: true } : {}),
+      message: truncated
+        ? `report does not satisfy ${schemaId}: ${outcome.truncated ? "at least " : ""}${allErrors.length} validation error(s); first ${MAX_ERRORS} shown`
+        : `report does not satisfy ${schemaId}: ${errors.length} validation error(s)`,
       ...(first === undefined ? {} : { hint: clipHint(`Fix ${first.path} first: ${first.hint ?? first.message}`) }),
     }
   }

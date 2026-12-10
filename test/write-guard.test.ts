@@ -1,8 +1,69 @@
 import { describe, expect, test } from "bun:test"
-import { createWriteGuard, decideEdit, WRITE_GUARD_MESSAGE } from "../lib/write-guard"
+import { mkdir, mkdtemp, realpath, rm, symlink, writeFile } from "node:fs/promises"
+import { tmpdir } from "node:os"
+import path from "node:path"
+import { createWriteGuard, decideEdit, decideEditOnDisk, WRITE_GUARD_MESSAGE } from "../lib/write-guard"
 
 /** Location used by every case unless the resource is absolute and outside it. */
 const LOCATION = "E:/proj"
+
+/**
+ * A platform either allows a directory link (Windows junction without extra
+ * rights, or a POSIX symlink) or it does not; the realpath tests skip with a
+ * stated reason where creation is impossible.
+ */
+async function detectLinkStyle(): Promise<"junction" | "symlink" | undefined> {
+  const base = await mkdtemp(path.join(tmpdir(), "write-guard-link-probe-"))
+  const source = path.join(base, "source")
+  const link = path.join(base, "link")
+  await mkdir(source)
+  try {
+    if (process.platform === "win32") {
+      const proc = Bun.spawnSync(["cmd", "/c", "mklink", "/J", link, source])
+      return proc.exitCode === 0 ? "junction" : undefined
+    }
+    await symlink(source, link, "dir")
+    return "symlink"
+  } catch {
+    return undefined
+  } finally {
+    await rm(link, { recursive: true, force: true })
+    await rm(base, { recursive: true, force: true })
+  }
+}
+
+const linkStyle = await detectLinkStyle()
+
+/**
+ * File symlinks need developer mode on Windows; the test states the reason when
+ * the platform refuses to create one (EPERM/EACCES).
+ */
+async function detectFileLink(): Promise<boolean> {
+  const base = await mkdtemp(path.join(tmpdir(), "write-guard-file-link-probe-"))
+  const target = path.join(base, "target.txt")
+  const link = path.join(base, "link.txt")
+  try {
+    await writeFile(target, "x")
+    await symlink(target, link, "file")
+    return true
+  } catch {
+    return false
+  } finally {
+    await rm(link, { force: true })
+    await rm(base, { recursive: true, force: true })
+  }
+}
+
+const fileLinkStyle = await detectFileLink()
+
+async function makeDirLink(target: string, link: string): Promise<void> {
+  if (linkStyle === "junction") {
+    const proc = Bun.spawnSync(["cmd", "/c", "mklink", "/J", link, target])
+    if (proc.exitCode !== 0) throw new Error(`mklink failed with rc=${proc.exitCode}`)
+    return
+  }
+  await symlink(target, link, "dir")
+}
 
 const ALLOWED = [
   // Artifact roots: the whole subtree is an artifact.
@@ -141,6 +202,19 @@ describe("decideEdit", () => {
     expect(decideEdit("Docs/ru/x.md", LOCATION, "darwin")).toBe("deny")
   })
 
+  test("denies ambiguous parent segments on Windows", () => {
+    // `.. ` is not the exact parent link: the host may resolve it either way, so
+    // the lexical answer cannot be trusted (defense-in-depth, F2.2).
+    expect(decideEdit("reports/.. /src/x.ts", LOCATION, "win32")).toBe("deny")
+    expect(decideEdit("reports/.../x.md", LOCATION, "win32")).toBe("deny")
+    expect(decideEdit("reports/..  ./x.md", LOCATION, "win32")).toBe("deny")
+    expect(decideEdit("...", LOCATION, "win32")).toBe("deny")
+    // The documented folds stay untouched: `reports./x` is the artifact root,
+    // and ordinary dotted names are not parent links.
+    expect(decideEdit("reports./x", LOCATION, "win32")).toBe("allow")
+    expect(decideEdit("reports/notes.v1.md", LOCATION, "win32")).toBe("allow")
+  })
+
   test("strips trailing dots and spaces per segment on Windows", () => {
     // D1: Windows resolves `lib.`/`lib ` to `lib`, so the source root must win.
     expect(decideEdit("lib./reports/x.ts", LOCATION, "win32")).toBe("deny")
@@ -160,6 +234,154 @@ describe("decideEdit", () => {
     // POSIX keeps a trailing dot as part of the name: `reports.` is no artifact root.
     expect(decideEdit("reports./x", LOCATION, "linux")).toBe("deny")
     expect(decideEdit("lib./x", LOCATION, "linux")).toBe("deny")
+  })
+})
+
+describe("decideEditOnDisk", () => {
+  test("a missing location keeps the lexical decision (fake fixtures)", async () => {
+    const location = await mkdtemp(path.join(tmpdir(), "write-guard-missing-"))
+    await rm(location, { recursive: true, force: true })
+    expect(await decideEditOnDisk("reports/x.md", location)).toBe("allow")
+    expect(await decideEditOnDisk("src/x.ts", location)).toBe("deny")
+    // A foreign platform cannot be probed: the lexical answer stands.
+    expect(await decideEditOnDisk("reports/x.md", LOCATION, "linux")).toBe("allow")
+    expect(await decideEditOnDisk("src/x.ts", LOCATION, "linux")).toBe("deny")
+  })
+
+  test("a normal artifact under a real location is allowed", async () => {
+    const location = await mkdtemp(path.join(tmpdir(), "write-guard-real-"))
+    try {
+      await mkdir(path.join(location, "reports"))
+      await mkdir(path.join(location, "docs", "planning"), { recursive: true })
+      expect(await decideEditOnDisk("reports/x.md", location)).toBe("allow")
+      expect(await decideEditOnDisk("reports/new/deep/x.ts", location)).toBe("allow")
+      expect(await decideEditOnDisk("docs/planning/state.md", location)).toBe("allow")
+      expect(await decideEditOnDisk("state.md", location)).toBe("allow")
+      expect(await decideEditOnDisk(path.join(location, "reports", "x.md"), location)).toBe("allow")
+    } finally {
+      await rm(location, { recursive: true, force: true })
+    }
+  })
+
+  test("a source path stays denied under a real location", async () => {
+    const location = await mkdtemp(path.join(tmpdir(), "write-guard-src-"))
+    try {
+      await mkdir(path.join(location, "src"))
+      expect(await decideEditOnDisk("src/x.ts", location)).toBe("deny")
+      expect(await decideEditOnDisk(path.join(location, "src", "x.ts"), location)).toBe("deny")
+    } finally {
+      await rm(location, { recursive: true, force: true })
+    }
+  })
+
+  test.skipIf(linkStyle === undefined)(
+    "a junction inside reports that points at src is denied (skipped: directory links unavailable)",
+    async () => {
+      const location = await mkdtemp(path.join(tmpdir(), "write-guard-link-inside-"))
+      try {
+        await mkdir(path.join(location, "src"))
+        await mkdir(path.join(location, "reports"))
+        await makeDirLink(path.join(location, "src"), path.join(location, "reports", "link"))
+        expect(await decideEditOnDisk("reports/link/x.ts", location)).toBe("deny")
+      } finally {
+        await rm(location, { recursive: true, force: true })
+      }
+    },
+  )
+
+  test.skipIf(linkStyle === undefined)(
+    "a reports root linked to src is denied (skipped: directory links unavailable)",
+    async () => {
+      const location = await mkdtemp(path.join(tmpdir(), "write-guard-link-root-"))
+      try {
+        await mkdir(path.join(location, "src"))
+        await makeDirLink(path.join(location, "src"), path.join(location, "reports"))
+        expect(await decideEditOnDisk("reports/x.ts", location)).toBe("deny")
+      } finally {
+        await rm(location, { recursive: true, force: true })
+      }
+    },
+  )
+
+  test.skipIf(!fileLinkStyle)(
+    "a root artifact that is a file symlink to a source file is denied (skipped: file links unavailable)",
+    async () => {
+      const location = await mkdtemp(path.join(tmpdir(), "write-guard-root-link-"))
+      try {
+        await mkdir(path.join(location, "src"))
+        await writeFile(path.join(location, "src", "app.ts"), "export {}\n")
+        await symlink(path.join(location, "src", "app.ts"), path.join(location, "state.md"), "file")
+        // The target realpath stays inside the location, so the old containment
+        // check accepted it; a root artifact must be the file itself.
+        expect(await decideEditOnDisk("state.md", location)).toBe("deny")
+        // A missing root artifact keeps the exact lexical target and is allowed.
+        expect(await decideEditOnDisk("handoff-x.md", location)).toBe("allow")
+        // A regular root artifact file is allowed.
+        await writeFile(path.join(location, "case-x.md"), "# case\n")
+        expect(await decideEditOnDisk("case-x.md", location)).toBe("allow")
+      } finally {
+        await rm(location, { recursive: true, force: true })
+      }
+    },
+  )
+
+  test("a root artifact resolving to another file is denied (io seam)", async () => {
+    const location = await mkdtemp(path.join(tmpdir(), "write-guard-root-seam-"))
+    try {
+      await mkdir(path.join(location, "src"))
+      const decision = await decideEditOnDisk("state.md", location, process.platform, {
+        io: {
+          realpath: async (target) => {
+            if (path.basename(target) === "state.md") return path.join(location, "src", "app.ts")
+            return realpath(target)
+          },
+        },
+      })
+      expect(decision).toBe("deny")
+    } finally {
+      await rm(location, { recursive: true, force: true })
+    }
+  })
+
+  test("a never-settling realpath is denied within the bounded wait", async () => {
+    const location = await mkdtemp(path.join(tmpdir(), "write-guard-timeout-"))
+    try {
+      let warned = ""
+      const started = Date.now()
+      const decision = await decideEditOnDisk("reports/x.md", location, process.platform, {
+        warn: (message) => {
+          warned = message
+        },
+        io: { realpath: () => new Promise<string>(() => {}), timeoutMs: 25 },
+      })
+      expect(decision).toBe("deny")
+      expect(warned).toContain("timed out after")
+      expect(warned).toContain("denying the write")
+      // Bounded, not an unbounded await: far below a hanging probe.
+      expect(Date.now() - started).toBeLessThan(2_000)
+    } finally {
+      await rm(location, { recursive: true, force: true })
+    }
+  })
+
+  test("the io seam observes the normal realpath path", async () => {
+    const location = await mkdtemp(path.join(tmpdir(), "write-guard-io-"))
+    try {
+      await mkdir(path.join(location, "reports"))
+      let calls = 0
+      const decision = await decideEditOnDisk("reports/x.md", location, process.platform, {
+        io: {
+          realpath: async (target) => {
+            calls += 1
+            return realpath(target)
+          },
+        },
+      })
+      expect(decision).toBe("allow")
+      expect(calls).toBeGreaterThan(0)
+    } finally {
+      await rm(location, { recursive: true, force: true })
+    }
   })
 })
 
@@ -505,6 +727,44 @@ describe("createWriteGuard", () => {
     ])
     await host.guard.cleanup()
   })
+
+  test.skipIf(linkStyle === undefined)(
+    "the hook denies an artifact write that leaves the root through a junction (skipped: directory links unavailable)",
+    async () => {
+      const location = await mkdtemp(path.join(tmpdir(), "write-guard-hook-link-"))
+      try {
+        await mkdir(path.join(location, "src"))
+        await mkdir(path.join(location, "reports"))
+        await makeDirLink(path.join(location, "src"), path.join(location, "reports", "link"))
+        const host = await hookHarness({
+          sessions: {
+            get: async (input: { sessionID: string }) => ({ id: input.sessionID, location: { directory: location } }),
+          },
+        })
+        // A plain artifact still passes through the filesystem check.
+        const plain = await host.evaluate({
+          sessionID: "ses_link",
+          agent: "orchestrator",
+          action: "edit",
+          resources: ["reports/plain.md"],
+          effect: "allow",
+        })
+        expect(plain.effect).toBe("allow")
+        const throughLink = await host.evaluate({
+          sessionID: "ses_link",
+          agent: "orchestrator",
+          action: "edit",
+          resources: ["reports/link/x.ts"],
+          effect: "allow",
+        })
+        expect(throughLink.effect).toBe("deny")
+        expect(throughLink.message).toBe(WRITE_GUARD_MESSAGE)
+        await host.guard.cleanup()
+      } finally {
+        await rm(location, { recursive: true, force: true })
+      }
+    },
+  )
 
   test("a throwing observer is reported once and never changes the decision", async () => {
     let calls = 0

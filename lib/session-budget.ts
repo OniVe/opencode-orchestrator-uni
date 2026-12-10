@@ -65,427 +65,155 @@
  * `partial` view.
  */
 import { randomUUID } from "node:crypto"
-import { lstat, mkdir, mkdtemp, readdir, realpath, rm, stat, writeFile } from "node:fs/promises"
+import { realpath, rm } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import path from "node:path"
 import type { Plugin } from "@opencode/plugin"
-import type { Locale } from "../index"
 import type { EventJournal } from "./event-journal"
+import type { Locale } from "./locale"
+import {
+  ADVISORY_TOOLS,
+  classifyHardStopTool,
+  isAbsoluteToolPath,
+  isHardStopWriterTool,
+  toolInputPath,
+} from "./session-budget-hardstop"
+import {
+  boundedDrain,
+  boundedSessionGet,
+  DEFAULT_SESSION_GET_TIMEOUT_MS,
+  mcpServerPrefixes,
+  type SessionGetLike,
+  STREAM_DRAIN_TIMEOUT_MS,
+  sessionCompactor,
+  sessionGetter,
+  TERMINAL_EVENTS,
+} from "./session-budget-host"
+import {
+  AUDIT_HOST_AGENTS,
+  coldMissLimitReached,
+  compactionLimitReached,
+  countChars,
+  DEFAULT_CONFIG,
+  estimateTokens,
+  estimateToolsTokens,
+  type HardStopMode,
+  isProtectedTool,
+  KIT_TOOL_NAMES,
+  normalizeAuditAgent,
+  normalizeToolName,
+  type SessionBudgetConfig,
+  type SessionGuardScope,
+  type SessionOutputMode,
+} from "./session-budget-options"
+import {
+  type CounterStorage,
+  counterStorage,
+  mergePersistedDocuments,
+  mergePersistedIntoState,
+  parsePersistedState,
+  persistedEqual,
+  persistedFromState,
+  SESSION_STATE_KEY_PREFIX,
+  STATE_FLUSH_TIMEOUT_MS,
+  STATE_LOAD_WAIT_MS,
+} from "./session-budget-persist"
+import {
+  applySessionSnapshot,
+  type CompactionSource,
+  emptyCounters,
+  emptyMutableUsage,
+  isPartialUsage,
+  type MutableCounters,
+  parseUsage,
+  recordMessageUsage,
+  recordSessionSnapshot,
+  recordStepUsage,
+  type SessionBudgetCounters,
+  type SessionColdMisses,
+  usageView,
+} from "./session-budget-state"
+import {
+  advisoryText,
+  auditBudgetText,
+  compactionText,
+  costNoteText,
+  hardStopBlockText,
+  hardStopText,
+  reminderText,
+  sessionOutputBlockText,
+  sessionOutputText,
+  stubReadText,
+  tentativeCompactionText,
+} from "./session-budget-text"
+import {
+  assertPrivateRoot,
+  boundSessionDirectories,
+  cappedContent,
+  cappedStub,
+  createPrivateOutputRoot,
+  headOf,
+  registerActiveOutputRoots,
+  removeFileQuietly,
+  sessionOutputDirectory,
+  sweepStaleOutputRoots,
+  type ToolContent,
+  toolResultText,
+  unregisterActiveOutputRoots,
+  wellFormed,
+  writeCappedOutput,
+} from "./session-budget-tool-output"
 import { encodeStorageKeySegment } from "./storage-keys"
 import { withStorageLock } from "./storage-lock"
-import { ARTIFACT_FILE, decideEdit, SOURCE_ROOTS } from "./write-guard"
+import { addSaturated, asRecord, errorMessage, isPathInside } from "./util"
+import { decideEditOnDisk } from "./write-guard"
 
-/**
- * How a reached hard slice budget is handled: `note` keeps the v0.9 behaviour
- * (one system note, tools stay usable); `block` also refuses expensive tool
- * calls until the slice is closed; `handoff` is `block` with a stronger note.
- * `block`/`handoff` are opt-in and degrade to `note` when the host has no
- * `tool.execute.before` hook.
- */
-export type HardStopMode = "note" | "block" | "handoff"
-
-/**
- * How a reached session output budget is handled: `note` queues one system note
- * and keeps every tool usable; `stop` additionally refuses expensive tools
- * through the same `tool.execute.before` policy as the hard stop (`orch_uni.*`,
- * `question` and artifact writes stay available). `stop` is opt-in.
- */
-export type SessionOutputMode = "note" | "stop"
-
-/** Session guard defaults: 150k soft prompt tokens, a 200k hard stop, at most one compaction. */
-export const DEFAULT_SESSION_GUARD = {
-  enabled: true,
-  promptTokensSoft: 150_000,
-  hardPromptTokens: 200_000,
-  maxCompactions: 1,
-  hardStopMode: "note",
-  /** Request one host compaction when the soft band is first crossed; opt-in (no API → note only). */
-  autoCompact: false,
-} as const
-
-/**
- * Tool-output guard defaults: cap read-only text tools at 20k chars (4k head
- * kept), count every completed tool result against a session budget that is off
- * by default (`maxCharsPerSession: 0`), and warn once per protected tool whose
- * output exceeds 50k chars. `grep`/`websearch` are capped by default; `read`,
- * `execute` and `subagent` stay protected and only receive the advisory.
- */
-export const DEFAULT_TOOL_OUTPUT_GUARD = {
-  enabled: true,
-  maxChars: 20_000,
-  headChars: 4_000,
-  maxCharsPerSession: 0,
-  sessionMode: "note",
-  advisoryChars: 50_000,
-  tools: ["shell", "bash", "webfetch", "grep", "websearch"],
-  /**
-   * Sweep roots older than this on setup; `0` disables the sweep. A root
-   * registered by a live instance of this process and a root naming another
-   * live PID are never removed, whatever their age.
-   */
-  tempRootMaxAgeHours: 24,
-} as const
-
-/** Soft auditor budget defaults: one warning at 150 tool calls for the audit pair. */
-export const DEFAULT_AUDIT_BUDGET = {
-  enabled: true,
-  softToolCalls: 150,
-  agents: ["empiric", "invariant"],
-  includeHostAgents: false,
-} as const
-
-/**
- * Host agents the audit budget can opt into with `includeHostAgents`; they are
- * deliberately not in the default list — they are not mechanical auditors.
- */
-export const AUDIT_HOST_AGENTS = ["general", "explore", "fix-runner"] as const
-
-/**
- * Cost telemetry defaults: a cold miss is a prompt with at least 130k fresh
- * tokens (`input + cache.write`), at most 20k cache-read tokens and at least
- * 150k prompt tokens (read + write included). The 130k floor is the effective
- * minimum: with a 150k prompt and at most 20k cache read, fresh tokens cannot
- * be lower. Reaching 3 cold misses or $0.05 of cold-miss spend queues one note.
- */
-export const DEFAULT_COST_GUARD = {
-  enabled: true,
-  coldMissInputTokens: 130_000,
-  coldMissCacheTokens: 20_000,
-  coldMissPromptTokens: 150_000,
-  maxColdMisses: 3,
-  maxColdCostUsd: 0.05,
-} as const
-
-export interface SessionGuardConfig {
-  readonly enabled: boolean
-  readonly promptTokensSoft: number
-  /** Hard slice budget in estimated prompt tokens; `0` disables the stop. */
-  readonly hardPromptTokens: number
-  readonly maxCompactions: number
-  /** `note` (default), `block` or `handoff`; see `readSessionBudgetOptions`. */
-  readonly hardStopMode: HardStopMode
-  /** Request one host compaction when the soft band is first crossed. */
-  readonly autoCompact: boolean
-}
-
-export interface ToolOutputGuardConfig {
-  readonly enabled: boolean
-  readonly maxChars: number
-  readonly headChars: number
-  /**
-   * Cumulative completed-output characters after which the session budget fires;
-   * `0` (default) keeps the budget off. Recommended 2–4 million.
-   */
-  readonly maxCharsPerSession: number
-  /** `note` (default) or `stop` (refuse expensive tools once the budget is reached). */
-  readonly sessionMode: SessionOutputMode
-  /** Advisory threshold for protected tools (`read`/`execute`/`subagent`); `0` disables it. */
-  readonly advisoryChars: number
-  /** Exact normalized names and trailing-`*` prefixes (`browse_*`, `mcp.*`). */
-  readonly tools: readonly string[]
-  /** Setup sweep age for `opencode-tool-output-*` roots; `0` disables the sweep. */
-  readonly tempRootMaxAgeHours: number
-}
-
-export interface AuditBudgetConfig {
-  readonly enabled: boolean
-  readonly softToolCalls: number
-  readonly agents: readonly string[]
-  /** Append `general`/`explore`/`fix-runner` to the effective list (opt-in). */
-  readonly includeHostAgents: boolean
-}
-
-export interface CostGuardConfig {
-  readonly enabled: boolean
-  readonly coldMissInputTokens: number
-  readonly coldMissCacheTokens: number
-  readonly coldMissPromptTokens: number
-  /** Cold-miss count that queues the note; `0` disables this trigger. */
-  readonly maxColdMisses: number
-  /** Cold-miss spend in USD that queues the note; `0` disables this trigger. */
-  readonly maxColdCostUsd: number
-}
-
-export interface SessionBudgetConfig {
-  readonly session: SessionGuardConfig
-  readonly toolOutput: ToolOutputGuardConfig
-  readonly auditBudget: AuditBudgetConfig
-  readonly costGuard: CostGuardConfig
-}
-
-/** Accumulated token usage of one session; `total` is the sum of the five components. */
-export interface SessionUsageTokens {
-  readonly input: number
-  readonly output: number
-  readonly reasoning: number
-  readonly cacheRead: number
-  readonly cacheWrite: number
-  readonly total: number
-}
-
-/** Cold-cache misses observed in one session (diagnostic, never a verdict). */
-export interface SessionColdMisses {
-  readonly count: number
-  readonly inputTokens: number
-  readonly costUsd: number
-}
-
-/** Where the usage aggregate came from: per-step events, a session-level cumulative snapshot, or nothing. */
-export type SessionUsageSource = "none" | "steps" | "session"
-
-/** Per-session usage telemetry collected from assistant step/message events. */
-export interface SessionUsage {
-  /**
-   * `steps` — per-message `message.updated` / `session.step.*` usage;
-   * `session` — a cumulative `session.usage.updated` snapshot or a `session.get`
-   * fallback (no per-message breakdown, so cold-miss detection is unavailable);
-   * `none` — no usage was ever observed.
-   */
-  readonly source: SessionUsageSource
-  /** `true` only when the source exists **and** at least one numeric usage field was seen. */
-  readonly available: boolean
-  /**
-   * `true` while the aggregate may lack cost or token totals: a step/message
-   * snapshot arrived without one of them and no complete session-level snapshot
-   * filled the gap yet. Absence of `cache.read` is tracked separately (cold rule).
-   */
-  readonly partial: boolean
-  readonly costUsd: number
-  readonly tokens: SessionUsageTokens
-  /** `cacheRead / (input + cacheRead)`, `0` without prompt tokens. */
-  readonly cacheHitRate: number
-  /** `costUsd` per 1M total tokens, `0` without tokens. */
-  readonly effectiveUsdPerM: number
-  readonly coldMisses: SessionColdMisses
-}
-
-/** Where compaction counts come from: the event stream, or the legacy hook fallback. */
-export type CompactionSource = "event" | "hook"
-
-/** Counters of one session, as exposed by `tools.orch_uni.session_stats`. */
-export interface SessionBudgetCounters {
-  readonly sessionID: string
-  readonly requests: number
-  readonly promptTokensLast: number
-  readonly promptTokensMax: number
-  readonly promptTokensMedian: number
-  readonly band: number
-  /** The hard slice budget (`sessionGuard.hardPromptTokens`) was reached; the note is one-shot. */
-  readonly budgetStop: boolean
-  /** Confirmed compactions only: `session.compaction.ended` events on an event host. */
-  readonly compactions: number
-  /** Compaction attempts observed through the always-registered hook. */
-  readonly compactionAttempts: number
-  readonly compactionFailures: number
-  readonly compactionSource: CompactionSource
-  readonly reminders: number
-  readonly toolCalls: number
-  readonly outputsCapped: number
-  /** Characters kept out of context by capping (upper estimate; the stub is subtracted). */
-  readonly outputCharsSaved: number
-  /** Same value under the metric name used by new reports (kept for compatibility). */
-  readonly outputCharsSavedEstimate: number
-  /** Characters of every completed tool result in the session (capped or not). */
-  readonly toolOutputChars: number
-  /** Completed output characters by normalized tool name; every called tool has an entry. */
-  readonly toolOutputCharsByTool: Readonly<Record<string, number>>
-  /** Input-argument characters by normalized tool name (0 when the payload carries no input). */
-  readonly toolInputCharsByTool: Readonly<Record<string, number>>
-  /** Advisory notes queued for protected tools (`read`/`execute`/`subagent`). */
-  readonly toolOutputAdvisories: number
-  /** Advisory notes by protected tool name (one per tool per session). */
-  readonly toolOutputAdvisoryByTool: Readonly<Record<string, number>>
-  /** Reads that opened a capped output path (detected through the tool input path). */
-  readonly stubReads: number
-  /** Stub read-backs by the tool whose output was capped. */
-  readonly stubReadByTool: Readonly<Record<string, number>>
-  /** The session output budget was reached under `sessionMode: "stop"` (sticky). */
-  readonly sessionOutputStop: boolean
-  /** Calls refused because of the session output stop. */
-  readonly sessionOutputBlocked: number
-  /** Hard-stop policy refusals (`hardStopMode: "block"|"handoff"`). */
-  readonly blockedTools: number
-  /** `block`/`handoff` calls allowed fail-open because a write path could not be determined. */
-  readonly hardStopUnknown: number
-  /** Host compactions requested by the soft-threshold policy (not confirmed compactions). */
-  readonly compactionRequests: number
-  /** `true` when `input.tools` had an unknown shape and was left out of the estimate. */
-  readonly estimatePartial: boolean
-  /**
-   * Counters that include a stored record from an earlier plugin instance
-   * (`session-state` document). `instanceCount` is the number of distinct
-   * instances that contributed; `partial` means persistence was unavailable or
-   * a read/write failed, so a cross-instance view cannot be guaranteed.
-   */
-  readonly persisted: boolean
-  readonly instanceCount: number
-  readonly partial: boolean
-  /**
-   * This session's in-memory state was evicted from the bounded map and later
-   * re-created: counters that are not persisted (requests, band, tool calls)
-   * start from zero, so the report is partial.
-   */
-  readonly evicted: boolean
-  /** Assistant message snapshots dropped from the bounded per-session dedup window. */
-  readonly evictedMessages: number
-  /** Assistant message snapshots currently tracked (bounded by `limits.memory`). */
-  readonly messagesTracked: number
-  /** Runtime cost-policy warnings emitted for host/kit agents (`#max` outside the allowlist). */
-  readonly costPolicyWarnings: number
-  /** Hook errors plus bounded terminal `session.get` timeouts/failures; a dead event stream is in `guard.streamFailures`. */
-  readonly errors: number
-  /** All tool calls by normalized tool name (namespace stripped, lower-case). */
-  readonly toolCallsByTool: Readonly<Record<string, number>>
-  /** Capped outputs by normalized tool name; every called tool has an entry (possibly 0). */
-  readonly toolOutputsCappedByTool: Readonly<Record<string, number>>
-  /** Cost/cache telemetry from assistant `message.updated` events (zeros until one arrives). */
-  readonly usage: SessionUsage
-}
-
-/** Last cumulative usage snapshot of one assistant message, deduplicated by its id. */
-interface MutableMessageUsage {
-  costUsd: number
-  input: number
-  output: number
-  reasoning: number
-  /** `undefined` until an event carried a finite `cache.read`: absence is not 0 for cold detection. */
-  cacheRead: number | undefined
-  cacheWrite: number
-  /** The message currently satisfies the cold-miss rule. */
-  cold: boolean
-}
-
-/** One parsed cumulative usage snapshot; a field stays `undefined` when it was absent or invalid. */
-interface ParsedUsage {
-  readonly costUsd?: number
-  readonly input?: number
-  readonly output?: number
-  readonly reasoning?: number
-  readonly cacheRead?: number
-  readonly cacheWrite?: number
-}
-
-interface MutableUsage {
-  costUsd: number
-  input: number
-  output: number
-  reasoning: number
-  cacheRead: number
-  cacheWrite: number
-  coldMissCount: number
-  coldMissInputTokens: number
-  coldMissCostUsd: number
-  source: SessionUsageSource
-  /** At least one numeric usage field was observed; an id alone is not usage. */
-  hasNumbers: boolean
-  /** A cost field was observed in some per-message snapshot. */
-  hasCost: boolean
-  /** A token component (input/output/reasoning) was observed in some per-message snapshot. */
-  hasTokens: boolean
-  /** Some per-message snapshot lacked cost or token components. */
-  sawIncomplete: boolean
-  /** A late per-step event arrived after `source` became `session`: refresh at the next terminal. */
-  sessionDirty: boolean
-  /** Last cumulative session-level snapshot (`session.usage.updated`), applied only at terminal. */
-  sessionSnapshot?: ParsedUsage
-  /** Message id → its last cumulative snapshot (repeated events add only the growth). */
-  messages: Map<string, MutableMessageUsage>
-  /** Message ids whose snapshot was evicted from the bounded window (late events are ignored). */
-  retiredMessages: Set<string>
-  /** Number of message snapshots dropped by the bound. */
-  evictedMessages: number
-}
-
-interface MutableCounters {
-  sessionID: string
-  requests: number
-  promptTokensLast: number
-  promptTokensMax: number
-  samples: number[]
-  band: number
-  /** The hard prompt budget was reached; stays true even if the note is not delivered. */
-  budgetStop: boolean
-  /** The hard-stop note already fired for this session (once per session). */
-  hardStopWarned: boolean
-  /** The hard-stop note is waiting for the next context request. */
-  pendingHardStop: boolean
-  compactions: number
-  compactionAttempts: number
-  compactionFailures: number
-  /** Confirmed compactions whose lossy note was not delivered yet. */
-  pendingConfirmed: number
-  /** An attempt is in flight: a terminal event has not arrived yet. */
-  tentative: boolean
-  reminders: number
-  toolCalls: number
-  /** The auditor budget warning already fired for this session (once per session). */
-  auditBudgetWarned: boolean
-  /** The auditor budget warning is waiting for the next context request. */
-  pendingAuditBudget: boolean
-  outputsCapped: number
-  outputCharsSaved: number
-  /** Every completed tool result, capped or not. */
-  toolOutputChars: number
-  toolOutputCharsByTool: Record<string, number>
-  toolInputCharsByTool: Record<string, number>
-  /** Advisory notes queued for protected tools (unique per tool/session). */
-  toolOutputAdvisories: number
-  toolOutputAdvisoryByTool: Record<string, number>
-  stubReads: number
-  stubReadByTool: Record<string, number>
-  /** Capped output path (normalized) → producing tool; bounded insertion order. */
-  cappedOutputPaths: Map<string, string>
-  sessionOutputStop: boolean
-  sessionOutputBlocked: number
-  /** The one-shot session-output note already fired. */
-  sessionOutputNoteWarned: boolean
-  pendingSessionOutputNote: boolean
-  /** Protected tool names whose advisory note is waiting for the next context request. */
-  pendingAdvisoryTools: Set<string>
-  /** The one-shot stub read-back note already fired. */
-  stubReadNoteWarned: boolean
-  pendingStubReadNote: boolean
-  blockedTools: number
-  hardStopUnknown: number
-  compactionRequests: number
-  /** A soft-threshold compaction request was already made for this session. */
-  autoCompactionRequested: boolean
-  /** `input.tools` arrived in an unknown shape and was left out of the estimate. */
-  estimatePartial: boolean
-  /** A stored counter document was merged into this state. */
-  persisted: boolean
-  /** Persistence read/write failed for this session (or the storage API is absent). */
-  partial: boolean
-  /**
-   * A legacy document without the output subset was merged: the session-output
-   * counters before this instance are unknown, and every later document keeps
-   * `outputPersisted: false` so the gap stays visible across reloads.
-   */
-  outputPartial: boolean
-  /** One stored-counter write per session is queued at a time. */
-  persistQueued: boolean
-  /** Distinct plugin instances that contributed to this session's counters. */
-  instances: Set<string>
-  /** Runtime cost-policy warnings already emitted, by agent id. */
-  costPolicyWarnedAgents: Set<string>
-  /** Runtime cost-policy warnings emitted (warning-only; no model is changed). */
-  costPolicyWarnings: number
-  errors: number
-  toolCallsByTool: Record<string, number>
-  toolOutputsCappedByTool: Record<string, number>
-  /** Cost/cache telemetry and the per-message deduplication window. */
-  usage: MutableUsage
-  /** The cold-miss note already fired for this session (once per session). */
-  costNoteWarned: boolean
-  /** The cold-miss note is waiting for the next context request. */
-  pendingCostNote: boolean
-  /** Deduplication window for compaction events (`event.id` / durable position). */
-  seenCompactionEvents: Set<string>
-  /** Last time any hook/event touched this state (LRU order for the map bound). */
-  lastUsed: number
-  /** This state was evicted and re-created: counters before the eviction are gone. */
-  evicted: boolean
-}
+export {
+  classifyHardStopTool,
+  isHardStopArtifactPath,
+  isHardStopWriterTool,
+} from "./session-budget-hardstop"
+export { DEFAULT_SESSION_GET_TIMEOUT_MS } from "./session-budget-host"
+export type {
+  AuditBudgetConfig,
+  CostGuardConfig,
+  HardStopMode,
+  SessionBudgetConfig,
+  SessionGuardConfig,
+  SessionGuardScope,
+  SessionOutputMode,
+  ToolOutputGuardConfig,
+} from "./session-budget-options"
+export {
+  AUDIT_HOST_AGENTS,
+  coldMissLimitReached,
+  compactionLimitReached,
+  DEFAULT_AUDIT_BUDGET,
+  DEFAULT_COST_GUARD,
+  DEFAULT_SESSION_GUARD,
+  DEFAULT_TOOL_OUTPUT_GUARD,
+  estimateTokens,
+  estimateToolsTokens,
+  formatThreshold,
+  readSessionBudgetOptions,
+  safeJson,
+} from "./session-budget-options"
+export { SESSION_STATE_KEY_PREFIX } from "./session-budget-persist"
+export type {
+  CompactionSource,
+  SessionBudgetCounters,
+  SessionColdMisses,
+  SessionUsage,
+  SessionUsageSource,
+  SessionUsageTokens,
+} from "./session-budget-state"
+export type { OutputRootSweepOptions, OutputRootSweepResult } from "./session-budget-tool-output"
+export {
+  DEFAULT_OUTPUT_ROOT_MAX_AGE_MS,
+  OUTPUT_ROOT_PREFIX,
+  sweepStaleOutputRoots,
+  toolResultText,
+} from "./session-budget-tool-output"
 
 /** The guard's live wiring state, as exposed by `tools.orch_uni.session_stats`. */
 export interface SessionBudgetGuard {
@@ -530,6 +258,39 @@ export interface HardStopView {
   readonly enforced: boolean
 }
 
+/** Bound on the sessions one slice aggregation reads (root included). */
+export const MAX_SLICE_MEMBERS = 64
+
+/**
+ * Structural view of the child-session tree. The plugin passes its
+ * `SessionIndex`; the interface lives here (not in `lib/tools`) so the budget
+ * never imports the tools module and the two stay acyclic.
+ */
+export interface SessionTreeLookup {
+  /** Root of the known parent chain; an unknown parent returns the current id. */
+  rootOf(sessionID: string): string
+  /** Known descendants of `root` without the root itself, duplicate-free. */
+  descendantsOf(root: string): string[]
+}
+
+/** Root+descendants budget view of one session, exposed by `session_stats.slice`. */
+export interface SessionSlice {
+  readonly root: string
+  /** Root plus known descendants, at most `MAX_SLICE_MEMBERS` ids. */
+  readonly sessionIDs: readonly string[]
+  /** Members whose counters could not be proven loaded (state missing or `partial`). */
+  readonly unknownMembers: readonly string[]
+  /** `true` when the slice was cut at the cap or at least one member is unknown. */
+  readonly partial: boolean
+  /** Sum of `promptTokensLast` over the loaded members (the value the hard stop compares). */
+  readonly promptTokensLast: number
+  /** Sum of `promptTokensMax` over the loaded members. */
+  readonly promptTokensMax: number
+  /** A loaded member's sticky stop, or the slice total at/above the hard threshold. */
+  readonly budgetStop: boolean
+  readonly scope: SessionGuardScope
+}
+
 /** Read-only view handed to the tools; keeps the hook state private. */
 export interface SessionBudgetReport {
   readonly available: boolean
@@ -542,6 +303,8 @@ export interface SessionBudgetReport {
   readonly hardStop?: () => HardStopView
   readonly autoCompact?: () => { readonly enabled: boolean; readonly available: boolean }
   readonly persistence?: () => { readonly available: boolean }
+  /** Root+descendants budget view; `undefined` without a tree or under `scope: "session"`. */
+  readonly slice?: (sessionID: string) => Promise<SessionSlice | undefined>
   /** Runtime cost policy (warnings only; never changes a model). */
   readonly costPolicy?: CostPolicyView
   /** `true` once any event or hook observed this session; `session.deleted` forgets it. */
@@ -582,6 +345,12 @@ export interface SessionBudgetRuntime {
    * request model uses variant `#max`; the model is never changed.
    */
   readonly costPolicy?: CostPolicyView
+  /**
+   * Child-session tree for slice accounting. The plugin entry passes its one
+   * `SessionIndex`; tests may pass a structural stub. Without it `scope:
+   * "slice"` falls back to the historical per-session budget.
+   */
+  readonly tree?: SessionTreeLookup
   /**
    * Test seam for the in-memory map bounds. Production keeps
    * `DEFAULT_MEMORY_BOUNDS`; a small cap lets a test witness eviction and the
@@ -634,1002 +403,6 @@ export interface SessionBudgetMemory {
   readonly maxSessionDirectories: number
 }
 
-/** A hung terminal `session.get` pauses the event stream for at most this bound (500 ms). */
-export const DEFAULT_SESSION_GET_TIMEOUT_MS = 500
-
-/** Upper bound on waiting for the event task on cleanup (a host may ignore abort). */
-const STREAM_DRAIN_TIMEOUT_MS = 1000
-
-const DEFAULT_CONFIG: SessionBudgetConfig = {
-  session: DEFAULT_SESSION_GUARD,
-  toolOutput: DEFAULT_TOOL_OUTPUT_GUARD,
-  auditBudget: DEFAULT_AUDIT_BUDGET,
-  costGuard: DEFAULT_COST_GUARD,
-}
-
-function asRecord(value: unknown): Record<string, unknown> | undefined {
-  return typeof value === "object" && value !== null && !Array.isArray(value)
-    ? (value as Record<string, unknown>)
-    : undefined
-}
-
-function errorMessage(error: unknown): string {
-  return error instanceof Error ? error.message : String(error)
-}
-
-/**
- * `JSON.stringify` throws on BigInt and cyclic values; `String` throws on a
- * hostile `toString`/`toJSON`. A warning formatter must never be the reason a
- * guard fails to parse its options, so the total form has a last-resort marker.
- */
-export function safeJson(value: unknown): string {
-  try {
-    const text = JSON.stringify(value)
-    if (typeof text === "string") return text
-  } catch {
-    // BigInt, a cycle or a throwing toJSON: try the plain string form.
-  }
-  try {
-    return String(value)
-  } catch {
-    return "[unserializable]"
-  }
-}
-
-function finiteNumber(value: unknown, fallback: number, min: number, where: string, warn: Warn): number {
-  if (value === undefined) return fallback
-  if (typeof value !== "number" || !Number.isFinite(value) || value < min) {
-    warn(`${where}: expected a number >= ${min}, got ${safeJson(value)}, using ${fallback}`)
-    return fallback
-  }
-  return value
-}
-
-function booleanOption(value: unknown, fallback: boolean, where: string, warn: Warn): boolean {
-  if (value === undefined) return fallback
-  if (typeof value !== "boolean") {
-    warn(`${where}: expected a boolean, got ${safeJson(value)}, using ${fallback}`)
-    return fallback
-  }
-  return value
-}
-
-type Warn = (message: string) => void
-
-/** Tools whose full output is part of their contract; capping them breaks work. */
-const PROTECTED_TOOLS: ReadonlySet<string> = new Set([
-  "read",
-  "write",
-  "edit",
-  "patch",
-  "execute",
-  "subagent",
-  "question",
-])
-
-/**
- * The kit's own tools are never capped. Runtime names are namespaced
- * (`orch_uni.session_stats`) and the `orch_uni` prefix is caught by
- * `isProtectedTool`, but a config entry may name the bare segment
- * (`session_stats`); those are refused by segment so the protection cannot be
- * configured away.
- */
-const KIT_TOOL_NAMES: ReadonlySet<string> = new Set([
-  "session_stats",
-  "sessions",
-  "snapshot",
-  "context_lint",
-  "validate_report",
-  "list_tools",
-])
-
-/**
- * Runtime tool names may carry a namespace (`functions.shell`); the guard cares
- * about the tool itself. Normalization strips the namespace, trims and
- * lower-cases, and is applied to both the config list and the runtime name.
- */
-function normalizeToolName(value: string): string {
-  const lower = value.trim().toLowerCase()
-  const dot = lower.lastIndexOf(".")
-  return dot === -1 ? lower : lower.slice(dot + 1)
-}
-
-function isProtectedTool(name: string): boolean {
-  return PROTECTED_TOOLS.has(name) || name.startsWith("orch_uni")
-}
-
-/**
- * Audit agent ids may arrive with the legacy `audit-` prefix and/or the role's
- * `-d` suffix. Both the configured list and the runtime `agent` field go through
- * the same normal form.
- */
-function normalizeAuditAgent(value: string): string {
-  let name = value.trim().toLowerCase()
-  while (name.startsWith("audit-")) name = name.slice("audit-".length)
-  while (name.endsWith("-d")) name = name.slice(0, -"-d".length)
-  return name
-}
-
-/** `options.auditBudget.agents`: a non-empty, normalized, deduplicated list. */
-function readAuditAgents(value: unknown, warn: Warn): readonly string[] | undefined {
-  if (value === undefined) return undefined
-  if (!Array.isArray(value) || !value.every((item) => typeof item === "string")) {
-    warn(
-      `options.auditBudget.agents: expected an array of strings, got ${safeJson(value)}, ` +
-        `using ${DEFAULT_AUDIT_BUDGET.agents.join("|")}`,
-    )
-    return undefined
-  }
-  const agents: string[] = []
-  for (const item of value) {
-    const name = normalizeAuditAgent(item)
-    if (name !== "" && !agents.includes(name)) agents.push(name)
-  }
-  if (agents.length === 0) {
-    warn("options.auditBudget.agents: the list is empty, the audit budget is disabled")
-    return []
-  }
-  return agents
-}
-
-/** `options.sessionGuard.hardStopMode`: one of the documented modes, default `note`. */
-function readHardStopMode(value: unknown, warn: Warn): HardStopMode {
-  if (value === undefined) return DEFAULT_SESSION_GUARD.hardStopMode
-  if (value === "note" || value === "block" || value === "handoff") return value
-  warn(
-    `options.sessionGuard.hardStopMode: expected note|block|handoff, got ${safeJson(value)}, ` +
-      `using ${DEFAULT_SESSION_GUARD.hardStopMode}`,
-  )
-  return DEFAULT_SESSION_GUARD.hardStopMode
-}
-
-/** `options.toolOutputGuard.sessionMode`: `note` (default) or `stop`. */
-function readSessionOutputMode(value: unknown, warn: Warn): SessionOutputMode {
-  if (value === undefined) return DEFAULT_TOOL_OUTPUT_GUARD.sessionMode
-  if (value === "note" || value === "stop") return value
-  warn(
-    `options.toolOutputGuard.sessionMode: expected note|stop, got ${safeJson(value)}, ` +
-      `using ${DEFAULT_TOOL_OUTPUT_GUARD.sessionMode}`,
-  )
-  return DEFAULT_TOOL_OUTPUT_GUARD.sessionMode
-}
-
-/**
- * Normalize one `toolOutputGuard.tools` entry. A trailing `*` marks a prefix
- * pattern (`browse_*`, `mcp.*`) and keeps its literal base — a namespace is not
- * stripped from a prefix, otherwise `mcp.*` would collapse to `*` and match
- * every tool. Exact entries keep the historical namespace stripping
- * (`functions.SHELL` → `shell`). A `*` anywhere but the end is rejected.
- */
-function normalizeToolPattern(value: string): string | undefined {
-  const lower = value.trim().toLowerCase()
-  if (lower === "") return undefined
-  if (lower.includes("*")) {
-    if (!lower.endsWith("*") || lower.indexOf("*") !== lower.length - 1) return undefined
-    const base = lower.slice(0, -1)
-    return base === "" ? undefined : `${base}*`
-  }
-  const name = normalizeToolName(lower)
-  return name === "" ? undefined : name
-}
-
-/**
- * Parse `options.sessionGuard` / `options.toolOutputGuard` / `options.auditBudget`
- * from the plugin entry. Invalid fields are reported and replaced by the
- * defaults; the guard never fails setup because of a typo in the config.
- */
-export function readSessionBudgetOptions(options: unknown, warn: Warn): SessionBudgetConfig {
-  const root = asRecord(options)
-  const sessionRaw = asRecord(root?.sessionGuard)
-  const outputRaw = asRecord(root?.toolOutputGuard)
-  const auditRaw = asRecord(root?.auditBudget)
-  const costRaw = asRecord(root?.costGuard)
-  if (root?.sessionGuard !== undefined && sessionRaw === undefined) {
-    warn("options.sessionGuard: expected an object, ignored")
-  }
-  if (root?.toolOutputGuard !== undefined && outputRaw === undefined) {
-    warn("options.toolOutputGuard: expected an object, ignored")
-  }
-  if (root?.auditBudget !== undefined && auditRaw === undefined) {
-    warn("options.auditBudget: expected an object, ignored")
-  }
-  if (root?.costGuard !== undefined && costRaw === undefined) {
-    warn("options.costGuard: expected an object, ignored")
-  }
-
-  const session: SessionGuardConfig = {
-    enabled: booleanOption(sessionRaw?.enabled, DEFAULT_SESSION_GUARD.enabled, "options.sessionGuard.enabled", warn),
-    promptTokensSoft: finiteNumber(
-      sessionRaw?.promptTokensSoft,
-      DEFAULT_SESSION_GUARD.promptTokensSoft,
-      1000,
-      "options.sessionGuard.promptTokensSoft",
-      warn,
-    ),
-    hardPromptTokens: finiteNumber(
-      sessionRaw?.hardPromptTokens,
-      DEFAULT_SESSION_GUARD.hardPromptTokens,
-      0,
-      "options.sessionGuard.hardPromptTokens",
-      warn,
-    ),
-    maxCompactions: Math.max(
-      0,
-      Math.floor(
-        finiteNumber(
-          sessionRaw?.maxCompactions,
-          DEFAULT_SESSION_GUARD.maxCompactions,
-          0,
-          "options.sessionGuard.maxCompactions",
-          warn,
-        ),
-      ),
-    ),
-    hardStopMode: readHardStopMode(sessionRaw?.hardStopMode, warn),
-    autoCompact: booleanOption(
-      sessionRaw?.autoCompact,
-      DEFAULT_SESSION_GUARD.autoCompact,
-      "options.sessionGuard.autoCompact",
-      warn,
-    ),
-  }
-
-  let tools: readonly string[] = DEFAULT_TOOL_OUTPUT_GUARD.tools
-  if (outputRaw?.tools !== undefined) {
-    if (Array.isArray(outputRaw.tools) && outputRaw.tools.every((item) => typeof item === "string")) {
-      const normalized: string[] = []
-      for (const item of outputRaw.tools) {
-        const full = item.trim().toLowerCase()
-        const pattern = normalizeToolPattern(item)
-        if (pattern === undefined) {
-          if (full !== "") {
-            warn(`options.toolOutputGuard.tools: "${full}" is not a valid tool name or trailing-* prefix, ignored`)
-          }
-          continue
-        }
-        const base = pattern.endsWith("*") ? pattern.slice(0, -1) : pattern
-        if (isProtectedTool(full) || isProtectedTool(base) || isProtectedTool(pattern)) {
-          warn(`options.toolOutputGuard.tools: "${full}" is a protected tool and cannot be capped, ignored`)
-          continue
-        }
-        if (KIT_TOOL_NAMES.has(base) || KIT_TOOL_NAMES.has(pattern)) {
-          warn(`options.toolOutputGuard.tools: "${full}" is a kit tool and cannot be capped, ignored`)
-          continue
-        }
-        if (!normalized.includes(pattern)) normalized.push(pattern)
-      }
-      if (normalized.length === 0) {
-        warn(
-          outputRaw.tools.length === 0
-            ? "options.toolOutputGuard.tools: the list is empty, tool output capping is disabled"
-            : "options.toolOutputGuard.tools: every entry was empty or protected, tool output capping is disabled",
-        )
-      }
-      tools = normalized
-    } else {
-      warn(
-        `options.toolOutputGuard.tools: expected an array of strings, got ${safeJson(outputRaw.tools)}, using ${DEFAULT_TOOL_OUTPUT_GUARD.tools.join("|")}`,
-      )
-    }
-  }
-
-  const maxChars = finiteNumber(
-    outputRaw?.maxChars,
-    DEFAULT_TOOL_OUTPUT_GUARD.maxChars,
-    100,
-    "options.toolOutputGuard.maxChars",
-    warn,
-  )
-  const headChars = finiteNumber(
-    outputRaw?.headChars,
-    DEFAULT_TOOL_OUTPUT_GUARD.headChars,
-    0,
-    "options.toolOutputGuard.headChars",
-    warn,
-  )
-  const maxCharsPerSession = finiteNumber(
-    outputRaw?.maxCharsPerSession,
-    DEFAULT_TOOL_OUTPUT_GUARD.maxCharsPerSession,
-    0,
-    "options.toolOutputGuard.maxCharsPerSession",
-    warn,
-  )
-  const advisoryChars = finiteNumber(
-    outputRaw?.advisoryChars,
-    DEFAULT_TOOL_OUTPUT_GUARD.advisoryChars,
-    0,
-    "options.toolOutputGuard.advisoryChars",
-    warn,
-  )
-  const sessionMode = readSessionOutputMode(outputRaw?.sessionMode, warn)
-  const tempRootMaxAgeHours = Math.min(
-    24 * 365,
-    finiteNumber(
-      outputRaw?.tempRootMaxAgeHours,
-      DEFAULT_TOOL_OUTPUT_GUARD.tempRootMaxAgeHours,
-      0,
-      "options.toolOutputGuard.tempRootMaxAgeHours",
-      warn,
-    ),
-  )
-
-  let auditAgents: readonly string[] = DEFAULT_AUDIT_BUDGET.agents
-  const parsedAgents = readAuditAgents(auditRaw?.agents, warn)
-  if (parsedAgents !== undefined) auditAgents = parsedAgents
-  const includeHostAgents = booleanOption(
-    auditRaw?.includeHostAgents,
-    DEFAULT_AUDIT_BUDGET.includeHostAgents,
-    "options.auditBudget.includeHostAgents",
-    warn,
-  )
-  // An explicit empty list disables the audit budget; `includeHostAgents` must
-  // not resurrect it. Otherwise host agents are appended, never used to replace
-  // the configured auditors.
-  if (includeHostAgents && auditAgents.length > 0) {
-    const expanded = [...auditAgents]
-    for (const id of AUDIT_HOST_AGENTS) {
-      if (!expanded.includes(id)) expanded.push(id)
-    }
-    auditAgents = expanded
-  }
-  const softToolCalls = Math.min(
-    2000,
-    Math.floor(
-      finiteNumber(
-        auditRaw?.softToolCalls,
-        DEFAULT_AUDIT_BUDGET.softToolCalls,
-        20,
-        "options.auditBudget.softToolCalls",
-        warn,
-      ),
-    ),
-  )
-  const auditEnabled =
-    booleanOption(auditRaw?.enabled, DEFAULT_AUDIT_BUDGET.enabled, "options.auditBudget.enabled", warn) &&
-    auditAgents.length > 0
-
-  const costGuard: CostGuardConfig = {
-    enabled: booleanOption(costRaw?.enabled, DEFAULT_COST_GUARD.enabled, "options.costGuard.enabled", warn),
-    coldMissInputTokens: finiteNumber(
-      costRaw?.coldMissInputTokens,
-      DEFAULT_COST_GUARD.coldMissInputTokens,
-      0,
-      "options.costGuard.coldMissInputTokens",
-      warn,
-    ),
-    coldMissCacheTokens: finiteNumber(
-      costRaw?.coldMissCacheTokens,
-      DEFAULT_COST_GUARD.coldMissCacheTokens,
-      0,
-      "options.costGuard.coldMissCacheTokens",
-      warn,
-    ),
-    coldMissPromptTokens: finiteNumber(
-      costRaw?.coldMissPromptTokens,
-      DEFAULT_COST_GUARD.coldMissPromptTokens,
-      0,
-      "options.costGuard.coldMissPromptTokens",
-      warn,
-    ),
-    maxColdMisses: Math.max(
-      0,
-      Math.floor(
-        finiteNumber(
-          costRaw?.maxColdMisses,
-          DEFAULT_COST_GUARD.maxColdMisses,
-          0,
-          "options.costGuard.maxColdMisses",
-          warn,
-        ),
-      ),
-    ),
-    maxColdCostUsd: finiteNumber(
-      costRaw?.maxColdCostUsd,
-      DEFAULT_COST_GUARD.maxColdCostUsd,
-      0,
-      "options.costGuard.maxColdCostUsd",
-      warn,
-    ),
-  }
-
-  return {
-    session,
-    toolOutput: {
-      enabled: booleanOption(
-        outputRaw?.enabled,
-        DEFAULT_TOOL_OUTPUT_GUARD.enabled,
-        "options.toolOutputGuard.enabled",
-        warn,
-      ),
-      maxChars,
-      headChars: Math.min(headChars, maxChars),
-      maxCharsPerSession,
-      sessionMode,
-      advisoryChars,
-      tools,
-      tempRootMaxAgeHours,
-    },
-    auditBudget: {
-      enabled: auditEnabled,
-      softToolCalls,
-      agents: auditAgents,
-      includeHostAgents,
-    },
-    costGuard,
-  }
-}
-
-/** Rough token estimate of any JSON-ish value: text characters / 3.3. */
-export function estimateTokens(value: unknown): number {
-  return Math.round(countChars(value, new Set()) / 3.3)
-}
-
-/**
- * `session.context.tools` estimate. The host contract declares a record of
- * `{description, input}` definitions; a plain object is assumed to be that
- * shape. A missing/`null` field adds nothing; an unknown shape (array, string,
- * number) is left out and reported as `known: false` so the caller can mark the
- * estimate partial instead of failing the request — fail-open by construction.
- */
-export function estimateToolsTokens(value: unknown): { readonly tokens: number; readonly known: boolean } {
-  if (value === undefined || value === null) return { tokens: 0, known: true }
-  if (typeof value !== "object" || Array.isArray(value)) return { tokens: 0, known: false }
-  return { tokens: estimateTokens(value), known: true }
-}
-
-function countChars(value: unknown, seen: Set<object>): number {
-  if (typeof value === "string") return value.length
-  if (typeof value !== "object" || value === null) return 0
-  if (ArrayBuffer.isView(value)) return value.byteLength
-  if (seen.has(value)) return 0
-  seen.add(value)
-  if (Array.isArray(value)) {
-    let total = 0
-    for (const item of value) total += countChars(item, seen)
-    return total
-  }
-  let total = 0
-  for (const item of Object.values(value as Record<string, unknown>)) total += countChars(item, seen)
-  return total
-}
-
-/** Threshold label without rounding: 1000 → `1k`, 1500 → `1.5k`, 150000 → `150k`. */
-export function formatThreshold(value: number): string {
-  if (value < 1000) return String(value)
-  return `${value / 1000}k`
-}
-
-/** `maxCompactions: 0` disables the limit; otherwise the comparison is inclusive. */
-export function compactionLimitReached(config: SessionBudgetConfig, count: number): boolean {
-  return config.session.maxCompactions > 0 && count >= config.session.maxCompactions
-}
-
-/**
- * The cold-miss note fires when either limit is reached; `0` disables that
- * trigger. Reaching the limit is inclusive (`count >= maxColdMisses`), matching
- * `maxCompactions` / `auditBudget.softToolCalls`.
- */
-export function coldMissLimitReached(
-  config: CostGuardConfig,
-  coldMisses: { readonly count: number; readonly costUsd: number },
-): boolean {
-  return (
-    (config.maxColdMisses > 0 && coldMisses.count >= config.maxColdMisses) ||
-    (config.maxColdCostUsd > 0 && coldMisses.costUsd >= config.maxColdCostUsd)
-  )
-}
-
-/** Aggregate counters saturate at `Number.MAX_SAFE_INTEGER` instead of drifting into imprecise floats. */
-const MAX_SAFE_SUM = Number.MAX_SAFE_INTEGER
-
-/** Saturating non-negative add: a hostile huge value can neither overflow nor make the aggregate negative. */
-function addSaturated(current: number, delta: number): number {
-  if (!Number.isFinite(current)) return MAX_SAFE_SUM
-  if (!Number.isFinite(delta)) return current
-  const next = current + delta
-  if (!Number.isFinite(next) || next > MAX_SAFE_SUM) return MAX_SAFE_SUM
-  return next < 0 ? 0 : next
-}
-
-/** A finite non-negative value clamped to the safe integer range, or `0`. */
-function clampSaturated(value: number): number {
-  if (!Number.isFinite(value) || value <= 0) return 0
-  return Math.min(value, MAX_SAFE_SUM)
-}
-
-/** A hostile usage number: a finite non-negative number clamped to MAX_SAFE_SUM, or `undefined` (absent ≠ 0). */
-function optionalUsageNumber(value: unknown): number | undefined {
-  if (typeof value !== "number" || !Number.isFinite(value) || value < 0) return undefined
-  return Math.min(value, MAX_SAFE_SUM)
-}
-
-/** Parse one cumulative usage snapshot (V1 `info`, V2 `data`, or a `session.get` answer). */
-function parseUsage(record: Record<string, unknown> | undefined): ParsedUsage {
-  const tokens = asRecord(record?.tokens)
-  const cache = asRecord(tokens?.cache)
-  return {
-    costUsd: optionalUsageNumber(record?.cost),
-    input: optionalUsageNumber(tokens?.input),
-    output: optionalUsageNumber(tokens?.output),
-    reasoning: optionalUsageNumber(tokens?.reasoning),
-    cacheRead: optionalUsageNumber(cache?.read),
-    cacheWrite: optionalUsageNumber(cache?.write),
-  }
-}
-
-/** At least one numeric usage field: an id alone is not usage, a zero is. */
-function hasUsageNumbers(usage: ParsedUsage | undefined): boolean {
-  return (
-    usage !== undefined &&
-    (usage.costUsd !== undefined ||
-      usage.input !== undefined ||
-      usage.output !== undefined ||
-      usage.reasoning !== undefined ||
-      usage.cacheRead !== undefined ||
-      usage.cacheWrite !== undefined)
-  )
-}
-
-/** A session-level snapshot with both cost and every token component (cache is tracked separately). */
-function isCompleteUsage(usage: ParsedUsage | undefined): boolean {
-  return (
-    usage !== undefined &&
-    usage.costUsd !== undefined &&
-    usage.input !== undefined &&
-    usage.output !== undefined &&
-    usage.reasoning !== undefined
-  )
-}
-
-/** Merge a newer cumulative snapshot into the stored one; an absent field keeps its last value. */
-function mergeSnapshot(previous: ParsedUsage | undefined, next: ParsedUsage): ParsedUsage {
-  return {
-    costUsd: next.costUsd ?? previous?.costUsd,
-    input: next.input ?? previous?.input,
-    output: next.output ?? previous?.output,
-    reasoning: next.reasoning ?? previous?.reasoning,
-    cacheRead: next.cacheRead ?? previous?.cacheRead,
-    cacheWrite: next.cacheWrite ?? previous?.cacheWrite,
-  }
-}
-
-/**
- * One cold miss: a large fresh prompt with a **known** small cache read.
- * `fresh = input + cache.write`, `prompt = input + cache.read + cache.write`;
- * an event without a finite `cache.read` is never a cold miss.
- */
-function isColdMiss(cacheRead: number | undefined, fresh: number, prompt: number, config: CostGuardConfig): boolean {
-  return (
-    cacheRead !== undefined &&
-    fresh >= config.coldMissInputTokens &&
-    cacheRead <= config.coldMissCacheTokens &&
-    prompt >= config.coldMissPromptTokens
-  )
-}
-
-function emptyUsage(): SessionUsage {
-  return {
-    source: "none",
-    available: false,
-    partial: false,
-    costUsd: 0,
-    tokens: { input: 0, output: 0, reasoning: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
-    cacheHitRate: 0,
-    effectiveUsdPerM: 0,
-    coldMisses: { count: 0, inputTokens: 0, costUsd: 0 },
-  }
-}
-
-function emptyMutableUsage(): MutableUsage {
-  return {
-    costUsd: 0,
-    input: 0,
-    output: 0,
-    reasoning: 0,
-    cacheRead: 0,
-    cacheWrite: 0,
-    coldMissCount: 0,
-    coldMissInputTokens: 0,
-    coldMissCostUsd: 0,
-    source: "none",
-    hasNumbers: false,
-    hasCost: false,
-    hasTokens: false,
-    sawIncomplete: false,
-    sessionDirty: false,
-    messages: new Map<string, MutableMessageUsage>(),
-    retiredMessages: new Set<string>(),
-    evictedMessages: 0,
-  }
-}
-
-/** The aggregate may still lack cost or token totals. */
-function isPartialUsage(usage: MutableUsage): boolean {
-  return usage.sawIncomplete || !usage.hasCost || !usage.hasTokens || usage.evictedMessages > 0
-}
-
-/** Read-only view of the mutable aggregate, with derived rates recomputed per call. */
-function usageView(usage: MutableUsage): SessionUsage {
-  let total = addSaturated(0, usage.input)
-  total = addSaturated(total, usage.output)
-  total = addSaturated(total, usage.reasoning)
-  total = addSaturated(total, usage.cacheRead)
-  total = addSaturated(total, usage.cacheWrite)
-  const tokens: SessionUsageTokens = {
-    input: usage.input,
-    output: usage.output,
-    reasoning: usage.reasoning,
-    cacheRead: usage.cacheRead,
-    cacheWrite: usage.cacheWrite,
-    total,
-  }
-  const promptTokens = usage.input + usage.cacheRead
-  const cacheHitRate = promptTokens > 0 ? usage.cacheRead / promptTokens : 0
-  const effectiveUsdPerM = total > 0 ? (usage.costUsd / total) * 1_000_000 : 0
-  return {
-    source: usage.source,
-    available: usage.source !== "none" && usage.hasNumbers,
-    partial: usage.source === "none" ? false : isPartialUsage(usage),
-    costUsd: usage.costUsd,
-    tokens,
-    cacheHitRate: Number.isFinite(cacheHitRate) ? cacheHitRate : 0,
-    effectiveUsdPerM: Number.isFinite(effectiveUsdPerM) ? effectiveUsdPerM : 0,
-    coldMisses: {
-      count: usage.coldMissCount,
-      inputTokens: usage.coldMissInputTokens,
-      costUsd: usage.coldMissCostUsd,
-    },
-  }
-}
-
-/** Queue the one-shot cold-miss note when either configured limit is reached. */
-function triggerCostNote(state: MutableCounters, config: CostGuardConfig): void {
-  if (!config.enabled || state.costNoteWarned) return
-  if (!coldMissLimitReached(config, { count: state.usage.coldMissCount, costUsd: state.usage.coldMissCostUsd })) {
-    return
-  }
-  state.costNoteWarned = true
-  state.pendingCostNote = true
-}
-
-/**
- * Fold one cumulative per-message usage snapshot into the session aggregate.
- *
- * `message.updated` (V1, key `info.id`) and `session.step.ended/failed` (V2, key
- * `assistantMessageID`) arrive several times per message and carry the
- * **cumulative** usage of that message. The guard keeps the component-wise
- * maximum seen for the id and adds only the growth: a repeated snapshot adds
- * nothing, a later larger one adds exactly the delta, and an out-of-order
- * smaller one never subtracts. Cold misses are recomputed for the message's
- * current cumulative snapshot, so the cold aggregate counts each cold message
- * once and follows its growth without double counting.
- *
- * Once a session-level aggregate (`source: "session"`) was applied, per-message
- * events are not added (that aggregate already includes them, and adding more
- * would double count); a numeric late event marks the aggregate dirty so the
- * next terminal refreshes it. A snapshot without cost or without a token
- * component sets `partial`, which a complete session snapshot at a terminal
- * clears. Returns `true` when numeric usage was folded.
- */
-function recordCumulativeMessage(
-  state: MutableCounters,
-  id: string,
-  parsed: ParsedUsage,
-  config: CostGuardConfig,
-  maxMessages: number,
-): boolean {
-  const usage = state.usage
-  const parsedHasNumbers = hasUsageNumbers(parsed)
-  if (usage.source === "session") {
-    // The session aggregate already includes this step; adding it would double
-    // count, but the aggregate is now stale and needs a terminal refresh.
-    if (parsedHasNumbers) usage.sessionDirty = true
-    return false
-  }
-  if (!parsedHasNumbers) return false
-  // A snapshot evicted from the bounded window cannot be re-added: the delta
-  // against its old value is unknown, and adding the full amount would double
-  // count. The fact is already reported through `usage.evictedMessages`/partial.
-  if (usage.retiredMessages.has(id)) return false
-  const eventHasCost = parsed.costUsd !== undefined
-  const eventHasTokens = parsed.input !== undefined || parsed.output !== undefined || parsed.reasoning !== undefined
-  if (eventHasCost) usage.hasCost = true
-  if (eventHasTokens) usage.hasTokens = true
-  if (!eventHasCost || !eventHasTokens) usage.sawIncomplete = true
-  const previous = usage.messages.get(id)
-  if (previous === undefined && usage.messages.size >= maxMessages) {
-    // Drop the oldest snapshot and remember its id: a late redelivery must be
-    // ignored rather than counted from zero.
-    const oldest = usage.messages.keys().next().value
-    if (oldest !== undefined) {
-      usage.messages.delete(oldest)
-      usage.retiredMessages.add(oldest)
-      usage.evictedMessages += 1
-      while (usage.retiredMessages.size > maxMessages) {
-        const retired = usage.retiredMessages.values().next().value
-        if (retired === undefined) break
-        usage.retiredMessages.delete(retired)
-      }
-    }
-  }
-  const snapshot: MutableMessageUsage = {
-    costUsd: Math.max(previous?.costUsd ?? 0, parsed.costUsd ?? 0),
-    input: Math.max(previous?.input ?? 0, parsed.input ?? 0),
-    output: Math.max(previous?.output ?? 0, parsed.output ?? 0),
-    reasoning: Math.max(previous?.reasoning ?? 0, parsed.reasoning ?? 0),
-    cacheRead:
-      parsed.cacheRead === undefined ? previous?.cacheRead : Math.max(previous?.cacheRead ?? 0, parsed.cacheRead),
-    cacheWrite: Math.max(previous?.cacheWrite ?? 0, parsed.cacheWrite ?? 0),
-    cold: false,
-  }
-  usage.costUsd = addSaturated(usage.costUsd, snapshot.costUsd - (previous?.costUsd ?? 0))
-  usage.input = addSaturated(usage.input, snapshot.input - (previous?.input ?? 0))
-  usage.output = addSaturated(usage.output, snapshot.output - (previous?.output ?? 0))
-  usage.reasoning = addSaturated(usage.reasoning, snapshot.reasoning - (previous?.reasoning ?? 0))
-  usage.cacheRead = addSaturated(usage.cacheRead, (snapshot.cacheRead ?? 0) - (previous?.cacheRead ?? 0))
-  usage.cacheWrite = addSaturated(usage.cacheWrite, snapshot.cacheWrite - (previous?.cacheWrite ?? 0))
-
-  const fresh = snapshot.input + snapshot.cacheWrite
-  const prompt = snapshot.input + (snapshot.cacheRead ?? 0) + snapshot.cacheWrite
-  const cold = isColdMiss(snapshot.cacheRead, fresh, prompt, config)
-  const wasCold = previous?.cold === true
-  const previousFresh = previous === undefined ? 0 : previous.input + previous.cacheWrite
-  snapshot.cold = cold
-  if (cold !== wasCold) usage.coldMissCount += cold ? 1 : -1
-  usage.coldMissInputTokens = addSaturated(
-    usage.coldMissInputTokens,
-    (cold ? fresh : 0) - (wasCold ? previousFresh : 0),
-  )
-  usage.coldMissCostUsd = addSaturated(
-    usage.coldMissCostUsd,
-    (cold ? snapshot.costUsd : 0) - (wasCold ? (previous?.costUsd ?? 0) : 0),
-  )
-  usage.messages.set(id, snapshot)
-  usage.hasNumbers = true
-  if (usage.source === "none") usage.source = "steps"
-  triggerCostNote(state, config)
-  return true
-}
-
-/** V1 `message.updated`: assistant info keyed by `info.id`; a user message or a missing id is ignored. */
-function recordMessageUsage(state: MutableCounters, info: unknown, config: CostGuardConfig, maxMessages: number): void {
-  const record = asRecord(info)
-  if (record?.role !== "assistant") return
-  const id = record.id
-  if (typeof id !== "string" || id === "") return
-  recordCumulativeMessage(state, id, parseUsage(record), config, maxMessages)
-}
-
-/** V2 `session.step.ended/failed`: a per-message snapshot keyed by `assistantMessageID`. */
-function recordStepUsage(state: MutableCounters, data: unknown, config: CostGuardConfig, maxMessages: number): void {
-  const record = asRecord(data)
-  const id = record?.assistantMessageID
-  if (typeof id !== "string" || id === "") return
-  recordCumulativeMessage(state, id, parseUsage(record), config, maxMessages)
-}
-
-/**
- * V2 `session.usage.updated`: a **cumulative session aggregate**. It is stored,
- * never added; the terminal handler applies it when no per-step usage was
- * observed. Once the source is already `session`, the new snapshot is applied
- * immediately (component-wise max is safe and late step events are ignored), so
- * `session_stats` does not show a stale cumulative value until the next idle.
- */
-function recordSessionSnapshot(state: MutableCounters, data: unknown): void {
-  const parsed = parseUsage(asRecord(data))
-  // An empty/stale event is not a snapshot: it must not merge the old values
-  // back in and must not clear a dirty flag.
-  if (!hasUsageNumbers(parsed)) return
-  const merged = mergeSnapshot(state.usage.sessionSnapshot, parsed)
-  state.usage.sessionSnapshot = merged
-  if (state.usage.source === "session") {
-    const result = applySessionSnapshot(state.usage, merged)
-    // Only a genuine advance proves the aggregate is fresh; an equal/stale
-    // snapshot leaves the dirty flag for the next terminal.
-    if (result.advanced) state.usage.sessionDirty = false
-  }
-}
-
-/** Result of applying a cumulative session snapshot: whether it applied and whether it grew the aggregate. */
-interface SnapshotApplyResult {
-  readonly applied: boolean
-  readonly advanced: boolean
-}
-
-/**
- * Apply a cumulative session-level snapshot (replacing, never adding) and mark
- * the source `session`. Per-step events observed afterwards are ignored by
- * `recordCumulativeMessage`; cold-miss detection is unavailable for this
- * source because there is no per-message breakdown, while cold misses already
- * detected on steps are retained. `advanced` is true only when cost or a token
- * component grew; callers clear the dirty flag only on a genuine advance.
- */
-function applySessionSnapshot(usage: MutableUsage, snapshot: ParsedUsage | undefined): SnapshotApplyResult {
-  if (!hasUsageNumbers(snapshot)) return { applied: false, advanced: false }
-  const nextCost = Math.max(usage.costUsd, clampSaturated(snapshot?.costUsd ?? 0))
-  const nextInput = Math.max(usage.input, clampSaturated(snapshot?.input ?? 0))
-  const nextOutput = Math.max(usage.output, clampSaturated(snapshot?.output ?? 0))
-  const nextReasoning = Math.max(usage.reasoning, clampSaturated(snapshot?.reasoning ?? 0))
-  const nextCacheRead = Math.max(usage.cacheRead, clampSaturated(snapshot?.cacheRead ?? 0))
-  const nextCacheWrite = Math.max(usage.cacheWrite, clampSaturated(snapshot?.cacheWrite ?? 0))
-  const advanced =
-    nextCost > usage.costUsd ||
-    nextInput > usage.input ||
-    nextOutput > usage.output ||
-    nextReasoning > usage.reasoning ||
-    nextCacheRead > usage.cacheRead ||
-    nextCacheWrite > usage.cacheWrite
-  usage.costUsd = nextCost
-  usage.input = nextInput
-  usage.output = nextOutput
-  usage.reasoning = nextReasoning
-  usage.cacheRead = nextCacheRead
-  usage.cacheWrite = nextCacheWrite
-  if (snapshot?.costUsd !== undefined) usage.hasCost = true
-  if (snapshot?.input !== undefined || snapshot?.output !== undefined || snapshot?.reasoning !== undefined) {
-    usage.hasTokens = true
-  }
-  if (isCompleteUsage(snapshot)) usage.sawIncomplete = false
-  usage.source = "session"
-  usage.hasNumbers = true
-  return { applied: true, advanced }
-}
-
-/** Terminal event names that may finalize session-level usage. */
-const TERMINAL_EVENTS: ReadonlySet<string> = new Set([
-  "session.idle",
-  "session.execution.succeeded",
-  "session.execution.failed",
-  "session.execution.interrupted",
-])
-
-type SessionGetLike = (input: { readonly sessionID: string }) => Promise<unknown>
-
-/** `ctx.session.get` when this build exposes it; a missing API is never fatal. */
-function sessionGetter(ctx: Plugin.Context): SessionGetLike | undefined {
-  const session = (ctx as { session?: unknown }).session
-  if (typeof session !== "object" || session === null) return undefined
-  const get = (session as Record<string, unknown>).get
-  return typeof get === "function" ? (get.bind(session) as SessionGetLike) : undefined
-}
-
-type SessionCompactLike = (input: { readonly sessionID: string }) => Promise<unknown>
-
-/** `ctx.session.compact` when this build exposes it; host compaction is requested, never emulated. */
-function sessionCompactor(ctx: Plugin.Context): SessionCompactLike | undefined {
-  const session = (ctx as { session?: unknown }).session
-  if (typeof session !== "object" || session === null) return undefined
-  const compact = (session as Record<string, unknown>).compact
-  return typeof compact === "function" ? (compact.bind(session) as SessionCompactLike) : undefined
-}
-
-type McpListLike = () => Promise<unknown>
-
-/** Bound on the best-effort MCP server list at setup; a slow catalog must not delay loading. */
-const MCP_LIST_TIMEOUT_MS = 250
-
-/**
- * Normalized MCP server names (`<server>_<tool>` per the host naming rules).
- * The list is best-effort: an absent API, a slow call or a failed call yields
- * `[]`, and the prefix heuristics in `isMcpOrBrowseTool` still catch `mcp*` and
- * `browse*` names.
- */
-async function mcpServerPrefixes(ctx: Plugin.Context, warn: Warn): Promise<string[]> {
-  const mcp = (ctx as { mcp?: unknown }).mcp
-  if (typeof mcp !== "object" || mcp === null) return []
-  const list = (mcp as { list?: unknown }).list
-  if (typeof list !== "function") return []
-  let timer: ReturnType<typeof setTimeout> | undefined
-  let timedOut = false
-  try {
-    const result = await Promise.race([
-      (list as McpListLike).call(mcp),
-      new Promise<undefined>((resolve) => {
-        timer = setTimeout(() => {
-          timedOut = true
-          resolve(undefined)
-        }, MCP_LIST_TIMEOUT_MS) as unknown as ReturnType<typeof setTimeout>
-        ;(timer as { unref?: () => void }).unref?.()
-      }),
-    ])
-    if (timedOut) {
-      warn("hard stop: MCP server list timed out; MCP detection falls back to mcp*/browse* tool names")
-      return []
-    }
-    const data = asRecord(result)?.data
-    if (!Array.isArray(data)) return []
-    const names: string[] = []
-    for (const item of data) {
-      const name = asRecord(item)?.name
-      if (typeof name !== "string" || name === "") continue
-      const normalized = name
-        .trim()
-        .toLowerCase()
-        .replace(/[^a-z0-9_-]/g, "_")
-      if (normalized !== "" && !names.includes(normalized)) names.push(normalized)
-    }
-    return names
-  } catch (error) {
-    warn(
-      `hard stop: cannot list MCP servers (${errorMessage(error)}); ` +
-        "MCP detection falls back to mcp*/browse* tool names",
-    )
-    return []
-  } finally {
-    if (timer !== undefined) clearTimeout(timer)
-  }
-}
-
-type SessionGetOutcome =
-  | { readonly status: "resolved"; readonly info: unknown }
-  | { readonly status: "timeout" }
-  | { readonly status: "aborted" }
-  | { readonly status: "failed" }
-
-/**
- * Race the host `session.get` against a timeout and the guard's abort signal.
- * The pending host promise keeps its own `.then(…, …)` handlers attached, so a
- * rejection arriving after the timeout is consumed instead of becoming an
- * unhandled rejection. The timer is cleared and the abort listener removed on
- * every exit path.
- */
-function boundedSessionGet(
-  get: SessionGetLike,
-  sessionID: string,
-  timeoutMs: number,
-  signal: AbortSignal,
-): Promise<SessionGetOutcome> {
-  return new Promise<SessionGetOutcome>((resolve) => {
-    let settled = false
-    function finish(outcome: SessionGetOutcome): void {
-      if (settled) return
-      settled = true
-      clearTimeout(timer)
-      signal.removeEventListener("abort", onAbort)
-      resolve(outcome)
-    }
-    function onAbort(): void {
-      finish({ status: "aborted" })
-    }
-    const timer: ReturnType<typeof setTimeout> = setTimeout(() => finish({ status: "timeout" }), timeoutMs)
-    const handle = timer as { unref?: () => void }
-    handle.unref?.()
-    if (signal.aborted) {
-      onAbort()
-      return
-    }
-    signal.addEventListener("abort", onAbort, { once: true })
-    try {
-      Promise.resolve(get({ sessionID })).then(
-        (info) => finish({ status: "resolved", info }),
-        () => finish({ status: "failed" }),
-      )
-    } catch {
-      finish({ status: "failed" })
-    }
-  })
-}
-
-/**
- * Wait for `promise` but never longer than `ms`; `cleanup` uses it so a host
- * that ignores abort cannot hang unload.
- */
-async function boundedDrain(promise: Promise<void> | undefined, ms: number): Promise<void> {
-  if (promise === undefined) return
-  let timer: ReturnType<typeof setTimeout> | undefined
-  try {
-    await Promise.race([
-      promise.catch(() => undefined),
-      new Promise<void>((resolve) => {
-        timer = setTimeout(resolve, ms)
-        ;(timer as { unref?: () => void }).unref?.()
-      }),
-    ])
-  } finally {
-    if (timer !== undefined) clearTimeout(timer)
-  }
-}
-
 /**
  * Terminal settlement, fail-open:
  * 1. a complete `source: "session"` aggregate applies the stored snapshot and
@@ -1680,460 +453,6 @@ async function settleTerminalUsage(
   // partial without changing the source or any value. A complete session
   // snapshot above already switched the source and cleared `sawIncomplete`.
   if (usage.source === "steps") usage.sawIncomplete = true
-}
-
-/** One hard-stop note per session; text depends on the configured mode and on real enforcement. */
-function hardStopText(locale: Locale, hardPromptTokens: number, mode: HardStopMode = "note", enforced = false): string {
-  const threshold = formatThreshold(hardPromptTokens)
-  const closing =
-    mode === "handoff"
-      ? locale === "ru"
-        ? "Закрой срез сейчас: handoff/state, фиксация решений и рисков; не начинай новые циклы."
-        : "Close the slice now: write handoff/state, pin decisions and risks; do not start new cycles."
-      : locale === "ru"
-        ? "Останови сбор, запиши handoff/state, верни итог; не начинай новые tool-циклы."
-        : "Stop collecting, write handoff/state, return the result; do not start new tool cycles."
-  const blocked =
-    mode === "note"
-      ? ""
-      : enforced
-        ? locale === "ru"
-          ? " Дорогие инструменты заблокированы; разрешены orch_uni.*, question и запись artifact-путей."
-          : " Expensive tools are blocked; orch_uni.*, question and artifact-path writes remain available."
-        : locale === "ru"
-          ? " Этот хост не умеет блокировать инструменты; стоп зафиксирован, закрой срез."
-          : " This host cannot block tools; the stop is recorded, close the slice."
-  if (locale === "ru") {
-    return `[Гигиена сессии] Жёсткий бюджет среза достигнут (${threshold} токенов): ${closing}${blocked}`
-  }
-  return `[Session hygiene] Hard slice budget reached (${threshold} tokens): ${closing}${blocked}`
-}
-
-/** Refusal text for a hard-stop `block`/`handoff` decision (the tool call is aborted). */
-function hardStopBlockText(locale: Locale, tool: string, mode: HardStopMode): string {
-  if (locale === "ru") {
-    return (
-      `[Гигиена сессии] Жёсткий бюджет среза достигнут (${mode}): вызов "${tool}" заблокирован. ` +
-      "Закрой срез: handoff/state, отчёт/заметки, затем новая сессия. " +
-      "Разрешены orch_uni.*, question и запись artifact-путей (reports/, docs/planning/**, " +
-      "artifact-файлы внутри audit-*/, case-*, risks-*, handoff-*, decisions-*, state.md)."
-    )
-  }
-  return (
-    `[Session hygiene] Hard slice budget reached (${mode}): "${tool}" is blocked. ` +
-    "Close the slice: handoff/state, reports/notes, then a new session. " +
-    "orch_uni.*, question and artifact-path writes remain available (reports/, docs/planning/**, " +
-    "artifact files inside audit-*/, case-*, risks-*, handoff-*, decisions-*, state.md)."
-  )
-}
-
-/** One session-output note: `note` is informational, `stop` says what is blocked. */
-function sessionOutputText(
-  locale: Locale,
-  chars: number,
-  limit: number,
-  mode: SessionOutputMode,
-  enforced: boolean,
-): string {
-  if (locale === "ru") {
-    if (mode === "stop") {
-      const blocked = enforced
-        ? "Дорогие инструменты заблокированы; разрешены orch_uni.*, question и запись artifact-путей."
-        : "Этот хост не умеет блокировать инструменты; стоп зафиксирован, закрой срез."
-      return (
-        `[Гигиена сессии] Бюджет вывода инструментов достигнут (${chars}/${limit} символов). ${blocked} ` +
-        "Закрой срез: handoff/state, отчёт/заметки, затем новая сессия."
-      )
-    }
-    return (
-      `[Гигиена сессии] Вывод инструментов за сессию достиг ${chars} символов (лимит ${limit}). ` +
-      "Батчинг, длинный вывод — в файл, используй limit/offset; для широкого сбора начни новую сессию."
-    )
-  }
-  if (mode === "stop") {
-    const blocked = enforced
-      ? "Expensive tools are blocked; orch_uni.*, question and artifact-path writes remain available."
-      : "This host cannot block tools; the stop is recorded, close the slice."
-    return (
-      `[Session hygiene] Session output budget reached (${chars}/${limit} chars). ${blocked} ` +
-      "Close the slice: handoff/state, reports/notes, then a new session."
-    )
-  }
-  return (
-    `[Session hygiene] Tool output this session reached ${chars} chars (limit ${limit}). ` +
-    "Batch, redirect long output to files, use limit/offset; start a new session for broad collection."
-  )
-}
-
-/** Refusal text for a session-output `stop` decision (the tool call is aborted). */
-function sessionOutputBlockText(locale: Locale, tool: string): string {
-  if (locale === "ru") {
-    return (
-      `[Гигиена сессии] Бюджет вывода инструментов достигнут (stop): вызов "${tool}" заблокирован. ` +
-      "Закрой срез: handoff/state, отчёт/заметки, затем новая сессия. " +
-      "Разрешены orch_uni.*, question и запись artifact-путей."
-    )
-  }
-  return (
-    `[Session hygiene] Session output budget reached (stop): "${tool}" is blocked. ` +
-    "Close the slice: handoff/state, reports/notes, then a new session. " +
-    "orch_uni.*, question and artifact-path writes remain available."
-  )
-}
-
-/** Advisory text for a protected tool; the output is measured, never capped. */
-function advisoryText(locale: Locale, tool: string, chars: number, limit: number): string {
-  if (locale === "ru") {
-    return (
-      `[Вывод инструмента] "${tool}": суммарно ${chars} символов (advisory ${limit}). ` +
-      "Используй limit/offset или более узкую цель; вывод не урезан, но остаётся в контексте и тарифицируется."
-    )
-  }
-  return (
-    `[Tool output] "${tool}" totals ${chars} chars (advisory ${limit}). ` +
-    "Use limit/offset or a narrower target; the output is not capped, but it stays in context and is billed."
-  )
-}
-
-/** One-shot note: a capped full output was opened back through `read`. */
-function stubReadText(locale: Locale, reads: number, byTool: string): string {
-  if (locale === "ru") {
-    return (
-      `[Вывод инструмента] Полный вывод, урезанный в контексте, прочитан обратно (${reads}; источник: ${byTool}). ` +
-      "Не перечитывай cap-файл целиком: используй limit/offset или исходный инструмент с фильтром."
-    )
-  }
-  return (
-    `[Tool output] A capped output was read back in full (${reads}; source: ${byTool}). ` +
-    "Do not re-read the whole cap file: use limit/offset or the original tool with a filter."
-  )
-}
-
-/** Tools whose large outputs only get an advisory (their contract forbids capping). */
-const ADVISORY_TOOLS: ReadonlySet<string> = new Set(["read", "execute", "subagent"])
-
-/** Tools refused under `hardStopMode: "block"|"handoff"` (normalized names). */
-const HARD_STOP_TOOLS: ReadonlySet<string> = new Set(["shell", "bash", "read", "execute", "subagent"])
-
-/** Write-like tools whose path may still be an allowed artifact. */
-const HARD_STOP_WRITERS: ReadonlySet<string> = new Set(["write", "edit", "patch", "apply_patch"])
-
-/** `apply_patch` carries the destination inside the patch text: never inspectable, always refused. */
-const HARD_STOP_PATCH_TOOL = "apply_patch"
-
-/** Input keys that carry a write destination in the host builds seen so far. */
-const TOOL_PATH_KEYS = [
-  "filePath",
-  "file_path",
-  "filepath",
-  "path",
-  "filename",
-  "file",
-  "target",
-  "destination",
-] as const
-
-interface HardStopDecision {
-  readonly action: "allow" | "block"
-  /** Normalized tool name for diagnostics. */
-  readonly tool: string
-  /** A write-like call without a determinable path: allowed fail-open, counted. */
-  readonly unknownPath: boolean
-}
-
-/** First non-empty path-like string in a tool input; `undefined` when the shape is unknown. */
-function toolInputPath(input: unknown): string | undefined {
-  const record = asRecord(input)
-  if (record === undefined) return undefined
-  for (const key of TOOL_PATH_KEYS) {
-    const value = record[key]
-    if (typeof value === "string" && value.trim() !== "") return value
-  }
-  return undefined
-}
-
-/**
- * `true` when `candidate` is one of the artifact paths the agent needs for a
- * handoff. The decision reuses the write guard's path rules, so the hard stop
- * and the orchestrator's artifact-only edit contract cannot drift (reports,
- * planning Markdown under docs, `audit-*` locations, root case/risks/handoff/
- * decisions/state files, Windows case/trailing-dot folding).
- */
-export function isHardStopArtifactPath(candidate: string, locationDirectory: string): boolean {
-  const raw = candidate.trim()
-  if (raw === "") return false
-  return decideEdit(raw, locationDirectory) === "allow"
-}
-
-/** MCP/browse tool names are expensive: any external resource call is refused. */
-function isMcpOrBrowseTool(raw: string, normalized: string, mcpServers: readonly string[] = []): boolean {
-  if (normalized === "browse" || normalized.startsWith("browse_") || normalized.startsWith("browse.")) return true
-  if (raw === "browse" || raw.startsWith("browse_") || raw.startsWith("browse.")) return true
-  if (raw.startsWith("mcp.") || raw.startsWith("mcp_") || raw.startsWith("mcp__")) return true
-  if (raw.includes("__mcp__") || raw.includes(".mcp.")) return true
-  // OpenCode names an MCP tool `<server>_<tool>` (characters outside
-  // [A-Za-z0-9_-] are normalized to `_`); a configured server prefix catches
-  // names that do not carry `mcp` themselves.
-  return mcpServers.some((server) => server !== "" && raw.startsWith(`${server}_`))
-}
-
-/** `true` for write-like tools whose destination decides allow vs block under a hard stop. */
-export function isHardStopWriterTool(tool: string): boolean {
-  return HARD_STOP_WRITERS.has(normalizeToolName(tool.trim().toLowerCase()))
-}
-
-/**
- * Classify one tool call for the hard-stop policy. Kit tools, `question` and
- * artifact writes stay available so the agent can close the slice; expensive
- * local tools and every MCP/browse call are refused. Every other tool that
- * carries a path-like input is treated as a writer (fail-closed): the path must
- * be an artifact path. `apply_patch` cannot expose its destination and is
- * refused; the handoff goes through `write`. A write-like call whose path cannot
- * be determined at all is allowed fail-open and marked `unknownPath` (never
- * silently blocked).
- *
- * `locationKnown: false` means the bounded `session.get` location lookup failed
- * (moved/unreadable session): an absolute path is then checked by artifact shape
- * only and marked `unknownPath` (fail-open, counted in `hardStopUnknown`), so a
- * handoff in the moved location is not blocked by a lookup failure. Without the
- * session location only an artifact **location** qualifies (`reports/`,
- * `audit-*`, `docs/planning/*.md`) or an artifact file at the root of the
- * fallback location; `..` segments and artifact file names elsewhere are
- * refused because their location cannot be proven.
- */
-export function classifyHardStopTool(
-  tool: string,
-  input: unknown,
-  locationDirectory: string,
-  mcpServers: readonly string[] = [],
-  locationKnown = true,
-): HardStopDecision {
-  const raw = tool.trim().toLowerCase()
-  const name = normalizeToolName(raw)
-  if (raw.startsWith("orch_uni") || name.startsWith("orch_uni")) {
-    return { action: "allow", tool: name, unknownPath: false }
-  }
-  if (raw === "question" || name === "question") return { action: "allow", tool: name, unknownPath: false }
-  if (name === HARD_STOP_PATCH_TOOL) return { action: "block", tool: name, unknownPath: false }
-  const candidate = toolInputPath(input)
-  if (HARD_STOP_WRITERS.has(name)) {
-    if (candidate === undefined) return { action: "allow", tool: name, unknownPath: true }
-    return { tool: name, ...hardStopPathDecision(candidate, locationDirectory, locationKnown) }
-  }
-  if (HARD_STOP_TOOLS.has(name)) return { action: "block", tool: name, unknownPath: false }
-  if (isMcpOrBrowseTool(raw, name, mcpServers)) return { action: "block", tool: name, unknownPath: false }
-  // Unknown tools are not trusted to be read-only: a path-bearing call is a
-  // write-like candidate for the artifact gate (fail-closed); without a path the
-  // old fail-open allow stands.
-  if (candidate !== undefined) {
-    return { tool: name, ...hardStopPathDecision(candidate, locationDirectory, locationKnown) }
-  }
-  return { action: "allow", tool: name, unknownPath: false }
-}
-
-/** POSIX root or a Windows drive path (mirrors the write guard's `isAbsolute`). */
-function isAbsoluteToolPath(candidate: string): boolean {
-  const normalized = candidate.replaceAll("\\", "/")
-  return normalized.startsWith("/") || /^[A-Za-z]:\//.test(normalized)
-}
-
-/** Windows drops trailing dots/spaces from a path component before the filesystem resolves it. */
-function trimToolSegment(segment: string): string {
-  return process.platform === "win32" ? segment.replace(/[. ]+$/, "") : segment
-}
-
-/**
- * Artifact shape of an absolute path outside the fallback location (a moved or
- * otherwise untrusted session). The decision follows the write guard's
- * precedence, because the hard stop and the edit contract must not disagree:
- * the first root decides — `reports/` allows the whole subtree, `docs` +
- * `planning` + a final `.md` allows, and any source root refuses even when an
- * artifact directory follows (`src/reports/x`). Below no root, only an artifact
- * file name (`case-*`, `risks-*`, `handoff-*`, `decisions-*`, `state.md`) inside
- * an `audit-*` **directory** qualifies: `audit-notes.md`, `audit-secret.ts` and
- * `audit-1/x.md` are not artifacts. An exact `..` segment is refused outright.
- * Windows trailing dots/spaces are folded before the scan (`src./reports/x` is
- * a source path); a `.. `-style segment is dropped, not treated as a parent
- * link, because the host does not resolve it into one.
- */
-function artifactShapeDecision(normalized: string): boolean {
-  const segments: string[] = []
-  for (const raw of normalized.split("/")) {
-    if (raw === "" || raw === ".") continue
-    const part = trimToolSegment(raw)
-    if (part === "" || part === ".") continue
-    segments.push(part)
-  }
-  const last = segments.at(-1)
-  if (last === undefined) return false
-  for (let index = 0; index < segments.length; index += 1) {
-    const segment = segments[index]!.toLowerCase()
-    if (segment === "reports") return true
-    if (segment === "docs") {
-      return segments[index + 1]?.toLowerCase() === "planning" && last.toLowerCase().endsWith(".md")
-    }
-    if (SOURCE_ROOTS.has(segment)) return false
-  }
-  const inAuditDirectory = segments.slice(0, -1).some((segment) => segment.toLowerCase().startsWith("audit-"))
-  return inAuditDirectory && ARTIFACT_FILE.test(last.toLowerCase())
-}
-
-/**
- * Artifact shape of an absolute path without a trusted session location (the
- * lookup failed and the setup location is the fallback).
- *
- * A candidate inside the fallback location is the write guard's own boundary:
- * the exact `decideEdit` contract decides there, so `reports/handoff.md` stays
- * writable even when the fallback path itself contains `src`
- * (`D:/src/myproject/reports/handoff.md`), while `src/reports/x` is refused. An
- * artifact file at the root of the fallback location (`state.md`) is allowed by
- * the same contract. A path outside it (a moved session) is checked by shape
- * only (`artifactShapeDecision`). A `..` segment is refused outright:
- * `reports/../src/x.ts` names a source file while carrying an artifact
- * directory in front. This is the fail-open branch for a moved session: the
- * write guard still applies its own boundary, and the degraded allow is counted
- * in `hardStopUnknown`.
- */
-function isArtifactShapedAbsolutePath(candidate: string, locationDirectory: string): boolean {
-  const normalized = candidate.replaceAll("\\", "/")
-  if (normalized.split("/").includes("..")) return false
-  // The fallback location is the trusted boundary: inside it the write guard's
-  // exact contract applies (`reports/**` allowed, `src/reports/**` refused).
-  if (isInside(locationDirectory, candidate)) return isHardStopArtifactPath(candidate, locationDirectory)
-  if (artifactShapeDecision(normalized)) return true
-  // No artifact shape: a bare artifact file elsewhere (`src/state.md`, an
-  // external `state.md`) says nothing about its directory; the write guard's
-  // boundary decides and denies a path outside the fallback location.
-  return isHardStopArtifactPath(candidate, locationDirectory)
-}
-
-/** Path decision shared by known writers and path-bearing unknown tools. */
-function hardStopPathDecision(
-  candidate: string,
-  locationDirectory: string,
-  locationKnown: boolean,
-): Pick<HardStopDecision, "action" | "unknownPath"> {
-  if (!locationKnown && isAbsoluteToolPath(candidate)) {
-    return isArtifactShapedAbsolutePath(candidate, locationDirectory)
-      ? { action: "allow", unknownPath: true }
-      : { action: "block", unknownPath: false }
-  }
-  return { action: isHardStopArtifactPath(candidate, locationDirectory) ? "allow" : "block", unknownPath: false }
-}
-
-/** One cost note per session; count and spend only, no prompt text or paths. */
-function costNoteText(locale: Locale, coldMisses: SessionColdMisses): string {
-  const usd = coldMisses.costUsd.toFixed(4)
-  if (locale === "ru") {
-    return (
-      `[Стоимость] Холодный кэш на большом промпте: промахов ${coldMisses.count}, $${usd}. ` +
-      "Закрой срез по handoff/state и начни новую сессию; не переигрывай всю историю."
-    )
-  }
-  return (
-    `[Cost] Cold cache on a large prompt: ${coldMisses.count} misses, $${usd}. ` +
-    "Close the slice via handoff/state and start a new session; do not replay the whole history."
-  )
-}
-
-function reminderText(locale: Locale, band: number, config: SessionBudgetConfig): string {
-  const threshold = formatThreshold(config.session.promptTokensSoft)
-  const max = config.toolOutput.maxChars
-  if (locale === "ru") {
-    return (
-      `[Гигиена сессии] Оценка контекста выше бюджета (уровень ${band}×${threshold} токенов). ` +
-      "Закрой срез сейчас: handoff по session-discipline.md → коммит → новая сессия. " +
-      `Батчинг: ≥3 независимых команд за ход; вывод больше ${max} символов — в файл.`
-    )
-  }
-  return (
-    `[Session hygiene] Estimated context is above the budget (level ${band}×${threshold} tokens). ` +
-    "Close the slice now: handoff per session-discipline.md → commit → new session. " +
-    `Batch: ≥3 independent commands per turn; output over ${max} chars → file.`
-  )
-}
-
-function compactionText(locale: Locale, count: number, config: SessionBudgetConfig): string {
-  const max = config.session.maxCompactions
-  const over = max > 0 && count >= max
-  if (locale === "ru") {
-    return (
-      `[Гигиена сессии] Компакция #${count} (${max > 0 ? `лимит ${max}` : "лимит отключён"}). Компакция lossy: ` +
-      `зафиксируй решения, риски и следующий шаг в handoff; ` +
-      `не полагайся на пересказ.${over ? " Лимит исчерпан — новая сессия обязательна." : ""}`
-    )
-  }
-  return (
-    `[Session hygiene] Compaction #${count} (${max > 0 ? `limit ${max}` : "limit disabled"}). Compaction is lossy: ` +
-    `pin decisions, risks and the next step ` +
-    `to the handoff; do not trust the summary.${over ? " Limit reached — start a new session." : ""}`
-  )
-}
-
-/**
- * A compaction attempt was observed through the always-registered hook, but no
- * terminal event has confirmed or failed it yet. The text deliberately names no
- * compaction number and no limit: only a confirmed compaction may do that.
- */
-function tentativeCompactionText(locale: Locale): string {
-  if (locale === "ru") {
-    return (
-      "[Гигиена сессии] Попытка компакции, подтверждение ожидается. " +
-      "Зафиксируй решения, риски и следующий шаг в handoff — не полагайся на пересказ."
-    )
-  }
-  return (
-    "[Session hygiene] Compaction attempt in progress, confirmation pending. " +
-    "Pin decisions, risks and the next step to the handoff; do not trust the summary."
-  )
-}
-
-/** One soft-budget note per auditor session; the text stays under 300 characters. */
-function auditBudgetText(locale: Locale, toolCalls: number, softToolCalls: number): string {
-  if (locale === "ru") {
-    return (
-      `[Бюджет аудита] ${toolCalls} tool-вызовов (мягкий лимит ${softToolCalls}). ` +
-      "Останови сбор, зафиксируй not_verified по непокрытым пунктам и сдай SGR."
-    )
-  }
-  return (
-    `[Audit budget] ${toolCalls} tool calls (soft limit ${softToolCalls}). ` +
-    "Stop collecting, mark uncovered items as not_verified and submit the SGR."
-  )
-}
-
-interface ToolContentText {
-  readonly type: "text"
-  readonly text: string
-}
-
-interface ToolContentFile {
-  readonly type: "file"
-  readonly uri: string
-  readonly mime: string
-  readonly name?: string
-}
-
-type ToolContent = ToolContentText | ToolContentFile
-
-/** Model-facing text of a tool result: a string or the text parts of an array. */
-export function toolResultText(content: string | ReadonlyArray<ToolContent> | undefined): string {
-  if (typeof content === "string") return content
-  if (!Array.isArray(content)) return ""
-  return content
-    .filter((part): part is ToolContentText => part.type === "text")
-    .map((part) => part.text)
-    .join("\n")
-}
-
-/** Replace the model-facing text, keeping file parts (images, attachments) intact. */
-function cappedContent(
-  content: string | ReadonlyArray<ToolContent>,
-  stub: string,
-): string | ReadonlyArray<ToolContent> {
-  if (typeof content === "string") return stub
-  const files = content.filter((part): part is ToolContentFile => part.type === "file")
-  return [{ type: "text", text: stub }, ...files]
 }
 
 /**
@@ -2194,742 +513,6 @@ function cappedPathReadBack(state: MutableCounters, input: unknown): string | un
   } catch {
     return undefined
   }
-}
-
-/**
- * Prefix of the private root; `mkdtemp` appends its own random suffix. The PID
- * is part of the name so a sweep can tell a live process from a crashed one.
- */
-export const OUTPUT_ROOT_PREFIX = "opencode-tool-output-"
-
-/** Default setup sweep age: roots older than 24 hours and owned by a dead instance. */
-export const DEFAULT_OUTPUT_ROOT_MAX_AGE_MS = 24 * 60 * 60 * 1000
-
-/** Platform-folded absolute key of one private root (registry and sweep compare it). */
-function outputRootKey(root: string): string {
-  const resolved = path.resolve(root)
-  return process.platform === "win32" ? resolved.toLowerCase() : resolved
-}
-
-/**
- * Roots created by live plugin instances **in this process**. A PID cannot tell
- * two instances of the same process apart (independent locations each get their
- * own instance), so the sweep consults this registry: a root stays while its
- * instance is live, and cleanup unregisters it. Without the registry a 24h-old
- * root of a second live instance would be swept as a leftover.
- */
-const ACTIVE_OUTPUT_ROOTS = new Set<string>()
-
-/** Register the roots of a live instance; returns the keys cleanup must unregister. */
-function registerActiveOutputRoots(...roots: readonly string[]): string[] {
-  const keys: string[] = []
-  for (const root of roots) {
-    const key = outputRootKey(root)
-    ACTIVE_OUTPUT_ROOTS.add(key)
-    keys.push(key)
-  }
-  return keys
-}
-
-function unregisterActiveOutputRoots(keys: readonly string[]): void {
-  for (const key of keys) ACTIVE_OUTPUT_ROOTS.delete(key)
-}
-
-/** Summary of one setup sweep; paths are bare names inside `os.tmpdir()`. */
-export interface OutputRootSweepResult {
-  readonly scanned: number
-  readonly removed: readonly string[]
-  readonly kept: number
-  readonly failed: readonly string[]
-  /** Set when the temp directory itself could not be listed. */
-  readonly readError?: string
-}
-
-export interface OutputRootSweepOptions {
-  /** Directory to scan; defaults to `os.tmpdir()`. */
-  readonly directory?: string
-  /** Root just created by this instance; never removed. */
-  readonly currentRoot?: string
-  /** Age above which an unowned root is stale; `0` disables the sweep. */
-  readonly maxAgeMs?: number
-  /** Clock seam for tests. */
-  readonly now?: number
-  /** Liveness seam for tests; production uses `process.kill(pid, 0)`. */
-  readonly isProcessAlive?: (pid: number) => boolean
-}
-
-/** PID encoded in a root name (`opencode-tool-output-<pid>-<random>`), if any. */
-function outputRootPid(name: string): number | undefined {
-  const match = /^opencode-tool-output-(\d+)-/.exec(name)
-  if (match === null) return undefined
-  const pid = Number(match[1])
-  return Number.isSafeInteger(pid) && pid > 0 ? pid : undefined
-}
-
-/**
- * `process.kill(pid, 0)` is the portable liveness probe on POSIX and Windows.
- * `EPERM` means the process exists but is not signalable by us: treat it as live
- * (a later sweep must not delete its root).
- */
-function isProcessAlive(pid: number): boolean {
-  try {
-    process.kill(pid, 0)
-    return true
-  } catch (error) {
-    return (error as NodeJS.ErrnoException).code === "EPERM"
-  }
-}
-
-/**
- * Remove stale private roots at setup. Only direct children of `os.tmpdir()`
- * whose name starts with `opencode-tool-output-` are considered; symlinks and
- * junctions are skipped (never dereferenced), a root owned by another live PID is
- * kept whatever its age, and a root registered by a live instance of this
- * process (the current one included) is always kept. A root carrying this
- * process's PID but not registered as active is a leftover of an earlier
- * instance: it is swept once it is older than the limit (the same rule as any
- * other dead owner). Failures are reported per name, never thrown: a leftover
- * temp directory must not break setup.
- */
-export async function sweepStaleOutputRoots(options: OutputRootSweepOptions = {}): Promise<OutputRootSweepResult> {
-  const maxAgeMs = options.maxAgeMs ?? DEFAULT_OUTPUT_ROOT_MAX_AGE_MS
-  if (!Number.isFinite(maxAgeMs) || maxAgeMs <= 0) return { scanned: 0, removed: [], kept: 0, failed: [] }
-  const directory = options.directory ?? tmpdir()
-  const now = options.now ?? Date.now()
-  const alive = options.isProcessAlive ?? isProcessAlive
-  const current = options.currentRoot === undefined ? undefined : path.resolve(options.currentRoot)
-  const removed: string[] = []
-  const failed: string[] = []
-  let scanned = 0
-  let kept = 0
-
-  const entries = await readdir(directory, { withFileTypes: true }).catch((error: unknown) => error)
-  if (!Array.isArray(entries)) {
-    // A missing/unreadable temp directory is not a setup failure; the caller
-    // reports it as a warning.
-    return { scanned, removed, kept, failed, readError: errorMessage(entries) }
-  }
-
-  for (const entry of entries) {
-    if (!entry.name.startsWith(OUTPUT_ROOT_PREFIX) || entry.name === "opencode-tool-output") continue
-    const candidate = path.join(directory, entry.name)
-    const candidateKey = outputRootKey(candidate)
-    if (current !== undefined && candidateKey === outputRootKey(current)) {
-      kept += 1
-      continue
-    }
-    // A root registered by a live instance of this process (another location's
-    // plugin instance may be old and idle) is kept; same-PID alone cannot stand
-    // in for that, because independent instances share the PID.
-    if (ACTIVE_OUTPUT_ROOTS.has(candidateKey)) {
-      kept += 1
-      continue
-    }
-    // A live foreign PID owns the root; PID reuse can only delay a sweep, never
-    // delete a live root. A same-PID root that is not registered is a leftover
-    // of an earlier instance and follows the age rule below (otherwise a stale
-    // same-PID root would survive every sweep, contradicting the docs).
-    const pid = outputRootPid(entry.name)
-    if (pid !== undefined && pid !== process.pid && alive(pid)) {
-      kept += 1
-      continue
-    }
-    scanned += 1
-    let info: Awaited<ReturnType<typeof lstat>>
-    try {
-      info = await lstat(candidate)
-    } catch {
-      // Raced with another sweep/unload: nothing left to do.
-      continue
-    }
-    // Never follow a link: a junction/symlink planted under the prefix could
-    // point at user data. Only a real directory older than the limit is removed.
-    if (info.isSymbolicLink() || !info.isDirectory()) {
-      kept += 1
-      continue
-    }
-    if (now - info.mtimeMs < maxAgeMs) {
-      kept += 1
-      continue
-    }
-    try {
-      // Re-check just before removal; `rm` on a symlink removes the link, not
-      // its target, but a directory swapped in after the first check is still
-      // refused.
-      const confirmed = await lstat(candidate)
-      if (confirmed.isSymbolicLink() || !confirmed.isDirectory()) {
-        kept += 1
-        continue
-      }
-      await rm(candidate, { recursive: true, force: true })
-      removed.push(entry.name)
-    } catch {
-      failed.push(entry.name)
-    }
-  }
-  return { scanned, removed, kept, failed }
-}
-
-/**
- * One path inside the root? `path.relative` also catches `..` escapes.
- */
-function isInside(root: string, target: string): boolean {
-  const relative = path.relative(root, target)
-  return relative === "" || (!relative.startsWith("..") && !path.isAbsolute(relative))
-}
-
-function emptyCounters(sessionID: string, source: CompactionSource): SessionBudgetCounters {
-  return {
-    sessionID,
-    requests: 0,
-    promptTokensLast: 0,
-    promptTokensMax: 0,
-    promptTokensMedian: 0,
-    band: 0,
-    budgetStop: false,
-    compactions: 0,
-    compactionAttempts: 0,
-    compactionFailures: 0,
-    compactionSource: source,
-    reminders: 0,
-    toolCalls: 0,
-    outputsCapped: 0,
-    outputCharsSaved: 0,
-    outputCharsSavedEstimate: 0,
-    toolOutputChars: 0,
-    toolOutputCharsByTool: {},
-    toolInputCharsByTool: {},
-    toolOutputAdvisories: 0,
-    toolOutputAdvisoryByTool: {},
-    stubReads: 0,
-    stubReadByTool: {},
-    sessionOutputStop: false,
-    sessionOutputBlocked: 0,
-    blockedTools: 0,
-    hardStopUnknown: 0,
-    compactionRequests: 0,
-    estimatePartial: false,
-    persisted: false,
-    instanceCount: 0,
-    partial: false,
-    evicted: false,
-    evictedMessages: 0,
-    messagesTracked: 0,
-    costPolicyWarnings: 0,
-    errors: 0,
-    toolCallsByTool: {},
-    toolOutputsCappedByTool: {},
-    usage: emptyUsage(),
-  }
-}
-
-/** Storage key of one session's persisted counters; the session id is encoded as one path-safe segment. */
-export const SESSION_STATE_KEY_PREFIX = "orchestrator.uni/session-state/v1/"
-
-/** Counter document version; a different version is left untouched and ignored. */
-const PERSISTED_STATE_VERSION = 2
-
-/** Newest message snapshots kept for reload deduplication (ids and numbers only). */
-const MAX_PERSISTED_MESSAGES = 64
-
-/** Instance ids kept for `instanceCount`; older ids are dropped. */
-const MAX_INSTANCE_IDS = 8
-
-/** Bound on waiting for queued counter writes at unload. */
-const STATE_FLUSH_TIMEOUT_MS = 1000
-
-/** Bound on a hook waiting for the stored counters of a session (fail-open). */
-const STATE_LOAD_WAIT_MS = 500
-
-interface PersistedMessageUsage {
-  readonly costUsd: number
-  readonly input: number
-  readonly output: number
-  readonly reasoning: number
-  readonly cacheRead?: number
-  readonly cacheWrite: number
-  readonly cold: boolean
-}
-
-interface PersistedUsage {
-  readonly costUsd: number
-  readonly input: number
-  readonly output: number
-  readonly reasoning: number
-  readonly cacheRead: number
-  readonly cacheWrite: number
-  readonly coldMissCount: number
-  readonly coldMissInputTokens: number
-  readonly coldMissCostUsd: number
-  readonly hasNumbers: boolean
-  readonly hasCost: boolean
-  readonly hasTokens: boolean
-  readonly sawIncomplete: boolean
-  readonly source: SessionUsageSource
-  readonly messages: ReadonlyArray<readonly [string, PersistedMessageUsage]>
-}
-
-/** Session-output counters persisted for a reload (the per-tool breakdown stays instance-scoped). */
-interface PersistedOutput {
-  readonly sessionOutputStop: boolean
-  readonly toolOutputChars: number
-  readonly sessionOutputBlocked: number
-  readonly toolOutputAdvisories: number
-  readonly stubReads: number
-}
-
-interface PersistedSessionState {
-  readonly v: 2
-  readonly instances: readonly string[]
-  readonly budgetStop: boolean
-  readonly hardStopWarned: boolean
-  readonly pendingHardStop: boolean
-  readonly compactions: number
-  readonly compactionAttempts: number
-  readonly compactionRequests: number
-  readonly autoCompactionRequested: boolean
-  readonly blockedTools: number
-  readonly hardStopUnknown: number
-  /** `sessionMode: "stop"` flag and cumulative output characters survive a reload. */
-  readonly output: PersistedOutput
-  /**
-   * `false` for a legacy v1 document: the output counters were never stored, so a
-   * load must mark the counters partial instead of claiming a complete view.
-   */
-  readonly outputPersisted: boolean
-  readonly usage: PersistedUsage
-}
-
-function nonNegative(value: unknown): number | undefined {
-  return typeof value === "number" && Number.isFinite(value) && value >= 0 ? Math.min(value, MAX_SAFE_SUM) : undefined
-}
-
-function persistedBoolean(value: unknown): boolean {
-  return value === true
-}
-
-function persistedMessage(value: unknown): PersistedMessageUsage | undefined {
-  const record = asRecord(value)
-  if (record === undefined) return undefined
-  const cacheRead = nonNegative(record.cacheRead)
-  return {
-    costUsd: nonNegative(record.costUsd) ?? 0,
-    input: nonNegative(record.input) ?? 0,
-    output: nonNegative(record.output) ?? 0,
-    reasoning: nonNegative(record.reasoning) ?? 0,
-    ...(cacheRead === undefined ? {} : { cacheRead }),
-    cacheWrite: nonNegative(record.cacheWrite) ?? 0,
-    cold: persistedBoolean(record.cold),
-  }
-}
-
-function persistedUsage(value: unknown): PersistedUsage {
-  const record = asRecord(value)
-  const source =
-    record?.source === "session" || record?.source === "steps" || record?.source === "none" ? record.source : "none"
-  const messages: Array<readonly [string, PersistedMessageUsage]> = []
-  if (Array.isArray(record?.messages)) {
-    for (const item of record.messages) {
-      if (!Array.isArray(item) || typeof item[0] !== "string" || item[0] === "") continue
-      const parsed = persistedMessage(item[1])
-      if (parsed !== undefined) messages.push([item[0], parsed])
-    }
-  }
-  return {
-    costUsd: nonNegative(record?.costUsd) ?? 0,
-    input: nonNegative(record?.input) ?? 0,
-    output: nonNegative(record?.output) ?? 0,
-    reasoning: nonNegative(record?.reasoning) ?? 0,
-    cacheRead: nonNegative(record?.cacheRead) ?? 0,
-    cacheWrite: nonNegative(record?.cacheWrite) ?? 0,
-    coldMissCount: nonNegative(record?.coldMissCount) ?? 0,
-    coldMissInputTokens: nonNegative(record?.coldMissInputTokens) ?? 0,
-    coldMissCostUsd: nonNegative(record?.coldMissCostUsd) ?? 0,
-    hasNumbers: persistedBoolean(record?.hasNumbers),
-    hasCost: persistedBoolean(record?.hasCost),
-    hasTokens: persistedBoolean(record?.hasTokens),
-    sawIncomplete: persistedBoolean(record?.sawIncomplete),
-    source,
-    messages: messages.slice(-MAX_PERSISTED_MESSAGES),
-  }
-}
-
-/** Parse one stored document; unknown versions/shapes are ignored, never fatal. */
-function parsePersistedState(raw: unknown): PersistedSessionState | undefined {
-  const record = asRecord(raw)
-  if (record === undefined) return undefined
-  // v1 documents predate the persisted session-output counters; they are still
-  // merged (counters are never lost on a version bump), but the caller marks the
-  // state partial because the output subset is missing.
-  const version = record.v
-  if (version !== 1 && version !== PERSISTED_STATE_VERSION) return undefined
-  const instances: string[] = []
-  if (Array.isArray(record.instances)) {
-    for (const item of record.instances) {
-      if (typeof item === "string" && item !== "" && !instances.includes(item)) instances.push(item)
-    }
-  }
-  const output = asRecord(record.output)
-  return {
-    v: PERSISTED_STATE_VERSION,
-    instances: instances.slice(-MAX_INSTANCE_IDS),
-    budgetStop: persistedBoolean(record.budgetStop),
-    hardStopWarned: persistedBoolean(record.hardStopWarned),
-    pendingHardStop: persistedBoolean(record.pendingHardStop),
-    compactions: nonNegative(record.compactions) ?? 0,
-    compactionAttempts: nonNegative(record.compactionAttempts) ?? 0,
-    compactionRequests: nonNegative(record.compactionRequests) ?? 0,
-    autoCompactionRequested: persistedBoolean(record.autoCompactionRequested),
-    blockedTools: nonNegative(record.blockedTools) ?? 0,
-    hardStopUnknown: nonNegative(record.hardStopUnknown) ?? 0,
-    output: {
-      sessionOutputStop: persistedBoolean(output?.sessionOutputStop),
-      toolOutputChars: nonNegative(output?.toolOutputChars) ?? 0,
-      sessionOutputBlocked: nonNegative(output?.sessionOutputBlocked) ?? 0,
-      toolOutputAdvisories: nonNegative(output?.toolOutputAdvisories) ?? 0,
-      stubReads: nonNegative(output?.stubReads) ?? 0,
-    },
-    outputPersisted: version === PERSISTED_STATE_VERSION && record.outputPersisted === true,
-    usage: persistedUsage(record.usage),
-  }
-}
-
-/** Merge a loaded document into live counters; max/OR only, so no counter can move backwards. */
-function mergePersistedIntoState(state: MutableCounters, doc: PersistedSessionState, maxMessages: number): void {
-  state.budgetStop = state.budgetStop || doc.budgetStop
-  state.hardStopWarned = state.hardStopWarned || doc.hardStopWarned
-  state.pendingHardStop = state.pendingHardStop || doc.pendingHardStop
-  state.compactions = Math.max(state.compactions, doc.compactions)
-  state.compactionAttempts = Math.max(state.compactionAttempts, doc.compactionAttempts)
-  state.compactionRequests = Math.max(state.compactionRequests, doc.compactionRequests)
-  state.autoCompactionRequested = state.autoCompactionRequested || doc.autoCompactionRequested
-  state.blockedTools = Math.max(state.blockedTools, doc.blockedTools)
-  state.hardStopUnknown = Math.max(state.hardStopUnknown, doc.hardStopUnknown)
-  state.sessionOutputStop = state.sessionOutputStop || doc.output.sessionOutputStop
-  state.toolOutputChars = Math.max(state.toolOutputChars, doc.output.toolOutputChars)
-  state.sessionOutputBlocked = Math.max(state.sessionOutputBlocked, doc.output.sessionOutputBlocked)
-  state.toolOutputAdvisories = Math.max(state.toolOutputAdvisories, doc.output.toolOutputAdvisories)
-  state.stubReads = Math.max(state.stubReads, doc.output.stubReads)
-  // A legacy v1 document cannot prove the output counters: mark the merged view
-  // partial instead of presenting zeros as a complete answer, and remember the
-  // gap so later documents keep saying `outputPersisted: false`.
-  if (!doc.outputPersisted) {
-    state.outputPartial = true
-    state.partial = true
-  }
-  for (const id of doc.instances) state.instances.add(id)
-  const usage = state.usage
-  const stored = doc.usage
-  usage.costUsd = Math.max(usage.costUsd, stored.costUsd)
-  usage.input = Math.max(usage.input, stored.input)
-  usage.output = Math.max(usage.output, stored.output)
-  usage.reasoning = Math.max(usage.reasoning, stored.reasoning)
-  usage.cacheRead = Math.max(usage.cacheRead, stored.cacheRead)
-  usage.cacheWrite = Math.max(usage.cacheWrite, stored.cacheWrite)
-  usage.coldMissCount = Math.max(usage.coldMissCount, stored.coldMissCount)
-  usage.coldMissInputTokens = Math.max(usage.coldMissInputTokens, stored.coldMissInputTokens)
-  usage.coldMissCostUsd = Math.max(usage.coldMissCostUsd, stored.coldMissCostUsd)
-  usage.hasNumbers = usage.hasNumbers || stored.hasNumbers
-  usage.hasCost = usage.hasCost || stored.hasCost
-  usage.hasTokens = usage.hasTokens || stored.hasTokens
-  usage.sawIncomplete = usage.sawIncomplete || stored.sawIncomplete
-  if (stored.source !== "none") {
-    // A stored aggregate ends at the previous unload: new step events must add
-    // their growth, and a terminal event must reconcile it with `session.get`.
-    if (usage.source === "none") usage.source = "steps"
-    usage.sessionDirty = usage.sessionDirty || stored.source === "session"
-    usage.sawIncomplete = true
-  }
-  for (const [id, snapshot] of stored.messages) {
-    if (usage.messages.has(id)) continue
-    if (usage.messages.size >= maxMessages) {
-      const oldest = usage.messages.keys().next().value
-      if (oldest !== undefined) {
-        usage.messages.delete(oldest)
-        usage.retiredMessages.add(oldest)
-        usage.evictedMessages += 1
-      }
-    }
-    usage.messages.set(id, {
-      costUsd: snapshot.costUsd,
-      input: snapshot.input,
-      output: snapshot.output,
-      reasoning: snapshot.reasoning,
-      cacheRead: snapshot.cacheRead,
-      cacheWrite: snapshot.cacheWrite,
-      cold: snapshot.cold,
-    })
-  }
-  state.persisted = true
-}
-
-/** Serialize live counters; ids and numbers only — never prompt text, arguments or paths. */
-function persistedFromState(state: MutableCounters, instanceID: string): PersistedSessionState {
-  const instances = [...state.instances]
-  if (!instances.includes(instanceID)) instances.push(instanceID)
-  while (instances.length > MAX_INSTANCE_IDS) instances.shift()
-  const messages: Array<readonly [string, PersistedMessageUsage]> = []
-  for (const [id, snapshot] of state.usage.messages) {
-    messages.push([
-      id,
-      {
-        costUsd: snapshot.costUsd,
-        input: snapshot.input,
-        output: snapshot.output,
-        reasoning: snapshot.reasoning,
-        ...(snapshot.cacheRead === undefined ? {} : { cacheRead: snapshot.cacheRead }),
-        cacheWrite: snapshot.cacheWrite,
-        cold: snapshot.cold,
-      },
-    ])
-  }
-  return {
-    v: PERSISTED_STATE_VERSION,
-    instances: instances.slice(-MAX_INSTANCE_IDS),
-    budgetStop: state.budgetStop,
-    hardStopWarned: state.hardStopWarned,
-    pendingHardStop: state.pendingHardStop,
-    compactions: state.compactions,
-    compactionAttempts: state.compactionAttempts,
-    compactionRequests: state.compactionRequests,
-    autoCompactionRequested: state.autoCompactionRequested,
-    blockedTools: state.blockedTools,
-    hardStopUnknown: state.hardStopUnknown,
-    output: {
-      sessionOutputStop: state.sessionOutputStop,
-      toolOutputChars: state.toolOutputChars,
-      sessionOutputBlocked: state.sessionOutputBlocked,
-      toolOutputAdvisories: state.toolOutputAdvisories,
-      stubReads: state.stubReads,
-    },
-    outputPersisted: !state.outputPartial,
-    usage: {
-      costUsd: state.usage.costUsd,
-      input: state.usage.input,
-      output: state.usage.output,
-      reasoning: state.usage.reasoning,
-      cacheRead: state.usage.cacheRead,
-      cacheWrite: state.usage.cacheWrite,
-      coldMissCount: state.usage.coldMissCount,
-      coldMissInputTokens: state.usage.coldMissInputTokens,
-      coldMissCostUsd: state.usage.coldMissCostUsd,
-      hasNumbers: state.usage.hasNumbers,
-      hasCost: state.usage.hasCost,
-      hasTokens: state.usage.hasTokens,
-      sawIncomplete: state.usage.sawIncomplete,
-      source: state.usage.source,
-      messages: messages.slice(-MAX_PERSISTED_MESSAGES),
-    },
-  }
-}
-
-function mergePersistedUsage(base: PersistedUsage, next: PersistedUsage): PersistedUsage {
-  const messages = new Map<string, PersistedMessageUsage>()
-  for (const [id, snapshot] of [...base.messages, ...next.messages]) {
-    const previous = messages.get(id)
-    if (previous === undefined) {
-      messages.set(id, snapshot)
-      continue
-    }
-    // Component-wise max: another instance may have written a stale/smaller
-    // snapshot for the same message; a merge must never move a value backwards.
-    const cacheRead =
-      previous.cacheRead === undefined
-        ? snapshot.cacheRead
-        : snapshot.cacheRead === undefined
-          ? previous.cacheRead
-          : Math.max(previous.cacheRead, snapshot.cacheRead)
-    messages.set(id, {
-      costUsd: Math.max(previous.costUsd, snapshot.costUsd),
-      input: Math.max(previous.input, snapshot.input),
-      output: Math.max(previous.output, snapshot.output),
-      reasoning: Math.max(previous.reasoning, snapshot.reasoning),
-      ...(cacheRead === undefined ? {} : { cacheRead }),
-      cacheWrite: Math.max(previous.cacheWrite, snapshot.cacheWrite),
-      cold: previous.cold || snapshot.cold,
-    })
-  }
-  return {
-    costUsd: Math.max(base.costUsd, next.costUsd),
-    input: Math.max(base.input, next.input),
-    output: Math.max(base.output, next.output),
-    reasoning: Math.max(base.reasoning, next.reasoning),
-    cacheRead: Math.max(base.cacheRead, next.cacheRead),
-    cacheWrite: Math.max(base.cacheWrite, next.cacheWrite),
-    coldMissCount: Math.max(base.coldMissCount, next.coldMissCount),
-    coldMissInputTokens: Math.max(base.coldMissInputTokens, next.coldMissInputTokens),
-    coldMissCostUsd: Math.max(base.coldMissCostUsd, next.coldMissCostUsd),
-    hasNumbers: base.hasNumbers || next.hasNumbers,
-    hasCost: base.hasCost || next.hasCost,
-    hasTokens: base.hasTokens || next.hasTokens,
-    sawIncomplete: base.sawIncomplete || next.sawIncomplete,
-    // A session snapshot on either side includes all earlier events; keep the
-    // stronger source so a future load still reconciles at a terminal.
-    source:
-      base.source === "session" || next.source === "session"
-        ? "session"
-        : base.source === "steps" || next.source === "steps"
-          ? "steps"
-          : "none",
-    messages: [...messages.entries()].slice(-MAX_PERSISTED_MESSAGES),
-  }
-}
-
-/** Merge two stored documents; another instance may have written since our snapshot. */
-function mergePersistedDocuments(
-  base: PersistedSessionState | undefined,
-  next: PersistedSessionState,
-): PersistedSessionState {
-  if (base === undefined) return next
-  const instances = [...base.instances]
-  for (const id of next.instances) if (!instances.includes(id)) instances.push(id)
-  return {
-    v: PERSISTED_STATE_VERSION,
-    instances: instances.slice(-MAX_INSTANCE_IDS),
-    budgetStop: base.budgetStop || next.budgetStop,
-    hardStopWarned: base.hardStopWarned || next.hardStopWarned,
-    pendingHardStop: base.pendingHardStop || next.pendingHardStop,
-    compactions: Math.max(base.compactions, next.compactions),
-    compactionAttempts: Math.max(base.compactionAttempts, next.compactionAttempts),
-    compactionRequests: Math.max(base.compactionRequests, next.compactionRequests),
-    autoCompactionRequested: base.autoCompactionRequested || next.autoCompactionRequested,
-    blockedTools: Math.max(base.blockedTools, next.blockedTools),
-    hardStopUnknown: Math.max(base.hardStopUnknown, next.hardStopUnknown),
-    output: {
-      sessionOutputStop: base.output.sessionOutputStop || next.output.sessionOutputStop,
-      toolOutputChars: Math.max(base.output.toolOutputChars, next.output.toolOutputChars),
-      sessionOutputBlocked: Math.max(base.output.sessionOutputBlocked, next.output.sessionOutputBlocked),
-      toolOutputAdvisories: Math.max(base.output.toolOutputAdvisories, next.output.toolOutputAdvisories),
-      stubReads: Math.max(base.output.stubReads, next.output.stubReads),
-    },
-    outputPersisted: base.outputPersisted && next.outputPersisted,
-    usage: mergePersistedUsage(base.usage, next.usage),
-  }
-}
-
-type CounterStorage = Pick<Plugin.Context["storage"], "get" | "set" | "remove">
-
-function counterStorage(ctx: Plugin.Context): CounterStorage | undefined {
-  const storage = (ctx as { storage?: unknown }).storage
-  if (typeof storage !== "object" || storage === null) return undefined
-  const { get, set, remove } = storage as Record<string, unknown>
-  if (typeof get !== "function" || typeof set !== "function" || typeof remove !== "function") return undefined
-  return storage as CounterStorage
-}
-
-/**
- * Lone surrogates (a JSON string escaped as `\ud800`, a sliced UTF-16 buffer) are
- * not encodable as UTF-8: `writeFile` substitutes U+FFFD, so the file would not
- * match the text whose length the stub reports. Normalize once, up front, and use
- * the same string for the file, the head and the counters.
- */
-function wellFormed(text: string): string {
-  return text.isWellFormed() ? text : text.toWellFormed()
-}
-
-/** `headChars` code units, extended by one when the cut would split a surrogate pair. */
-function headOf(text: string, headChars: number): string {
-  if (headChars <= 0) return ""
-  if (headChars >= text.length) return text
-  const last = text.charCodeAt(headChars - 1)
-  const end = last >= 0xd800 && last <= 0xdbff ? headChars + 1 : headChars
-  return text.slice(0, end)
-}
-
-function cappedStub(head: string, text: string, file: string): string {
-  return `${head}\n\n[... ${text.length} chars total; showing first ${head.length}; full output: ${file}]\n`
-}
-
-/** Reject a symlink or an NTFS junction planted at a path the guard writes through. */
-async function assertNotLink(target: string, what: string): Promise<void> {
-  const entry = await lstat(target)
-  if (entry.isSymbolicLink()) {
-    throw new Error(`refusing to write a capped tool output: ${what} ${target} is a symlink/junction`)
-  }
-}
-
-/**
- * Create the per-process private root: a fresh directory under `os.tmpdir()`
- * with a random name (`mkdtemp` appends its own suffix, mode 0700 on POSIX).
- * The PID in the prefix is the liveness hint for roots of other processes; a
- * root of this process is protected by the active-root registry while its
- * instance is live. A pre-created `opencode-tool-output` directory or junction
- * is never looked at.
- */
-async function createPrivateOutputRoot(): Promise<string> {
-  return await mkdtemp(path.join(tmpdir(), `${OUTPUT_ROOT_PREFIX}${process.pid}-`))
-}
-
-/**
- * POSIX: the private root must belong to this user and be closed to group and
- * other. A root that fails the check is never used — the caller disables the
- * tool-output guard instead of writing through a shared directory. Windows has
- * no POSIX ownership/mode bits here, so the check is skipped there.
- */
-async function assertPrivateRoot(root: string): Promise<void> {
-  if (process.platform === "win32") return
-  const entry = await stat(root)
-  const uid = typeof process.getuid === "function" ? process.getuid() : undefined
-  if (uid !== undefined && entry.uid !== uid) {
-    throw new Error(`output root ${root} is owned by uid ${entry.uid}, expected ${uid}`)
-  }
-  if ((entry.mode & 0o077) !== 0) {
-    throw new Error(`output root ${root} mode ${(entry.mode & 0o777).toString(8)} grants group/other access`)
-  }
-}
-
-/**
- * Reuse the session directory from the cache or create one random 0700 directory
- * inside the root. The directory is `lstat`ed (a symlink/junction is refused) and
- * its `realpath` must stay inside the real root. The returned path is the written
- * one. Fail-open at the call site: a throw leaves the tool result untouched.
- */
-async function sessionOutputDirectory(
-  root: string,
-  sessionID: string,
-  cache: Map<string, string>,
-  runtime: SessionBudgetRuntime,
-): Promise<string> {
-  const cached = cache.get(sessionID)
-  if (cached !== undefined) return cached
-  const directory = path.join(root, `s-${randomUUID()}`)
-  await mkdir(directory, { mode: 0o700 })
-  await runtime.afterSessionDirectoryCreated?.(directory)
-  await assertNotLink(directory, "session directory")
-  const realDirectory = await realpath(directory)
-  if (!isInside(root, realDirectory)) {
-    throw new Error(`refusing to write a capped tool output outside ${root} (got ${realDirectory})`)
-  }
-  cache.set(sessionID, realDirectory)
-  return realDirectory
-}
-
-/** Best effort: a leftover temp file must never break the tool result. */
-async function removeFileQuietly(file: string): Promise<void> {
-  try {
-    await rm(file, { force: true })
-  } catch {
-    // best effort: nothing else to do with an orphaned temp file
-  }
-}
-
-/**
- * Write the full output under a random `c-<uuid>.txt` name with `wx` and mode
- * 0600. A name collision is practically impossible; one retry with a fresh random
- * name is kept as a fallback.
- */
-async function writeCappedOutput(directory: string, text: string): Promise<string> {
-  const attempt = async (): Promise<string> => {
-    const target = path.join(directory, `c-${randomUUID()}.txt`)
-    await writeFile(target, text, { encoding: "utf8", mode: 0o600, flag: "wx" })
-    return target
-  }
-  try {
-    return await attempt()
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error
-  }
-  return await attempt()
 }
 
 /** Median of a small sample window; `0` for an empty window. */
@@ -3105,7 +688,7 @@ export async function createSessionBudget(
   const workspace = (ctx as { location?: { directory?: unknown } }).location?.directory
   if (typeof workspace === "string" && workspace !== "") {
     const temp = path.resolve(tmpdir())
-    if (isInside(path.resolve(workspace), temp)) {
+    if (isPathInside(path.resolve(workspace), temp)) {
       warn(
         `session guard: os.tmpdir() (${temp}) is inside the workspace (${path.resolve(workspace)}); ` +
           "capped tool outputs will be written there, the private root is removed when the plugin unloads",
@@ -3353,14 +936,6 @@ export async function createSessionBudget(
   }
   /** `sessionID → realpath` of its private directory, evicted with `session.deleted`. */
   const sessionDirectories = new Map<string, string>()
-  /** Keep the directory cache bounded: a long-lived host can see many capped sessions. */
-  const boundSessionDirectories = (): void => {
-    while (sessionDirectories.size > memoryBounds.maxSessionDirectories) {
-      const oldest = sessionDirectories.keys().next().value
-      if (oldest === undefined) break
-      sessionDirectories.delete(oldest)
-    }
-  }
   /** Ids whose `session.deleted` was observed: late events/hooks must not resurrect them. */
   const deletedSessions = new Set<string>()
   const deletedOrder: string[] = []
@@ -3532,9 +1107,110 @@ export async function createSessionBudget(
     }
   }
 
-  /** Stable structural equality of two persisted documents (same constructor order). */
-  const persistedEqual = (left: PersistedSessionState, right: PersistedSessionState): boolean =>
-    JSON.stringify(left) === JSON.stringify(right)
+  /**
+   * Root plus known descendants of `sessionID`, capped at `MAX_SLICE_MEMBERS`.
+   * `undefined` under `scope: "session"` or when no tree was wired: the guard
+   * then keeps the historical per-session accounting.
+   */
+  const sliceMembers = (
+    sessionID: string,
+  ): { readonly root: string; readonly ids: readonly string[]; readonly partial: boolean } | undefined => {
+    const tree = runtime.tree
+    if (config.session.scope !== "slice" || tree === undefined) return undefined
+    const root = tree.rootOf(sessionID)
+    const all: string[] = []
+    const seen = new Set<string>()
+    for (const id of [root, ...tree.descendantsOf(root)]) {
+      if (typeof id !== "string" || id === "" || seen.has(id)) continue
+      seen.add(id)
+      all.push(id)
+    }
+    return {
+      root,
+      ids: all.slice(0, MAX_SLICE_MEMBERS),
+      partial: all.length > MAX_SLICE_MEMBERS,
+    }
+  }
+
+  /**
+   * Best-effort load of the slice members. Each read is bounded by
+   * `loadForHook`, and the members are loaded in parallel, so a dead storage
+   * costs one wait, not one per member. The current session is already loaded
+   * by the caller. Returns the ids whose counters are not provably known: a
+   * missing state (no document, failed load) or a `partial` state (the stored
+   * counters could not be merged completely). Those members contribute zero to
+   * the sum, so the caller must report the slice as partial instead of
+   * presenting the zero as measured.
+   */
+  const loadSliceMembers = async (ids: readonly string[], skip: string): Promise<readonly string[]> => {
+    // allSettled: a single member's unexpected rejection must not fail the
+    // request hook; the member is then reported unknown instead of zero.
+    const outcomes = await Promise.allSettled(
+      ids.map(async (id) => {
+        if (id !== skip) await loadForHook(id)
+        return id
+      }),
+    )
+    const unknown: string[] = []
+    for (let index = 0; index < ids.length; index += 1) {
+      const id = ids[index]!
+      const outcome = outcomes[index]!
+      const member = states.get(id)
+      if (outcome.status === "rejected" || member === undefined || member.partial) unknown.push(id)
+    }
+    return unknown
+  }
+
+  /** Sums the loaded members; an unknown/unloaded member contributes zero (reported separately). */
+  const sliceTotals = (
+    ids: readonly string[],
+  ): { readonly last: number; readonly max: number; readonly stop: boolean } => {
+    let last = 0
+    let max = 0
+    let stop = false
+    for (const id of ids) {
+      const member = states.get(id)
+      if (member === undefined) continue
+      last += member.promptTokensLast
+      max += member.promptTokensMax
+      stop = stop || member.budgetStop
+    }
+    return { last, max, stop }
+  }
+
+  /**
+   * Slice total the hard stop must compare: the per-session estimate unless a
+   * tree-backed slice exists, in which case the sum over root+descendants after
+   * a bounded best-effort load. The current state's `promptTokensLast` must
+   * already be the current request's estimate.
+   */
+  const slicePromptTokens = async (
+    sessionID: string,
+  ): Promise<{ readonly tokens: number; readonly unknown: readonly string[] } | undefined> => {
+    const members = sliceMembers(sessionID)
+    if (members === undefined) return undefined
+    const unknown = await loadSliceMembers(members.ids, sessionID)
+    return { tokens: sliceTotals(members.ids).last, unknown }
+  }
+
+  /** `session_stats.slice`: the same aggregation, reported as data. */
+  const sliceView = async (sessionID: string): Promise<SessionSlice | undefined> => {
+    const members = sliceMembers(sessionID)
+    if (members === undefined) return undefined
+    const unknownMembers = await loadSliceMembers(members.ids, sessionID)
+    const totals = sliceTotals(members.ids)
+    const armed = config.session.hardPromptTokens > 0 && totals.last >= config.session.hardPromptTokens
+    return {
+      root: members.root,
+      sessionIDs: members.ids,
+      unknownMembers,
+      partial: members.partial || unknownMembers.length > 0,
+      promptTokensLast: totals.last,
+      promptTokensMax: totals.max,
+      budgetStop: totals.stop || armed,
+      scope: config.session.scope,
+    }
+  }
 
   const writeState = async (sessionID: string): Promise<void> => {
     if (storage === undefined || !persistenceAvailable || deletedSessions.has(sessionID)) return
@@ -3895,8 +1571,13 @@ export async function createSessionBudget(
           if (config.session.enabled) {
             // Hard slice budget: one note, the counter is sticky even when the
             // push fails; `block`/`handoff` add refusal of expensive tools in a
-            // separate before-hook, `note` keeps the v0.9 behaviour.
-            if (config.session.hardPromptTokens > 0 && tokens >= config.session.hardPromptTokens) {
+            // separate before-hook, `note` keeps the v0.9 behaviour. Under
+            // `scope: "slice"` the threshold is checked against the sum over the
+            // root+descendants slice; without a tree the value is the session's
+            // own estimate (the historical behaviour).
+            const slicePrompt = await slicePromptTokens(sessionID)
+            const budgetTokens = slicePrompt?.tokens ?? tokens
+            if (config.session.hardPromptTokens > 0 && budgetTokens >= config.session.hardPromptTokens) {
               if (!state.budgetStop) persistNeeded = true
               state.budgetStop = true
               if (!state.hardStopWarned && !state.pendingHardStop) persistNeeded = true
@@ -4089,29 +1770,88 @@ export async function createSessionBudget(
                   count: state.usage.coldMissCount,
                   costUsd: state.usage.coldMissCostUsd,
                 })
-              const hardArmed = hardStopConfigured && (state.budgetStop || coldLimit)
+              // Any member of an over-budget slice is blocked, not only the
+              // session whose own context crossed the threshold.
+              const slicePrompt = hardStopConfigured ? await slicePromptTokens(sessionID) : undefined
+              const sliceArmed =
+                hardStopConfigured &&
+                config.session.hardPromptTokens > 0 &&
+                (slicePrompt?.tokens ?? 0) >= config.session.hardPromptTokens
+              // An unknown slice member contributes zero to the sum: the slice
+              // is partial, and an allow based on that sum is a degraded
+              // fail-open decision, counted instead of being presented as a
+              // measured zero.
+              if (hardStopConfigured && slicePrompt !== undefined && slicePrompt.unknown.length > 0 && !sliceArmed) {
+                state.hardStopUnknown += 1
+                requestPersist(sessionID)
+              }
+              const hardArmed = hardStopConfigured && (state.budgetStop || coldLimit || sliceArmed)
               const outputStop = state.sessionOutputStop
               if (!hardArmed && !outputStop) return
               const tool = String(payload.tool ?? "")
-              // Only an absolute path needs the session's current directory; a
-              // relative artifact path is decided by its shape alone. A read-only
-              // tool without a path never triggers the lookup.
               const candidatePath = toolInputPath(payload.input)
-              const location =
-                candidatePath !== undefined && isAbsoluteToolPath(candidatePath)
-                  ? await hardStopLocationFor(sessionID)
-                  : { directory: setupLocation, known: true }
-              const decision = classifyHardStopTool(tool, payload.input, location.directory, mcpServers, location.known)
+              const absolutePath = candidatePath !== undefined && isAbsoluteToolPath(candidatePath)
+              // Only a path-bearing call needs the session's current directory; a
+              // call without a path, a kit tool and `question` never trigger the
+              // lookup. For a relative path the first classification only needs
+              // the artifact shape; the current directory is read below when the
+              // write guard's realpath check needs it.
+              let location = absolutePath
+                ? await hardStopLocationFor(sessionID)
+                : { directory: setupLocation, known: true }
+              let decision = classifyHardStopTool(tool, payload.input, location.directory, mcpServers, location.known)
               if (decision.action === "allow") {
-                // Fail-open by contract: a write whose destination cannot be
-                // determined is allowed, but the degraded decision is counted
-                // only while the hard stop itself is armed (an output stop is a
-                // different policy and must not inflate `hardStopUnknown`).
-                if (decision.unknownPath && hardArmed) {
-                  state.hardStopUnknown += 1
-                  requestPersist(sessionID)
+                // A lexical artifact path is not enough for a path-bearing
+                // writer: `reports/link -> src` resolves outside the artifact
+                // root. The write guard's realpath check (bounded, A6) is
+                // inherited here, so the hard stop cannot be bypassed by a
+                // junction. Kit tools, `question`, read-only calls without a
+                // path and a failed location lookup keep the documented
+                // fail-open path.
+                const rawTool = tool.trim().toLowerCase()
+                const kitTool = rawTool.startsWith("orch_uni") || normalizeToolName(rawTool).startsWith("orch_uni")
+                const pathBearingWrite =
+                  candidatePath !== undefined &&
+                  !kitTool &&
+                  rawTool !== "question" &&
+                  (isHardStopWriterTool(tool) || decision.unknownPath === false)
+                // A relative artifact path is resolved by the host against the
+                // session's **current** directory, not the setup one (N2): while
+                // the hard stop itself is armed, re-read the location so the
+                // decision and the realpath guard check the same root the write
+                // will land in. An output stop alone never pays this lookup
+                // (N4): it is a different policy, so a relative write keeps the
+                // setup-root classification. A host without `session.get` keeps
+                // the previous setup-root behaviour (the write guard's own
+                // fallback); a failed lookup is fail-open (`known: false`),
+                // exactly like an absolute path, and the degraded relative
+                // allow is counted in `hardStopUnknown`.
+                if (hardArmed && pathBearingWrite && !absolutePath && sessionGet !== undefined) {
+                  location = await hardStopLocationFor(sessionID)
+                  decision = classifyHardStopTool(tool, payload.input, location.directory, mcpServers, location.known)
                 }
-                return
+                if (decision.action === "allow") {
+                  if (hardArmed && location.known && pathBearingWrite) {
+                    const onDisk = await decideEditOnDisk(candidatePath, location.directory, process.platform, {
+                      warn: warnHardStopLocationOnce,
+                    })
+                    if (onDisk === "deny") {
+                      state.blockedTools += 1
+                      state.hardStopUnknown += 1
+                      requestPersist(sessionID)
+                      throw new Error(hardStopBlockText(locale, decision.tool, config.session.hardStopMode))
+                    }
+                  }
+                  // Fail-open by contract: a write whose destination cannot be
+                  // determined is allowed, but the degraded decision is counted
+                  // only while the hard stop itself is armed (an output stop is a
+                  // different policy and must not inflate `hardStopUnknown`).
+                  if (decision.unknownPath && hardArmed) {
+                    state.hardStopUnknown += 1
+                    requestPersist(sessionID)
+                  }
+                  return
+                }
               }
               state.blockedTools += 1
               if (outputStop) state.sessionOutputBlocked += 1
@@ -4248,7 +1988,7 @@ export async function createSessionBudget(
             const root = outputRoot
             const writeOnce = async (): Promise<string> => {
               const directory = await sessionOutputDirectory(root, sessionID, sessionDirectories, runtime)
-              boundSessionDirectories()
+              boundSessionDirectories(sessionDirectories, memoryBounds.maxSessionDirectories)
               return await writeCappedOutput(directory, text)
             }
             let written: string
@@ -4394,6 +2134,7 @@ export async function createSessionBudget(
     guard,
     ensureLoaded,
     flush: flushStates,
+    slice: sliceView,
     hardStop: () => ({ mode: config.session.hardStopMode, enforced: hardStopEnforced }),
     autoCompact: () => ({ enabled: config.session.autoCompact, available: compactSession !== undefined }),
     persistence: () => ({ available: persistenceAvailable }),

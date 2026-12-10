@@ -80,11 +80,19 @@ an accepted risk (I-M15), not a sandbox.
   absolute artifact path may then be denied (fail-closed for that class). A
   single `sessionWarned` flag without a counter is accepted: failures after the
   first warning stay silent.
-- `shell` stays allowed for git and checks. A shell write and symlinks/junctions
-  (the host matches the normalized lexical path, not `realpath`) are accepted
-  risks, as is fail-open (a broken guard never breaks the session), governed by
-  the prompt rather than a sandbox. A tool denial is a role rule — the edit goes
-  to a subagent.
+- For an allow, the hook also checks the filesystem (`decideEditOnDisk`): the
+  real path of the location directory and of the artifact root (`reports`,
+  `docs/planning`, `audit-*`), then the target's real path with the still-missing
+  suffix appended. Anything that really leaves the artifact root (a
+  junction/symlink, including a `reports → src` root itself) is denied. A
+  realpath failure denies and warns once per guard; the exception is a missing
+  location, where the lexical answer stands (fake fixtures, a deleted workspace).
+- A `.. `-like segment (`..` plus only dots/spaces, e.g. `...`) that Windows may
+  resolve as a parent or drop is denied on win32.
+- TOCTOU between realpath and the write stays an accepted risk. `shell` stays
+  allowed for git and checks: a shell write is a documented bypass (a protocol,
+  not a sandbox). Fail-open (a broken guard never breaks the session) is an
+  accepted risk too. A tool denial is a role rule — the edit goes to a subagent.
 
 ## Tools
 
@@ -135,9 +143,9 @@ errors are redacted: the body carries the JSON path, type and (for
 strings/containers) the length, never the report value itself; a JSON parse
 failure keeps only the numeric offset. An unknown `schema` argument is refused
 with `E_UNKNOWN_SCHEMA` **before** the file is read; the body carries `available`
-(the shipped ids) and a `hint`. The tool then takes the **last** fenced ```` ```json ````
-block that parses and carries a `schema` field, resolves the schema by that field and
-validates the document.
+(the shipped ids) and a `hint`. The tool then requires exactly one fenced ```` ```json ```` block carrying a `schema` field; more than one such block is
+`E_MULTIPLE_BLOCKS`, none falls back to the last parsable block (or `E_PARSE`).
+The schema is resolved by that field and the document is validated.
 
 ```jsonc
 { "valid": true, "schema": "empiric/v1", "errors": [], "warnings": [ … ] }
@@ -149,9 +157,15 @@ validates the document.
 ```
 
 Every failure body also carries `hint` (≤300 characters): the fenced-block
-skeleton for `E_NO_JSON`, the usual JSON mistakes for `E_PARSE`, the expected and
-reported ids plus `available` for `E_SCHEMA_MISMATCH`, and the first error for
-`E_INVALID` — where each `errors[]` entry has its own `hint`.
+skeleton for `E_NO_JSON`, the keep-exactly-one-block hint for `E_MULTIPLE_BLOCKS`,
+the usual JSON mistakes for `E_PARSE`, the expected and reported ids plus
+`available` for `E_SCHEMA_MISMATCH`, and the first error for `E_INVALID` — where
+each `errors[]` entry has its own `hint`. The `errors[]` list is capped at 50:
+beyond that the report sets `truncated: true` and `message` carries the total and
+"first 50 shown". The validator itself stops collecting after 1000 errors, so a
+report-sized array cannot exhaust memory (the message then says "at least
+1000"); a validator defect is returned as `E_INTERNAL`, never thrown. A document
+nested deeper than 64 levels fails with `maximum nesting depth 64 exceeded`.
 
 | Code                | Meaning                                                          |
 | ------------------- | ---------------------------------------------------------------- |
@@ -161,9 +175,11 @@ reported ids plus `available` for `E_SCHEMA_MISMATCH`, and the first error for
 | `E_LIMIT_BYTES`     | The report grew past `max_bytes` while it was read, or inline `text` is above it |
 | `E_NO_JSON`         | No fenced ```` ```json ```` block found; `hint` has the skeleton |
 | `E_PARSE`           | A block exists but none parses as JSON                           |
+| `E_MULTIPLE_BLOCKS` | More than one fenced block carries a `schema` field; a report is exactly one block |
 | `E_UNKNOWN_SCHEMA`  | Unknown expected id (preflight) or a report id that is not shipped (see `available`) |
 | `E_SCHEMA_MISMATCH` | The report names another schema than the expected one            |
 | `E_INVALID`         | The document does not satisfy its schema (see `errors[].hint`)   |
+| `E_INTERNAL`        | The validator itself failed; a typed refusal, never an exception |
 | `E_SCHEMA_IO`       | `schemas/*.json` unreadable/malformed (see `directory`, `file`)  |
 | `E_ABORTED`         | The session was stopped while reading the report                 |
 
@@ -175,7 +191,9 @@ invariant that is `violated` without a counterexample, an uncovered mandatory
 `gate: "pass"` over a report with `result: "fail"` or non-empty `violations`),
 and `redteam`'s `closing_list`/`verdict` invariants plus ids in `closing_list`
 that are absent from `findings` or repeated. These are warnings, never schema
-errors: older reports stay `valid: true`.
+errors: older reports stay `valid: true`. In `invariant/v1` every `findings[]`
+entry must carry `evidence` (command/quote → result): it is a required schema
+field, so a report without it is invalid.
 
 The schemas ship as `schemas/*.json` and are derived **strictly** from the SGR
 sections of `agents/*.md`, which stay the source of truth: the test suite parses every
@@ -429,7 +447,7 @@ answers `{items: [...]}` is never reported as an authoritative empty list.
     }
   },
   "limits": { "promptTokensSoft": 150000, "hardPromptTokens": 200000, "maxCompactions": 1,
-              "hardStopMode": "note", "hardStopEnforced": false,
+              "hardStopMode": "note", "hardStopEnforced": false, "scope": "slice",
               "maxToolOutputChars": 20000,
               "maxCharsPerSession": 0, "sessionMode": "note", "advisoryChars": 50000,
               "sessionOutputStopEnforced": false,
@@ -451,6 +469,10 @@ answers `{items: [...]}` is never reported as an authoritative empty list.
   "compactionLimitReached": true, "toolsPerTurn": 2.58,
   "tracked": true,
   "sessionIndex": { "size": 3, "maxEntries": 5000, "evicted": 0, "partial": false, "truncated": false },
+  "slice": { "root": "ses_root", "sessionIDs": ["ses_root", "ses_child"],
+             "unknownMembers": [], "partial": false,
+             "promptTokensLast": 181000, "promptTokensMax": 195000,
+             "budgetStop": false, "scope": "slice" },
   "guard": { "available": true, "hooksRegistered": true, "sessionEnabled": true,
              "toolOutputEnabled": true,
              "toolOutputTools": ["shell", "bash", "webfetch", "grep", "websearch"],
@@ -493,6 +515,20 @@ primitives — never prompt text, tool arguments, paths or report bodies — and
 `session.deleted` removes it with the counters. If journaling is disabled, a
 storage write failed, or the session has no journal yet, `available` is `false`
 and the field stays a normal success shape; it is never `E_NOT_FOUND`.
+
+`slice` is the root+descendants budget view of the requested session: `root`,
+`sessionIDs` (root plus indexed descendants, at most 64), `unknownMembers` (ids
+whose counters could not be proven loaded: no state after the bounded load or a
+`partial` state, so their contribution is not a measured zero),
+`partial` (the slice was cut at the cap **or** at least one member is unknown),
+`promptTokensLast`/`promptTokensMax` (sums over the loaded members), `budgetStop`
+(a loaded member's sticky stop or an armed slice total) and `scope`
+(`slice`|`session`). While the hard stop is armed, an unknown member makes an
+allow a degraded fail-open decision and increments `hardStopUnknown`; it is
+never reported as a measured zero. It is `null` with a `limitations` entry when the effective
+scope is `"slice"` but the guard has no session tree (the guard then falls back
+to per-session counters); under `"session"` it is `null` without a limitation.
+`limits.scope` repeats the effective scope.
 
 `sessionID` may name **any session on this server**, not only a child of the caller;
 that is deliberate — the orchestrator uses the report to control every slice it runs.
@@ -750,7 +786,17 @@ plus a compaction-event subscription:
 **Hard slice budget.** `sessionGuard.hardPromptTokens` (default **200k**; `0`
 disables it) sets `counters.budgetStop=true` when
 `estimateTokens(system + messages + tools) >= threshold` and queues one system
-note for the next request. `sessionGuard.hardStopMode` picks the behaviour:
+note for the next request. `sessionGuard.scope` (default `"slice"`) decides what
+the threshold measures: `"slice"` sums `promptTokensLast` over the root session
+and every descendant known to the session index (fed by `session.created`
+events, at most 64 members per aggregation), so the hard note and the
+`block`/`handoff` refusal apply to **any** member of that slice; `"session"`
+keeps the per-session estimate. Without a wired session tree the guard falls
+back to per-session accounting. The index is not a live session listing:
+sessions created before this plugin instance loaded, and a host that never
+reports `session.created` with `parentID`, are absent, so a slice may equal one
+session — this is `not_verified` on a live host. `sessionGuard.hardStopMode`
+picks the behaviour:
 
 - `"note"` (default, v0.9 behaviour) — the note says "stop collecting, write
   handoff/state, return the result; do not start new tool cycles". Tools are not
@@ -765,12 +811,16 @@ note for the next request. `sessionGuard.hardStopMode` picks the behaviour:
   artifact paths — `reports/**`, `docs/planning/**/*.md`, artifact files inside an
   `audit-*` directory, and root-level `case-*`, `risks-*`, `handoff-*`,
   `decisions-*`, `state.md`. The path decision reuses the write guard's rules, so
-  the hard stop and the edit contract cannot disagree. `apply_patch` is always
+  the hard stop and the edit contract cannot disagree; a path-bearing write is
+  also checked on disk with the same **bounded realpath** containment, so
+  `reports/link -> src` is refused even though its lexical path is an artifact
+  (a realpath timeout denies and is counted). `apply_patch` is always
   refused: its destination lives inside the patch text and cannot be inspected;
   the handoff goes through `write`. The location is the
-  session's **current** directory, read through a bounded `session.get` when an
-  absolute path is checked after the stop (the write guard's moved-session
-  rule), so a moved session can hand off in its new location. A missing or
+  session's **current** directory, read through a bounded `session.get` for a
+  path-bearing write after the stop (a relative or absolute path; the write
+  guard's moved-session rule), so a moved session can hand off in its new
+  location. A missing or
   timed-out lookup falls back to the setup location with one warning; an absolute
   path inside the fallback location is then decided by the write guard's own
   contract (`reports/**` and a root `state.md` stay writable even when the
@@ -889,6 +939,7 @@ part can be disabled with its `enabled` flag:
           "hardPromptTokens": 200000,
           "maxCompactions": 1,
           "hardStopMode": "note",
+          "scope": "slice",
           "autoCompact": false
         },
         "toolOutputGuard": {

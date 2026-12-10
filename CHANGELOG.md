@@ -4,11 +4,12 @@ All notable changes to this kit are recorded here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions follow the
 repository's pre-1.0 rule (a breaking change bumps the minor version).
 
-## [Unreleased]
+## [0.10.0] - 2026-12-09
 
-The plugin-hardening series (v0.9.1, v0.10.0, v0.11.0) is implemented in the
-working tree and has **not been published**: npm, tags and GitHub Releases still
-point at v0.9.0. Live OpenCode smoke is outstanding (see the migration notes).
+The plugin-hardening series ships as `0.10.0` (npm, tags and GitHub Releases).
+Live OpenCode smoke against the final HEAD is outstanding and is **not** part of
+the 0.10.0 verification (see `risks-p0-cost.md`); the released tree is verified
+by the deterministic stand (`bun tools/kit-verify.ts`) and the test suite.
 Rounds 1–5 of the plugin-hardening review are included; R3–R5 cover
 session-index, scan and degraded-artifact hardening plus the acceptance
 cleanups.
@@ -80,6 +81,15 @@ cleanups.
 - A session id with an unpaired surrogate code unit is encoded as `%uXXXX`
   instead of the shared U+FFFD replacement byte, so such ids no longer address
   the same persisted state/journal key.
+
+### Known release-tree drift
+
+- The historical `v0.10.0` tag tree (and the npm tarball built from it)
+  predates the release commit: its `package.json` is 0.1.0 and its README still
+  names 0.5.1. The working tree at HEAD is the corrected 0.10.0 tree; history is
+  not rewritten. `bun tools/release-truth.ts --release` now reads the tag tree
+  with `git show` and reports the mismatch, while the default HEAD check
+  verifies the working tree. Later tags are checked against their own tree.
 
 ### Not verified
 

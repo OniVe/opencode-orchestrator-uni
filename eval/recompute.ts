@@ -173,8 +173,8 @@ async function main(): Promise<void> {
   console.log(
     "\n" +
       mdTable(
-        ["кейс", "роль", "валиден", "cost", "время", "recall", "MAJOR", "непокрыто"],
-        runTableRows(summary.runs).map((r) => [r[0]!, r[1]!, r[2]!, r[3]!, r[4]!, r[5]!, r[6]!, r[7]!]),
+        ["кейс", "роль", "повтор", "валиден", "cost", "время", "recall", "MAJOR", "непокрыто"],
+        runTableRows(summary.runs).map((r) => [r[0]!, r[1]!, r[2]!, r[3]!, r[4]!, r[5]!, r[6]!, r[7]!, r[8]!]),
       ),
   )
 }

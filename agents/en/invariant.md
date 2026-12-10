@@ -61,7 +61,7 @@ FORMAT OF THE FINAL REPORT (SGR — mandatory):
     {"line": "CANCELLATION/TIMEOUTS", "status": "checked|not_applicable", "note": "..."}
   ],
   "findings": [
-    {"id": "M1", "severity": "MAJOR|MINOR|NIT", "location": "file:line", "scenario": "T1→…", "consequence": "...", "fix": "..."}
+    {"id": "M1", "severity": "MAJOR|MINOR|NIT", "location": "file:line", "scenario": "T1→…", "consequence": "...", "evidence": "<command/quote → result>", "fix": "..."}
   ],
   "contract_gaps": [
     {"item": "...", "where": "spec:section / interface", "why": "what is not specified and why it is ambiguous"}
@@ -73,7 +73,7 @@ FORMAT OF THE FINAL REPORT (SGR — mandatory):
 
 Fill-in rules:
 - lines_checked must cover ALL the mandatory lines (cancellation, derivatives, monotonicity, hostile input, class completeness, contracts of "unknown", lifecycle, detector accuracy, known facts) — a skipped line = an invalid report.
-- Every finding must have a triggering scenario and a consequence.
+- Every finding must have a triggering scenario, a consequence and evidence (command/quote → result); a finding without evidence is invalid.
 - For each invariant — violated with a counterexample, or held with a note on how it was checked.
 - contract_gaps — contract/reference gaps (what is not specified and why it is ambiguous); an empty array if there are no gaps; do not duplicate not_verified here.
 - Empty arrays are allowed only when honestly justified; inventing data is forbidden.

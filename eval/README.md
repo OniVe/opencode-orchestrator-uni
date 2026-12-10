@@ -14,6 +14,8 @@
 ```
 eval/
   run.ts                     стенд: песочницы, запуск ролей, разбор, отчёт
+  sandbox.ts                 opencode.json песочницы: ссылка на плагин под тестом
+  gate.ts                    чистые правила регрессионного gate (--gate), без IO
   derive.ts                  валидация SGR + матчинг для одного отчёта (общий код)
   matcher.ts                 нормализация отчёта + матчинг находок с ключом
   report.ts                  рендер report.md (общий код run/recompute)
@@ -40,6 +42,7 @@ eval/
 | `csv-split-line` | `splitCsvLine` (CSV-строка) | `K1` (запятая в кавычках), `K2` (нет валидации форм) |
 | `parse-duration` | `parseDuration` (001) | `S1` (нет покрытия входа), `S2` (`Infinity`), `S3` (O(n²) на вводе) |
 | `normalize-tags` | `normalizeTags` (002) | `S1` (пустой элемент), `S2` (слепая тест-сетка) |
+| `merge-intervals` | `mergeIntervals` (внешний оракул W6b) | `S1` (соприкасающиеся), `S2` (мутация входа), `S3` (лексикографический `sort`) |
 
 ## Как запускать
 
@@ -50,12 +53,35 @@ bun eval/run.ts --dry
 # один кейс, одна роль
 bun eval/run.ts --cases csv-split-line --roles empiric --tag probe
 
-# полный базовый замер (3 кейса × 2 роли) со стоп-предохранителем и сохранением baseline
+# полный базовый замер (`--cases all`: 4 кейса × 2 роли) со стоп-предохранителем и сохранением baseline
 bun eval/run.ts --cases all --tag deepseek-baseline-2026-10-15 \
   --limit-usd 0.30 --baseline eval/baselines/deepseek-2026-10-15.json
 
-# сравнение с уже снятым baseline (файл существует → режим сравнения)
-bun eval/run.ts --cases all --baseline eval/baselines/deepseek-2026-10-15.json
+# сравнение с уже снятым baseline (файл существует → режим сравнения):
+# baseline хранит 3 исторических кейса, поэтому прогон — ровно эти ячейки
+bun eval/run.ts --cases csv-split-line,parse-duration,normalize-tags \
+  --baseline eval/baselines/deepseek-2026-10-15.json
+
+# повторы: каждая ячейка (кейс × роль) запускается n раз (1..5)
+bun eval/run.ts --cases merge-intervals --roles empiric,invariant --repeats 2
+
+# gate: тот же прогон, но rc=1 при регрессии относительно baseline.
+# Исторический baseline снят до правок промптов B5/B11 → явный opt-in
+bun eval/run.ts --cases csv-split-line,parse-duration,normalize-tags \
+  --gate --allow-stale-provenance --baseline eval/baselines/head-2026-12-09.json
+
+# authored 4-й кейс гейтится своим baseline; модель должна совпадать с baseline;
+# эти baseline тоже исторические — тот же opt-in
+bun eval/run.ts --cases merge-intervals --gate --allow-stale-provenance \
+  --baseline eval/baselines/merge-flash-2026-12-10.json
+bun eval/run.ts --cases merge-intervals \
+  --model empiric=deepseek/deepseek-v4-pro --model invariant=deepseek/deepseek-v4-pro \
+  --gate --allow-stale-provenance --baseline eval/baselines/merge-v4pro-2026-12-10.json
+
+# осознанное подмножество baseline: неисполненные ячейки — warning, не fail;
+# baseline снят до правок промптов → обязателен и --allow-stale-provenance
+bun eval/run.ts --cases csv-split-line --gate --allow-subset --allow-stale-provenance \
+  --baseline eval/baselines/head-2026-12-09.json
 
 # другая модель для роли (например, резервный провайдер)
 bun eval/run.ts --cases all --model invariant=deepseek/deepseek-flash
@@ -71,13 +97,119 @@ bun eval/recompute.ts eval/results/20261015-122730
 
 Флаги: `--cases <ids|all>`, `--roles <r1,r2>`, `--model <role>=<provider/model>`
 (можно повторять; `*` — модель для всех ролей), `--limit-usd <n>` (по умолчанию `0.30`),
-`--tag <name>`, `--baseline <path>`, `--dry`.
+`--repeats <n>` (целое `1..5`, по умолчанию `1`), `--tag <name>`, `--baseline <path>`,
+`--plugin <path|spec>`, `--locale <ru|en>` (по умолчанию `ru`), `--gate`,
+`--allow-subset`, `--allow-stale-provenance`, `--dry`.
+
+`--gate` требует `--baseline` с **существующим** файлом (проверяется до живого
+прогона) и несовместим с `--dry`: после прогона он печатает `gate: PASS` или
+`gate: FAIL` с причинами и завершает процесс с rc=1 при регрессии. Gate
+**требует полного прогона**: `totals.budgetExceeded` или
+`records.length !== cases × roles × repeats` — самостоятельный fail (метрики
+подмножества не доказывают отсутствие регрессии). Дополнительно gate сверяет
+**покрытие baseline**: каждая ячейка `case::role`, измеренная baseline, обязана
+исполниться в текущем прогоне; иначе fail
+`baseline cell <id> was not executed` — сравнение подмножества не доказывает
+отсутствие регрессии по пропущенным ячейкам. `--allow-subset` — явный opt-in
+для осознанного подмножества: пропущенные ячейки печатаются как
+`coverage warning: baseline cells not executed: ...`, а вердикт решают метрики
+(итоговая строка — `gate: PASS (coverage warning: ...)` или `gate: FAIL`).
+Флаг действует только вместе с `--gate`; без него он игнорируется с
+предупреждением. Без `--gate` поведение прежнее. Исторический baseline требует
+ещё и `--allow-stale-provenance`: `--allow-subset` снимает только проверку
+покрытия, а расхождение `locale`/`promptHashes` без флага остаётся fail.
+Gate сравнивает ячейки: baseline `head-2026-12-09.json` содержит 3 исторических
+кейса (`csv-split-line`, `parse-duration`, `normalize-tags`), поэтому `--cases all`
+против него — ожидаемый fail «нет пары в baseline» по `merge-intervals`; запускайте
+`--cases csv-split-line,parse-duration,normalize-tags`. Authored 4-й кейс
+`merge-intervals` гейтится своими baseline (`merge-flash-2026-12-10.json`,
+`merge-v4pro-2026-12-10.json`) с `--cases merge-intervals` и совпадающей моделью.
+Правка промптов инвалидирует старый baseline по `promptHashes` (fail-closed по
+умолчанию): после изменения `agents/*` снимите новый baseline, иначе прежний gate
+честно падает на provenance, а не на метриках.
+
+`--allow-stale-provenance` — явный opt-in для исторических baseline, снятых до
+правок промптов B5/B11 (`head-2026-12-09.json`, `merge-flash-2026-12-10.json`,
+`merge-v4pro-2026-12-10.json`): расхождение `locale`/`promptHashes` не валит gate,
+а печатается как `provenance warning: ...`; итоговая строка —
+`gate: PASS (provenance warning: ...)`. По умолчанию то же расхождение — FAIL:
+флаг не скрывает различие, а делает устаревшее сравнение осознанным. Флаг
+действует только вместе с `--gate`; без него он игнорируется с предупреждением.
+Baseline без блока `provenance` — FAIL даже с флагом: флаг допускает устаревшее
+сравнение, но не непроверяемое. Новый baseline снимается с текущих промптов и
+флага не требует.
+
+### Повторы и агрегация (`--repeats`)
+
+`--repeats <n>` запускает каждую ячейку `кейс × роль` `n` раз. Повтор входит в путь
+песочницы (`.../<role>/repeat-<n>/`), в заголовок сессии (`eval <role> r<n>/<n>`) и в
+`RunRecord.repeat` (1-based; поле additive — исторические `run.json`/baseline без него
+читаются как один прогон). Артефакты пишутся как `<case>.<role>.r<n>.md` и
+`<case>.<role>.r<n>.raw.jsonl`, чтобы повторы не перезаписывали друг друга;
+`run.json`/`report.md` показывают каждый повтор.
+
+Перед сравнением с baseline повторы агрегируются по ячейке (`case::role`):
+
+| метрика | агрегат |
+| --- | --- |
+| `recall`, `recallMajor` | среднее арифметическое по повторам |
+| `reportValid` | `true`, только если валидны все повторы |
+| `costUsd` | среднее по повторам; если хотя бы у одного повтора стоимость неизвестна — агрегат неизвестен (правило стоимости пропускается, без догадок) |
+
+Средняя стоимость выбрана как оценка ожидаемого бюджета на прогон; допуск gate
+(`×1.25 + $0.05`) уже покрывает разброс одного повтора. Baseline может быть как одним
+прогоном на ячейку (исторический формат), так и агрегатом: обе стороны агрегируются
+одинаково (`aggregateRuns`/`aggregateGateRuns` в `eval/gate.ts`). `--repeats 1` даёт те
+же метрики, что прежний формат (одна запись = один повтор); меняются только имя
+артефакта и колонка «повтор» в отчётах.
+
+### Матрица моделей
+
+Baseline ключуется парой `<кейс>::<роль>` — модель в ключ не входит. Поэтому для
+каждой модели (комбинации `--model`) нужен **отдельный** baseline-файл: серия прогонов
+пишет `eval/baselines/<model>-<date>.json`, а сравнивать один и тот же baseline с
+прогоном на другой модели нельзя.
 
 Переменные окружения:
 
-- `EVAL_OPENCODE_BIN` — путь к бинарю `opencode` (по умолчанию стенд сам ищет
-  `opencode.exe`; `.cmd`-обёртка npm на Windows не подходит — она не принимает
-  многострочный бриф).
+- `OPENCODE_BIN` (приоритет) / `EVAL_OPENCODE_BIN` — путь к бинарю `opencode`
+  (по умолчанию стенд сам ищет `opencode.exe`; `.cmd`-обёртка npm на Windows не
+  подходит — она не принимает многострочный бриф).
+- `EVAL_PLUGIN_PATH` — источник плагина под тестом, если не задан `--plugin`
+  (path → `file://` URL, иначе package spec; по умолчанию `KIT_ROOT`).
+
+Локаль: `--locale ru|en` (по умолчанию `ru`) выбирает набор промптов
+`agents/<locale>/*.md` и выставляет песочнице `LANG`/`LC_ALL`/`LC_MESSAGES`
+(`ru_RU.UTF-8` / `en_US.UTF-8`). `provenance.locale` фиксирует выбор, а
+`provenance.promptHashes` — sha256 промптов effective locale (пути
+`agents/ru/...` или `agents/en/...`). Gate сверяет `locale` и `promptHashes` с
+baseline, когда обе стороны их записали: расхождение — fail (иначе сравнивались
+бы метрики двух разных наборов промптов); исторические baseline без этих полей
+гейтятся как раньше. Для baseline, снятого до правки промптов, расхождение можно
+явно понизить до warning флагом `--allow-stale-provenance` (см. «Gate»);
+отсутствие блока `provenance` остаётся fail при любом флаге.
+
+### Плагин под тестом
+
+Каждая песочница получает `opencode.json` вида
+`{"$schema": "https://opencode.ai/config.json", "plugins": ["<file URL>"]}`,
+направленный на этот чекаут. Одного конфига в `cwd` недостаточно: фоновый
+сервис OpenCode держит глобальный конфиг, подмешивает опубликованный плагин
+рядом с HEAD, и в `debug agents` побеждают агенты глобального (проверено на
+0.10.0 из `~/.config/opencode`). Поэтому `opencode run` спавнится с
+`--standalone` (приватный сервер) и `OPENCODE_CONFIG_DIR` = песочница: её
+`opencode.json` — единственный источник конфига, глобальный плагин не
+участвует. Побочное следствие: глобальные `provider`/`mcp`-настройки в прогон
+не попадают — доступ к моделям должен работать через auth-стор/окружение
+(проверено живым прогоном `deepseek/deepseek-flash`).
+
+Источник плагина — `--plugin <path|spec>` (по умолчанию `KIT_ROOT`) или
+`EVAL_PLUGIN_PATH`; существующий путь превращается в `file://` URL через
+`pathToFileURL` (Windows → `file:///C:/...`), иначе строка передаётся как
+package spec. Если манифест кейса сам содержит `opencode.json`, он сохраняется
+как есть (с предупреждением), а не перезаписывается. Ссылка на плагин пишется в
+`provenance` (`pluginRef`, `pluginPath`), поэтому `run.json`/baseline фиксируют,
+какой именно плагин измерялся.
 
 Windows-детали запуска (обе воспроизведены на смоуках и важны для корректности):
 
@@ -91,22 +223,25 @@ Windows-детали запуска (обе воспроизведены на с
 
 Что делает прогон, по шагам:
 
-1. Для каждой пары (кейс, роль) создаёт свежую песочницу
-   `$TEMP/opencode/eval-runs/<ts>/<case>/<role>/` и копирует туда **все** файлы из
-   `manifest.json.files` (`reference-defects.md` и `manifest.json` не копируются —
-   ключ аудитору не виден).
-2. Запускает `opencode run --agent <роль> -m <модель> --format json "<текст case.md>"`
-   с `cwd` = песочница. Последовательно (не параллельно), таймаут 12 минут.
+1. Для каждой пары (кейс, роль) и каждого повтора создаёт свежую песочницу
+   `$TEMP/opencode/eval-runs/<ts>/<case>/<role>/repeat-<n>/` и копирует туда **все**
+   файлы из `manifest.json.files` (`reference-defects.md` и `manifest.json` не
+   копируются — ключ аудитору не виден) и пишет `opencode.json` со ссылкой на плагин
+   под тестом (см. «Плагин под тестом»).
+2. Запускает `opencode run --standalone --agent <роль> -m <модель> --format json
+   "<текст case.md>"` с `cwd` = песочница и `OPENCODE_CONFIG_DIR` = песочница.
+   Последовательно (не параллельно), таймаут 12 минут.
 3. Собирает `sessionID`, сырой поток событий, финальный текст ответа, длительность и
    `cost`/`tokens_*` из `session_v2`.
 4. Извлекает SGR-блок и валидирует его **штатным** `lib/report-schema.ts` против
    схемы роли (`<роль>/v1`): валидность отчёта — самостоятельная метрика.
 5. Матчит текст отчёта с ключом (`matcher.ts`, общий код в `derive.ts`) и считает recall.
 6. Пишет `results/<ts>/run.json` (всё машинно), `report.md` (таблица), тексты отчётов
-   `<case>.<role>.md` и сырые потоки `<case>.<role>.raw.jsonl`.
+   `<case>.<role>.r<n>.md` и сырые потоки `<case>.<role>.r<n>.raw.jsonl`.
 
 Стоимость контролируется накопительно: при превышении `--limit-usd` прогон
-останавливается, `totals.budgetExceeded = true`, оставшиеся пары не запускаются.
+останавливается, `totals.budgetExceeded = true`, оставшиеся пары не запускаются
+(такой прогон непригоден для `--gate`: неполный прогон — fail, см. «Gate»).
 `run.json` перезаписывается после каждой ячейки, так что прогон переживает обрыв стенда.
 Метрики по сохранённым отчётам можно пере-матчить без живых вызовов:
 `bun eval/recompute.ts [results/<ts>]` (тем же `derive.ts`). Для совместимого прог-
@@ -128,8 +263,10 @@ all-invalid (`E_UNKNOWN_SCHEMA`). Команда явно сообщает об 
 
 ## Базовый замер
 
-`baselines/deepseek-2026-10-15.json` = `results/20261015-122730/` — 3 кейса × 2 роли,
-модель `deepseek/deepseek-flash`, по одному прогону на ячейку, без ретраев.
+`baselines/deepseek-2026-10-15.json` = `results/20261015-122730/` — 3 исторических
+кейса × 2 роли, модель `deepseek/deepseek-flash`, по одному прогону на ячейку, без
+ретраев. Исторический baseline из одного прогона на ячейку агрегируется в себя,
+поэтому `--repeats` можно сравнивать с ним напрямую (см. «Повторы и агрегация»).
 
 Все три базлайна (`deepseek-2026-10-15`, `fresh-orig-2026-10-15`, `fresh-uni-2026-10-15`) —
 **исторические прогоны до переименования ролей** (`audit-empiric`/`audit-invariant` →
@@ -143,10 +280,67 @@ all-invalid (`E_UNKNOWN_SCHEMA`). Команда явно сообщает об 
 `relabeled: false`. Поле `provenance` — часть контракта базлайна: его наличие и
 boolean `relabeled` сторожит `test/consistency.test.ts` (блок базлайнов).
 
-`provenance` — поле **уровня baseline**: в `run.json` его нет (исторические прогоны
-хранят только базлайны). При согласованной синхронизации `recompute` переносит
-`provenance` из прежнего файла baseline (см. выше), поэтому `run.json` и baseline того
-же прогона отличаются наличием поля — это норма контракта, а не расхождение.
+Свежий `eval/run.ts` пишет `provenance` и в `run.json`, и в новый baseline:
+`relabeled` (`false` у свежего прогона), `origin`, `source`, `pluginVersion`
+(`package.json`), `pluginRef` (file URL или package spec), `pluginPath`
+(абсолютный путь чекаута, `null` для package spec), `commit`
+(`git rev-parse HEAD`, `null` вне git), `hostVersion`
+(`opencode --version` через резолвер, `null` при недоступности), `locale`
+(effective `ru`/`en`), `models`, `roles`,
+`cases`, `promptHashes` (sha256 промптов effective locale, пути
+`agents/<locale>/*.md`) и `generatedAt` (ISO). `relabeled` —
+часть контракта базлайна: его наличие и boolean сторожит `test/consistency.test.ts`
+(блок базлайнов).
+
+Исторические `run.json` поля не несут. При согласованной синхронизации `recompute`
+переносит `provenance` из прежнего baseline, если в пересчитанном `run.json` его нет
+(см. выше); поэтому старые `run.json` и baseline того же прогона могут отличаться
+наличием поля — это норма контракта, а не расхождение.
+
+## W6b external oracle (2026-12-10)
+
+Стенд покрывает 4 кейса: 3 исторических (`csv-split-line`, `parse-duration`,
+`normalize-tags`) и 1 authored-кейс `merge-intervals` (ключ `reference-defects.md`
+написан 2026-12-10 из `spec.md`, не из отчётов ролей). Матрица прогнана на
+`merge-intervals` × 2 роли × 2 повтора × 2 модели:
+
+| модель | роли | повторы | valid | recall | recall MAJOR | стоимость |
+| --- | --- | --- | --- | --- | --- | --- |
+| `deepseek/deepseek-flash` | `empiric`, `invariant` | 2 | 4/4 | 1.00 | 1.00 | $0.1045 |
+| `deepseek/deepseek-v4-pro` | `empiric`, `invariant` | 2 | 4/4 | 1.00 | 1.00 | $0.2542 |
+
+Baselines: `eval/baselines/merge-flash-2026-12-10.json` (tag `w6b-merge-flash`) и
+`eval/baselines/merge-v4pro-2026-12-10.json` (tag `w6b-merge-v4pro`). Gate-повтор
+flash-матрицы против flash-baseline: 4/4 valid, recall 1.00, `gate: PASS`, $0.1038
+(tag `w6b-merge-flash-gate`, run `eval/results/20261210-092140`).
+
+Честная рамка: ключ написан maintainer'ом из спеки — это не независимый третий; один
+кейс, 2 повтора и 2 модели проверяют стенд и ключ end-to-end, но не являются
+доказательством качества на реальных задачах.
+
+## Gate
+
+`--gate` — консервативная проверка регрессии относительно baseline. Каждая ячейка
+текущего прогона (`<кейс>::<роль>`) обязана иметь пару в baseline; иначе gate падает.
+Обратное тоже верно: каждая ячейка baseline обязана исполниться в текущем прогоне
+(иначе fail `baseline cell <id> was not executed`; с `--allow-subset` — warning).
+Пороги:
+
+| правило | порог |
+| --- | --- |
+| агрегация | повторы ячейки сводятся к среднему до сравнения (см. «Повторы и агрегация») |
+| отчёт текущей ячейки | `reportValid = true` (у агрегата — валидны все повторы) |
+| recall MAJOR | не ниже baseline (любое падение — fail) |
+| recall | не ниже `baseline.recall − 0.10` |
+| стоимость | не выше `baseline.costUsd × 1.25 + $0.05` (если оба числа известны) |
+| provenance | `locale` и `promptHashes` совпадают с baseline, если обе стороны их задали; иначе fail (с `--allow-stale-provenance` расхождение — warning, отсутствие `provenance` — fail) |
+| полнота прогона | `records.length = cases × roles × repeats` и `budgetExceeded = false`; иначе fail |
+| покрытие baseline | каждая ячейка `case::role` из baseline исполнена в текущем прогоне; иначе fail (с `--allow-subset` — warning) |
+| пустой baseline / пустой текущий прогон | fail |
+
+Пороги живут в чистой функции `gateFailures` (`eval/gate.ts`) и покрыты
+`test/eval-gate.test.ts` без живых моделей. `--gate --dry` отклоняется: сравнивать
+нечего.
 
 `reportPath`/`stdoutPath` — исторические имена артефактов: их локальное
 существование не требуется и сеткой не проверяется (файлы остались под исходными

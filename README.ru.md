@@ -29,34 +29,38 @@
 <details>
   <summary>Содержание</summary>
   <ol>
-    <li><a href="#о-проекте">О проекте</a>
+    <li><a href="#о-проекте">О проекте</a></li>
+    <li><a href="#статус-и-зрелость">Статус и зрелость</a></li>
+    <li><a href="#что-входит">Что входит</a>
       <ul>
-        <li><a href="#что-входит">Что входит</a></li>
-        <li><a href="#собрано-с">Собрано с</a></li>
+        <li><a href="#агенты">Агенты</a></li>
+        <li><a href="#инструменты">Инструменты</a></li>
+        <li><a href="#команды">Команды</a></li>
+        <li><a href="#справочник">Справочник</a></li>
       </ul>
     </li>
-    <li><a href="#начало-работы">Начало работы</a>
+    <li><a href="#требования">Требования</a></li>
+    <li><a href="#установка-и-настройка">Установка и настройка</a>
       <ul>
-        <li><a href="#требования">Требования</a></li>
         <li><a href="#установка">Установка</a></li>
         <li><a href="#настройка">Настройка</a></li>
       </ul>
     </li>
-    <li><a href="#использование">Использование</a>
+    <li><a href="#быстрый-старт">Быстрый старт</a></li>
+    <li><a href="#проверки">Проверки</a></li>
+    <li><a href="#модель-безопасности">Модель безопасности</a>
       <ul>
-        <li><a href="#быстрый-старт">Быстрый старт</a></li>
-        <li><a href="#аудиторский-цикл">Аудиторский цикл</a></li>
-        <li><a href="#агенты">Агенты</a></li>
-        <li><a href="#команды">Команды</a></li>
+        <li><a href="#защита-записи">Защита записи</a></li>
+        <li><a href="#аудиторы-и-read-only">Аудиторы и read-only</a></li>
+        <li><a href="#чего-guard-не-делает">Чего guard не делает</a></li>
       </ul>
     </li>
-    <li><a href="#справочник">Справочник</a></li>
-    <li><a href="#разработка">Разработка</a></li>
+    <li><a href="#ограничения-и-принятые-риски">Ограничения и принятые риски</a></li>
+    <li><a href="#когда-не-использовать">Когда не использовать</a></li>
+    <li><a href="#стоимость">Стоимость</a></li>
+    <li><a href="#сравнение">Сравнение</a></li>
     <li><a href="#дорожная-карта">Дорожная карта</a></li>
-    <li><a href="#участие">Участие</a></li>
-    <li><a href="#лицензия">Лицензия</a></li>
-    <li><a href="#контакты">Контакты</a></li>
-    <li><a href="#благодарности">Благодарности</a></li>
+    <li><a href="#участие-контакты-лицензия">Участие, контакты, лицензия</a></li>
   </ol>
 </details>
 
@@ -65,58 +69,114 @@
 Сессии агентов дрейфуют: один и тот же агент пишет код, сам оценивает результат
 и сам подводит итог. Этот плагин делает такое разделение явным для
 [OpenCode V2](https://opencode.ai/v2/docs/build/plugins). Он поставляет
-**комплект агентов-оркестраторов**: root-оркестратор со встроенным аудиторским
-циклом, read-only субагенты аудита, один пишущий субагент, детерминированные
-инструменты проверки и процессные документы, которые не дают циклу превратиться
-в самоотчёт. Id плагина: `orchestrator.uni`.
+**комплект агентов-оркестраторов** (id плагина `orchestrator.uni`):
+root-оркестратор с аудиторским циклом, read-only субагенты аудита, один
+пишущий субагент, детерминированные инструменты проверки и процессные
+документы, которые не дают циклу превратиться в самоотчёт.
 
-Комплект — это протокол, а не песочница. Аудиторы read-only на уровне
-разрешений инструментов и промпта; оркестратор делегирует любую правку
-кода/документации/тестов; артефакты аудита остаются в доступных для записи
-путях. Guard не пускает оркестратор в исходники — см.
-[Защиту записи](https://github.com/OniVe/opencode-orchestrator-uni/blob/main/docs/ru/reference.md#защита-записи).
-
-### Что входит
-
-| Слой | Что поставляется |
-| --- | --- |
-| Агенты | `orchestrator` (primary); read-only `factcheck`, `empiric`, `invariant`, `arbiter`, `meta`, `redteam`, `context-lint`; пишущий `fix-runner` |
-| Инструменты | Пять основных read-only инструментов в пространстве имён `orch_uni` (`tools.orch_uni.validate_report`, `context_lint`, `snapshot`, `sessions`, `session_stats`), discovery-инструмент `tools.orch_uni.list_tools` и один плоский compatibility-алиас `orch_uni_validate_report` для старых промптов |
-| Команды | Три слэш-команды: `/agents-md`, `/spec`, `/handoff` |
-| Справочник | Процессные документы как reference `audit-kit`; подробности — в [Справочнике](https://github.com/OniVe/opencode-orchestrator-uni/blob/main/docs/ru/reference.md) |
+Комплект — это **протокол, а не песочница**. Он определяет, кто и куда может
+писать и какое доказательство закрывает находку; он не изолирует процесс, сеть
+или shell. Оркестратор делегирует любую правку кода/документации/тестов;
+артефакты аудита остаются в доступных для записи путях; аудиторы read-only на
+уровне разрешений инструментов и промпта. Guard удерживает `edit`-записи в
+артефактных путях, а запись через shell — документированный обход — см.
+[Модель безопасности](#модель-безопасности).
 
 <p align="right">(<a href="#readme-top">наверх</a>)</p>
 
-### Собрано с
+## Статус и зрелость
 
-- [![OpenCode V2][opencode-shield]][opencode-url]
-- [![TypeScript][typescript-shield]][typescript-url]
-- [![Bun][bun-shield]][bun-url]
-- [![Biome][biome-shield]][biome-url]
-- [![semantic-release][semantic-release-shield]][semantic-release-url]
+- **До 1.0, экспериментальный статус.** Пока версия ниже 1.0, ломающее
+  изменение повышает минорную версию. Фиксируйте протестированную версию;
+  опубликованные версии и заметки о релизах — в [npm][npm-url] и
+  [GitHub Releases][releases-url].
+- **Один maintainer.** Bus factor — 1; SLA и гарантированного времени ответа
+  нет.
+- **«Ready» — это вердикт процесса, а не гарантия продукта.** В комплекте ready
+  означает, что все находки обработаны — закрыты или осознанно приняты — с
+  доказательствами и ревизией состояния; это не означает, что в поставленном
+  коде нет дефектов. Полный критерий — в
+  [`docs/ru/process-ready-loop.md`](https://github.com/OniVe/opencode-orchestrator-uni/blob/main/docs/ru/process-ready-loop.md).
+- **Security-сертификация не заявлена.** Комплект не позиционируется как
+  защищённый или сертифицированный security-продукт.
 
 <p align="right">(<a href="#readme-top">наверх</a>)</p>
 
-## Начало работы
+## Что входит
 
-### Требования
+Комплект устанавливается как плагин OpenCode. Шага сборки нет: `index.ts` —
+поставляемая точка входа.
+
+### Агенты
+
+| Агент          | Режим      | Роль                                                            |
+| -------------- | ---------- | --------------------------------------------------------------- |
+| `orchestrator` | `primary`  | Root-оркестратор; делегирует правки; пишет артефакты аудита/состояния |
+| `factcheck`    | `subagent` | Read-only: пред-проход на устаревание («уже сделано» / устарело) |
+| `empiric`      | `subagent` | Read-only: воспроизведения, замеры, первоисточники               |
+| `invariant`    | `subagent` | Read-only: состояния, отмены, гонки, враждебный ввод             |
+| `arbiter`      | `subagent` | Read-only: разбирает только спорные находки                      |
+| `meta`         | `subagent` | Read-only: мета-аудит отчётов (гейт pass/fail)                   |
+| `redteam`      | `subagent` | Read-only: приёмочный ред-тим (релизные ворота)                  |
+| `context-lint` | `subagent` | Read-only: аудит AGENTS.md/SPEC.md на token-эффективность         |
+| `fix-runner`   | `subagent` | Пишущий: применяет список правок и доказывает закрытие           |
+
+Все агенты поставляются без модели; определения лежат в
+[`agents/`](https://github.com/OniVe/opencode-orchestrator-uni/tree/main/agents)
+и парсятся при setup. «Read-only» означает: `edit` запрещён и промпт запрещает
+запись; `shell` остаётся для проверок (принятый риск I-M15).
+
+### Инструменты
+
+Пять основных read-only инструментов в пространстве имён `orch_uni`
+(`tools.orch_uni.validate_report`, `context_lint`, `snapshot`, `sessions`,
+`session_stats`), discovery-инструмент `tools.orch_uni.list_tools` и один
+плоский compatibility-алиас `orch_uni_validate_report` для старых промптов.
+Схемы и лимиты — в [Справочнике](#справочник).
+
+### Команды
+
+| Команда     | Что делает                                                                                                                                                                       |
+| ----------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `/agents-md` | Вставляет workflow аудита/черновика AGENTS.md: шаблон `context-efficiency.md`, `tools.orch_uni.context_lint`, `context-lint`, подтверждение перед записью.                              |
+| `/spec`      | Вставляет workflow SPEC.md: бриф, уточняющие вопросы, EARS/AC/трассировка, `tools.orch_uni.context_lint`, `context-lint`, подтверждение перед записью.                                 |
+| `/handoff`   | Вставляет workflow закрытия среза: факты сессии и рабочего дерева, шаблон handoff из `session-discipline.md`, запись `docs/planning/handoff-<YYYY-MM-DD>.md`.                    |
+
+Команда — это промпт, а не писатель: она вставляет workflow в текущую сессию, а
+оркестратор дальше работает по обычным правилам evidence и подтверждения.
+
+### Справочник
+
+Процессные документы поставляются как reference `audit-kit`. Глубокий
+справочник — в
+[`docs/ru/reference.md`](https://github.com/OniVe/opencode-orchestrator-uni/blob/main/docs/ru/reference.md):
+защита записи, инструменты и схемы, гигиена сессии, модели, локаль, приоритет
+и заметки. Он загружается по требованию, а не на каждый запрос.
+
+<p align="right">(<a href="#readme-top">наверх</a>)</p>
+
+## Требования
 
 - **OpenCode 2.x** с V2 plugin API (поле `plugins`). Загрузчик V1 ожидает
   legacy-экспорт `server()` и этот плагин не загрузит.
-- **Bun** — для тестов и скриптов проверки. **Node.js 22.14+ и npm 11.5.1+**
-  нужны только для релизного инструментария (CI использует Node 24); у плагина
-  нет шага сборки и каталога `dist/`, а пользователям Node не нужен.
-- Git-чекаут для `npm run check:locales` и `npm run verify:kit`; в npm-пакете
-  каталог `tools/` не поставляется.
+- **Bun** — для тестов и скриптов проверки.
+- **Node.js 22.14+ и npm 11.5.1+** — только для релизного инструментария (CI
+  использует Node 24). У плагина нет шага сборки и каталога `dist/`, а
+  пользователям Node не нужен.
+- **Git-чекаут** для `npm run check:locales` и `npm run verify:kit`; в
+  npm-пакете каталог `tools/` не поставляется.
+- **Авторизованный OpenCode CLI** для live smoke; без него смоук завершается
+  с rc=2 (skip), а не pass.
 
 <p align="right">(<a href="#readme-top">наверх</a>)</p>
 
-### Установка
+## Установка и настройка
 
-Через CLI OpenCode:
+### Установка
 
 ```sh
 opencode plugin add opencode-orchestrator-uni
+opencode service restart
 ```
 
 Или добавьте пакет в массив `plugins` в `~/.config/opencode/opencode.json(c)`:
@@ -128,20 +188,14 @@ opencode plugin add opencode-orchestrator-uni
 }
 ```
 
-Зафиксировать версию можно так: `opencode-orchestrator-uni@0.5.1`. Для настройки
-моделей используйте объектную форму — см. [Настройку](#настройка) и
+Зафиксируйте протестированную версию: `opencode-orchestrator-uni@<версия>`;
+опубликованные версии — в [npm][npm-url] и
+[GitHub Releases][releases-url]. Для настройки моделей используйте объектную
+форму — см. [Настройку](#настройка) и
 [Модели](https://github.com/OniVe/opencode-orchestrator-uni/blob/main/docs/ru/reference.md#модели).
-Пакет отдаёт обе точки входа (`.` и `./server`) из `index.ts`; setup — singleton
-на каталог локации, поэтому хост, разрешивший обе, регистрирует hooks, tools и
-подписки один раз.
-
-Перезапустите сервис после изменения конфига:
-
-```sh
-opencode service restart
-```
-
-<p align="right">(<a href="#readme-top">наверх</a>)</p>
+Пакет отдаёт обе точки входа (`.` и `./server`) из `index.ts`; setup —
+singleton на каталог локации, поэтому хост, разрешивший обе, регистрирует
+hooks, tools и подписки один раз.
 
 ### Настройка
 
@@ -154,8 +208,11 @@ opencode service restart
   компакций. `hardStopMode: "note" | "block" | "handoff"` (по умолчанию
   `"note"`) включает отказ дорогим инструментам после стопа; `autoCompact`
   (по умолчанию `false`) просит у хоста одну компакцию на мягком пороге, если
-  есть `ctx.session.compact`. Счётчики персистятся на сессию и сливаются при
-  reload.
+  есть `ctx.session.compact`. `scope: "slice" | "session"` (по умолчанию
+  `"slice"`) суммирует жёсткий бюджет промпта по root-сессии и её потомкам из
+  session index (`"session"` возвращает подсчёт по сессии); сессии, созданные
+  до загрузки плагина, в этот индекс не попадают (`not_verified` на живом
+  хосте). Счётчики персистятся на сессию и сливаются при reload.
 - `costPolicy` — warning-only политика вариантов модели: `max` ожидается у
   `orchestrator`/`arbiter`/`redteam`; механическим агентам — `default`.
   Предупреждения покрывают kit- и host-агентов (`general`, `explore`) во время
@@ -174,7 +231,8 @@ opencode service restart
 - `costGuard` — телеметрия стоимости/кэша из step-событий (V1
   `message.updated`, V2 `session.step.*`), кумулятивный фолбэк
   `session.usage.updated` / `session.get` на terminal-событиях и одно
-  напоминание о холодном кэше к следующему контексту.
+  напоминание о холодном кэше к следующему контексту. Он сообщает стоимость, но
+  не вводит жёсткий лимит в USD.
 - `sessionJournal` — персист протокольных событий (напоминания, компакции,
   команды, валидации, loop/artifact-снимки, факты `cost-note` о холодном кэше) в
   хранилище плагина; включён по умолчанию, последние 200 событий на сессию.
@@ -184,146 +242,332 @@ opencode service restart
   без артефакта handoff/state и без отчёта.
 
 Неверные значения игнорируются с предупреждением `[orchestrator.uni] …`. Полный
-справочник опций: [Модели](https://github.com/OniVe/opencode-orchestrator-uni/blob/main/docs/ru/reference.md#модели),
+справочник опций:
+[Модели](https://github.com/OniVe/opencode-orchestrator-uni/blob/main/docs/ru/reference.md#модели),
 [Локаль](https://github.com/OniVe/opencode-orchestrator-uni/blob/main/docs/ru/reference.md#локаль),
-[Гигиена сессии](https://github.com/OniVe/opencode-orchestrator-uni/blob/main/docs/ru/reference.md#гигиена-сессии) и
+[Гигиена сессии](https://github.com/OniVe/opencode-orchestrator-uni/blob/main/docs/ru/reference.md#гигиена-сессии)
+и
 [Цикл и артефакты](https://github.com/OniVe/opencode-orchestrator-uni/blob/main/docs/ru/reference.md#цикл-и-артефакты).
 
 <p align="right">(<a href="#readme-top">наверх</a>)</p>
 
-## Использование
+## Быстрый старт
 
-### Быстрый старт
+1. Установите плагин, перезапустите OpenCode и откройте сессию в каталоге
+   проекта.
+2. Задайте `model` — или оставьте пусто, чтобы субагенты наследовали модель
+   сессии.
+3. Дайте оркестратору срез. Пример: `Проведи аудит src/duration.ts:
+   воспроизведи баг parseDuration("1h30m"), исправь и докажи закрытие.`
+4. Что произойдёт: `factcheck` проверит актуальность; `empiric` и `invariant`
+   проведут аудит состояния и вернут SGR-отчёты; `arbiter` разберёт споры;
+   `fix-runner` применит список правок; `meta` и `redteam` проведут гейт
+   приёмки, если срез — релизный кандидат. Отчёты и артефакты состояния
+   остаются в `reports/`, `docs/planning/` и `audit-*`.
+5. Используйте `/spec` перед реализацией, `/agents-md` для `AGENTS.md` и
+   `/handoff`, чтобы закрыть срез в `docs/planning/handoff-<YYYY-MM-DD>.md`.
 
-1. Установите плагин, перезапустите OpenCode и откройте сессию в каталоге проекта.
-2. Задайте `model` — или оставьте пусто, чтобы субагенты наследовали модель сессии.
-3. Дайте оркестратору срез. Используйте `/spec` перед реализацией, `/agents-md`
-   для `AGENTS.md` и `/handoff`, чтобы закрыть срез.
+Ожидайте от минут до десятков минут на срез — в зависимости от объёма и модели.
+Измеренный baseline (6 коротких eval-ячеек) занял около 21 минуты суммарно и
+стоил $0.126; реальный аудит на реальной кодовой базе не измерялся. Бюджеты —
+opt-in: см. [Стоимость](#стоимость), прежде чем направлять комплект на большую
+задачу.
 
-<p align="right">(<a href="#readme-top">наверх</a>)</p>
+### Термины
 
-### Аудиторский цикл
-
-`factcheck` отмечает устаревшую работу; `empiric` воспроизводит и измеряет;
-`invariant` проверяет состояния и враждебный ввод; `arbiter` разбирает споры.
-`meta` проводит гейт отчётов, `redteam` проверяет приёмку, а `fix-runner`
-закрывает список. Процессные документы поставляются как reference `audit-kit` и
-лежат в [`docs/ru`](https://github.com/OniVe/opencode-orchestrator-uni/tree/main/docs/ru).
-
-<p align="right">(<a href="#readme-top">наверх</a>)</p>
-
-### Агенты
-
-| Агент          | Режим      | Роль                                                            |
-| -------------- | ---------- | --------------------------------------------------------------- |
-| `orchestrator` | `primary`  | Root-оркестратор; делегирует правки; пишет артефакты аудита/состояния |
-| `factcheck`    | `subagent` | Read-only: пред-проход на устаревание («уже сделано» / устарело) |
-| `empiric`      | `subagent` | Read-only: воспроизведения, замеры, первоисточники               |
-| `invariant`    | `subagent` | Read-only: состояния, отмены, гонки, враждебный ввод             |
-| `arbiter`      | `subagent` | Read-only: разбирает только спорные находки                      |
-| `meta`         | `subagent` | Read-only: мета-аудит отчётов (гейт pass/fail)                   |
-| `redteam`      | `subagent` | Read-only: приёмочный ред-тим (релизные ворота)                  |
-| `context-lint` | `subagent` | Read-only: аудит AGENTS.md/SPEC.md на token-эффективность         |
-| `fix-runner`   | `subagent` | Пишущий: применяет список правок и доказывает закрытие           |
-
-Все агенты поставляются без модели; определения лежат в [`agents/`](https://github.com/OniVe/opencode-orchestrator-uni/tree/main/agents) и
-парсятся при setup. «Read-only» означает: `edit` запрещён и промпт запрещает
-запись; `shell` остаётся для проверок (принятый риск I-M15).
+- **Срез (slice)** — ограниченная единица работы: root-сессия и её потомки из
+  session index с критериями приёмки. Срез заканчивается handoff.
+- **SGR** — структурированный JSON-отчёт с полем `schema`, который возвращают
+  аудиторы; `tools.orch_uni.validate_report` валидирует его по поставляемой
+  схеме.
+- **Ready** — все находки обработаны: закрыты или осознанно приняты с
+  доказательствами. Ready — не «ноль находок».
+- **Владелец (owner)** — человек, который задаёт объём и приоритет и принимает
+  риск, когда вопрос недоказуем.
+- **`not_verified`** — явно не подтверждено, например на живом хосте или
+  проверкой; это не синоним «пройдено».
 
 <p align="right">(<a href="#readme-top">наверх</a>)</p>
 
-### Команды
-
-| Команда     | Что делает                                                                                                                                                                       |
-| ----------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `/agents-md` | Вставляет workflow аудита/черновика AGENTS.md: шаблон `context-efficiency.md`, `tools.orch_uni.context_lint`, `context-lint`, подтверждение перед записью.                              |
-| `/spec`      | Вставляет workflow SPEC.md: бриф, уточняющие вопросы, EARS/AC/трассировка, `tools.orch_uni.context_lint`, `context-lint`, подтверждение перед записью.                                 |
-| `/handoff`   | Вставляет workflow закрытия среза: факты сессии и рабочего дерева, шаблон handoff из `session-discipline.md`, запись `docs/planning/handoff-<YYYY-MM-DD>.md`.                    |
-
-Команда — это промпт, а не писатель: она вставляет workflow в текущую сессию, а
-оркестратор дальше работает по обычным правилам evidence и подтверждения.
-
-<p align="right">(<a href="#readme-top">наверх</a>)</p>
-
-## Справочник
-
-Глубокий справочник — в [`docs/ru/reference.md`](https://github.com/OniVe/opencode-orchestrator-uni/blob/main/docs/ru/reference.md):
-защита записи, пять основных инструментов плюс `list_tools` и
-compatibility-алиас со схемами и лимитами, гигиена сессии,
-модели, локаль, приоритет и заметки. Изменения — в
-[`CHANGELOG.md`](CHANGELOG.md); шаги обновления для серии plugin hardening — в
-[`docs/ru/migration.md`](docs/ru/migration.md) (не опубликовано до live smoke и
-решения владельца).
-
-<p align="right">(<a href="#readme-top">наверх</a>)</p>
-
-## Разработка
-
-Сборки нет. `index.ts` — поставляемая точка входа.
+## Проверки
 
 ```sh
-npm install
-npm run typecheck
 npm test
-npm run check:locales
 npm run verify:kit
-npm run lint
-npm run lint:fix
+npm run smoke:live
+# исторический baseline: 3 ячейки, на которых он снят; его promptHashes сняты
+# до правок промптов B5/B11, поэтому нужен явный --allow-stale-provenance
+npm run eval -- --cases csv-split-line,parse-duration,normalize-tags --gate --allow-stale-provenance --baseline eval/baselines/head-2026-12-09.json
+# authored 4-й кейс: собственные baseline (модель должна совпадать с baseline;
+# эти файлы тоже исторические — тот же opt-in)
+npm run eval -- --cases merge-intervals --gate --allow-stale-provenance --baseline eval/baselines/merge-flash-2026-12-10.json
+npm run eval -- --cases merge-intervals --model empiric=deepseek/deepseek-v4-pro --model invariant=deepseek/deepseek-v4-pro --gate --allow-stale-provenance --baseline eval/baselines/merge-v4pro-2026-12-10.json
 ```
 
-`npm test` сканирует только `./test/` и сейчас насчитывает **733 теста в 14 файлах** — 732 pass и 1 skip. Голый `bun test` из корня красный по замыслу: он
-подхватывает и специально падающие фикстуры в `eval/cases/`, и черновики в
-`lab/`; используйте `npm test`.
+- `npm test` сканирует только `./test/` и насчитывает **923 теста в 29 файлах** — 921 проходит, 2 пропущены. Голый `bun test` из корня красный по
+  замыслу: он подхватывает и специально падающие фикстуры в `eval/cases/`, и
+  черновики в `lab/`; используйте `npm test`.
+- `npm run verify:kit` прогоняет locale parity, release truth, тесты и их
+  count-guard, Biome и `tsc --noEmit` (6/6 на этом чекауте). Нужен git-чекаут с
+  подтянутыми тегами; в npm-пакете каталог `tools/` не поставляется
+  (`stand: unavailable`).
+- `npm run smoke:live` поднимает настоящий OpenCode CLI на этом чекауте как
+  `file://`-плагин. Нужен авторизованный CLI; rc=2 означает, что бинарь не
+  найден и смоук пропущен, а не пройден. `--keep` оставляет временный проект.
+- `npm run eval -- --gate --baseline <path>` падает с rc=1 при регрессии
+  относительно baseline (пороги — в
+  [`eval/README.md`](https://github.com/OniVe/opencode-orchestrator-uni/blob/main/eval/README.md)).
+  Gate-прогон обязан покрывать ровно ячейки baseline: `head-2026-12-09.json`
+  содержит 3 исторических кейса (`--cases csv-split-line,parse-duration,normalize-tags`);
+  authored 4-й кейс `merge-intervals` имеет собственные baseline
+  (`merge-flash-2026-12-10.json`, `merge-v4pro-2026-12-10.json`), поэтому
+  гейтится отдельно с `--cases merge-intervals` и соответствующей `--model`.
+  Правка промптов инвалидирует старый baseline по `promptHashes` (по умолчанию
+  fail-closed): перед использованием как регрессионного gate снимите новый
+  baseline или осознанно передайте `--allow-stale-provenance`. Три исторических
+  gate-baseline (`head-2026-12-09.json`, `merge-flash-2026-12-10.json`,
+  `merge-v4pro-2026-12-10.json`) сняты до правок промптов B5/B11, поэтому их
+  `promptHashes` устарели относительно текущих `agents/*`. С флагом расхождение
+  `locale`/`promptHashes` печатается как `provenance warning: ...`, а gate
+  по-прежнему проверяет все метрики и полноту прогона
+  (`gate: PASS (provenance warning: ...)`); без флага то же расхождение даёт
+  rc=1. Baseline, снятый с текущих промптов, флага не требует; baseline без
+  блока `provenance` падает даже с флагом.
+  Каждая песочница eval получает `opencode.json` со ссылкой на этот чекаут
+  (`--plugin` / `EVAL_PLUGIN_PATH` меняют источник), поэтому глобальный конфиг
+  не подменит опубликованный пакет.
 
-`check:locales` и `verify:kit` требуют git-чекаута — в npm-пакете каталог
-`tools/` не поставляется (`stand: unavailable`). [Biome](https://biomejs.org)
-([`biome.json`](https://github.com/OniVe/opencode-orchestrator-uni/blob/main/biome.json)) покрывает `index.ts`, `lib/`, `test/` и
-`eval/*.ts`, пропускает `lab/` и `eval/results/`, а `eval/cases/**` и
-`eval/baselines/**` заморожены; записи baseline используют стиль
-`JSON.stringify(…, null, 2)`, поэтому переформатирование давало бы churn на
-`eval:recompute`. Выключено одно правило — `lint/style/noNonNullAssertion`.
+CI работает на Ubuntu и Windows. Live-smoke workflow — opt-in: нужен
+авторизованный runner и repository variable `OPENCODE_LIVE_SMOKE=true`. macOS
+не заявлен как поддерживаемая платформа.
 
-Для живого сервера направьте конфиг проекта на чекаут:
-`"plugins": ["file:///C:/path/to/opencode-orchestrator-uni"]`. Локальные пути
-плагинов должны быть каталогами; OpenCode перезагружает их при изменениях.
+<p align="right">(<a href="#readme-top">наверх</a>)</p>
+
+## Модель безопасности
+
+Комплект — протокол для работы агентов, а не граница безопасности. Он снижает
+риск случайных записей и самооценки; он не изолирует враждебный код.
+
+### Защита записи
+
+- У оркестратора `edit` запрещён на `*`; решение принимает permission hook по
+  артефактному корню. Доступные для записи артефактные пути — `reports/`,
+  `docs/planning/**/*.md`, каталоги `audit-*` и корневые артефактные файлы
+  (`case-*`, `risks-*`, `handoff-*`, `decisions-*`, `state.md`).
+- Корни исходников (`src`, `lib`, `test`, `tests`, `agents`, `tools`, `schemas`,
+  `eval`, `.github`) запрещены даже под артефактным префиксом. Путь вне
+  каталога сессии запрещён.
+- Для allow realpath-containment резолвит корень локации, артефактный корень и
+  цель. Junction или symlink, который реально выходит за артефактный корень
+  (включая сам корень `reports → src`), отклоняется. Ошибка realpath — deny с
+  однократным warning; отсутствующая локация сессии сохраняет лексический
+  ответ.
+- На Windows хвостовые точки и пробелы сворачиваются перед сравнением;
+  `.. `-подобные сегменты, которые Windows может разрешить как родителя,
+  отклоняются. TOCTOU между realpath и фактической записью остаётся принятым
+  риском.
+- В части host-error путей guard fail-open: сломанный guard не ломает сессию.
+  Эти пути записаны в принятых рисках.
+
+### Аудиторы и read-only
+
+Аудиторы read-only на уровне инструментов для `edit`/`write`/`patch`; промпт
+запрещает все остальные записи. `shell` остаётся для проверок, поэтому запись
+через shell (redirect, `sed -i`, `tee`) возможна — это документированный обход и
+принятый риск (I-M15). `meta` и `redteam` проводят гейт качества отчётов и
+приёмки; это по-прежнему LLM-агенты, а не формальный верификатор.
+
+### Чего guard не делает
+
+- Не даёт изоляции ОС, контейнера, процесса, сети или файловой системы.
+- Не останавливает запись через shell; он защищает `edit`-записи и
+  path-bearing инструменты.
+- Не защищает от враждебного процесса, атакующего под тем же пользователем, или
+  кода, который выполняется вне хуков плагина.
+- Не вводит жёсткий бюджет в USD; `hardStopMode: "block"` — политика бюджета
+  промпта, а не средство безопасности.
+
+<p align="right">(<a href="#readme-top">наверх</a>)</p>
+
+## Ограничения и принятые риски
+
+- **Eval — это smoke/регрессионный стенд, а не доказательство качества.** Он
+  покрывает 4 кейса (3 исторических + 1 authored external oracle) × 2 роли.
+  Историческая находка S5 в `parse-duration` по-прежнему не покрыта (recall 0.83);
+  authored-оракул `merge-intervals` (2 роли × 2 повтора × 2 модели) дал recall и
+  recall MAJOR 1.00 во всех 8 прогонах: $0.1045 (flash) и $0.2542 (v4-pro), gate
+  PASS при $0.1038. Ключ написан maintainer'ом из спеки, а не независимым третьим;
+  один кейс и два повтора не доказывают качество на реальных задачах.
+- **Результат зависит от модели и хоста.** Промпты, варианты модели, версии
+  хоста и формы событий меняют поведение; комплект фиксирует provenance для
+  eval-прогонов, но не делает LLM детерминированной.
+- **Внешнего benchmark нет.** Нет head-to-head замера против
+  `oh-my-opencode`, one-agent workflow или другого инструмента.
+- **Live CI требует auth.** Live-smoke workflow — opt-in; нужен авторизованный
+  runner и `OPENCODE_LIVE_SMOKE=true`; без CLI он завершается rc=2 (skip).
+- **Историческое дерево тега `v0.10.0` устарело.** Тег (и собранный из него
+  npm-tarball) несёт `package.json` 0.1.0 и README, где всё ещё указан 0.5.1;
+  рабочее дерево HEAD — исправленное дерево 0.10.0. История не переписывается.
+  `bun tools/release-truth.ts --release` читает дерево тега и сообщает
+  расхождение; проверка HEAD по умолчанию смотрит рабочее дерево, а каждый
+  следующий релиз проверяется по своему тегу.
+- **Prompt budget — проверяемый контракт, а не runtime-лимит.** Тесты требуют
+  orchestrator ≤ 2450 оценочных токенов, call-mechanics ≤ 4250,
+  process-ready-loop ≤ 1127, root-runbook ≤ 3200, instruction-other-session
+  ≤ 2250, а обязательные процессные документы (orchestrator + call-mechanics +
+  process-ready-loop) ≤ 7900 суммарно; у on-demand документов свои потолки.
+- **Платформы:** CI покрывает Windows и Linux. macOS не заявлен и не
+  тестируется.
+- **Один maintainer:** ревью и исправления могут занимать время; support-контракта
+  нет.
+- **Стоимость и длительность реального аудита не измерены.** Записанные цифры
+  есть только у eval-стенда и live smoke.
+
+### Принятые риски
+
+Исторические регистры
+[`risks-p0-cost.md`](https://github.com/OniVe/opencode-orchestrator-uni/blob/main/risks-p0-cost.md)
+и
+[`risks-p1-cost.md`](https://github.com/OniVe/opencode-orchestrator-uni/blob/main/risks-p1-cost.md)
+фиксируют принятые риски на указанных в каждом регистре ревизиях (до 0.10.0).
+Они покрывают, среди прочего, обход через shell, TOCTOU, fail-open
+host-error пути, предположения о форме событий и `not_verified` пункты живого
+хоста. Live-HEAD end-to-end smoke в этих регистрах был outstanding;
+`bun tools/live-smoke.ts` теперь существует как запускаемая проверка, но этот
+README не заявляет сохранённый pass на каждом хосте. Регистры исторические и не
+переписываются.
+
+<p align="right">(<a href="#readme-top">наверх</a>)</p>
+
+## Когда не использовать
+
+- **Когда нужна граница безопасности.** Если задача требует песочницы для
+  враждебного кода, изоляции процесса или гарантии, что агент не запишет за
+  пределы каталога, используйте настоящий sandbox. Этот комплект — не он.
+- **Когда нужна строгая воспроизводимость или audit compliance.** LLM-отчёты
+  зависят от модели и хоста; eval-стенд небольшой. Комплект не является
+  сертифицированным или детерминированным compliance-инструментом.
+- **В CI без авторизованного OpenCode CLI**, если ожидаете запуск live smoke: он
+  пропустится с rc=2, а skip — не pass.
+- **Для маленьких одноразовых правок.** Цикл добавляет агентов, артефакты и
+  overhead промпта; одну правку дешевле сделать в обычной сессии.
+- **Если нужны гарантии macOS или результат внешнего benchmark.** Ни то, ни
+  другое не заявлено.
+
+<p align="right">(<a href="#readme-top">наверх</a>)</p>
+
+## Стоимость
+
+Таблица — регрессионный baseline, а не прайс-лист. Историческая часть — из
+`eval/baselines/head-2026-12-09.json`: 3 исторических кейса × 2 роли, модель
+`deepseek/deepseek-flash`, прогон на дереве 0.10.0 (коммит `0eb6a59`),
+2026-12-09. Сейчас стенд покрывает 4 кейса (3 исторических + 1 authored external
+oracle).
+
+| Кейс             | Роль      | Recall | Recall MAJOR | Стоимость (USD) |
+| ---------------- | --------- | ------ | ------------ | --------------- |
+| `csv-split-line` | `empiric` | 1.00   | 1.00         | 0.0257          |
+| `csv-split-line` | `invariant` | 1.00   | 1.00         | 0.0221          |
+| `normalize-tags` | `empiric` | 1.00   | 1.00         | 0.0135          |
+| `normalize-tags` | `invariant` | 1.00   | 1.00         | 0.0160          |
+| `parse-duration` | `empiric` | 0.83   | 1.00         | 0.0279          |
+| `parse-duration` | `invariant` | 0.83   | 1.00         | 0.0211          |
+
+Итог: 6/6 валидных отчётов, MAJOR recall 1.00, $0.1264 при стоп-лимите $0.50.
+Ячейки `parse-duration` не находят S5 обеими ролями; MAJOR recall равен 1.00,
+потому что S5 не MAJOR в ключе. Повторный прогон после prompt diet на текущем
+HEAD (`eval/results/20261209-221914`) сохранил 6/6 валидных и стоил $0.1161;
+те же правила gate проходят против этого baseline.
+
+Матрица оракула `merge-intervals` (2 роли × 2 повтора, 2026-12-10) дала recall и
+recall MAJOR 1.00 во всех 8 прогонах: $0.1045 на `deepseek/deepseek-flash`
+(`merge-flash-2026-12-10.json`) и $0.2542 на `deepseek/deepseek-v4-pro`
+(`merge-v4pro-2026-12-10.json`); gate-повтор против flash-baseline прошёл при
+$0.1038. Один authored-кейс, ключ написан maintainer'ом — это доказательство
+работы стенда, а не benchmark качества на реальных задачах.
+
+Live smoke — один короткий промпт (примерно $0.002 на модели смоука), это не
+сохранённый замер. Реальный аудит на реальном проекте — много файлов, несколько
+кругов, правки — **не измерен**; стоимость растёт с размером промпта, моделью и
+числом кругов.
+
+Плагин не вводит жёсткий лимит в USD: `costGuard` — телеметрия, `sessionGuard`
+ограничивает токены промпта, а `--limit-usd` относится к `eval`. Лимиты
+ставит пользователь — начинайте с малого среза, зафиксированной модели и явных
+`--limit-usd` / бюджетов сессии. Цены и поведение моделей могут меняться без
+предупреждения; цифры выше — не гарантия.
+
+<p align="right">(<a href="#readme-top">наверх</a>)</p>
+
+## Сравнение
+
+**Head-to-head benchmark пока нет** — ни против `oh-my-opencode`, ни против
+одного агента, ни против другого workflow. Утверждений о лучшем коде, меньшем
+числе дефектов или меньшей стоимости не делается.
+
+Концептуально комплект отличается тремя вещами:
+
+- **Разделение:** писатель не оценивает свою работу; read-only аудиторы и
+  отдельный писатель закрывают находки.
+- **Доказательства:** находки — это SGR-отчёты с воспроизведениями и
+  доказательствами, а детерминированный валидатор проверяет их форму; цикл
+  идёт, пока все находки не обработаны.
+- **Процесс:** бюджеты среза, handoff-артефакты и регистры принятых рисков —
+  часть комплекта, а не запоздалая мысль.
+
+Плата за это — overhead: больше ролей и больше токенов, чем в one-agent сессии.
+Окупается ли этот размен на реальных задачах — должен измерить внешний
+benchmark из дорожной карты.
 
 <p align="right">(<a href="#readme-top">наверх</a>)</p>
 
 ## Дорожная карта
 
-Текущий опубликованный релиз — **0.5.1**. До 1.0 ломающее изменение повышает
-минорную версию. Заметки о релизах — в [GitHub Releases][releases-url];
-запланированная работа и известные проблемы — в [issue tracker][issues-url].
+Запланированная работа и известные проблемы — в [issue tracker][issues-url].
+Рабочий план —
+[`docs/planning/plan-improvements-2026-12-09.md`](https://github.com/OniVe/opencode-orchestrator-uni/blob/main/docs/planning/plan-improvements-2026-12-09.md);
+handoff среза пишется в `docs/planning/handoff-<YYYY-MM-DD>.md`.
+
+- **W8 — декомпозиция:** разбить крупные модули (`session-budget` и
+  protocol guards) на меньшие единицы без изменения поведения.
+- **W6b — внешний oracle и multi-model eval:** независимый ключ, 5–10 реальных
+  задач, 2–3 модели, повторные прогоны и provenance.
+- **W9 — benchmark и документация:** 10–20 задач с A/B против one-agent и
+  `oh-my-opencode`; если преимущество не доказано, проект перепозиционируется
+  как личный комплект, а не продукт.
+
+Опубликованные версии и заметки о релизах — в [npm][npm-url] и
+[GitHub Releases][releases-url]; фиксируйте протестированную версию. До 1.0
+ломающее изменение повышает минорную версию.
 
 <p align="right">(<a href="#readme-top">наверх</a>)</p>
 
-## Участие
+## Участие, контакты, лицензия
 
-См. [`CONTRIBUTING.md`](https://github.com/OniVe/opencode-orchestrator-uni/blob/main/CONTRIBUTING.md). Сделайте форк, создайте ветку
-(`git checkout -b feature/AmazingFeature`), закоммитьте по
+### Участие
+
+См.
+[`CONTRIBUTING.md`](https://github.com/OniVe/opencode-orchestrator-uni/blob/main/CONTRIBUTING.md).
+Сделайте форк, создайте ветку, закоммитьте по
 [Conventional Commits](https://www.conventionalcommits.org/) (`feat:`, `fix:`,
 `docs:`; формат проверяет `commitlint`), запушьте и откройте pull request. `ru` —
 референсная локаль, `en` должен её зеркалировать. После правки агентов или
 доков запустите `npm run check:locales`; после правки README — `npm test`
-(паритет заголовков и фенсов).
+(паритет заголовков и фенсов). У проекта один maintainer: вклад приветствуется,
+но время ревью не гарантировано.
 
-<p align="right">(<a href="#readme-top">наверх</a>)</p>
-
-## Лицензия
-
-Распространяется по лицензии MIT. См. [`LICENSE`](https://github.com/OniVe/opencode-orchestrator-uni/blob/main/LICENSE).
-
-<p align="right">(<a href="#readme-top">наверх</a>)</p>
-
-## Контакты
+### Контакты
 
 Вопросы, баги и предложения: [GitHub Issues][issues-url].
 
 Ссылка на проект: [https://github.com/OniVe/opencode-orchestrator-uni][repo-url]
 
-<p align="right">(<a href="#readme-top">наверх</a>)</p>
+### Лицензия
 
-## Благодарности
+Распространяется по лицензии MIT. См.
+[`LICENSE`](https://github.com/OniVe/opencode-orchestrator-uni/blob/main/LICENSE).
+
+### Благодарности
 
 - [Best-README-Template](https://github.com/othneildrew/Best-README-Template) — структура README.
 - [Документация OpenCode V2 по плагинам](https://opencode.ai/v2/docs/build/plugins) — API плагинов.
@@ -341,14 +585,6 @@ npm run lint:fix
 [license-url]: https://github.com/OniVe/opencode-orchestrator-uni/blob/main/LICENSE
 [opencode-shield]: https://img.shields.io/badge/OpenCode-V2-000000?style=for-the-badge
 [opencode-url]: https://opencode.ai/v2/docs/build/plugins
-[typescript-shield]: https://img.shields.io/badge/TypeScript-3178C6?style=for-the-badge&logo=typescript&logoColor=white
-[typescript-url]: https://www.typescriptlang.org/
-[bun-shield]: https://img.shields.io/badge/Bun-000000?style=for-the-badge&logo=bun&logoColor=white
-[bun-url]: https://bun.sh/
-[biome-shield]: https://img.shields.io/badge/Biome-60A5FA?style=for-the-badge&logo=biome&logoColor=white
-[biome-url]: https://biomejs.org/
-[semantic-release-shield]: https://img.shields.io/badge/semantic--release-E10079?style=for-the-badge
-[semantic-release-url]: https://semantic-release.gitbook.io/
 [repo-url]: https://github.com/OniVe/opencode-orchestrator-uni
 [issues-url]: https://github.com/OniVe/opencode-orchestrator-uni/issues
 [releases-url]: https://github.com/OniVe/opencode-orchestrator-uni/releases
