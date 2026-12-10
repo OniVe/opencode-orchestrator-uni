@@ -54,6 +54,7 @@ import type { Agent, Model, Plugin, Reference } from "@opencode/plugin"
 import matter from "gray-matter"
 import { registerKitCommands } from "./lib/commands"
 import { EventJournal, readSessionJournalOptions } from "./lib/event-journal"
+import { DEFAULT_LOCALE, type Locale, SUPPORTED_LOCALES } from "./lib/locale"
 import { warnUnknownPluginOptions } from "./lib/plugin-options"
 import { createProtocolGuard, readProtocolGuardOptions } from "./lib/protocol-guard"
 import { createSessionBudget, readSessionBudgetOptions, safeJson } from "./lib/session-budget"
@@ -72,13 +73,13 @@ export const AGENTS_DIRECTORY = fileURLToPath(new URL("./agents/", import.meta.u
 /** Absolute path to the shipped process documents (`docs/<locale>/*.md`). */
 export const DOCS_DIRECTORY = fileURLToPath(new URL("./docs/", import.meta.url))
 
-/** Locales the kit ships; `DEFAULT_LOCALE` content is the fallback for others. */
-export const SUPPORTED_LOCALES = ["ru", "en"] as const
-
-export type Locale = (typeof SUPPORTED_LOCALES)[number]
-
-/** Fallback when no locale is configured or detected. */
-export const DEFAULT_LOCALE: Locale = "en"
+/**
+ * Locales the kit ships; `DEFAULT_LOCALE` content is the fallback for others.
+ * The definitions live in `lib/locale` so library modules (the session guard's
+ * text layer) can use the type without importing this entry point; this
+ * re-export keeps the public surface unchanged.
+ */
+export { DEFAULT_LOCALE, type Locale, SUPPORTED_LOCALES } from "./lib/locale"
 
 /** `<root>/<locale>/` — where one locale's content lives. */
 export function localeDirectory(root: string, locale: Locale): string {

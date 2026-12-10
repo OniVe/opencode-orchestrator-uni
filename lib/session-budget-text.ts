@@ -1,0 +1,232 @@
+/**
+ * session-budget-text — the locale texts of the session protocol.
+ *
+ * Every note the guard appends to `session.context` and every refusal text the
+ * `tool.execute.before` hook returns is built here, as pure functions of
+ * `(locale, counters, config)`. The runtime keeps the decision logic and only
+ * calls a text function when it has already decided to emit a note, so the
+ * strings must stay byte-identical: prefix caching depends on a constant text
+ * within a band. `lib/locale` is imported directly (the entry point is not) —
+ * this module must stay a leaf of the dependency graph.
+ */
+import type { Locale } from "./locale"
+import {
+  formatThreshold,
+  type HardStopMode,
+  type SessionBudgetConfig,
+  type SessionOutputMode,
+} from "./session-budget-options"
+import type { SessionColdMisses } from "./session-budget-state"
+
+/** One hard-stop note per session; text depends on the configured mode and on real enforcement. */
+export function hardStopText(
+  locale: Locale,
+  hardPromptTokens: number,
+  mode: HardStopMode = "note",
+  enforced = false,
+): string {
+  const threshold = formatThreshold(hardPromptTokens)
+  const closing =
+    mode === "handoff"
+      ? locale === "ru"
+        ? "Закрой срез сейчас: handoff/state, фиксация решений и рисков; не начинай новые циклы."
+        : "Close the slice now: write handoff/state, pin decisions and risks; do not start new cycles."
+      : locale === "ru"
+        ? "Останови сбор, запиши handoff/state, верни итог; не начинай новые tool-циклы."
+        : "Stop collecting, write handoff/state, return the result; do not start new tool cycles."
+  const blocked =
+    mode === "note"
+      ? ""
+      : enforced
+        ? locale === "ru"
+          ? " Дорогие инструменты заблокированы; разрешены orch_uni.*, question и запись artifact-путей."
+          : " Expensive tools are blocked; orch_uni.*, question and artifact-path writes remain available."
+        : locale === "ru"
+          ? " Этот хост не умеет блокировать инструменты; стоп зафиксирован, закрой срез."
+          : " This host cannot block tools; the stop is recorded, close the slice."
+  if (locale === "ru") {
+    return `[Гигиена сессии] Жёсткий бюджет среза достигнут (${threshold} токенов): ${closing}${blocked}`
+  }
+  return `[Session hygiene] Hard slice budget reached (${threshold} tokens): ${closing}${blocked}`
+}
+
+/** Refusal text for a hard-stop `block`/`handoff` decision (the tool call is aborted). */
+export function hardStopBlockText(locale: Locale, tool: string, mode: HardStopMode): string {
+  if (locale === "ru") {
+    return (
+      `[Гигиена сессии] Жёсткий бюджет среза достигнут (${mode}): вызов "${tool}" заблокирован. ` +
+      "Закрой срез: handoff/state, отчёт/заметки, затем новая сессия. " +
+      "Разрешены orch_uni.*, question и запись artifact-путей (reports/, docs/planning/**, " +
+      "artifact-файлы внутри audit-*/, case-*, risks-*, handoff-*, decisions-*, state.md)."
+    )
+  }
+  return (
+    `[Session hygiene] Hard slice budget reached (${mode}): "${tool}" is blocked. ` +
+    "Close the slice: handoff/state, reports/notes, then a new session. " +
+    "orch_uni.*, question and artifact-path writes remain available (reports/, docs/planning/**, " +
+    "artifact files inside audit-*/, case-*, risks-*, handoff-*, decisions-*, state.md)."
+  )
+}
+
+/** One session-output note: `note` is informational, `stop` says what is blocked. */
+export function sessionOutputText(
+  locale: Locale,
+  chars: number,
+  limit: number,
+  mode: SessionOutputMode,
+  enforced: boolean,
+): string {
+  if (locale === "ru") {
+    if (mode === "stop") {
+      const blocked = enforced
+        ? "Дорогие инструменты заблокированы; разрешены orch_uni.*, question и запись artifact-путей."
+        : "Этот хост не умеет блокировать инструменты; стоп зафиксирован, закрой срез."
+      return (
+        `[Гигиена сессии] Бюджет вывода инструментов достигнут (${chars}/${limit} символов). ${blocked} ` +
+        "Закрой срез: handoff/state, отчёт/заметки, затем новая сессия."
+      )
+    }
+    return (
+      `[Гигиена сессии] Вывод инструментов за сессию достиг ${chars} символов (лимит ${limit}). ` +
+      "Батчинг, длинный вывод — в файл, используй limit/offset; для широкого сбора начни новую сессию."
+    )
+  }
+  if (mode === "stop") {
+    const blocked = enforced
+      ? "Expensive tools are blocked; orch_uni.*, question and artifact-path writes remain available."
+      : "This host cannot block tools; the stop is recorded, close the slice."
+    return (
+      `[Session hygiene] Session output budget reached (${chars}/${limit} chars). ${blocked} ` +
+      "Close the slice: handoff/state, reports/notes, then a new session."
+    )
+  }
+  return (
+    `[Session hygiene] Tool output this session reached ${chars} chars (limit ${limit}). ` +
+    "Batch, redirect long output to files, use limit/offset; start a new session for broad collection."
+  )
+}
+
+/** Refusal text for a session-output `stop` decision (the tool call is aborted). */
+export function sessionOutputBlockText(locale: Locale, tool: string): string {
+  if (locale === "ru") {
+    return (
+      `[Гигиена сессии] Бюджет вывода инструментов достигнут (stop): вызов "${tool}" заблокирован. ` +
+      "Закрой срез: handoff/state, отчёт/заметки, затем новая сессия. " +
+      "Разрешены orch_uni.*, question и запись artifact-путей."
+    )
+  }
+  return (
+    `[Session hygiene] Session output budget reached (stop): "${tool}" is blocked. ` +
+    "Close the slice: handoff/state, reports/notes, then a new session. " +
+    "orch_uni.*, question and artifact-path writes remain available."
+  )
+}
+
+/** Advisory text for a protected tool; the output is measured, never capped. */
+export function advisoryText(locale: Locale, tool: string, chars: number, limit: number): string {
+  if (locale === "ru") {
+    return (
+      `[Вывод инструмента] "${tool}": суммарно ${chars} символов (advisory ${limit}). ` +
+      "Используй limit/offset или более узкую цель; вывод не урезан, но остаётся в контексте и тарифицируется."
+    )
+  }
+  return (
+    `[Tool output] "${tool}" totals ${chars} chars (advisory ${limit}). ` +
+    "Use limit/offset or a narrower target; the output is not capped, but it stays in context and is billed."
+  )
+}
+
+/** One-shot note: a capped full output was opened back through `read`. */
+export function stubReadText(locale: Locale, reads: number, byTool: string): string {
+  if (locale === "ru") {
+    return (
+      `[Вывод инструмента] Полный вывод, урезанный в контексте, прочитан обратно (${reads}; источник: ${byTool}). ` +
+      "Не перечитывай cap-файл целиком: используй limit/offset или исходный инструмент с фильтром."
+    )
+  }
+  return (
+    `[Tool output] A capped output was read back in full (${reads}; source: ${byTool}). ` +
+    "Do not re-read the whole cap file: use limit/offset or the original tool with a filter."
+  )
+}
+
+/** One cost note per session; count and spend only, no prompt text or paths. */
+export function costNoteText(locale: Locale, coldMisses: SessionColdMisses): string {
+  const usd = coldMisses.costUsd.toFixed(4)
+  if (locale === "ru") {
+    return (
+      `[Стоимость] Холодный кэш на большом промпте: промахов ${coldMisses.count}, $${usd}. ` +
+      "Закрой срез по handoff/state и начни новую сессию; не переигрывай всю историю."
+    )
+  }
+  return (
+    `[Cost] Cold cache on a large prompt: ${coldMisses.count} misses, $${usd}. ` +
+    "Close the slice via handoff/state and start a new session; do not replay the whole history."
+  )
+}
+
+export function reminderText(locale: Locale, band: number, config: SessionBudgetConfig): string {
+  const threshold = formatThreshold(config.session.promptTokensSoft)
+  const max = config.toolOutput.maxChars
+  if (locale === "ru") {
+    return (
+      `[Гигиена сессии] Оценка контекста выше бюджета (уровень ${band}×${threshold} токенов). ` +
+      "Закрой срез сейчас: handoff по session-discipline.md → коммит → новая сессия. " +
+      `Батчинг: ≥3 независимых команд за ход; вывод больше ${max} символов — в файл.`
+    )
+  }
+  return (
+    `[Session hygiene] Estimated context is above the budget (level ${band}×${threshold} tokens). ` +
+    "Close the slice now: handoff per session-discipline.md → commit → new session. " +
+    `Batch: ≥3 independent commands per turn; output over ${max} chars → file.`
+  )
+}
+
+export function compactionText(locale: Locale, count: number, config: SessionBudgetConfig): string {
+  const max = config.session.maxCompactions
+  const over = max > 0 && count >= max
+  if (locale === "ru") {
+    return (
+      `[Гигиена сессии] Компакция #${count} (${max > 0 ? `лимит ${max}` : "лимит отключён"}). Компакция lossy: ` +
+      `зафиксируй решения, риски и следующий шаг в handoff; ` +
+      `не полагайся на пересказ.${over ? " Лимит исчерпан — новая сессия обязательна." : ""}`
+    )
+  }
+  return (
+    `[Session hygiene] Compaction #${count} (${max > 0 ? `limit ${max}` : "limit disabled"}). Compaction is lossy: ` +
+    `pin decisions, risks and the next step ` +
+    `to the handoff; do not trust the summary.${over ? " Limit reached — start a new session." : ""}`
+  )
+}
+
+/**
+ * A compaction attempt was observed through the always-registered hook, but no
+ * terminal event has confirmed or failed it yet. The text deliberately names no
+ * compaction number and no limit: only a confirmed compaction may do that.
+ */
+export function tentativeCompactionText(locale: Locale): string {
+  if (locale === "ru") {
+    return (
+      "[Гигиена сессии] Попытка компакции, подтверждение ожидается. " +
+      "Зафиксируй решения, риски и следующий шаг в handoff — не полагайся на пересказ."
+    )
+  }
+  return (
+    "[Session hygiene] Compaction attempt in progress, confirmation pending. " +
+    "Pin decisions, risks and the next step to the handoff; do not trust the summary."
+  )
+}
+
+/** One soft-budget note per auditor session; the text stays under 300 characters. */
+export function auditBudgetText(locale: Locale, toolCalls: number, softToolCalls: number): string {
+  if (locale === "ru") {
+    return (
+      `[Бюджет аудита] ${toolCalls} tool-вызовов (мягкий лимит ${softToolCalls}). ` +
+      "Останови сбор, зафиксируй not_verified по непокрытым пунктам и сдай SGR."
+    )
+  }
+  return (
+    `[Audit budget] ${toolCalls} tool calls (soft limit ${softToolCalls}). ` +
+    "Stop collecting, mark uncovered items as not_verified and submit the SGR."
+  )
+}

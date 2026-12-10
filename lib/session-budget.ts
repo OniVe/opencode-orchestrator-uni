@@ -69,9 +69,20 @@ import { lstat, mkdir, mkdtemp, readdir, realpath, rm, stat, writeFile } from "n
 import { tmpdir } from "node:os"
 import path from "node:path"
 import type { Plugin } from "@opencode/plugin"
-import type { Locale } from "../index"
 import { decideArtifactShape } from "./artifact-path"
 import type { EventJournal } from "./event-journal"
+import type { Locale } from "./locale"
+import {
+  boundedDrain,
+  boundedSessionGet,
+  DEFAULT_SESSION_GET_TIMEOUT_MS,
+  mcpServerPrefixes,
+  type SessionGetLike,
+  STREAM_DRAIN_TIMEOUT_MS,
+  sessionCompactor,
+  sessionGetter,
+  TERMINAL_EVENTS,
+} from "./session-budget-host"
 import {
   AUDIT_HOST_AGENTS,
   coldMissLimitReached,
@@ -80,7 +91,6 @@ import {
   DEFAULT_CONFIG,
   estimateTokens,
   estimateToolsTokens,
-  formatThreshold,
   type HardStopMode,
   isProtectedTool,
   KIT_TOOL_NAMES,
@@ -89,15 +99,25 @@ import {
   type SessionBudgetConfig,
   type SessionGuardScope,
   type SessionOutputMode,
-  type Warn,
 } from "./session-budget-options"
+import {
+  type CounterStorage,
+  counterStorage,
+  mergePersistedDocuments,
+  mergePersistedIntoState,
+  parsePersistedState,
+  persistedEqual,
+  persistedFromState,
+  SESSION_STATE_KEY_PREFIX,
+  STATE_FLUSH_TIMEOUT_MS,
+  STATE_LOAD_WAIT_MS,
+} from "./session-budget-persist"
 import {
   applySessionSnapshot,
   type CompactionSource,
   emptyCounters,
   emptyMutableUsage,
   isPartialUsage,
-  MAX_SAFE_SUM,
   type MutableCounters,
   parseUsage,
   recordMessageUsage,
@@ -105,14 +125,27 @@ import {
   recordStepUsage,
   type SessionBudgetCounters,
   type SessionColdMisses,
-  type SessionUsageSource,
   usageView,
 } from "./session-budget-state"
+import {
+  advisoryText,
+  auditBudgetText,
+  compactionText,
+  costNoteText,
+  hardStopBlockText,
+  hardStopText,
+  reminderText,
+  sessionOutputBlockText,
+  sessionOutputText,
+  stubReadText,
+  tentativeCompactionText,
+} from "./session-budget-text"
 import { encodeStorageKeySegment } from "./storage-keys"
 import { withStorageLock } from "./storage-lock"
 import { addSaturated, asRecord, errorMessage } from "./util"
 import { decideEdit } from "./write-guard"
 
+export { DEFAULT_SESSION_GET_TIMEOUT_MS } from "./session-budget-host"
 export type {
   AuditBudgetConfig,
   CostGuardConfig,
@@ -137,6 +170,7 @@ export {
   readSessionBudgetOptions,
   safeJson,
 } from "./session-budget-options"
+export { SESSION_STATE_KEY_PREFIX } from "./session-budget-persist"
 export type {
   CompactionSource,
   SessionBudgetCounters,
@@ -332,167 +366,6 @@ export interface SessionBudgetMemory {
   readonly maxSessionDirectories: number
 }
 
-/** A hung terminal `session.get` pauses the event stream for at most this bound (500 ms). */
-export const DEFAULT_SESSION_GET_TIMEOUT_MS = 500
-
-/** Upper bound on waiting for the event task on cleanup (a host may ignore abort). */
-const STREAM_DRAIN_TIMEOUT_MS = 1000
-
-/** Terminal event names that may finalize session-level usage. */
-const TERMINAL_EVENTS: ReadonlySet<string> = new Set([
-  "session.idle",
-  "session.execution.succeeded",
-  "session.execution.failed",
-  "session.execution.interrupted",
-])
-
-type SessionGetLike = (input: { readonly sessionID: string }) => Promise<unknown>
-
-/** `ctx.session.get` when this build exposes it; a missing API is never fatal. */
-function sessionGetter(ctx: Plugin.Context): SessionGetLike | undefined {
-  const session = (ctx as { session?: unknown }).session
-  if (typeof session !== "object" || session === null) return undefined
-  const get = (session as Record<string, unknown>).get
-  return typeof get === "function" ? (get.bind(session) as SessionGetLike) : undefined
-}
-
-type SessionCompactLike = (input: { readonly sessionID: string }) => Promise<unknown>
-
-/** `ctx.session.compact` when this build exposes it; host compaction is requested, never emulated. */
-function sessionCompactor(ctx: Plugin.Context): SessionCompactLike | undefined {
-  const session = (ctx as { session?: unknown }).session
-  if (typeof session !== "object" || session === null) return undefined
-  const compact = (session as Record<string, unknown>).compact
-  return typeof compact === "function" ? (compact.bind(session) as SessionCompactLike) : undefined
-}
-
-type McpListLike = () => Promise<unknown>
-
-/** Bound on the best-effort MCP server list at setup; a slow catalog must not delay loading. */
-const MCP_LIST_TIMEOUT_MS = 250
-
-/**
- * Normalized MCP server names (`<server>_<tool>` per the host naming rules).
- * The list is best-effort: an absent API, a slow call or a failed call yields
- * `[]`, and the prefix heuristics in `isMcpOrBrowseTool` still catch `mcp*` and
- * `browse*` names.
- */
-async function mcpServerPrefixes(ctx: Plugin.Context, warn: Warn): Promise<string[]> {
-  const mcp = (ctx as { mcp?: unknown }).mcp
-  if (typeof mcp !== "object" || mcp === null) return []
-  const list = (mcp as { list?: unknown }).list
-  if (typeof list !== "function") return []
-  let timer: ReturnType<typeof setTimeout> | undefined
-  let timedOut = false
-  try {
-    const result = await Promise.race([
-      (list as McpListLike).call(mcp),
-      new Promise<undefined>((resolve) => {
-        timer = setTimeout(() => {
-          timedOut = true
-          resolve(undefined)
-        }, MCP_LIST_TIMEOUT_MS) as unknown as ReturnType<typeof setTimeout>
-        ;(timer as { unref?: () => void }).unref?.()
-      }),
-    ])
-    if (timedOut) {
-      warn("hard stop: MCP server list timed out; MCP detection falls back to mcp*/browse* tool names")
-      return []
-    }
-    const data = asRecord(result)?.data
-    if (!Array.isArray(data)) return []
-    const names: string[] = []
-    for (const item of data) {
-      const name = asRecord(item)?.name
-      if (typeof name !== "string" || name === "") continue
-      const normalized = name
-        .trim()
-        .toLowerCase()
-        .replace(/[^a-z0-9_-]/g, "_")
-      if (normalized !== "" && !names.includes(normalized)) names.push(normalized)
-    }
-    return names
-  } catch (error) {
-    warn(
-      `hard stop: cannot list MCP servers (${errorMessage(error)}); ` +
-        "MCP detection falls back to mcp*/browse* tool names",
-    )
-    return []
-  } finally {
-    if (timer !== undefined) clearTimeout(timer)
-  }
-}
-
-type SessionGetOutcome =
-  | { readonly status: "resolved"; readonly info: unknown }
-  | { readonly status: "timeout" }
-  | { readonly status: "aborted" }
-  | { readonly status: "failed" }
-
-/**
- * Race the host `session.get` against a timeout and the guard's abort signal.
- * The pending host promise keeps its own `.then(…, …)` handlers attached, so a
- * rejection arriving after the timeout is consumed instead of becoming an
- * unhandled rejection. The timer is cleared and the abort listener removed on
- * every exit path.
- */
-function boundedSessionGet(
-  get: SessionGetLike,
-  sessionID: string,
-  timeoutMs: number,
-  signal: AbortSignal,
-): Promise<SessionGetOutcome> {
-  return new Promise<SessionGetOutcome>((resolve) => {
-    let settled = false
-    function finish(outcome: SessionGetOutcome): void {
-      if (settled) return
-      settled = true
-      clearTimeout(timer)
-      signal.removeEventListener("abort", onAbort)
-      resolve(outcome)
-    }
-    function onAbort(): void {
-      finish({ status: "aborted" })
-    }
-    const timer: ReturnType<typeof setTimeout> = setTimeout(() => finish({ status: "timeout" }), timeoutMs)
-    const handle = timer as { unref?: () => void }
-    handle.unref?.()
-    if (signal.aborted) {
-      onAbort()
-      return
-    }
-    signal.addEventListener("abort", onAbort, { once: true })
-    try {
-      Promise.resolve(get({ sessionID })).then(
-        (info) => finish({ status: "resolved", info }),
-        () => finish({ status: "failed" }),
-      )
-    } catch {
-      finish({ status: "failed" })
-    }
-  })
-}
-
-/**
- * Wait for `promise` but never longer than `ms`; `cleanup` uses it so a host
- * that ignores abort cannot hang unload.
- */
-async function boundedDrain(promise: Promise<void> | undefined, ms: number): Promise<void> {
-  if (promise === undefined) return
-  let timer: ReturnType<typeof setTimeout> | undefined
-  try {
-    await Promise.race([
-      promise.catch(() => undefined),
-      new Promise<void>((resolve) => {
-        timer = setTimeout(resolve, ms)
-        ;(timer as { unref?: () => void }).unref?.()
-      }),
-    ])
-  } finally {
-    if (timer !== undefined) clearTimeout(timer)
-  }
-}
-
 /**
  * Terminal settlement, fail-open:
  * 1. a complete `source: "session"` aggregate applies the stored snapshot and
@@ -543,133 +416,6 @@ async function settleTerminalUsage(
   // partial without changing the source or any value. A complete session
   // snapshot above already switched the source and cleared `sawIncomplete`.
   if (usage.source === "steps") usage.sawIncomplete = true
-}
-
-/** One hard-stop note per session; text depends on the configured mode and on real enforcement. */
-function hardStopText(locale: Locale, hardPromptTokens: number, mode: HardStopMode = "note", enforced = false): string {
-  const threshold = formatThreshold(hardPromptTokens)
-  const closing =
-    mode === "handoff"
-      ? locale === "ru"
-        ? "Закрой срез сейчас: handoff/state, фиксация решений и рисков; не начинай новые циклы."
-        : "Close the slice now: write handoff/state, pin decisions and risks; do not start new cycles."
-      : locale === "ru"
-        ? "Останови сбор, запиши handoff/state, верни итог; не начинай новые tool-циклы."
-        : "Stop collecting, write handoff/state, return the result; do not start new tool cycles."
-  const blocked =
-    mode === "note"
-      ? ""
-      : enforced
-        ? locale === "ru"
-          ? " Дорогие инструменты заблокированы; разрешены orch_uni.*, question и запись artifact-путей."
-          : " Expensive tools are blocked; orch_uni.*, question and artifact-path writes remain available."
-        : locale === "ru"
-          ? " Этот хост не умеет блокировать инструменты; стоп зафиксирован, закрой срез."
-          : " This host cannot block tools; the stop is recorded, close the slice."
-  if (locale === "ru") {
-    return `[Гигиена сессии] Жёсткий бюджет среза достигнут (${threshold} токенов): ${closing}${blocked}`
-  }
-  return `[Session hygiene] Hard slice budget reached (${threshold} tokens): ${closing}${blocked}`
-}
-
-/** Refusal text for a hard-stop `block`/`handoff` decision (the tool call is aborted). */
-function hardStopBlockText(locale: Locale, tool: string, mode: HardStopMode): string {
-  if (locale === "ru") {
-    return (
-      `[Гигиена сессии] Жёсткий бюджет среза достигнут (${mode}): вызов "${tool}" заблокирован. ` +
-      "Закрой срез: handoff/state, отчёт/заметки, затем новая сессия. " +
-      "Разрешены orch_uni.*, question и запись artifact-путей (reports/, docs/planning/**, " +
-      "artifact-файлы внутри audit-*/, case-*, risks-*, handoff-*, decisions-*, state.md)."
-    )
-  }
-  return (
-    `[Session hygiene] Hard slice budget reached (${mode}): "${tool}" is blocked. ` +
-    "Close the slice: handoff/state, reports/notes, then a new session. " +
-    "orch_uni.*, question and artifact-path writes remain available (reports/, docs/planning/**, " +
-    "artifact files inside audit-*/, case-*, risks-*, handoff-*, decisions-*, state.md)."
-  )
-}
-
-/** One session-output note: `note` is informational, `stop` says what is blocked. */
-function sessionOutputText(
-  locale: Locale,
-  chars: number,
-  limit: number,
-  mode: SessionOutputMode,
-  enforced: boolean,
-): string {
-  if (locale === "ru") {
-    if (mode === "stop") {
-      const blocked = enforced
-        ? "Дорогие инструменты заблокированы; разрешены orch_uni.*, question и запись artifact-путей."
-        : "Этот хост не умеет блокировать инструменты; стоп зафиксирован, закрой срез."
-      return (
-        `[Гигиена сессии] Бюджет вывода инструментов достигнут (${chars}/${limit} символов). ${blocked} ` +
-        "Закрой срез: handoff/state, отчёт/заметки, затем новая сессия."
-      )
-    }
-    return (
-      `[Гигиена сессии] Вывод инструментов за сессию достиг ${chars} символов (лимит ${limit}). ` +
-      "Батчинг, длинный вывод — в файл, используй limit/offset; для широкого сбора начни новую сессию."
-    )
-  }
-  if (mode === "stop") {
-    const blocked = enforced
-      ? "Expensive tools are blocked; orch_uni.*, question and artifact-path writes remain available."
-      : "This host cannot block tools; the stop is recorded, close the slice."
-    return (
-      `[Session hygiene] Session output budget reached (${chars}/${limit} chars). ${blocked} ` +
-      "Close the slice: handoff/state, reports/notes, then a new session."
-    )
-  }
-  return (
-    `[Session hygiene] Tool output this session reached ${chars} chars (limit ${limit}). ` +
-    "Batch, redirect long output to files, use limit/offset; start a new session for broad collection."
-  )
-}
-
-/** Refusal text for a session-output `stop` decision (the tool call is aborted). */
-function sessionOutputBlockText(locale: Locale, tool: string): string {
-  if (locale === "ru") {
-    return (
-      `[Гигиена сессии] Бюджет вывода инструментов достигнут (stop): вызов "${tool}" заблокирован. ` +
-      "Закрой срез: handoff/state, отчёт/заметки, затем новая сессия. " +
-      "Разрешены orch_uni.*, question и запись artifact-путей."
-    )
-  }
-  return (
-    `[Session hygiene] Session output budget reached (stop): "${tool}" is blocked. ` +
-    "Close the slice: handoff/state, reports/notes, then a new session. " +
-    "orch_uni.*, question and artifact-path writes remain available."
-  )
-}
-
-/** Advisory text for a protected tool; the output is measured, never capped. */
-function advisoryText(locale: Locale, tool: string, chars: number, limit: number): string {
-  if (locale === "ru") {
-    return (
-      `[Вывод инструмента] "${tool}": суммарно ${chars} символов (advisory ${limit}). ` +
-      "Используй limit/offset или более узкую цель; вывод не урезан, но остаётся в контексте и тарифицируется."
-    )
-  }
-  return (
-    `[Tool output] "${tool}" totals ${chars} chars (advisory ${limit}). ` +
-    "Use limit/offset or a narrower target; the output is not capped, but it stays in context and is billed."
-  )
-}
-
-/** One-shot note: a capped full output was opened back through `read`. */
-function stubReadText(locale: Locale, reads: number, byTool: string): string {
-  if (locale === "ru") {
-    return (
-      `[Вывод инструмента] Полный вывод, урезанный в контексте, прочитан обратно (${reads}; источник: ${byTool}). ` +
-      "Не перечитывай cap-файл целиком: используй limit/offset или исходный инструмент с фильтром."
-    )
-  }
-  return (
-    `[Tool output] A capped output was read back in full (${reads}; source: ${byTool}). ` +
-    "Do not re-read the whole cap file: use limit/offset or the original tool with a filter."
-  )
 }
 
 /** Tools whose large outputs only get an advisory (their contract forbids capping). */
@@ -842,87 +588,6 @@ function hardStopPathDecision(
       : { action: "block", unknownPath: false }
   }
   return { action: isHardStopArtifactPath(candidate, locationDirectory) ? "allow" : "block", unknownPath: false }
-}
-
-/** One cost note per session; count and spend only, no prompt text or paths. */
-function costNoteText(locale: Locale, coldMisses: SessionColdMisses): string {
-  const usd = coldMisses.costUsd.toFixed(4)
-  if (locale === "ru") {
-    return (
-      `[Стоимость] Холодный кэш на большом промпте: промахов ${coldMisses.count}, $${usd}. ` +
-      "Закрой срез по handoff/state и начни новую сессию; не переигрывай всю историю."
-    )
-  }
-  return (
-    `[Cost] Cold cache on a large prompt: ${coldMisses.count} misses, $${usd}. ` +
-    "Close the slice via handoff/state and start a new session; do not replay the whole history."
-  )
-}
-
-function reminderText(locale: Locale, band: number, config: SessionBudgetConfig): string {
-  const threshold = formatThreshold(config.session.promptTokensSoft)
-  const max = config.toolOutput.maxChars
-  if (locale === "ru") {
-    return (
-      `[Гигиена сессии] Оценка контекста выше бюджета (уровень ${band}×${threshold} токенов). ` +
-      "Закрой срез сейчас: handoff по session-discipline.md → коммит → новая сессия. " +
-      `Батчинг: ≥3 независимых команд за ход; вывод больше ${max} символов — в файл.`
-    )
-  }
-  return (
-    `[Session hygiene] Estimated context is above the budget (level ${band}×${threshold} tokens). ` +
-    "Close the slice now: handoff per session-discipline.md → commit → new session. " +
-    `Batch: ≥3 independent commands per turn; output over ${max} chars → file.`
-  )
-}
-
-function compactionText(locale: Locale, count: number, config: SessionBudgetConfig): string {
-  const max = config.session.maxCompactions
-  const over = max > 0 && count >= max
-  if (locale === "ru") {
-    return (
-      `[Гигиена сессии] Компакция #${count} (${max > 0 ? `лимит ${max}` : "лимит отключён"}). Компакция lossy: ` +
-      `зафиксируй решения, риски и следующий шаг в handoff; ` +
-      `не полагайся на пересказ.${over ? " Лимит исчерпан — новая сессия обязательна." : ""}`
-    )
-  }
-  return (
-    `[Session hygiene] Compaction #${count} (${max > 0 ? `limit ${max}` : "limit disabled"}). Compaction is lossy: ` +
-    `pin decisions, risks and the next step ` +
-    `to the handoff; do not trust the summary.${over ? " Limit reached — start a new session." : ""}`
-  )
-}
-
-/**
- * A compaction attempt was observed through the always-registered hook, but no
- * terminal event has confirmed or failed it yet. The text deliberately names no
- * compaction number and no limit: only a confirmed compaction may do that.
- */
-function tentativeCompactionText(locale: Locale): string {
-  if (locale === "ru") {
-    return (
-      "[Гигиена сессии] Попытка компакции, подтверждение ожидается. " +
-      "Зафиксируй решения, риски и следующий шаг в handoff — не полагайся на пересказ."
-    )
-  }
-  return (
-    "[Session hygiene] Compaction attempt in progress, confirmation pending. " +
-    "Pin decisions, risks and the next step to the handoff; do not trust the summary."
-  )
-}
-
-/** One soft-budget note per auditor session; the text stays under 300 characters. */
-function auditBudgetText(locale: Locale, toolCalls: number, softToolCalls: number): string {
-  if (locale === "ru") {
-    return (
-      `[Бюджет аудита] ${toolCalls} tool-вызовов (мягкий лимит ${softToolCalls}). ` +
-      "Останови сбор, зафиксируй not_verified по непокрытым пунктам и сдай SGR."
-    )
-  }
-  return (
-    `[Audit budget] ${toolCalls} tool calls (soft limit ${softToolCalls}). ` +
-    "Stop collecting, mark uncovered items as not_verified and submit the SGR."
-  )
 }
 
 interface ToolContentText {
@@ -1199,400 +864,6 @@ export async function sweepStaleOutputRoots(options: OutputRootSweepOptions = {}
 function isInside(root: string, target: string): boolean {
   const relative = path.relative(root, target)
   return relative === "" || (!relative.startsWith("..") && !path.isAbsolute(relative))
-}
-
-/** Storage key of one session's persisted counters; the session id is encoded as one path-safe segment. */
-export const SESSION_STATE_KEY_PREFIX = "orchestrator.uni/session-state/v1/"
-
-/** Counter document version; a different version is left untouched and ignored. */
-const PERSISTED_STATE_VERSION = 2
-
-/** Newest message snapshots kept for reload deduplication (ids and numbers only). */
-const MAX_PERSISTED_MESSAGES = 64
-
-/** Instance ids kept for `instanceCount`; older ids are dropped. */
-const MAX_INSTANCE_IDS = 8
-
-/** Bound on waiting for queued counter writes at unload. */
-const STATE_FLUSH_TIMEOUT_MS = 1000
-
-/** Bound on a hook waiting for the stored counters of a session (fail-open). */
-const STATE_LOAD_WAIT_MS = 500
-
-interface PersistedMessageUsage {
-  readonly costUsd: number
-  readonly input: number
-  readonly output: number
-  readonly reasoning: number
-  readonly cacheRead?: number
-  readonly cacheWrite: number
-  readonly cold: boolean
-}
-
-interface PersistedUsage {
-  readonly costUsd: number
-  readonly input: number
-  readonly output: number
-  readonly reasoning: number
-  readonly cacheRead: number
-  readonly cacheWrite: number
-  readonly coldMissCount: number
-  readonly coldMissInputTokens: number
-  readonly coldMissCostUsd: number
-  readonly hasNumbers: boolean
-  readonly hasCost: boolean
-  readonly hasTokens: boolean
-  readonly sawIncomplete: boolean
-  readonly source: SessionUsageSource
-  readonly messages: ReadonlyArray<readonly [string, PersistedMessageUsage]>
-}
-
-/** Session-output counters persisted for a reload (the per-tool breakdown stays instance-scoped). */
-interface PersistedOutput {
-  readonly sessionOutputStop: boolean
-  readonly toolOutputChars: number
-  readonly sessionOutputBlocked: number
-  readonly toolOutputAdvisories: number
-  readonly stubReads: number
-}
-
-interface PersistedSessionState {
-  readonly v: 2
-  readonly instances: readonly string[]
-  readonly budgetStop: boolean
-  readonly hardStopWarned: boolean
-  readonly pendingHardStop: boolean
-  readonly compactions: number
-  readonly compactionAttempts: number
-  readonly compactionRequests: number
-  readonly autoCompactionRequested: boolean
-  readonly blockedTools: number
-  readonly hardStopUnknown: number
-  /** `sessionMode: "stop"` flag and cumulative output characters survive a reload. */
-  readonly output: PersistedOutput
-  /**
-   * `false` for a legacy v1 document: the output counters were never stored, so a
-   * load must mark the counters partial instead of claiming a complete view.
-   */
-  readonly outputPersisted: boolean
-  readonly usage: PersistedUsage
-}
-
-function nonNegative(value: unknown): number | undefined {
-  return typeof value === "number" && Number.isFinite(value) && value >= 0 ? Math.min(value, MAX_SAFE_SUM) : undefined
-}
-
-function persistedBoolean(value: unknown): boolean {
-  return value === true
-}
-
-function persistedMessage(value: unknown): PersistedMessageUsage | undefined {
-  const record = asRecord(value)
-  if (record === undefined) return undefined
-  const cacheRead = nonNegative(record.cacheRead)
-  return {
-    costUsd: nonNegative(record.costUsd) ?? 0,
-    input: nonNegative(record.input) ?? 0,
-    output: nonNegative(record.output) ?? 0,
-    reasoning: nonNegative(record.reasoning) ?? 0,
-    ...(cacheRead === undefined ? {} : { cacheRead }),
-    cacheWrite: nonNegative(record.cacheWrite) ?? 0,
-    cold: persistedBoolean(record.cold),
-  }
-}
-
-function persistedUsage(value: unknown): PersistedUsage {
-  const record = asRecord(value)
-  const source =
-    record?.source === "session" || record?.source === "steps" || record?.source === "none" ? record.source : "none"
-  const messages: Array<readonly [string, PersistedMessageUsage]> = []
-  if (Array.isArray(record?.messages)) {
-    for (const item of record.messages) {
-      if (!Array.isArray(item) || typeof item[0] !== "string" || item[0] === "") continue
-      const parsed = persistedMessage(item[1])
-      if (parsed !== undefined) messages.push([item[0], parsed])
-    }
-  }
-  return {
-    costUsd: nonNegative(record?.costUsd) ?? 0,
-    input: nonNegative(record?.input) ?? 0,
-    output: nonNegative(record?.output) ?? 0,
-    reasoning: nonNegative(record?.reasoning) ?? 0,
-    cacheRead: nonNegative(record?.cacheRead) ?? 0,
-    cacheWrite: nonNegative(record?.cacheWrite) ?? 0,
-    coldMissCount: nonNegative(record?.coldMissCount) ?? 0,
-    coldMissInputTokens: nonNegative(record?.coldMissInputTokens) ?? 0,
-    coldMissCostUsd: nonNegative(record?.coldMissCostUsd) ?? 0,
-    hasNumbers: persistedBoolean(record?.hasNumbers),
-    hasCost: persistedBoolean(record?.hasCost),
-    hasTokens: persistedBoolean(record?.hasTokens),
-    sawIncomplete: persistedBoolean(record?.sawIncomplete),
-    source,
-    messages: messages.slice(-MAX_PERSISTED_MESSAGES),
-  }
-}
-
-/** Parse one stored document; unknown versions/shapes are ignored, never fatal. */
-function parsePersistedState(raw: unknown): PersistedSessionState | undefined {
-  const record = asRecord(raw)
-  if (record === undefined) return undefined
-  // v1 documents predate the persisted session-output counters; they are still
-  // merged (counters are never lost on a version bump), but the caller marks the
-  // state partial because the output subset is missing.
-  const version = record.v
-  if (version !== 1 && version !== PERSISTED_STATE_VERSION) return undefined
-  const instances: string[] = []
-  if (Array.isArray(record.instances)) {
-    for (const item of record.instances) {
-      if (typeof item === "string" && item !== "" && !instances.includes(item)) instances.push(item)
-    }
-  }
-  const output = asRecord(record.output)
-  return {
-    v: PERSISTED_STATE_VERSION,
-    instances: instances.slice(-MAX_INSTANCE_IDS),
-    budgetStop: persistedBoolean(record.budgetStop),
-    hardStopWarned: persistedBoolean(record.hardStopWarned),
-    pendingHardStop: persistedBoolean(record.pendingHardStop),
-    compactions: nonNegative(record.compactions) ?? 0,
-    compactionAttempts: nonNegative(record.compactionAttempts) ?? 0,
-    compactionRequests: nonNegative(record.compactionRequests) ?? 0,
-    autoCompactionRequested: persistedBoolean(record.autoCompactionRequested),
-    blockedTools: nonNegative(record.blockedTools) ?? 0,
-    hardStopUnknown: nonNegative(record.hardStopUnknown) ?? 0,
-    output: {
-      sessionOutputStop: persistedBoolean(output?.sessionOutputStop),
-      toolOutputChars: nonNegative(output?.toolOutputChars) ?? 0,
-      sessionOutputBlocked: nonNegative(output?.sessionOutputBlocked) ?? 0,
-      toolOutputAdvisories: nonNegative(output?.toolOutputAdvisories) ?? 0,
-      stubReads: nonNegative(output?.stubReads) ?? 0,
-    },
-    outputPersisted: version === PERSISTED_STATE_VERSION && record.outputPersisted === true,
-    usage: persistedUsage(record.usage),
-  }
-}
-
-/** Merge a loaded document into live counters; max/OR only, so no counter can move backwards. */
-function mergePersistedIntoState(state: MutableCounters, doc: PersistedSessionState, maxMessages: number): void {
-  state.budgetStop = state.budgetStop || doc.budgetStop
-  state.hardStopWarned = state.hardStopWarned || doc.hardStopWarned
-  state.pendingHardStop = state.pendingHardStop || doc.pendingHardStop
-  state.compactions = Math.max(state.compactions, doc.compactions)
-  state.compactionAttempts = Math.max(state.compactionAttempts, doc.compactionAttempts)
-  state.compactionRequests = Math.max(state.compactionRequests, doc.compactionRequests)
-  state.autoCompactionRequested = state.autoCompactionRequested || doc.autoCompactionRequested
-  state.blockedTools = Math.max(state.blockedTools, doc.blockedTools)
-  state.hardStopUnknown = Math.max(state.hardStopUnknown, doc.hardStopUnknown)
-  state.sessionOutputStop = state.sessionOutputStop || doc.output.sessionOutputStop
-  state.toolOutputChars = Math.max(state.toolOutputChars, doc.output.toolOutputChars)
-  state.sessionOutputBlocked = Math.max(state.sessionOutputBlocked, doc.output.sessionOutputBlocked)
-  state.toolOutputAdvisories = Math.max(state.toolOutputAdvisories, doc.output.toolOutputAdvisories)
-  state.stubReads = Math.max(state.stubReads, doc.output.stubReads)
-  // A legacy v1 document cannot prove the output counters: mark the merged view
-  // partial instead of presenting zeros as a complete answer, and remember the
-  // gap so later documents keep saying `outputPersisted: false`.
-  if (!doc.outputPersisted) {
-    state.outputPartial = true
-    state.partial = true
-  }
-  for (const id of doc.instances) state.instances.add(id)
-  const usage = state.usage
-  const stored = doc.usage
-  usage.costUsd = Math.max(usage.costUsd, stored.costUsd)
-  usage.input = Math.max(usage.input, stored.input)
-  usage.output = Math.max(usage.output, stored.output)
-  usage.reasoning = Math.max(usage.reasoning, stored.reasoning)
-  usage.cacheRead = Math.max(usage.cacheRead, stored.cacheRead)
-  usage.cacheWrite = Math.max(usage.cacheWrite, stored.cacheWrite)
-  usage.coldMissCount = Math.max(usage.coldMissCount, stored.coldMissCount)
-  usage.coldMissInputTokens = Math.max(usage.coldMissInputTokens, stored.coldMissInputTokens)
-  usage.coldMissCostUsd = Math.max(usage.coldMissCostUsd, stored.coldMissCostUsd)
-  usage.hasNumbers = usage.hasNumbers || stored.hasNumbers
-  usage.hasCost = usage.hasCost || stored.hasCost
-  usage.hasTokens = usage.hasTokens || stored.hasTokens
-  usage.sawIncomplete = usage.sawIncomplete || stored.sawIncomplete
-  if (stored.source !== "none") {
-    // A stored aggregate ends at the previous unload: new step events must add
-    // their growth, and a terminal event must reconcile it with `session.get`.
-    if (usage.source === "none") usage.source = "steps"
-    usage.sessionDirty = usage.sessionDirty || stored.source === "session"
-    usage.sawIncomplete = true
-  }
-  for (const [id, snapshot] of stored.messages) {
-    if (usage.messages.has(id)) continue
-    if (usage.messages.size >= maxMessages) {
-      const oldest = usage.messages.keys().next().value
-      if (oldest !== undefined) {
-        usage.messages.delete(oldest)
-        usage.retiredMessages.add(oldest)
-        usage.evictedMessages += 1
-      }
-    }
-    usage.messages.set(id, {
-      costUsd: snapshot.costUsd,
-      input: snapshot.input,
-      output: snapshot.output,
-      reasoning: snapshot.reasoning,
-      cacheRead: snapshot.cacheRead,
-      cacheWrite: snapshot.cacheWrite,
-      cold: snapshot.cold,
-    })
-  }
-  state.persisted = true
-}
-
-/** Serialize live counters; ids and numbers only — never prompt text, arguments or paths. */
-function persistedFromState(state: MutableCounters, instanceID: string): PersistedSessionState {
-  const instances = [...state.instances]
-  if (!instances.includes(instanceID)) instances.push(instanceID)
-  while (instances.length > MAX_INSTANCE_IDS) instances.shift()
-  const messages: Array<readonly [string, PersistedMessageUsage]> = []
-  for (const [id, snapshot] of state.usage.messages) {
-    messages.push([
-      id,
-      {
-        costUsd: snapshot.costUsd,
-        input: snapshot.input,
-        output: snapshot.output,
-        reasoning: snapshot.reasoning,
-        ...(snapshot.cacheRead === undefined ? {} : { cacheRead: snapshot.cacheRead }),
-        cacheWrite: snapshot.cacheWrite,
-        cold: snapshot.cold,
-      },
-    ])
-  }
-  return {
-    v: PERSISTED_STATE_VERSION,
-    instances: instances.slice(-MAX_INSTANCE_IDS),
-    budgetStop: state.budgetStop,
-    hardStopWarned: state.hardStopWarned,
-    pendingHardStop: state.pendingHardStop,
-    compactions: state.compactions,
-    compactionAttempts: state.compactionAttempts,
-    compactionRequests: state.compactionRequests,
-    autoCompactionRequested: state.autoCompactionRequested,
-    blockedTools: state.blockedTools,
-    hardStopUnknown: state.hardStopUnknown,
-    output: {
-      sessionOutputStop: state.sessionOutputStop,
-      toolOutputChars: state.toolOutputChars,
-      sessionOutputBlocked: state.sessionOutputBlocked,
-      toolOutputAdvisories: state.toolOutputAdvisories,
-      stubReads: state.stubReads,
-    },
-    outputPersisted: !state.outputPartial,
-    usage: {
-      costUsd: state.usage.costUsd,
-      input: state.usage.input,
-      output: state.usage.output,
-      reasoning: state.usage.reasoning,
-      cacheRead: state.usage.cacheRead,
-      cacheWrite: state.usage.cacheWrite,
-      coldMissCount: state.usage.coldMissCount,
-      coldMissInputTokens: state.usage.coldMissInputTokens,
-      coldMissCostUsd: state.usage.coldMissCostUsd,
-      hasNumbers: state.usage.hasNumbers,
-      hasCost: state.usage.hasCost,
-      hasTokens: state.usage.hasTokens,
-      sawIncomplete: state.usage.sawIncomplete,
-      source: state.usage.source,
-      messages: messages.slice(-MAX_PERSISTED_MESSAGES),
-    },
-  }
-}
-
-function mergePersistedUsage(base: PersistedUsage, next: PersistedUsage): PersistedUsage {
-  const messages = new Map<string, PersistedMessageUsage>()
-  for (const [id, snapshot] of [...base.messages, ...next.messages]) {
-    const previous = messages.get(id)
-    if (previous === undefined) {
-      messages.set(id, snapshot)
-      continue
-    }
-    // Component-wise max: another instance may have written a stale/smaller
-    // snapshot for the same message; a merge must never move a value backwards.
-    const cacheRead =
-      previous.cacheRead === undefined
-        ? snapshot.cacheRead
-        : snapshot.cacheRead === undefined
-          ? previous.cacheRead
-          : Math.max(previous.cacheRead, snapshot.cacheRead)
-    messages.set(id, {
-      costUsd: Math.max(previous.costUsd, snapshot.costUsd),
-      input: Math.max(previous.input, snapshot.input),
-      output: Math.max(previous.output, snapshot.output),
-      reasoning: Math.max(previous.reasoning, snapshot.reasoning),
-      ...(cacheRead === undefined ? {} : { cacheRead }),
-      cacheWrite: Math.max(previous.cacheWrite, snapshot.cacheWrite),
-      cold: previous.cold || snapshot.cold,
-    })
-  }
-  return {
-    costUsd: Math.max(base.costUsd, next.costUsd),
-    input: Math.max(base.input, next.input),
-    output: Math.max(base.output, next.output),
-    reasoning: Math.max(base.reasoning, next.reasoning),
-    cacheRead: Math.max(base.cacheRead, next.cacheRead),
-    cacheWrite: Math.max(base.cacheWrite, next.cacheWrite),
-    coldMissCount: Math.max(base.coldMissCount, next.coldMissCount),
-    coldMissInputTokens: Math.max(base.coldMissInputTokens, next.coldMissInputTokens),
-    coldMissCostUsd: Math.max(base.coldMissCostUsd, next.coldMissCostUsd),
-    hasNumbers: base.hasNumbers || next.hasNumbers,
-    hasCost: base.hasCost || next.hasCost,
-    hasTokens: base.hasTokens || next.hasTokens,
-    sawIncomplete: base.sawIncomplete || next.sawIncomplete,
-    // A session snapshot on either side includes all earlier events; keep the
-    // stronger source so a future load still reconciles at a terminal.
-    source:
-      base.source === "session" || next.source === "session"
-        ? "session"
-        : base.source === "steps" || next.source === "steps"
-          ? "steps"
-          : "none",
-    messages: [...messages.entries()].slice(-MAX_PERSISTED_MESSAGES),
-  }
-}
-
-/** Merge two stored documents; another instance may have written since our snapshot. */
-function mergePersistedDocuments(
-  base: PersistedSessionState | undefined,
-  next: PersistedSessionState,
-): PersistedSessionState {
-  if (base === undefined) return next
-  const instances = [...base.instances]
-  for (const id of next.instances) if (!instances.includes(id)) instances.push(id)
-  return {
-    v: PERSISTED_STATE_VERSION,
-    instances: instances.slice(-MAX_INSTANCE_IDS),
-    budgetStop: base.budgetStop || next.budgetStop,
-    hardStopWarned: base.hardStopWarned || next.hardStopWarned,
-    pendingHardStop: base.pendingHardStop || next.pendingHardStop,
-    compactions: Math.max(base.compactions, next.compactions),
-    compactionAttempts: Math.max(base.compactionAttempts, next.compactionAttempts),
-    compactionRequests: Math.max(base.compactionRequests, next.compactionRequests),
-    autoCompactionRequested: base.autoCompactionRequested || next.autoCompactionRequested,
-    blockedTools: Math.max(base.blockedTools, next.blockedTools),
-    hardStopUnknown: Math.max(base.hardStopUnknown, next.hardStopUnknown),
-    output: {
-      sessionOutputStop: base.output.sessionOutputStop || next.output.sessionOutputStop,
-      toolOutputChars: Math.max(base.output.toolOutputChars, next.output.toolOutputChars),
-      sessionOutputBlocked: Math.max(base.output.sessionOutputBlocked, next.output.sessionOutputBlocked),
-      toolOutputAdvisories: Math.max(base.output.toolOutputAdvisories, next.output.toolOutputAdvisories),
-      stubReads: Math.max(base.output.stubReads, next.output.stubReads),
-    },
-    outputPersisted: base.outputPersisted && next.outputPersisted,
-    usage: mergePersistedUsage(base.usage, next.usage),
-  }
-}
-
-type CounterStorage = Pick<Plugin.Context["storage"], "get" | "set" | "remove">
-
-function counterStorage(ctx: Plugin.Context): CounterStorage | undefined {
-  const storage = (ctx as { storage?: unknown }).storage
-  if (typeof storage !== "object" || storage === null) return undefined
-  const { get, set, remove } = storage as Record<string, unknown>
-  if (typeof get !== "function" || typeof set !== "function" || typeof remove !== "function") return undefined
-  return storage as CounterStorage
 }
 
 /**
@@ -2394,10 +1665,6 @@ export async function createSessionBudget(
       scope: config.session.scope,
     }
   }
-
-  /** Stable structural equality of two persisted documents (same constructor order). */
-  const persistedEqual = (left: PersistedSessionState, right: PersistedSessionState): boolean =>
-    JSON.stringify(left) === JSON.stringify(right)
 
   const writeState = async (sessionID: string): Promise<void> => {
     if (storage === undefined || !persistenceAvailable || deletedSessions.has(sessionID)) return
