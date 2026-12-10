@@ -1547,8 +1547,11 @@ describe("R3-B link loop bounds", () => {
       const result = await lintContext({ root, target: "AGENTS.md", maxLines: 100_000, maxTokens: 1_000_000 })
       const elapsed = Date.now() - started
       // N54: measured ~1.4-1.5 s standalone (bun 1.4.2, Windows) for 20k distinct
-      // broken targets after the streaming rewrite; 3000 ms keeps a ~2x margin.
-      expect(elapsed).toBeLessThan(3000)
+      // broken targets after the streaming rewrite; under the full suite load it
+      // reached ~3.1 s. 6000 ms keeps a 2x margin over the worst observed run and
+      // still catches a quadratic regression (an O(n²) loop on 20k links is far
+      // beyond 6 s).
+      expect(elapsed).toBeLessThan(6000)
       expect(result.ok).toBe(true)
       if (!result.ok) return
       // Exactly 20k candidates fit under the cap: the list is complete, so the
