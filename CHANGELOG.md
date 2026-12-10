@@ -1,3 +1,28 @@
+# [0.11.0](https://github.com/OniVe/opencode-orchestrator-uni/compare/v0.10.0...v0.11.0) (2026-12-10)
+
+
+### Bug Fixes
+
+* close M2/M12/N1/N2 (gate coverage, prompt margin, hard-stop location, invariant keyword) ([162348b](https://github.com/OniVe/opencode-orchestrator-uni/commit/162348bb22a1a1795d4053de67180d7b7b889540))
+* **eval:** isolate the sandbox from the global plugin ([5a5b2e3](https://github.com/OniVe/opencode-orchestrator-uni/commit/5a5b2e35f29da37cab44ad8789841111ecae398b))
+* **gate:** test the --gate completeness+coverage scope used by run.ts ([34ac1a9](https://github.com/OniVe/opencode-orchestrator-uni/commit/34ac1a95e81c538325eff0b610a221a5e6e08a24))
+* **guard:** harden the realpath write guard and report validator ([4fc8c6c](https://github.com/OniVe/opencode-orchestrator-uni/commit/4fc8c6ca1f59622c2ec0d00df27def558854207d))
+* **p0-trust-r1:** bound validator errors, gate completeness, release truth and realpath guards ([f0b584d](https://github.com/OniVe/opencode-orchestrator-uni/commit/f0b584d8d92b2d55b7ad2d93eef99ab5e761f355))
+* **p0-trust-r2:** align docs and eval provenance with prompt/path guards ([5968ce9](https://github.com/OniVe/opencode-orchestrator-uni/commit/5968ce9688cfbdb8570528d79bba58b1b75d77dc))
+* **p0-trust-r3:** add stale provenance opt-in for historical eval baselines ([6bfc719](https://github.com/OniVe/opencode-orchestrator-uni/commit/6bfc719aab0b45eaccc00ec5821a743377899d25))
+* **p0-trust-r5:** close N3/N4/N5, add test-count guard and tighten prompt margin ([776111f](https://github.com/OniVe/opencode-orchestrator-uni/commit/776111fbef85cf764b63d953f9dabf27edff3e40))
+* **p0-trust-r6:** accept 8.3 short output roots and sync docs ([7d544e2](https://github.com/OniVe/opencode-orchestrator-uni/commit/7d544e2e7a5ff1543ea07c8c07c9a1c4744978ee))
+* **release:** sync 0.10.0 truth and gate releases deterministically ([3107650](https://github.com/OniVe/opencode-orchestrator-uni/commit/31076506c1b95d8d1ce467674ab4ae951672ac67))
+* **w6a:** live smoke, eval gate and provenance ([1ae57aa](https://github.com/OniVe/opencode-orchestrator-uni/commit/1ae57aa604b0b87c5a6925edd8d34e635d2b8c75))
+* **w7:** diet prompt budgets and add the budget test ([e94b847](https://github.com/OniVe/opencode-orchestrator-uni/commit/e94b84795ad4f7477153199b147142d001d46a6e))
+* **w8a:** shared artifact-path contract, util helpers and typed plugin options ([5151706](https://github.com/OniVe/opencode-orchestrator-uni/commit/5151706c92c271f34beb78dca8542327a182177c))
+
+
+### Features
+
+* **eval:** add merge-intervals oracle case and --repeats aggregation ([09565a0](https://github.com/OniVe/opencode-orchestrator-uni/commit/09565a00ba1975fe4d22ba11e94ed692ccfcea90))
+* **session-budget:** aggregate the hard stop over the root+descendants slice ([de3036f](https://github.com/OniVe/opencode-orchestrator-uni/commit/de3036f38299ec8b839c02cc663d9d88988f58f0))
+
 # Changelog
 
 All notable changes to this kit are recorded here. The format follows
