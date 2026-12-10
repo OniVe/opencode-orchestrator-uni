@@ -6,7 +6,7 @@
  * is the same estimator the `context_lint` tool reports, so this suite and the
  * tool never disagree about size.
  */
-import { describe, expect, test } from "bun:test"
+import { expect, test } from "bun:test"
 import path from "node:path"
 import { AGENTS_DIRECTORY } from "../index"
 import { lintContext } from "../lib/context-lint"
@@ -21,14 +21,14 @@ interface Budget {
 }
 
 const BUDGETS: readonly Budget[] = [
-  { file: "agents/{locale}/orchestrator.md", max: 2500, mandatory: true },
-  { file: "docs/{locale}/call-mechanics.md", max: 4400, mandatory: true },
+  { file: "agents/{locale}/orchestrator.md", max: 2450, mandatory: true },
+  { file: "docs/{locale}/call-mechanics.md", max: 4250, mandatory: true },
   { file: "docs/{locale}/process-ready-loop.md", max: 1150, mandatory: true },
   { file: "docs/{locale}/root-runbook.md", max: 3200, mandatory: false },
-  { file: "docs/{locale}/instruction-other-session.md", max: 2300, mandatory: false },
+  { file: "docs/{locale}/instruction-other-session.md", max: 2250, mandatory: false },
 ]
 
-const MANDATORY_SUM_MAX = 8000
+const MANDATORY_SUM_MAX = 7900
 
 async function tokensEstimate(target: string): Promise<number> {
   const result = await lintContext({ root: KIT_ROOT, target, maxLines: 10000, maxTokens: 100000 })

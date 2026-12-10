@@ -41,6 +41,17 @@ describe("fenced block extraction", () => {
     expect(extractJsonBlocks(text)).toEqual(["{ }"])
   })
 
+  test("an inline mention of the template does not open or swallow the real block", () => {
+    const text = ["Один блок ```json по схеме:", "", fence(JSON.stringify(META_OK))].join("\n")
+    expect(extractJsonBlocks(text)).toEqual([JSON.stringify(META_OK)])
+    const report = checkReport(text, { schemas })
+    expect(report).toMatchObject({ valid: true, schema: "meta/v1" })
+  })
+
+  test("a fence with trailing prose after the info string does not open a block", () => {
+    expect(extractJsonBlocks(["```json extra", '{"a":1}', "```"].join("\n"))).toEqual([])
+  })
+
   test("selects the single block carrying a schema field", () => {
     const text = [fence('{"other":true}'), fence('{"schema":"meta/v1"}')].join("\n")
     const selected = selectReportJson(text)
@@ -369,6 +380,23 @@ describe("prompt-level warnings", () => {
       ],
     })
     expect(covered).toEqual([])
+  })
+
+  test("English invariant labels cover all nine mandatory lines", () => {
+    const warnings = reportWarnings("invariant/v1", {
+      lines_checked: [
+        { line: "CANCELLATION/TIMEOUTS" },
+        { line: "CONSISTENCY OF DERIVED DATA" },
+        { line: "MONOTONICITY OF MARKERS" },
+        { line: "HOSTILE INPUT" },
+        { line: "CLASS COMPLETENESS" },
+        { line: 'CONTRACTS OF "UNKNOWN"' },
+        { line: "PROCESS LIFECYCLE" },
+        { line: "DETECTOR ACCURACY" },
+        { line: '"KNOWN FACTS / ALREADY ACCOUNTED FOR"' },
+      ],
+    })
+    expect(warnings).toEqual([])
   })
 
   test("R2: mandatory lines need an exact label or a word-boundary keyword, not a substring", () => {

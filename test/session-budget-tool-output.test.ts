@@ -8,6 +8,10 @@ import { afterEach, describe, expect, test } from "bun:test"
 import { mkdir, mkdtemp, readFile, rm, utimes } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import path from "node:path"
+import type {
+  OutputRootSweepOptions as BarrelSweepOptions,
+  OutputRootSweepResult as BarrelSweepResult,
+} from "../lib/session-budget"
 import {
   boundSessionDirectories,
   cappedContent,
@@ -156,5 +160,11 @@ describe("session-budget-tool-output root", () => {
     } finally {
       unregisterActiveOutputRoots([...registeredKeys, ...staleKeys])
     }
+  })
+
+  test("the session-budget barrel re-exports the sweep option and result types", async () => {
+    const options: BarrelSweepOptions = { directory: await tempDir(), maxAgeMs: 0 }
+    const result: BarrelSweepResult = await sweepStaleOutputRoots(options)
+    expect(result).toEqual({ scanned: 0, removed: [], kept: 0, failed: [] })
   })
 })

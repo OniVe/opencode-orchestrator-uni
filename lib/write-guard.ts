@@ -45,7 +45,6 @@ import {
   artifactRootSegments,
   decideArtifactSegments,
   type EditDecision,
-  fold,
   foldsCase,
   isAbsoluteArtifactPath,
   relativeSegments,

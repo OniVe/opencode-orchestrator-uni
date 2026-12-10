@@ -17,7 +17,7 @@ import { randomUUID } from "node:crypto"
 import { lstat, mkdir, mkdtemp, readdir, realpath, rm, stat, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import path from "node:path"
-import { errorMessage } from "./util"
+import { errorMessage, isPathInside } from "./util"
 
 export interface ToolContentText {
   readonly type: "text"
@@ -228,14 +228,6 @@ export async function sweepStaleOutputRoots(options: OutputRootSweepOptions = {}
 }
 
 /**
- * One path inside the root? `path.relative` also catches `..` escapes.
- */
-function isInside(root: string, target: string): boolean {
-  const relative = path.relative(root, target)
-  return relative === "" || (!relative.startsWith("..") && !path.isAbsolute(relative))
-}
-
-/**
  * Lone surrogates (a JSON string escaped as `\ud800`, a sliced UTF-16 buffer) are
  * not encodable as UTF-8: `writeFile` substitutes U+FFFD, so the file would not
  * match the text whose length the stub reports. Normalize once, up front, and use
@@ -320,7 +312,7 @@ export async function sessionOutputDirectory(
   await runtime.afterSessionDirectoryCreated?.(directory)
   await assertNotLink(directory, "session directory")
   const realDirectory = await realpath(directory)
-  if (!isInside(root, realDirectory)) {
+  if (!isPathInside(root, realDirectory)) {
     throw new Error(`refusing to write a capped tool output outside ${root} (got ${realDirectory})`)
   }
   cache.set(sessionID, realDirectory)

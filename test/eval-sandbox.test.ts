@@ -14,7 +14,9 @@ import {
   resolvePluginSource,
   SANDBOX_CONFIG_FILE,
   SANDBOX_CONFIG_SCHEMA,
+  SANDBOX_LOCALE_VALUES,
   sandboxConfig,
+  sandboxEnvironment,
   writeSandboxConfig,
 } from "../eval/sandbox"
 
@@ -67,6 +69,25 @@ describe("eval sandbox config: plugin reference", () => {
       ref: "opencode-orchestrator-uni@0.10.0",
       path: null,
     })
+  })
+})
+
+describe("eval sandbox config: environment", () => {
+  test("pins PWD, config dir and the locale triple for each locale", () => {
+    const dir = path.resolve("tmp", "sandbox")
+    for (const locale of ["ru", "en"] as const) {
+      const env = sandboxEnvironment(dir, locale, { PATH: "keep-me" })
+      expect(env).toMatchObject({
+        PATH: "keep-me",
+        PWD: dir,
+        OPENCODE_CONFIG_DIR: dir,
+        LANG: SANDBOX_LOCALE_VALUES[locale],
+        LC_ALL: SANDBOX_LOCALE_VALUES[locale],
+        LC_MESSAGES: SANDBOX_LOCALE_VALUES[locale],
+      })
+    }
+    expect(SANDBOX_LOCALE_VALUES.ru).toBe("ru_RU.UTF-8")
+    expect(SANDBOX_LOCALE_VALUES.en).toBe("en_US.UTF-8")
   })
 })
 

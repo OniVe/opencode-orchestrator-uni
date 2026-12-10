@@ -53,18 +53,27 @@ bun eval/run.ts --dry
 # один кейс, одна роль
 bun eval/run.ts --cases csv-split-line --roles empiric --tag probe
 
-# полный базовый замер (3 кейса × 2 роли) со стоп-предохранителем и сохранением baseline
+# полный базовый замер (`--cases all`: 4 кейса × 2 роли) со стоп-предохранителем и сохранением baseline
 bun eval/run.ts --cases all --tag deepseek-baseline-2026-10-15 \
   --limit-usd 0.30 --baseline eval/baselines/deepseek-2026-10-15.json
 
-# сравнение с уже снятым baseline (файл существует → режим сравнения)
-bun eval/run.ts --cases all --baseline eval/baselines/deepseek-2026-10-15.json
+# сравнение с уже снятым baseline (файл существует → режим сравнения):
+# baseline хранит 3 исторических кейса, поэтому прогон — ровно эти ячейки
+bun eval/run.ts --cases csv-split-line,parse-duration,normalize-tags \
+  --baseline eval/baselines/deepseek-2026-10-15.json
 
 # повторы: каждая ячейка (кейс × роль) запускается n раз (1..5)
 bun eval/run.ts --cases merge-intervals --roles empiric,invariant --repeats 2
 
 # gate: тот же прогон, но rc=1 при регрессии относительно baseline
-bun eval/run.ts --cases all --gate --baseline eval/baselines/deepseek-2026-10-15.json
+bun eval/run.ts --cases csv-split-line,parse-duration,normalize-tags \
+  --gate --baseline eval/baselines/deepseek-2026-10-15.json
+
+# authored 4-й кейс гейтится своим baseline; модель должна совпадать с baseline
+bun eval/run.ts --cases merge-intervals --gate --baseline eval/baselines/merge-flash-2026-12-10.json
+bun eval/run.ts --cases merge-intervals \
+  --model empiric=deepseek/deepseek-v4-pro --model invariant=deepseek/deepseek-v4-pro \
+  --gate --baseline eval/baselines/merge-v4pro-2026-12-10.json
 
 # другая модель для роли (например, резервный провайдер)
 bun eval/run.ts --cases all --model invariant=deepseek/deepseek-flash
@@ -81,7 +90,7 @@ bun eval/recompute.ts eval/results/20261015-122730
 Флаги: `--cases <ids|all>`, `--roles <r1,r2>`, `--model <role>=<provider/model>`
 (можно повторять; `*` — модель для всех ролей), `--limit-usd <n>` (по умолчанию `0.30`),
 `--repeats <n>` (целое `1..5`, по умолчанию `1`), `--tag <name>`, `--baseline <path>`,
-`--plugin <path|spec>`, `--gate`, `--dry`.
+`--plugin <path|spec>`, `--locale <ru|en>` (по умолчанию `ru`), `--gate`, `--dry`.
 
 `--gate` требует `--baseline` с **существующим** файлом (проверяется до живого
 прогона) и несовместим с `--dry`: после прогона он печатает `gate: PASS` или
@@ -89,6 +98,15 @@ bun eval/recompute.ts eval/results/20261015-122730
 **требует полного прогона**: `totals.budgetExceeded` или
 `records.length !== cases × roles × repeats` — самостоятельный fail (метрики
 подмножества не доказывают отсутствие регрессии). Без `--gate` поведение прежнее.
+Gate сравнивает ячейки: baseline `head-2026-12-09.json` содержит 3 исторических
+кейса (`csv-split-line`, `parse-duration`, `normalize-tags`), поэтому `--cases all`
+против него — ожидаемый fail «нет пары в baseline» по `merge-intervals`; запускайте
+`--cases csv-split-line,parse-duration,normalize-tags`. Authored 4-й кейс
+`merge-intervals` гейтится своими baseline (`merge-flash-2026-12-10.json`,
+`merge-v4pro-2026-12-10.json`) с `--cases merge-intervals` и совпадающей моделью.
+Правка промптов инвалидирует старый baseline по `promptHashes` (fail-closed): после
+изменения `agents/*` снимите новый baseline, иначе прежний gate честно падает на
+provenance, а не на метриках.
 
 ### Повторы и агрегация (`--repeats`)
 
@@ -128,6 +146,15 @@ Baseline ключуется парой `<кейс>::<роль>` — модель
   подходит — она не принимает многострочный бриф).
 - `EVAL_PLUGIN_PATH` — источник плагина под тестом, если не задан `--plugin`
   (path → `file://` URL, иначе package spec; по умолчанию `KIT_ROOT`).
+
+Локаль: `--locale ru|en` (по умолчанию `ru`) выбирает набор промптов
+`agents/<locale>/*.md` и выставляет песочнице `LANG`/`LC_ALL`/`LC_MESSAGES`
+(`ru_RU.UTF-8` / `en_US.UTF-8`). `provenance.locale` фиксирует выбор, а
+`provenance.promptHashes` — sha256 промптов effective locale (пути
+`agents/ru/...` или `agents/en/...`). Gate сверяет `locale` и `promptHashes` с
+baseline, когда обе стороны их записали: расхождение — fail (иначе сравнивались
+бы метрики двух разных наборов промптов); исторические baseline без этих полей
+гейтятся как раньше.
 
 ### Плагин под тестом
 
@@ -225,8 +252,10 @@ boolean `relabeled` сторожит `test/consistency.test.ts` (блок баз
 (`package.json`), `pluginRef` (file URL или package spec), `pluginPath`
 (абсолютный путь чекаута, `null` для package spec), `commit`
 (`git rev-parse HEAD`, `null` вне git), `hostVersion`
-(`opencode --version` через резолвер, `null` при недоступности), `models`, `roles`,
-`cases`, `promptHashes` (sha256 `agents/ru/*.md`) и `generatedAt` (ISO). `relabeled` —
+(`opencode --version` через резолвер, `null` при недоступности), `locale`
+(effective `ru`/`en`), `models`, `roles`,
+`cases`, `promptHashes` (sha256 промптов effective locale, пути
+`agents/<locale>/*.md`) и `generatedAt` (ISO). `relabeled` —
 часть контракта базлайна: его наличие и boolean сторожит `test/consistency.test.ts`
 (блок базлайнов).
 
@@ -269,6 +298,7 @@ flash-матрицы против flash-baseline: 4/4 valid, recall 1.00, `gate:
 | recall MAJOR | не ниже baseline (любое падение — fail) |
 | recall | не ниже `baseline.recall − 0.10` |
 | стоимость | не выше `baseline.costUsd × 1.25 + $0.05` (если оба числа известны) |
+| provenance | `locale` и `promptHashes` совпадают с baseline, если обе стороны их задали; иначе fail |
 | полнота прогона | `records.length = cases × roles × repeats` и `budgetExceeded = false`; иначе fail |
 | пустой baseline / пустой текущий прогон | fail |
 

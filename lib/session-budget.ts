@@ -165,7 +165,7 @@ import {
 } from "./session-budget-tool-output"
 import { encodeStorageKeySegment } from "./storage-keys"
 import { withStorageLock } from "./storage-lock"
-import { addSaturated, asRecord, errorMessage } from "./util"
+import { addSaturated, asRecord, errorMessage, isPathInside } from "./util"
 import { decideEditOnDisk } from "./write-guard"
 
 export {
@@ -207,6 +207,7 @@ export type {
   SessionUsageSource,
   SessionUsageTokens,
 } from "./session-budget-state"
+export type { OutputRootSweepOptions, OutputRootSweepResult } from "./session-budget-tool-output"
 export {
   DEFAULT_OUTPUT_ROOT_MAX_AGE_MS,
   OUTPUT_ROOT_PREFIX,
@@ -514,14 +515,6 @@ function cappedPathReadBack(state: MutableCounters, input: unknown): string | un
   }
 }
 
-/**
- * One path inside the root? `path.relative` also catches `..` escapes.
- */
-function isInside(root: string, target: string): boolean {
-  const relative = path.relative(root, target)
-  return relative === "" || (!relative.startsWith("..") && !path.isAbsolute(relative))
-}
-
 /** Median of a small sample window; `0` for an empty window. */
 function median(values: readonly number[]): number {
   if (values.length === 0) return 0
@@ -695,7 +688,7 @@ export async function createSessionBudget(
   const workspace = (ctx as { location?: { directory?: unknown } }).location?.directory
   if (typeof workspace === "string" && workspace !== "") {
     const temp = path.resolve(tmpdir())
-    if (isInside(path.resolve(workspace), temp)) {
+    if (isPathInside(path.resolve(workspace), temp)) {
       warn(
         `session guard: os.tmpdir() (${temp}) is inside the workspace (${path.resolve(workspace)}); ` +
           "capped tool outputs will be written there, the private root is removed when the plugin unloads",

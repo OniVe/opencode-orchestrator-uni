@@ -27,10 +27,18 @@ import type { JsonSchemaNode } from "../lib/report-schema"
 import { loadSchemas } from "../lib/tools"
 import { resolveOpencodeBin } from "../tools/opencode-bin"
 import { deriveMetrics } from "./derive"
-import { aggregateGateRuns, aggregateRuns, type GateRun, gateCompleteness } from "./gate"
+import { aggregateGateRuns, aggregateRuns, type GateRun, gateCompleteness, gateProvenanceFailures } from "./gate"
 import type { CaseManifest, MatchResult } from "./matcher"
 import { mdTable, type ReportComparison, type ReportSummary, renderRunReport, runTableRows } from "./report"
-import { type PluginSource, resolvePluginSource, writeSandboxConfig } from "./sandbox"
+import {
+  type PluginSource,
+  resolvePluginSource,
+  SANDBOX_LOCALE_VALUES,
+  SANDBOX_LOCALES,
+  type SandboxLocale,
+  sandboxEnvironment,
+  writeSandboxConfig,
+} from "./sandbox"
 
 const EVAL_DIR = import.meta.dir
 const CASES_DIR = path.join(EVAL_DIR, "cases")
@@ -63,6 +71,8 @@ interface Options {
   repeats: number
   baseline?: string
   plugin: string
+  /** Locale of the evaluated agent prompts and of the sandbox environment. */
+  locale: SandboxLocale
 }
 
 function usage(): never {
@@ -77,6 +87,7 @@ function usage(): never {
       "  --tag <name>                   метка прогона",
       "  --baseline <path>              сохранить (файла нет) или сравнить (файл есть) JSON-итог",
       "  --plugin <path|spec>           плагин под тестом (по умолчанию этот checkout; EVAL_PLUGIN_PATH)",
+      "  --locale <ru|en>               локаль промптов и окружения песочницы (по умолчанию ru)",
       "  --gate                         после прогона сравнить с baseline и выйти с rc=1 при регрессии",
       "  --dry                          напечатать план и выйти",
     ].join("\n"),
@@ -96,6 +107,7 @@ function parseArgs(argv: string[]): Options {
     gate: false,
     repeats: 1,
     plugin: process.env.EVAL_PLUGIN_PATH?.trim() || KIT_ROOT,
+    locale: "ru",
   }
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i]!
@@ -158,6 +170,15 @@ function parseArgs(argv: string[]): Options {
       case "--plugin":
         options.plugin = next()
         break
+      case "--locale": {
+        const value = next()
+        if (!SANDBOX_LOCALES.includes(value as SandboxLocale)) {
+          console.error(`eval/run.ts: --locale ожидает ru|en, получено "${value}"`)
+          usage()
+        }
+        options.locale = value as SandboxLocale
+        break
+      }
       case "--gate":
         options.gate = true
         break
@@ -268,13 +289,13 @@ async function readHostVersion(): Promise<string | null> {
   }
 }
 
-/** SHA-256 of every `agents/ru/*.md` prompt, sorted `path → hash`. */
-async function promptHashes(): Promise<Record<string, string>> {
-  const directory = path.join(KIT_ROOT, "agents", "ru")
+/** SHA-256 of every `agents/<locale>/*.md` prompt, sorted `path → hash`. */
+async function promptHashes(locale: SandboxLocale): Promise<Record<string, string>> {
+  const directory = path.join(KIT_ROOT, "agents", locale)
   const names = (await readdir(directory)).filter((name) => name.endsWith(".md")).sort()
   const hashes: Record<string, string> = {}
   for (const name of names) {
-    hashes[`agents/ru/${name}`] = createHash("sha256")
+    hashes[`agents/${locale}/${name}`] = createHash("sha256")
       .update(await readFile(path.join(directory, name)))
       .digest("hex")
   }
@@ -296,7 +317,7 @@ async function buildProvenance(
   const [pluginVersion, hostVersion, hashes] = await Promise.all([
     readPluginVersion(),
     readHostVersion(),
-    promptHashes(),
+    promptHashes(options.locale),
   ])
   return {
     relabeled: false,
@@ -307,6 +328,7 @@ async function buildProvenance(
     pluginPath: plugin.path,
     commit: readGitCommit(),
     hostVersion,
+    locale: options.locale,
     models: Object.fromEntries(options.roles.map((role) => [role, modelFor(options, role)])),
     roles: options.roles,
     cases: caseIds,
@@ -408,6 +430,7 @@ async function runOpencode(
   model: string,
   prompt: string,
   title: string,
+  locale: SandboxLocale,
 ): Promise<SpawnResult> {
   const started = Date.now()
   const proc = Bun.spawn(
@@ -437,8 +460,9 @@ async function runOpencode(
       // `cwd` задаёт рабочий каталог процесса, но OpenCode определяет локацию сессии
       // по `PWD`; без этой переменной агент попадает в каталог сервиса (репозиторий),
       // а не в песочницу. `OPENCODE_CONFIG_DIR` = песочница: её `opencode.json`
-      // становится единственным конфигом, глобальный плагин не подмешивается.
-      env: { ...process.env, PWD: dir, OPENCODE_CONFIG_DIR: dir },
+      // становится единственным конфигом, глобальный плагин не подмешивается;
+      // `LANG`/`LC_ALL`/`LC_MESSAGES` фиксируют локаль промптов песочницы.
+      env: sandboxEnvironment(dir, locale),
     },
   )
   let timedOut = false
@@ -583,6 +607,7 @@ async function main(): Promise<void> {
   console.log(`  роли:       ${options.roles.join(", ")}`)
   console.log(`  модели:     ${options.roles.map((r) => `${r}=${modelFor(options, r)}`).join(", ")}`)
   console.log(`  повторы:    ${options.repeats}`)
+  console.log(`  локаль:     ${options.locale} (${SANDBOX_LOCALE_VALUES[options.locale]})`)
   console.log(`  лимит:      $${options.limitUsd}`)
   console.log(`  песочницы:  ${runRoot}`)
   console.log(`  результатов: ${path.join(RESULTS_DIR, ts)}`)
@@ -641,6 +666,7 @@ async function main(): Promise<void> {
           models: Object.fromEntries(options.roles.map((r) => [r, modelFor(options, r)])),
           limitUsd: options.limitUsd,
           repeats: options.repeats,
+          locale: options.locale,
           baseline: options.baseline ?? null,
         },
         totals,
@@ -709,7 +735,14 @@ async function main(): Promise<void> {
       await rm(sandbox, { recursive: true, force: true })
       await copySandbox(manifest, sandbox, plugin)
       const brief = await readFile(path.join(sandbox, "case.md"), "utf8")
-      const run = await runOpencode(sandbox, role, model, brief, `eval ${role} r${repeat}/${options.repeats}`)
+      const run = await runOpencode(
+        sandbox,
+        role,
+        model,
+        brief,
+        `eval ${role} r${repeat}/${options.repeats}`,
+        options.locale,
+      )
       record.durationMs = run.durationMs
       record.timedOut = run.timedOut
       record.exitCode = run.exitCode
@@ -825,9 +858,13 @@ async function main(): Promise<void> {
   if (options.gate && options.baseline) {
     const baseline = JSON.parse(await readFile(resolveBaselinePath(options.baseline), "utf8")) as {
       runs?: GateRunSource[]
+      provenance?: unknown
     }
     const failures = [
       ...aggregateGateRuns(records.map(toGateRun), (baseline.runs ?? []).map(toGateRun)),
+      // Provenance: locale/prompt hashes must match the baseline when both sides
+      // record them; a mismatch means the metrics compare two different prompts.
+      ...gateProvenanceFailures(provenance, baseline.provenance),
       // A gate over a subset compares a partial run: a budget stop or any
       // missing planned cell (cases × roles × repeats) fails even when the
       // measured cells look fine.

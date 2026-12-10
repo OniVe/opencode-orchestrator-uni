@@ -14,7 +14,10 @@
  *   (defaults 1.25 and $0.05) only when both numbers are known;
  * - an empty baseline or an empty current run is a failure;
  * - an incomplete run (a budget stop, fewer records than planned cells) is a
- *   failure on its own (`gateCompleteness`).
+ *   failure on its own (`gateCompleteness`);
+ * - the run provenance must match the baseline when both sides record it
+ *   (`locale`, `promptHashes`): a different locale or prompt hash is a failure
+ *   (`gateProvenanceFailures`).
  *
  * Repeated runs of one cell (`--repeats`, `RunRecord.repeat`) are aggregated by
  * `aggregateRuns` before the comparison: mean recall/cost, valid only when every
@@ -58,6 +61,58 @@ export function gateCompleteness(planned: number, executed: number, budgetExceed
   }
   if (executed !== planned) {
     failures.push(`исполнено ${executed} из ${planned} ячеек: gate требует полного прогона`)
+  }
+  return failures
+}
+
+/** Plain-object view of an unknown provenance block (arrays and primitives are rejected). */
+function provenanceRecord(value: unknown): Record<string, unknown> | undefined {
+  return typeof value === "object" && value !== null && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : undefined
+}
+
+/** Every non-empty string value of a `promptHashes`-like record. */
+function stringRecord(value: unknown): Record<string, string> | undefined {
+  const record = provenanceRecord(value)
+  if (record === undefined) return undefined
+  const out: Record<string, string> = {}
+  for (const [key, item] of Object.entries(record)) if (typeof item === "string") out[key] = item
+  return out
+}
+
+/**
+ * Provenance rules: a gate run must measure the same prompts as the baseline.
+ * Both sides are compared only when the field is present, so historical
+ * baselines without `locale`/`promptHashes` keep gating. A different locale or
+ * a prompt hash that differs (including a prompt present on one side only) is a
+ * failure: the metric comparison would silently mix two different prompt sets.
+ */
+export function gateProvenanceFailures(current: unknown, baseline: unknown): string[] {
+  const cur = provenanceRecord(current)
+  const old = provenanceRecord(baseline)
+  if (cur === undefined || old === undefined) return []
+
+  const failures: string[] = []
+  const curLocale = typeof cur.locale === "string" && cur.locale !== "" ? cur.locale : undefined
+  const oldLocale = typeof old.locale === "string" && old.locale !== "" ? old.locale : undefined
+  if (curLocale !== undefined && oldLocale !== undefined && curLocale !== oldLocale) {
+    failures.push(`locale: текущий ${curLocale} ≠ baseline ${oldLocale}`)
+  }
+
+  const curHashes = stringRecord(cur.promptHashes)
+  const oldHashes = stringRecord(old.promptHashes)
+  if (curHashes !== undefined && oldHashes !== undefined) {
+    const keys = [...new Set([...Object.keys(curHashes), ...Object.keys(oldHashes)])].sort()
+    for (const key of keys) {
+      const a = curHashes[key]
+      const b = oldHashes[key]
+      if (a === undefined || b === undefined) {
+        failures.push(`promptHashes: ${key} отсутствует ${a === undefined ? "в текущем прогоне" : "в baseline"}`)
+      } else if (a !== b) {
+        failures.push(`promptHashes: ${key} различается с baseline`)
+      }
+    }
   }
   return failures
 }

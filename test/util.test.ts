@@ -5,7 +5,8 @@
  * the contract the extraction must preserve.
  */
 import { describe, expect, test } from "bun:test"
-import { addSaturated, asRecord, errorMessage } from "../lib/util"
+import path from "node:path"
+import { addSaturated, asRecord, errorMessage, isPathInside } from "../lib/util"
 
 describe("asRecord", () => {
   test("returns the same plain object", () => {
@@ -36,6 +37,30 @@ describe("errorMessage", () => {
     expect(errorMessage(42)).toBe("42")
     expect(errorMessage(undefined)).toBe("undefined")
     expect(errorMessage({ toString: () => "shape" })).toBe("shape")
+  })
+})
+
+describe("isPathInside", () => {
+  const root = path.resolve("tmp", "root")
+
+  test("equal path and a normal child are inside", () => {
+    expect(isPathInside(root, root)).toBe(true)
+    expect(isPathInside(root, path.join(root, "reports", "x.md"))).toBe(true)
+  })
+
+  test("`..foo` is an in-root name, not a parent link", () => {
+    expect(isPathInside(root, path.join(root, "..foo"))).toBe(true)
+    expect(isPathInside(root, path.join(root, "..foo", "x.md"))).toBe(true)
+  })
+
+  test("a real `..` segment or an absolute result is outside", () => {
+    expect(isPathInside(root, path.join(root, "..", "x"))).toBe(false)
+    expect(isPathInside(root, path.resolve(root, "..", "..", "x"))).toBe(false)
+    expect(isPathInside(root, path.resolve("other", "x"))).toBe(false)
+  })
+
+  test("a sibling that shares the root prefix is outside", () => {
+    expect(isPathInside(root, `${root}-other${path.sep}x`)).toBe(false)
   })
 })
 

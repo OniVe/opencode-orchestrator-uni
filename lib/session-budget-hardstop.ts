@@ -12,10 +12,9 @@
  * `./util`; it must not import `session-budget` or `index` — the runtime imports
  * this module, never the reverse, so the graph stays acyclic.
  */
-import path from "node:path"
 import { decideArtifactShape } from "./artifact-path"
 import { normalizeToolName } from "./session-budget-options"
-import { asRecord } from "./util"
+import { asRecord, isPathInside } from "./util"
 import { decideEdit } from "./write-guard"
 
 /** Tools whose large outputs only get an advisory (their contract forbids capping). */
@@ -168,7 +167,7 @@ function isArtifactShapedAbsolutePath(candidate: string, locationDirectory: stri
   if (normalized.split("/").includes("..")) return false
   // The fallback location is the trusted boundary: inside it the write guard's
   // exact contract applies (`reports/**` allowed, `src/reports/**` refused).
-  if (isInside(locationDirectory, candidate)) return isHardStopArtifactPath(candidate, locationDirectory)
+  if (isPathInside(locationDirectory, candidate)) return isHardStopArtifactPath(candidate, locationDirectory)
   if (decideArtifactShape(normalized, process.platform)) return true
   // No artifact shape: a bare artifact file elsewhere (`src/state.md`, an
   // external `state.md`) says nothing about its directory; the write guard's
@@ -188,12 +187,4 @@ function hardStopPathDecision(
       : { action: "block", unknownPath: false }
   }
   return { action: isHardStopArtifactPath(candidate, locationDirectory) ? "allow" : "block", unknownPath: false }
-}
-
-/**
- * One path inside the root? `path.relative` also catches `..` escapes.
- */
-function isInside(root: string, target: string): boolean {
-  const relative = path.relative(root, target)
-  return relative === "" || (!relative.startsWith("..") && !path.isAbsolute(relative))
 }

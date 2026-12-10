@@ -1,5 +1,12 @@
 import { describe, expect, test } from "bun:test"
-import { aggregateGateRuns, aggregateRuns, type GateRun, gateCompleteness, gateFailures } from "../eval/gate"
+import {
+  aggregateGateRuns,
+  aggregateRuns,
+  type GateRun,
+  gateCompleteness,
+  gateFailures,
+  gateProvenanceFailures,
+} from "../eval/gate"
 
 /** One baseline cell: a valid report, perfect recall and a known cost. */
 const cell = (overrides: Partial<GateRun> = {}): GateRun => ({
@@ -93,6 +100,46 @@ describe("eval gate: empty inputs", () => {
     const failures = failing([], [cell()])
     expect(failures.length).toBe(1)
     expect(failures[0]).toContain("текущий прогон пуст")
+  })
+})
+
+describe("eval gate: provenance", () => {
+  const hashes = { "agents/ru/empiric.md": "hash-a", "agents/ru/invariant.md": "hash-b" }
+
+  test("matching locale and prompt hashes pass", () => {
+    expect(
+      gateProvenanceFailures({ locale: "ru", promptHashes: hashes }, { locale: "ru", promptHashes: hashes }),
+    ).toEqual([])
+  })
+
+  test("a different locale fails", () => {
+    const failures = gateProvenanceFailures(
+      { locale: "en", promptHashes: { "agents/en/empiric.md": "hash-a" } },
+      { locale: "ru", promptHashes: hashes },
+    )
+    expect(failures.some((line) => line.startsWith("locale:"))).toBe(true)
+  })
+
+  test("a changed prompt hash fails", () => {
+    const failures = gateProvenanceFailures(
+      { locale: "ru", promptHashes: { ...hashes, "agents/ru/empiric.md": "hash-changed" } },
+      { locale: "ru", promptHashes: hashes },
+    )
+    expect(failures).toHaveLength(1)
+    expect(failures[0]).toContain("agents/ru/empiric.md")
+  })
+
+  test("a prompt present on one side only fails (no silent key-set drift)", () => {
+    const failures = gateProvenanceFailures(
+      { locale: "ru", promptHashes: { ...hashes, "agents/ru/extra.md": "hash-c" } },
+      { locale: "ru", promptHashes: hashes },
+    )
+    expect(failures.some((line) => line.includes("agents/ru/extra.md") && line.includes("отсутствует"))).toBe(true)
+  })
+
+  test("historical provenance without locale/promptHashes is not checked", () => {
+    expect(gateProvenanceFailures({ relabeled: true }, { relabeled: true })).toEqual([])
+    expect(gateProvenanceFailures({ promptHashes: hashes }, { relabeled: true })).toEqual([])
   })
 })
 

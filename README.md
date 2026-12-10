@@ -289,10 +289,14 @@ opt-in: see [Cost](#cost) before pointing the kit at a large task.
 npm test
 npm run verify:kit
 npm run smoke:live
-npm run eval -- --gate --baseline eval/baselines/head-2026-12-09.json
+# historical baseline: the 3 cells it was measured on
+npm run eval -- --cases csv-split-line,parse-duration,normalize-tags --gate --baseline eval/baselines/head-2026-12-09.json
+# authored 4th case: its own baselines (the model must match the baseline)
+npm run eval -- --cases merge-intervals --gate --baseline eval/baselines/merge-flash-2026-12-10.json
+npm run eval -- --cases merge-intervals --model empiric=deepseek/deepseek-v4-pro --model invariant=deepseek/deepseek-v4-pro --gate --baseline eval/baselines/merge-v4pro-2026-12-10.json
 ```
 
-- `npm test` scans only `./test/` and runs **888 tests in 28 files** — 886 pass
+- `npm test` scans only `./test/` and runs **902 tests in 28 files** — 900 pass
   and 2 skip. A bare `bun test` from the root is red by design: it also picks up
   intentionally failing fixtures under `eval/cases/` and drafts under `lab/`;
   use `npm test`.
@@ -305,6 +309,13 @@ npm run eval -- --gate --baseline eval/baselines/head-2026-12-09.json
 - `npm run eval -- --gate --baseline <path>` fails with rc=1 on a regression
   against the baseline (thresholds in
   [`eval/README.md`](https://github.com/OniVe/opencode-orchestrator-uni/blob/main/eval/README.md)).
+  A gate run must cover exactly the baseline's cells: `head-2026-12-09.json`
+  holds the 3 historical cases (`--cases csv-split-line,parse-duration,normalize-tags`);
+  the authored 4th case `merge-intervals` has its own baselines
+  (`merge-flash-2026-12-10.json`, `merge-v4pro-2026-12-10.json`), so gate it
+  separately with `--cases merge-intervals` and the matching `--model`.
+  A prompt edit invalidates an old baseline by `promptHashes` (fail-closed):
+  recapture the baseline before using it as a regression gate.
   Each eval sandbox gets an `opencode.json` pointing at this checkout
   (`--plugin` / `EVAL_PLUGIN_PATH` override the source), so the global config
   cannot substitute the published package.

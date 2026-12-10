@@ -173,7 +173,10 @@ async function runSmoke(bin: string, args: string[], cwd: string): Promise<Spawn
     stderr: "pipe",
     // `cwd` sets the process working directory, but OpenCode resolves the session
     // location from `PWD`; without it the agent would land in the service directory.
-    env: { ...process.env, PWD: cwd },
+    // `OPENCODE_CONFIG_DIR` = the temp project, exactly as in `eval/run.ts`: the
+    // project's `opencode.json` is the only config source, so the global config
+    // and the published plugin cannot mix into the smoke.
+    env: { ...process.env, PWD: cwd, OPENCODE_CONFIG_DIR: cwd },
   })
   let timedOut = false
   const timer = setTimeout(() => {

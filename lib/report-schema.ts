@@ -371,10 +371,11 @@ function mismatchHint(expected: string, reported: string, available: readonly st
  * An unterminated block is ignored; fences are matched per line so CRLF and LF
  * texts behave identically.
  *
- * The opening marker is recognised anywhere in a line, because the agent prompts
- * introduce their SGR template as "Один блок ```json по схеме: …" and models
- * copy that shape; the rest of such an inline line is prose and is dropped. A
- * closing fence must be a line of its own.
+ * An opening fence must start the line (leading spaces/tabs allowed) and the
+ * rest of that line must be a valid info string; an inline mention of the
+ * template (for example the prompts' "Один блок ```json по схеме: …") is prose
+ * and does not open a block, so it cannot swallow the real report block that
+ * follows. The closing fence must be a line of its own.
  */
 export function extractJsonBlocks(text: string): string[] {
   const blocks: string[] = []
@@ -382,7 +383,7 @@ export function extractJsonBlocks(text: string): string[] {
   let buffer: string[] = []
   for (const line of text.split(/\r?\n/)) {
     if (info === undefined) {
-      const open = /```+\s*([A-Za-z0-9_+.#-]*)/.exec(line)
+      const open = /^\s*```+\s*([A-Za-z0-9_+.#-]*)\s*$/.exec(line)
       if (open) {
         info = open[1] ?? ""
         buffer = []
@@ -499,14 +500,23 @@ function coversKeyword(line: string, keyword: string): boolean {
 /** Mandatory lines of the `invariant` report (prompt wording → match keywords). */
 const INVARIANT_LINES: readonly { readonly label: string; readonly keywords: readonly string[] }[] = [
   { label: "ОТМЕНА/ТАЙМАУТЫ", keywords: ["отмен", "таймаут", "timeout", "cancel"] },
-  { label: "СОГЛАСОВАННОСТЬ ПРОИЗВОДНЫХ ДАННЫХ", keywords: ["производн", "согласован", "snapshot", "кэш", "cache"] },
-  { label: "МОНОТОННОСТЬ МЕТОК", keywords: ["монотон", "эпох", "верси", "счётчик", "счетчик"] },
+  {
+    label: "СОГЛАСОВАННОСТЬ ПРОИЗВОДНЫХ ДАННЫХ",
+    keywords: ["производн", "согласован", "snapshot", "кэш", "cache", "derived", "consistent"],
+  },
+  { label: "МОНОТОННОСТЬ МЕТОК", keywords: ["монотон", "эпох", "верси", "счётчик", "счетчик", "monoton"] },
   { label: "ВРАЖДЕБНЫЙ ВВОД", keywords: ["враждебн", "hostile", "инъекц", "quoting"] },
-  { label: "ПОЛНОТА КЛАССА", keywords: ["полнота класса", "полнот", "однотипн"] },
-  { label: "КОНТРАКТЫ «НЕИЗВЕСТНО»", keywords: ["неизвестно", "contract", "контракт"] },
-  { label: "ЖИЗНЕННЫЙ ЦИКЛ ПРОЦЕССА", keywords: ["жизненный цикл", "shutdown", "сигнал", "лок", "pid"] },
-  { label: "ТОЧНОСТЬ ДЕТЕКТОРОВ", keywords: ["детектор", "порог", "ложн"] },
-  { label: "«ИЗВЕСТНЫЕ ФАКТЫ / УЖЕ УЧТЕНО»", keywords: ["известные факты", "уже учтено"] },
+  { label: "ПОЛНОТА КЛАССА", keywords: ["полнота класса", "полнот", "однотипн", "class completeness"] },
+  { label: "КОНТРАКТЫ «НЕИЗВЕСТНО»", keywords: ["неизвестно", "contract", "контракт", "unknown"] },
+  {
+    label: "ЖИЗНЕННЫЙ ЦИКЛ ПРОЦЕССА",
+    keywords: ["жизненный цикл", "shutdown", "сигнал", "лок", "pid", "lifecycle"],
+  },
+  { label: "ТОЧНОСТЬ ДЕТЕКТОРОВ", keywords: ["детектор", "порог", "ложн", "detector"] },
+  {
+    label: "«ИЗВЕСТНЫЕ ФАКТЫ / УЖЕ УЧТЕНО»",
+    keywords: ["известные факты", "уже учтено", "known facts"],
+  },
 ]
 
 /** Self-check items the empiric prompt requires (приёмы 1–19). */

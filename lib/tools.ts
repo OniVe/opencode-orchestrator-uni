@@ -53,7 +53,7 @@ import {
 } from "./session-budget"
 import { DEFAULT_EXCLUDE, DEFAULT_LIMITS, isSnapshotFailure, snapshotTree } from "./snapshot"
 import { withStorageLock } from "./storage-lock"
-import { addSaturated, asRecord, errorMessage } from "./util"
+import { addSaturated, asRecord, errorMessage, isPathInside } from "./util"
 
 /** Tool namespace; canonical calls are `tools.orch_uni.<name>`. */
 export const TOOL_NAMESPACE = "orch_uni"
@@ -368,7 +368,7 @@ const TOOL_CATALOG: readonly { readonly name: string; readonly call: string; rea
     name: "validate_report",
     call: 'tools.orch_uni.validate_report({ text: "<report>" }) or ({ path: "reports/x.md", schema: "empiric/v1" })',
     summary:
-      "Validate an SGR report: extract the last ```json block, resolve its schema, report errors, hints and warnings.",
+      "Validate an SGR report: extract exactly one schema ```json block (multiple → E_MULTIPLE_BLOCKS), resolve its schema, report errors, hints and warnings.",
   },
   {
     name: "context_lint",
@@ -1026,18 +1026,6 @@ export function resolveRoot(directory: string, input: string): string {
 
 /** Default `validate_report.max_bytes`: 2 MB is far above any real SGR report. */
 export const DEFAULT_REPORT_MAX_BYTES = 2_000_000
-
-/** Windows paths are case-insensitive; the lexical boundary follows the platform. */
-function foldPath(target: string): string {
-  const resolved = path.resolve(target)
-  return process.platform === "win32" ? resolved.toLowerCase() : resolved
-}
-
-/** Lexical containment: `..`/absolute escapes are refused before any read. */
-function isPathInside(root: string, target: string): boolean {
-  const relative = path.relative(foldPath(root), foldPath(target))
-  return relative === "" || (!relative.startsWith("..") && !path.isAbsolute(relative))
-}
 
 /**
  * Authoritative containment through `realpath`: a symlink/junction inside the

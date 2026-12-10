@@ -427,6 +427,12 @@ describe("orch_uni_list_tools", () => {
       expect(tool.call.startsWith("tools.orch_uni.")).toBe(true)
       expect(tool.summary.length).toBeGreaterThan(20)
     }
+    const validateSummary = (catalogue.tools as { name: string; summary: string }[]).find(
+      (tool) => tool.name === "validate_report",
+    )!.summary
+    expect(validateSummary).toContain("exactly one")
+    expect(validateSummary).toContain("E_MULTIPLE_BLOCKS")
+    expect(validateSummary).not.toContain("last")
     expect(catalogue.compatibility).toMatchObject({
       [COMPATIBILITY_VALIDATE_REPORT]: { preferred: "tools.orch_uni.validate_report" },
     })

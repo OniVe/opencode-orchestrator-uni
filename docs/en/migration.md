@@ -5,7 +5,8 @@ rounds 1–5 (session-index, scan, degraded-artifact and acceptance fixes). npm,
 tags and GitHub Releases point at 0.10.0. Live OpenCode smoke on the final HEAD
 remains outstanding. For HEAD, `bun tools/live-smoke.ts` is available (rc=2 =
 skip); it was not part of the 0.10.0 verification. Everything below is additive
-unless marked otherwise; the default configuration keeps the v0.9 behaviour.
+unless marked otherwise; the default configuration keeps the v0.9 behaviour,
+except `sessionGuard.scope` (default `"slice"`, see below).
 
 ## Configuration
 
@@ -24,6 +25,13 @@ unless marked otherwise; the default configuration keeps the v0.9 behaviour.
   warning-only (no request model is rewritten).
 
 ## Behaviour changes to expect
+
+- `sessionGuard.scope` now defaults to `"slice"` (a change from v0.9): the hard
+  prompt budget sums `promptTokensLast` over the root session and its known
+  descendants (at most 64 members per aggregation; a capped slice or counters
+  that cannot be proven loaded are reported as `partial`/`unknownMembers`), and
+  the hard note plus `block`/`handoff` refusals apply to any member. Set
+  `sessionGuard.scope: "session"` to keep the v0.9 per-session accounting.
 
 - Under an armed hard stop (or `sessionMode: "stop"`), any tool that carries a
   path-like input and is not a known allowlisted tool is treated as write-like:

@@ -19,6 +19,37 @@ export const SANDBOX_CONFIG_FILE = "opencode.json"
 /** Schema advertised by the config body (same as the live smoke and the docs). */
 export const SANDBOX_CONFIG_SCHEMA = "https://opencode.ai/config.json"
 
+/** Locales with shipped prompts and the POSIX locale each maps to. */
+export type SandboxLocale = "ru" | "en"
+export const SANDBOX_LOCALES: readonly SandboxLocale[] = ["ru", "en"]
+export const SANDBOX_LOCALE_VALUES: Record<SandboxLocale, string> = {
+  ru: "ru_RU.UTF-8",
+  en: "en_US.UTF-8",
+}
+
+/**
+ * Environment of one `opencode run` sandbox: `cwd` sets the process directory,
+ * `PWD` pins the session location, `OPENCODE_CONFIG_DIR` makes the sandbox
+ * `opencode.json` the only config source, and `LANG`/`LC_ALL`/`LC_MESSAGES`
+ * select the prompt locale. Extracted so the exact keys stay testable without
+ * spawning a model.
+ */
+export function sandboxEnvironment(
+  directory: string,
+  locale: SandboxLocale,
+  base: NodeJS.ProcessEnv = process.env,
+): NodeJS.ProcessEnv {
+  const value = SANDBOX_LOCALE_VALUES[locale]
+  return {
+    ...base,
+    PWD: directory,
+    OPENCODE_CONFIG_DIR: directory,
+    LANG: value,
+    LC_ALL: value,
+    LC_MESSAGES: value,
+  }
+}
+
 export interface SandboxConfig {
   readonly $schema: string
   readonly plugins: string[]
