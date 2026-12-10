@@ -34,7 +34,8 @@
     "lib",
     "schemas",
     "agents",
-    "docs",
+    "docs/en",
+    "docs/ru",
     "README.md",
     "README.ru.md",
     "LICENSE"
