@@ -43,7 +43,11 @@
   сессию, иначе — lossy/новая сессия» и
   выставляет `budgetStop`. При дефолтном `hardStopMode: "note"` инструменты не
   блокируются и история не режется; opt-in `"block"`/`"handoff"` отклоняют
-  дорогие инструменты до закрытия среза (запись артефактов разрешена).
+  дорогие инструменты до закрытия среза или confirmed handoff reset (запись
+  артефактов разрешена).
+  Подтверждённая handoff-компакция снимает prompt-budget stop; cold-miss/cost
+  stop — отдельный кумулятивный сигнал и остаётся. Note one-shot на каждый
+  stop; после reset новый рост контекста снова arms note.
 - Lossy-компакция — стоп-сигнал: после неё срез закрывается в любом случае,
   суммаризация уже потеряла детали. Handoff-компакция (дефолт,
   `compactionTransfer: "handoff"`) переносит свежий handoff/state в summary
@@ -176,18 +180,28 @@ Guard — это хуки плагина и подписка на события
   корне и `audit-*` (не более 32 каталогов; `state.md` принимается и в
   `audit-*`; mtime ≥ baseline − 5 с, baseline — `lastCompactionAt` или
   `firstSeenAt`) и выбирает **глобально самый свежий** файл — приоритета
-  локаций нет. Скан bounded: ≤512 `lstat` и ≤64 кандидатов на слот, иначе
-  native fallback. `docs/planning` читается как есть: junction/symlink ведёт
+  локаций нет. Скан bounded: ≤512 `lstat` на скан плюс до 128 `lstat` при
+  чтении кандидатов (64 на слот), иначе native fallback. `docs/planning`
+  читается как есть: junction/symlink ведёт
   чтение наружу, read-side containment не гарантируется (workspace доверенный).
   Читает bounded (≤200 KB на файл, summary ≤20k символов) и записывает
-  `result.summary` с относительным путём и пометкой «дословно». Локация —
+  `result.summary` с относительным путём и пометкой «дословно»; note о truncation
+  называет реально обрезанный source. Локация —
   bounded `session.get`; неизвестна — native без угадывания. Подтверждённый
-  `session.compaction.ended` (pending или `metadata.source`; `data.model` — не
-  признак lossy) растит `handoffCompactions`, снимает sticky hard stop
+  `session.compaction.ended` засчитывается только при собственном pending result
+  и отсутствии `data.tokens`/`data.cost`; top-level `metadata.source` без pending
+  не доверяется (native/lossy, fail-closed). При подтверждении растёт
+  `handoffCompactions`, снимается sticky **prompt-budget** stop
   (`budgetStop`/`hardStopWarned`/`pendingHardStop` — свежий контекст в этой же
-  сессии, включая `block`/`handoff`) и ставит один in-memory note на следующий
-  контекст; reload теряет note, а `compactions` и лимит lossy-компакций не
-  меняются. Нет свежего файла, lookup упал или `"native"` — host-компакция
+  сессии, включая `block`/`handoff`), а cold-miss/cost stop остаётся отдельным
+  кумулятивным сигналом и может продолжать блокировать. Pending +
+  `tokens`/`cost` → lossy, журнал `handoffMismatch: true`, note не ставится.
+  Note — один in-memory на stop; после reset новый рост контекста снова arms;
+  reload теряет note, а `compactions` и лимит lossy-компакций не
+  меняются. Несколько инстансов на одной локации: кредитует только инстанс со
+  своим pending, остальные видят untagged ended без pending и считают его lossy
+  (persisted lossy может быть завышен; поддерживаемый режим — один инстанс на
+  локацию). Нет свежего файла, lookup упал или `"native"` — host-компакция
   lossy и действует текущий лимит. `handoffCompactions` не персистится: reload
   сбрасывает baseline, поэтому старый handoff может стать несвежим и уйти в
   native (fail-closed).

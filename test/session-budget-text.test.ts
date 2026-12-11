@@ -93,6 +93,10 @@ describe("session-budget-text", () => {
     expect(en).toContain("the full file is at handoff-big.md")
 
     expect(handoffCompactionText("en", "handoff-ok.md", 100, 1, 0, 1)).not.toContain("truncated to 20k")
+    // A state cut must be named, not the primary handoff.
+    const stateCut = handoffCompactionText("en", "handoff-big.md", 15_000, 1, 0, 1, true, "state.md")
+    expect(stateCut).toContain("full file is at state.md")
+    expect(stateCut).not.toContain("full file is at handoff-big.md")
     // A tagged event without a pending slot has no size to report: never print "0 chars".
     expect(handoffCompactionText("ru", "handoff-x.md", 0, 0, 0, 1)).not.toContain("0 символов")
   })

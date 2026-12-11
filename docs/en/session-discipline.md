@@ -43,7 +43,11 @@ A session is one slice with a measurable DoD, not the whole project.
   session, otherwise lossy/new session") and
   sets `budgetStop`. With the default `hardStopMode: "note"` tools are not
   blocked and the history is not cut; opt-in `"block"`/`"handoff"` refuse
-  expensive tools until the slice is closed (artifact writes stay allowed).
+  expensive tools until the slice is closed or a confirmed handoff reset
+  (artifact writes stay allowed). A
+  confirmed handoff compaction clears the prompt-budget stop; the cold-miss/cost
+  stop is a separate cumulative signal and remains. The note is one-shot per
+  stop; after a reset a new context growth arms it again.
 - A lossy compaction is a stop signal: the slice always closes afterwards because
   the summary has already lost details. A handoff compaction (the default,
   `compactionTransfer: "handoff"`) transfers a fresh handoff/state into the
@@ -181,18 +185,29 @@ set of bans:
   accepted in `audit-*` too; mtime ≥ baseline − 5 s, baseline is
   `lastCompactionAt` or `firstSeenAt`) and picks the **globally newest** file by
   mtime — there is no per-location priority. The scan is bounded (≤512 `lstat`
-  probes and ≤64 candidates per slot), otherwise the native fallback applies.
+  probes on the scan plus up to 128 `lstat` calls when reading candidates, 64
+  per slot), otherwise the native fallback applies.
   `docs/planning` is read as-is: a junction/symlink follows outside, read-side
   containment is not guaranteed (the workspace is trusted). It reads bounded
   (≤200 KB per file, summary ≤20k chars) and writes `result.summary` with the
-  relative path and the "verbatim" marker. The location comes from a bounded
+  relative path and the "verbatim" marker; the truncation note names the source
+  actually cut. The location comes from a bounded
   `session.get`; an unknown location keeps the native path without guessing. A
-  confirmed `session.compaction.ended` (pending or `metadata.source`;
-  `data.model` is not a lossy marker) raises `handoffCompactions`, clears the
-  sticky hard stop (`budgetStop`/`hardStopWarned`/`pendingHardStop` — a fresh
-  context in the same session, including `block`/`handoff`) and queues one
-  in-memory note for the next context; a reload loses the note, while
-  `compactions` and the lossy limit do not move. No fresh file, a failed
+  confirmed `session.compaction.ended` is credited only with its own pending
+  result and no `data.tokens`/`data.cost`; a top-level `metadata.source` without
+  a pending is not trusted (native/lossy, fail-closed). On confirmation
+  `handoffCompactions` grows, the sticky **prompt-budget** stop
+  (`budgetStop`/`hardStopWarned`/`pendingHardStop` — a fresh context in the same
+  session, including `block`/`handoff`) is cleared, while the cold-miss/cost stop
+  is a separate cumulative signal and may keep blocking. Pending +
+  `tokens`/`cost` → lossy, journaled as `handoffMismatch: true`, no note. The
+  note is one in-memory note per stop; after a reset a new context growth arms it
+  again; a reload loses the note, while
+  `compactions` and the lossy limit do not move. With several instances on one
+  location only the instance owning the pending credits the handoff; the others
+  see an untagged ended event without a pending and count it lossy (the persisted
+  lossy count may be over-counted; one instance per location is the supported
+  mode). No fresh file, a failed
   lookup or `"native"` — the host compaction is lossy and the current limit
   applies. `handoffCompactions` is not persisted: a reload resets the baseline,
   so an old handoff may become stale and fall back to native (fail-closed). The host applying `result` is

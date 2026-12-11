@@ -9,7 +9,12 @@ import { afterEach, describe, expect, test } from "bun:test"
 import { mkdir, mkdtemp, rm, utimes, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import path from "node:path"
-import { buildHandoffSummary, findHandoffTransfer, HANDOFF_SUMMARY_MAX_CHARS } from "../lib/handoff-transfer"
+import {
+  buildHandoffSummary,
+  buildHandoffSummaryDetails,
+  findHandoffTransfer,
+  HANDOFF_SUMMARY_MAX_CHARS,
+} from "../lib/handoff-transfer"
 
 const roots: string[] = []
 
@@ -206,5 +211,34 @@ describe("buildHandoffSummary", () => {
     expect(summary.length).toBeLessThanOrEqual(HANDOFF_SUMMARY_MAX_CHARS)
     expect(summary).toContain("truncated")
     expect(summary).toContain("Handoff checkpoint (verbatim)")
+  })
+
+  test("details name the source actually cut (state, not the handoff)", async () => {
+    const directory = await workspace()
+    const now = Date.now()
+    await writeCheckpoint(directory, "docs/planning/handoff-15k.md", "h".repeat(15_000), now)
+    await writeCheckpoint(directory, "docs/planning/state.md", "s".repeat(15_000), now)
+    const transfer = (await findHandoffTransfer(directory, { sinceMs: now - 10_000 }))!
+
+    const details = buildHandoffSummaryDetails(transfer, "en")
+    expect(details.summary.length).toBeLessThanOrEqual(HANDOFF_SUMMARY_MAX_CHARS)
+    expect(details.truncated).toBe(true)
+    expect(details.truncatedPath).toBe("docs/planning/state.md")
+
+    const big = await workspace()
+    await writeCheckpoint(big, "docs/planning/handoff-big.md", "h".repeat(30_000), now)
+    const single = (await findHandoffTransfer(big, { sinceMs: now - 10_000 }))!
+    const singleDetails = buildHandoffSummaryDetails(single, "en")
+    expect(singleDetails.truncated).toBe(true)
+    expect(singleDetails.truncatedPath).toBe("docs/planning/handoff-big.md")
+
+    const small = await workspace()
+    await writeCheckpoint(small, "docs/planning/handoff-small.md", "# small", now)
+    const smallDetails = buildHandoffSummaryDetails(
+      (await findHandoffTransfer(small, { sinceMs: now - 10_000 }))!,
+      "en",
+    )
+    expect(smallDetails.truncated).toBe(false)
+    expect(smallDetails.truncatedPath).toBeUndefined()
   })
 })

@@ -298,15 +298,31 @@ export async function findHandoffTransfer(
   }
 }
 
+/** What building the compaction summary actually cut; the note names the full file. */
+export interface HandoffSummaryDetails {
+  /** The bounded summary written to `result.summary`. */
+  readonly summary: string
+  /** A source was read truncated, omitted, or cut by the summary cap. */
+  readonly truncated: boolean
+  /**
+   * Relative path of the source actually cut. A source-level cut is named
+   * first; an outer-cap cut names the last source appended. Absent when
+   * nothing was cut.
+   */
+  readonly truncatedPath?: string
+}
+
 /**
- * Build the compaction summary: a short header naming the checkpoint type and
- * its relative path, an explicit "this is the handoff, not a paraphrase"
- * statement, then the handoff and `state.md` contents. The whole string stays
- * within `HANDOFF_SUMMARY_MAX_CHARS`; any cut carries the explicit marker.
+ * Build the compaction summary and report what was cut. The header names the
+ * primary checkpoint; the handoff and `state.md` bodies are appended in order
+ * and each one is bounded by the room left, so the result stays within
+ * `HANDOFF_SUMMARY_MAX_CHARS`. Any cut carries the explicit marker and is
+ * recorded with the relative path of the source that was actually truncated
+ * (a state-only cut must not be reported as a handoff cut).
  */
-export function buildHandoffSummary(transfer: HandoffTransfer, locale: Locale): string {
+export function buildHandoffSummaryDetails(transfer: HandoffTransfer, locale: Locale): HandoffSummaryDetails {
   const primary = transfer.handoff ?? transfer.state
-  if (primary === undefined) return ""
+  if (primary === undefined) return { summary: "", truncated: false }
   const header =
     locale === "ru"
       ? `Handoff checkpoint (дословно): ${primary.relativePath}\n\n` +
@@ -317,12 +333,23 @@ export function buildHandoffSummary(transfer: HandoffTransfer, locale: Locale): 
         "the handoff/state below is the checkpoint, not a paraphrase."
   const parts: string[] = [header]
   let used = header.length
+  let truncated = false
+  let truncatedPath: string | undefined
+  const markCut = (source: HandoffSource): void => {
+    truncated = true
+    truncatedPath ??= source.relativePath
+  }
   const append = (label: string, source: HandoffSource, reserve: number): void => {
     const prefix = `\n\n${label}${source.relativePath}\n`
     const available = HANDOFF_SUMMARY_MAX_CHARS - used - prefix.length - reserve
-    if (available <= 0) return
+    if (available <= 0) {
+      // No room at all: the source is not carried, which is a truncation too.
+      markCut(source)
+      return
+    }
     const body =
       source.content.length <= available ? source.content : truncateWithMarker(source.content, available).text
+    if (source.truncated || source.content.length > available) markCut(source)
     parts.push(`${prefix}${body}`)
     used += prefix.length + body.length
   }
@@ -331,7 +358,25 @@ export function buildHandoffSummary(transfer: HandoffTransfer, locale: Locale): 
   }
   if (transfer.state !== undefined) append("## State: ", transfer.state, 0)
   const summary = parts.join("")
-  return summary.length <= HANDOFF_SUMMARY_MAX_CHARS
-    ? summary
-    : truncateWithMarker(summary, HANDOFF_SUMMARY_MAX_CHARS).text
+  if (summary.length <= HANDOFF_SUMMARY_MAX_CHARS) {
+    return { summary, truncated, ...(truncatedPath === undefined ? {} : { truncatedPath }) }
+  }
+  // Defensive outer cap: the tail (the last appended source) is what gets cut.
+  const last = transfer.state?.relativePath ?? transfer.handoff?.relativePath
+  const cutPath = truncatedPath ?? last
+  return {
+    summary: truncateWithMarker(summary, HANDOFF_SUMMARY_MAX_CHARS).text,
+    truncated: true,
+    ...(cutPath === undefined ? {} : { truncatedPath: cutPath }),
+  }
+}
+
+/**
+ * Build the compaction summary: a short header naming the checkpoint type and
+ * its relative path, an explicit "this is the handoff, not a paraphrase"
+ * statement, then the handoff and `state.md` contents. The whole string stays
+ * within `HANDOFF_SUMMARY_MAX_CHARS`; any cut carries the explicit marker.
+ */
+export function buildHandoffSummary(transfer: HandoffTransfer, locale: Locale): string {
+  return buildHandoffSummaryDetails(transfer, locale).summary
 }
