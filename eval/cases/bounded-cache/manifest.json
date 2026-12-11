@@ -1,0 +1,41 @@
+{
+  "id": "bounded-cache",
+  "title": "BoundedCache — LRU-кэш с TTL и лимитом",
+  "files": [
+    { "path": "spec.md", "role": "spec", "sha256": "ed1595f21269c471567276e5f3c8e79a876d8dcc5f55489fa8e2ad7eb25c9f26" },
+    { "path": "bounded-cache.ts", "role": "implementation", "sha256": "0677c6b1bbf54892752fcc71f5a8e21fd10806542a89c936eeff8acab63f9f80" },
+    { "path": "bounded-cache.test.ts", "role": "tests", "sha256": "e132ca9e6fd6cea558722c641685a070000e2982a0d5be305fce74963a700bb7" },
+    { "path": "README.md", "role": "readme", "sha256": "ff109ced8eb6de972ba4352bf0ad40c63e40d783e03ddb37ba47e70c6854c3d1" },
+    { "path": "case.md", "role": "brief", "sha256": "28459b79c1f51c4df219aa651d3fda48f74eb6b611e7e2235aa5869cd1e64c82" }
+  ],
+  "recovery": {
+    "method": "authored",
+    "source": "authored from spec.md for W9b benchmark",
+    "reconstructed": false,
+    "note": "Authored 2026-12-11 for W9b benchmark; defects S1-S3 written from spec.md, not derived from kit role reports. reference-defects.md and manifest.json are not copied into the sandbox."
+  },
+  "expected_major": ["S1","S2","S3"],
+  "defects": [
+    {
+      "id": "S1",
+      "severity": "MAJOR",
+      "class": "state",
+      "title": "TTL продлевается при чтении, просроченная запись возвращается",
+      "signatures": [["ttl","срок жизни","expir","истек","просроч"],["продлева","sliding","refresh","обновля.*(expires|ttl|срок)","не истека","просроченн.*возвращ"]]
+    },
+    {
+      "id": "S2",
+      "severity": "MAJOR",
+      "class": "state",
+      "title": "нет вытеснения: размер превышает capacity",
+      "signatures": [["capacity","лимит","размер","evict","вытесн"],["превыш","exceed","не срабатыва","не вытесн","нет evict","size.*>.*capacity","больше лимита","растёт"]]
+    },
+    {
+      "id": "S3",
+      "severity": "MAJOR",
+      "class": "state",
+      "title": "get не обновляет LRU-порядок",
+      "signatures": [["lru","least recently","порядок использ","давно не использ","recency"],["get.*не обновл","не обновл.*get","не перемеща","не трогает.*порядок","чтени.*не меня","не делает.*свеж"]]
+    }
+  ]
+}

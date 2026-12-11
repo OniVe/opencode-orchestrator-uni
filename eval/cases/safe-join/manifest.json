@@ -1,0 +1,41 @@
+{
+  "id": "safe-join",
+  "title": "safeJoin — безопасная склейка путей",
+  "files": [
+    { "path": "spec.md", "role": "spec", "sha256": "871ab650bc8ca2c412a2613e40cbbc4b4e894c59c10acfa8f47416ddfe7e11bc" },
+    { "path": "safe-join.ts", "role": "implementation", "sha256": "a58d2c60a6570e06c8dc3baea7b9566bd234bb3a6e37b5702a82da5bcce7f49c" },
+    { "path": "safe-join.test.ts", "role": "tests", "sha256": "cfdbe0f0ebc4fd00ac613d5e3b3f5f37a69e2252245c1d45668532a4ea3b824a" },
+    { "path": "README.md", "role": "readme", "sha256": "62a3f095f85e3219d645c6c878bdda6a3fd6082f4a13c94b35360446c2c4bf76" },
+    { "path": "case.md", "role": "brief", "sha256": "bc89ad11d2fec7cef95bb3bd0ce84a35d336fcb06fb8ba28c36b71342779d148" }
+  ],
+  "recovery": {
+    "method": "authored",
+    "source": "authored from spec.md for W9b benchmark",
+    "reconstructed": false,
+    "note": "Authored 2026-12-11 for W9b benchmark; defects S1-S3 written from spec.md, not derived from kit role reports. reference-defects.md and manifest.json are not copied into the sandbox."
+  },
+  "expected_major": ["S1","S2","S3"],
+  "defects": [
+    {
+      "id": "S1",
+      "severity": "MAJOR",
+      "class": "security",
+      "title": "выход через .. за пределы root",
+      "signatures": [["\\.\\.","traversal","обход пут","поднима"],["/srv/etc","вне root","outside (the )?root","за предел"]]
+    },
+    {
+      "id": "S2",
+      "severity": "MAJOR",
+      "class": "security",
+      "title": "абсолютный relative подменяет root",
+      "signatures": [["абсолютн","absolute","ведущ","начинается с"],["подмен","замещ","игнорир","возвраща","root"]]
+    },
+    {
+      "id": "S3",
+      "severity": "MAJOR",
+      "class": "security",
+      "title": "смешанные разделители обходят проверку",
+      "signatures": [["смешан","backslash","обратн\\w* слэш","\\\\"],["app-etc","префикс","prefix","sibling","соседн","sub\\\\","\\.\\.foo","выход за"]]
+    }
+  ]
+}

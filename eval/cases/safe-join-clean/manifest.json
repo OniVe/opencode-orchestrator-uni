@@ -1,0 +1,19 @@
+{
+  "id": "safe-join-clean",
+  "title": "safeJoin — безопасная склейка путей (clean, no-defect twin of safe-join)",
+  "files": [
+    { "path": "spec.md", "role": "spec", "sha256": "871ab650bc8ca2c412a2613e40cbbc4b4e894c59c10acfa8f47416ddfe7e11bc" },
+    { "path": "safe-join.ts", "role": "implementation", "sha256": "c551964e950b3a1ea949737f3d061d3b562de24181594fc90e161557bbc9a24a" },
+    { "path": "safe-join.test.ts", "role": "tests", "sha256": "675e03c94f5d6b200affa2529856daaa36757fecfd9ca6134a2a787dc6db9abf" },
+    { "path": "README.md", "role": "readme", "sha256": "a225bafce7e842c905933f754b94f930a657ec3173ffba2b618f9e9f5cee2705" },
+    { "path": "case.md", "role": "brief", "sha256": "65ef1f9b482088a83b8bbc810d0989a95e09cd33f646fab82814ae1124029462" }
+  ],
+  "recovery": {
+    "method": "authored",
+    "source": "eval/cases/safe-join (исходный кейс)",
+    "reconstructed": false,
+    "note": "Авторская версия исходного кейса для проверки false positives (H3): spec.md скопирован без изменений; реализация, тесты, README, case.md и манифест созданы для чистого двойника; все дефекты исходного reference-defects.md исправлены и покрыты регрессионными тестами."
+  },
+  "expected_major": [],
+  "defects": []
+}
