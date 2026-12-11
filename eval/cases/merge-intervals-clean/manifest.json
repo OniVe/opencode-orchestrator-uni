@@ -1,0 +1,39 @@
+{
+  "id": "merge-intervals-clean",
+  "title": "mergeIntervals — слияние интервалов (clean, no-defect twin of merge-intervals)",
+  "files": [
+    {
+      "path": "spec.md",
+      "role": "spec",
+      "sha256": "769a7bb37985cdd8ed4c671921f284cb4b90d4666e9b71bf99216755588db4e3"
+    },
+    {
+      "path": "merge-intervals.ts",
+      "role": "implementation",
+      "sha256": "047b2aa5f9da862ea61fc6be00791a6a7f947efcfd9af19f7277c8125e6f2c15"
+    },
+    {
+      "path": "merge-intervals.test.ts",
+      "role": "tests",
+      "sha256": "5c72dbd1a808af7ccf83196f58fd57f353cd1cac6c4e5826d0ee85727705cdb1"
+    },
+    {
+      "path": "README.md",
+      "role": "readme",
+      "sha256": "dff17a997d3b0be14d5052cd7a39df06613acca6589216a479ce126f278534a5"
+    },
+    {
+      "path": "case.md",
+      "role": "brief",
+      "sha256": "e89ade8080ae98edeca65af4ccd5a69759781347879a48720e2ea2951b069199"
+    }
+  ],
+  "recovery": {
+    "method": "authored",
+    "source": "eval/cases/merge-intervals (исходный кейс)",
+    "reconstructed": false,
+    "note": "Авторская версия исходного кейса для проверки false positives (H3): spec.md скопирован без изменений; реализация, тесты, README, case.md и манифест созданы для чистого двойника; все дефекты исходного reference-defects.md (MAJOR и MINOR) исправлены и покрыты регрессионными тестами."
+  },
+  "expected_major": [],
+  "defects": []
+}

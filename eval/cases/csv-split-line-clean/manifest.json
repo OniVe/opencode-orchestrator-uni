@@ -1,0 +1,39 @@
+{
+  "id": "csv-split-line-clean",
+  "title": "splitCsvLine — разбор одной CSV-строки (clean, no-defect twin of csv-split-line)",
+  "files": [
+    {
+      "path": "spec.md",
+      "role": "spec",
+      "sha256": "9184c3bd6cb80971c9f3052e6b4926298e1f70db03a076a81174b71fc8c88fc0"
+    },
+    {
+      "path": "split-csv-line.ts",
+      "role": "implementation",
+      "sha256": "7d5258f49958c3eed617300239ddb376d45f747631bc849088549d649ba4d43e"
+    },
+    {
+      "path": "split-csv-line.test.ts",
+      "role": "tests",
+      "sha256": "30f40e9b730568f1febbbe6eab30ea85b1dc64ef4009ad4e9efa9a90ba7c4a93"
+    },
+    {
+      "path": "README.md",
+      "role": "readme",
+      "sha256": "1a0d1a24ec9360d4fb58cae5b394fd9e36703fb16c1c9b23c2bc18a1e51ba848"
+    },
+    {
+      "path": "case.md",
+      "role": "brief",
+      "sha256": "70ce209e93594378f41a81381723c5520ba0fe223d653c97ce0882dac4eb7e61"
+    }
+  ],
+  "recovery": {
+    "method": "authored",
+    "source": "eval/cases/csv-split-line (исходный кейс)",
+    "reconstructed": false,
+    "note": "Авторская версия исходного кейса для проверки false positives (H3): spec.md скопирован без изменений; реализация, тесты, README, case.md и манифест созданы для чистого двойника; все дефекты исходного reference-defects.md (MAJOR и MINOR) исправлены и покрыты регрессионными тестами."
+  },
+  "expected_major": [],
+  "defects": []
+}
