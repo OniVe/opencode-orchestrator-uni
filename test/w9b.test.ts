@@ -12,6 +12,7 @@ import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import path from "node:path"
 import type { DefectKey } from "../eval/matcher"
+import { makeRunId, sanitizeRunTag } from "../eval/run"
 import {
   baselinePrompt,
   type ComparisonRow,
@@ -527,6 +528,20 @@ describe("w9b analyze", () => {
     expect(h3Pass.effectSize).not.toBeNull()
     expect(h3Verdict([3, 3], [1, 1]).status).toBe("fail")
     expect(h3Verdict([], []).status).toBe("insufficient")
+  })
+})
+
+describe("w9b run id", () => {
+  test("sanitizes tags and isolates parallel run directories", () => {
+    expect(sanitizeRunTag(" W9b Confirm 2026/12/11!!! ")).toBe("w9b-confirm-2026-12-11")
+    expect(sanitizeRunTag("A__B  C")).toBe("a-b-c")
+    expect(sanitizeRunTag("---")).toBe("")
+    expect(sanitizeRunTag("a".repeat(60))).toHaveLength(40)
+
+    expect(makeRunId("20261211-111005", "same-tag")).toBe("20261211-111005-same-tag")
+    expect(makeRunId("20261211-111005", "")).toBe("20261211-111005")
+    const ids = ["w1", "w2", "w3", "w4"].map((tag) => makeRunId("20261211-111005", tag))
+    expect(new Set(ids).size).toBe(4)
   })
 })
 

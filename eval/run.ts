@@ -223,6 +223,27 @@ function timestamp(): string {
   )
 }
 
+const RUN_ID_TAG_MAX = 40
+
+/** `--tag` → безопасный сегмент пути: lowercase, `[a-z0-9-]`, без краевых дефисов. */
+export function sanitizeRunTag(tag: string): string {
+  return tag
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, "-")
+    .replace(/^-+|-+$/g, "")
+    .slice(0, RUN_ID_TAG_MAX)
+    .replace(/-+$/g, "")
+}
+
+/**
+ * Run-id каталога результатов и песочниц: `<ts>-<safeTag>`; без тега — `<ts>`.
+ * Тег остаётся в JSON/provenance без изменений, меняется только путь.
+ */
+export function makeRunId(ts: string, tag: string): string {
+  const safeTag = sanitizeRunTag(tag)
+  return safeTag === "" ? ts : `${ts}-${safeTag}`
+}
+
 async function loadManifests(): Promise<Map<string, CaseManifest>> {
   const { readdir } = await import("node:fs/promises")
   const entries = await readdir(CASES_DIR, { withFileTypes: true })
@@ -332,7 +353,7 @@ async function buildProvenance(
   options: Options,
   caseIds: readonly string[],
   tag: string,
-  ts: string,
+  runId: string,
   plugin: PluginSource,
 ): Promise<Record<string, unknown>> {
   const [pluginVersion, hostVersion, hashes] = await Promise.all([
@@ -342,8 +363,8 @@ async function buildProvenance(
   ])
   return {
     relabeled: false,
-    origin: `fresh run ${ts} (tag ${tag})`,
-    source: `eval/results/${ts}/`,
+    origin: `fresh run ${runId} (tag ${tag})`,
+    source: `eval/results/${runId}/`,
     pluginVersion,
     pluginRef: plugin.ref,
     pluginPath: plugin.path,
@@ -619,13 +640,16 @@ async function main(): Promise<void> {
   }
 
   const ts = timestamp()
+  const tag = options.tag || `run-${ts}`
+  // Параллельные воркеры с разными тегами не должны делить results/sandbox:
+  // run-id включает безопасный тег, JSON/provenance сохраняют исходный --tag.
+  const runId = makeRunId(ts, options.tag)
   const runRoot = path.join(
     process.env.TEMP ?? process.env.TMP ?? path.join(homedir(), "AppData", "Local", "Temp"),
     "opencode",
     "eval-runs",
-    ts,
+    runId,
   )
-  const tag = options.tag || `run-${ts}`
 
   console.log(`eval/run.ts — стенд аудиторского контура`)
   console.log(`  бинарь:     ${OPENCODE_BIN}`)
@@ -639,7 +663,7 @@ async function main(): Promise<void> {
   console.log(`  локаль:     ${options.locale} (${SANDBOX_LOCALE_VALUES[options.locale]})`)
   console.log(`  лимит:      $${options.limitUsd}`)
   console.log(`  песочницы:  ${runRoot}`)
-  console.log(`  результатов: ${path.join(RESULTS_DIR, ts)}`)
+  console.log(`  результатов: ${path.join(RESULTS_DIR, runId)}`)
   for (const id of caseIds) {
     for (const role of options.roles) {
       for (let repeat = 1; repeat <= options.repeats; repeat += 1) {
@@ -655,9 +679,9 @@ async function main(): Promise<void> {
 
   // Provenance собирается один раз до прогона: `run.json` и baseline несут одну
   // и ту же пометку происхождения (ревизия кода, хост, модели, хэши промптов).
-  const provenance = await buildProvenance(options, caseIds, tag, ts, plugin)
+  const provenance = await buildProvenance(options, caseIds, tag, runId, plugin)
 
-  const resultsDir = path.join(RESULTS_DIR, ts)
+  const resultsDir = path.join(RESULTS_DIR, runId)
   await mkdir(resultsDir, { recursive: true })
 
   const schemas: Map<string, JsonSchemaNode> = await loadSchemas()
@@ -933,4 +957,4 @@ async function main(): Promise<void> {
   db?.close()
 }
 
-await main()
+if (import.meta.main) await main()
