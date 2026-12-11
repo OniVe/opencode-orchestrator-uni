@@ -355,6 +355,27 @@ bun eval/w9b.ts --cases all --model deepseek/deepseek-flash --limit-usd 2.00
 `$TEMP/opencode/eval-runs/w9b-<ts>/`, а `filesModified` фиксирует изменение
 файлов кейса (сигнал нарушения read-only).
 
+### Анализ confirmatory (`eval/w9b-analyze.ts`)
+
+Воспроизводимый разбор `comparison.json` v2 без живых моделей:
+
+```bash
+bun eval/w9b-analyze.ts --dry --tag-prefix w9b-confirm
+bun eval/w9b-analyze.ts --tag-prefix w9b-confirm
+bun eval/w9b-analyze.ts --results eval/results/w9b-confirm-20261211-120000
+```
+
+Анализатор находит `eval/results/w9b-confirm-*/comparison.json` (или явные
+`--results <dir...>`), группирует по `model × case`, усредняет метрики по
+валидным повторам, считает paired Δ kit−baseline по case, bootstrap 95% CI
+(10 000 resamples, seed `20261211`), Wilcoxon signed-rank (exact для n ≤ 10,
+иначе normal approximation) и effect size. Невалидные записи
+(`reportValid=false`, clean без `findingsMajor`) исключаются из средних и
+перечисляются в отчёте. H1/H2/H3 проверяются по замороженным порогам prereg
+(H1 Δ recall ≥ 0.10 и CI low > 0; H2 overhead ≤ 10×; H3 FP kit ≤ FP baseline +
+0.5); v4-pro помечен secondary. Результат — `analysis.json` и `analysis.md` в
+`eval/results/w9b-analysis-<ts>/` (или `--out`, или рядом с `--results`).
+
 ## Gate
 
 `--gate` — консервативная проверка регрессии относительно baseline. Каждая ячейка

@@ -7,7 +7,10 @@
  * kit SGR reports, separate clean/defect aggregates, budget stop and the
  * `результаты:` line parser.
  */
-import { describe, expect, test } from "bun:test"
+import { afterAll, describe, expect, test } from "bun:test"
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises"
+import { tmpdir } from "node:os"
+import path from "node:path"
 import type { DefectKey } from "../eval/matcher"
 import {
   baselinePrompt,
@@ -24,6 +27,16 @@ import {
   unionKitRuns,
   W9B_REPORT_CONTRACT,
 } from "../eval/w9b"
+import {
+  analyzeComparisons,
+  bootstrapMeanCI,
+  h1Verdict,
+  h2Verdict,
+  h3Verdict,
+  loadComparisonDocs,
+  resolveComparisonPaths,
+  wilcoxonSignedRank,
+} from "../eval/w9b-analyze"
 import { loadSchemas } from "../lib/tools"
 
 function metrics(overrides: Partial<ConditionMetrics> = {}): ConditionMetrics {
@@ -39,6 +52,56 @@ function metrics(overrides: Partial<ConditionMetrics> = {}): ConditionMetrics {
     filesModified: false,
     ...overrides,
   }
+}
+
+const tempRoots: string[] = []
+
+afterAll(async () => {
+  await Promise.all(tempRoots.map((root) => rm(root, { recursive: true, force: true })))
+})
+
+async function tempRoot(): Promise<string> {
+  const root = await mkdtemp(path.join(tmpdir(), "w9b-analyze-"))
+  tempRoots.push(root)
+  return root
+}
+
+function row(
+  caseId: string,
+  repeat: number,
+  clean: boolean,
+  kit: ConditionMetrics | null,
+  baseline: ConditionMetrics | null,
+): ComparisonRow {
+  return { case: caseId, repeat, clean, kit, baseline, delta: null }
+}
+
+async function writeComparison(
+  root: string,
+  name: string,
+  rows: ComparisonRow[],
+  options: { model?: string; cases?: string[]; cleanCases?: string[]; repeats?: number; isolation?: unknown } = {},
+): Promise<string> {
+  const dir = path.join(root, name)
+  await mkdir(dir, { recursive: true })
+  const doc = {
+    harness: "eval/w9b.ts",
+    version: 2,
+    tag: name,
+    model: options.model ?? "deepseek/deepseek-flash",
+    cases: options.cases ?? [...new Set(rows.map((entry) => entry.case))],
+    cleanCases: options.cleanCases ?? [],
+    repeats: options.repeats ?? rows.length,
+    conditions: ["kit", "baseline"],
+    isolation: options.isolation ?? {
+      kit: { pluginRef: "file:///kit", pluginPath: "C:\\kit" },
+      baseline: { runs: rows.length, isolatedRuns: rows.length },
+    },
+    budgetExceeded: false,
+    comparison: { rows },
+  }
+  await writeFile(path.join(dir, "comparison.json"), JSON.stringify(doc, null, 2), "utf8")
+  return dir
 }
 
 describe("w9b prompt", () => {
@@ -276,6 +339,194 @@ describe("w9b comparison", () => {
     expect(baseline.recallCells).toBe(1)
     expect(baseline.falsePositives).toBe(1)
     expect(baseline.falsePositiveCells).toBe(1)
+  })
+})
+
+describe("w9b analyze", () => {
+  test("groups by model/case, averages repeats and keeps clean/defect deltas separate", async () => {
+    const root = await tempRoot()
+    const d1 = await writeComparison(
+      root,
+      "w9b-confirm-d1",
+      [
+        row(
+          "d1",
+          1,
+          false,
+          metrics({ recall: 0.5, costUsd: 0.1 }),
+          metrics({ recall: 0.2, costUsd: 0.05, findingsMajor: 0 }),
+        ),
+        row(
+          "d1",
+          2,
+          false,
+          metrics({ recall: 1, costUsd: 0.3 }),
+          metrics({ recall: 0.4, costUsd: 0.15, findingsMajor: 0 }),
+        ),
+      ],
+      { cases: ["d1"] },
+    )
+    const c1 = await writeComparison(
+      root,
+      "w9b-confirm-c1",
+      [
+        row(
+          "c1",
+          1,
+          true,
+          metrics({ recall: null, recallMajor: null, findings: 5, findingsMajor: 2, falsePositives: 2, costUsd: 0.1 }),
+          metrics({ recall: null, recallMajor: null, findings: 0, findingsMajor: 1, falsePositives: 1, costUsd: 0.02 }),
+        ),
+        row(
+          "c1",
+          2,
+          true,
+          metrics({ recall: null, recallMajor: null, findings: 3, findingsMajor: 0, falsePositives: 0, costUsd: 0.1 }),
+          metrics({ recall: null, recallMajor: null, findings: 0, findingsMajor: 1, falsePositives: 1, costUsd: 0.02 }),
+        ),
+      ],
+      { cases: ["c1"], cleanCases: ["c1"] },
+    )
+    const d3pro = await writeComparison(
+      root,
+      "w9b-confirm-d3pro",
+      [row("d3", 1, false, metrics({ recall: 0.6 }), metrics({ recall: 0.3 }))],
+      { model: "deepseek/deepseek-v4-pro", cases: ["d3"] },
+    )
+    const paths = await resolveComparisonPaths({ results: [c1, d1, d3pro] })
+    expect(paths).toHaveLength(3)
+    const loaded = await loadComparisonDocs(paths)
+    expect(loaded.issues).toEqual([])
+    const analysis = analyzeComparisons(loaded.docs)
+    expect(analysis.models).toHaveLength(2)
+    const model = analysis.models.find((entry) => entry.label === "flash")!
+    expect(model.primary).toBe(true)
+    const secondary = analysis.models.find((entry) => entry.label === "v4-pro")!
+    expect(secondary.primary).toBe(false)
+    expect(secondary.h1.n).toBe(1)
+    expect(secondary.cases[0]!.delta?.recall).toBe(0.3)
+    expect(model.h0.status).toBe("pass")
+    expect(model.h1.status).toBe("pass")
+    expect(model.h3.status).toBe("pass")
+    expect(analysis.invalid).toEqual([])
+
+    const defect = model.cases.find((entry) => entry.case === "d1")!
+    expect(defect.kit.recall).toBe(0.75)
+    expect(defect.baseline.recall).toBe(0.3)
+    expect(defect.delta?.recall).toBe(0.45)
+    expect(defect.kit.costUsd).toBeCloseTo(0.2, 6)
+    expect(defect.delta?.costUsd).toBeCloseTo(0.1, 6)
+    expect(defect.delta?.falsePositives).toBeNull()
+
+    const clean = model.cases.find((entry) => entry.case === "c1")!
+    expect(clean.kit.recall).toBeNull()
+    expect(clean.baseline.recall).toBeNull()
+    expect(clean.kit.falsePositives).toBe(1)
+    expect(clean.baseline.falsePositives).toBe(1)
+    expect(clean.delta?.falsePositives).toBe(0)
+    expect(clean.delta?.recall).toBeNull()
+  })
+
+  test("excludes invalid runs from means and lists them with reasons", async () => {
+    const root = await tempRoot()
+    const d2 = await writeComparison(
+      root,
+      "w9b-confirm-d2",
+      [
+        row("d2", 1, false, metrics({ recall: 0.8 }), metrics({ recall: 0.5 })),
+        row("d2", 2, false, metrics({ recall: 0.9, valid: false }), metrics({ recall: 0.6 })),
+      ],
+      { cases: ["d2"] },
+    )
+    const c2 = await writeComparison(
+      root,
+      "w9b-confirm-c2",
+      [
+        row(
+          "c2",
+          1,
+          true,
+          metrics({ recall: null, recallMajor: null, findings: 4, findingsMajor: null, falsePositives: null }),
+          metrics({ recall: null, recallMajor: null, findings: 0, findingsMajor: 0, falsePositives: 0 }),
+        ),
+      ],
+      { cases: ["c2"], cleanCases: ["c2"], repeats: 2 },
+    )
+    const bad = path.join(root, "w9b-confirm-bad")
+    await mkdir(bad, { recursive: true })
+    await writeFile(path.join(bad, "comparison.json"), JSON.stringify({ version: 1 }), "utf8")
+
+    const loaded = await loadComparisonDocs(await resolveComparisonPaths({ results: [d2, c2, bad] }))
+    expect(loaded.docs).toHaveLength(2)
+    expect(loaded.issues).toHaveLength(1)
+    const analysis = analyzeComparisons(loaded.docs, loaded.issues)
+    const defect = analysis.models[0]!.cases.find((entry) => entry.case === "d2")!
+    expect(defect.kit.n).toBe(1)
+    expect(defect.baseline.n).toBe(2)
+    expect(defect.kit.recall).toBe(0.8)
+    expect(
+      analysis.invalid.some(
+        (issue) =>
+          issue.case === "d2" && issue.repeat === 2 && issue.side === "kit" && issue.reason === "reportValid=false",
+      ),
+    ).toBe(true)
+
+    const clean = analysis.models[0]!.cases.find((entry) => entry.case === "c2")!
+    expect(clean.kit.n).toBe(0)
+    expect(clean.baseline.n).toBe(1)
+    expect(clean.delta).toBeNull()
+    expect(
+      analysis.invalid.some(
+        (issue) => issue.case === "c2" && issue.side === "kit" && (issue.reason ?? "").includes("findingsMajor"),
+      ),
+    ).toBe(true)
+    expect(analysis.invalid.some((issue) => issue.reason.includes("unsupported version"))).toBe(true)
+    expect(
+      analysis.invalid.some((issue) => issue.case === "c2" && issue.repeat === 2 && issue.reason === "missing repeat"),
+    ).toBe(true)
+  })
+
+  test("bootstrap is deterministic, seeded and contains the mean", () => {
+    const values = [0.1, 0.2, 0.3]
+    const first = bootstrapMeanCI(values)!
+    const second = bootstrapMeanCI(values)!
+    expect(first).toEqual(second)
+    expect(first.mean).toBeCloseTo(0.2, 10)
+    expect(first.seed).toBe(20261211)
+    expect(first.resamples).toBe(10000)
+    expect(first.low).toBeLessThanOrEqual(first.mean)
+    expect(first.high).toBeGreaterThanOrEqual(first.mean)
+  })
+
+  test("Wilcoxon is exact for n≤10 and normal-approximate above it", () => {
+    const exact = wilcoxonSignedRank([1, 2, 3, 4, 5])
+    expect(exact).toMatchObject({ n: 5, wPlus: 15, wMinus: 0, method: "exact" })
+    expect(exact.p).toBeCloseTo(0.0625, 10)
+
+    const normal = wilcoxonSignedRank([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12])
+    expect(normal.method).toBe("normal")
+    expect(normal.p).toBeLessThan(0.01)
+
+    expect(wilcoxonSignedRank([0, 0])).toMatchObject({ n: 0, p: 1 })
+  })
+
+  test("H1/H2/H3 verdicts follow the frozen thresholds", () => {
+    expect(h1Verdict([0.2, 0.3, 0.15, 0.25]).status).toBe("pass")
+    expect(h1Verdict([0.05, 0.02]).status).toBe("fail")
+    expect(h1Verdict([]).status).toBe("insufficient")
+
+    expect(h2Verdict([1, 2], [0.2, 0.3]).status).toBe("pass")
+    expect(h2Verdict([3, 3], [0.2, 0.2]).status).toBe("fail")
+    expect(h2Verdict([], []).status).toBe("insufficient")
+
+    const h3Pass = h3Verdict([0, 1], [1, 1])
+    expect(h3Pass.status).toBe("pass")
+    expect(h3Pass.meanDelta).toBe(-0.5)
+    expect(h3Pass.ci).not.toBeNull()
+    expect(h3Pass.wilcoxon?.n).toBe(1)
+    expect(h3Pass.effectSize).not.toBeNull()
+    expect(h3Verdict([3, 3], [1, 1]).status).toBe("fail")
+    expect(h3Verdict([], []).status).toBe("insufficient")
   })
 })
 
