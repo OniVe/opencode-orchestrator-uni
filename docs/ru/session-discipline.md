@@ -199,7 +199,8 @@ Guard — это хуки плагина и подписка на события
   Note — один in-memory на stop; после reset новый рост контекста снова arms;
   reload теряет note, а `compactions` и лимит lossy-компакций не
   меняются. Несколько инстансов на одной локации: кредитует только инстанс со
-  своим pending, остальные видят untagged ended без pending и считают его lossy
+  своим pending, остальные видят ended без собственного pending (top-level tag
+  не доверяется) и считают его lossy
   (persisted lossy может быть завышен; поддерживаемый режим — один инстанс на
   локацию). Нет свежего файла, lookup упал или `"native"` — host-компакция
   lossy и действует текущий лимит. `handoffCompactions` не персистится: reload

@@ -205,7 +205,8 @@ set of bans:
   again; a reload loses the note, while
   `compactions` and the lossy limit do not move. With several instances on one
   location only the instance owning the pending credits the handoff; the others
-  see an untagged ended event without a pending and count it lossy (the persisted
+  see an ended event without their own pending (a top-level tag is not trusted)
+  and count it lossy (the persisted
   lossy count may be over-counted; one instance per location is the supported
   mode). No fresh file, a failed
   lookup or `"native"` — the host compaction is lossy and the current limit

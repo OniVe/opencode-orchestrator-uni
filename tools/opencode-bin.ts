@@ -4,14 +4,16 @@
  *
  * Order: `OPENCODE_BIN` (or the legacy `EVAL_OPENCODE_BIN`) → `Bun.which("opencode")`
  * → the Windows npm shim: the real `opencode.exe` bundled under
- * `@opencode/cli/bin/`. On Windows `Bun.spawn` cannot execute the `.cmd`/POSIX
- * shim, so a shim path is followed to the bundled `.exe`.
+ * `@opencode/cli/bin/` → the desktop app's bundled CLI
+ * (`%APPDATA%/ai.opencode.desktop/cli/<version>/opencode-cli.exe`, newest
+ * version first). On Windows `Bun.spawn` cannot execute the `.cmd`/POSIX shim,
+ * so a shim path is followed to the bundled `.exe`.
  *
  * Returns `null` when nothing is found, so callers can report an explicit skip
  * (`live-smoke`) instead of pretending success. The override is always honored:
  * a broken explicit path fails at spawn time rather than being silently skipped.
  */
-import { existsSync, readFileSync } from "node:fs"
+import { existsSync, readdirSync, readFileSync, statSync } from "node:fs"
 import path from "node:path"
 
 const WINDOWS = process.platform === "win32"
@@ -56,6 +58,30 @@ function executable(candidate: string): string | undefined {
   return fromShim(candidate)
 }
 
+/** Newest `opencode-cli.exe` under `%APPDATA%/ai.opencode.desktop/cli/<version>/`. */
+function desktopCli(env: NodeJS.ProcessEnv): string | undefined {
+  if (!WINDOWS || !env.APPDATA) return undefined
+  const root = path.join(env.APPDATA, "ai.opencode.desktop", "cli")
+  let names: string[]
+  try {
+    names = readdirSync(root)
+  } catch {
+    return undefined
+  }
+  let newest: { readonly candidate: string; readonly mtimeMs: number } | undefined
+  for (const name of names) {
+    const candidate = path.join(root, name, "opencode-cli.exe")
+    try {
+      const info = statSync(candidate)
+      if (!info.isFile()) continue
+      if (newest === undefined || info.mtimeMs > newest.mtimeMs) newest = { candidate, mtimeMs: info.mtimeMs }
+    } catch {
+      // A version directory without the CLI binary is not a candidate.
+    }
+  }
+  return newest?.candidate
+}
+
 /** Path of the spawnable `opencode` binary, or `null` when it is not installed. */
 export function resolveOpencodeBin(env: NodeJS.ProcessEnv = process.env): string | null {
   const override = env.OPENCODE_BIN || env.EVAL_OPENCODE_BIN
@@ -73,5 +99,7 @@ export function resolveOpencodeBin(env: NodeJS.ProcessEnv = process.env): string
     const nested = path.join(dir, "node_modules", "@opencode", "cli", "bin", "opencode.exe")
     if (isExe(nested)) return nested
   }
+  const desktop = desktopCli(env)
+  if (desktop !== undefined) return desktop
   return found ?? null
 }

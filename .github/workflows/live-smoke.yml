@@ -29,3 +29,5 @@ jobs:
         run: npm i -g @opencode/cli@2.5.1
       - name: Live smoke against this checkout
         run: bun tools/live-smoke.ts
+      - name: Live compaction smoke against this checkout
+        run: bun tools/live-compaction-smoke.ts

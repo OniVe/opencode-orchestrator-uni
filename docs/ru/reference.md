@@ -581,7 +581,9 @@ API хранилища нет compare-and-swap), поэтому многопро
 загружена сохранённая запись); событие `session.deleted` её забывает. `band` —
 максимум достигнутого уровня бюджета (`0` ниже мягкого порога); `budgetStop` —
 жёсткий бюджет (`hardPromptTokens`, по умолчанию 200k) достигнут; он остаётся
-`true` и после спада оценки, а note доставляется один раз.
+`true` и после спада оценки, пока подтверждённая handoff-компакция не сбросит
+`budgetStop`/`hardStopWarned`/`pendingHardStop`; note one-shot на каждый stop и
+снова arms при новом росте контекста после сброса.
 `estimatePartial` равен `true`, когда `session.context.tools` пришёл в
 неизвестной форме и не вошёл в оценку. `hardStopMode` и `blockedTools` — политика
 жёсткого стопа и число отклонённых вызовов; `hardStopUnknown` считает
@@ -952,7 +954,8 @@ native-компакция и текущий `maxCompactions`; `maxCompactions: 0
 поэтому старый handoff может стать несвежим и уйти в native (fail-closed);
 на Windows mtime имеет допуск 5 с. Несколько инстансов плагина на одной
 локации: handoff кредитует только инстанс со своим pending; остальные видят
-untagged ended без pending и считают его lossy (fail-closed), поэтому
+ended без собственного pending (top-level tag не доверяется) и считают его
+lossy (fail-closed), поэтому
 persisted lossy-счётчик может быть завышен. Поддерживаемый режим — один
 инстанс на локацию; cross-process счётчики lossy — best-effort.
 Если окно модели меньше 150k токенов, поставь `promptTokensSoft` ниже порога

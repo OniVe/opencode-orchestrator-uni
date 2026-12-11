@@ -4013,7 +4013,9 @@ describe("v0.12.1: a confirmed handoff compaction resets the hard stop", () => {
         // shell/read/execute/MCP are allowed again in this same session.
         const small = contextInput(s, 100)
         await context(small)
-        expect(small.system.map((part) => part.text).join("\n")).toContain("Компакция перенесена")
+        const smallText = small.system.map((part) => part.text).join("\n")
+        expect(smallText).toContain("Компакция перенесена")
+        expect(smallText).toContain("Продолжай этот же срез в этой же сессии")
         for (const tool of ["shell", "read", "execute", "mcp.server.tool"]) {
           await expect(before({ sessionID: s, tool, input: {} }), tool).resolves.toBeUndefined()
         }
@@ -4185,6 +4187,12 @@ describe("v0.12.1: a confirmed handoff compaction resets the hard stop", () => {
       // The prompt-budget flags are reset; the cumulative cold-miss/cost stop
       // is a different signal and keeps refusing expensive tools.
       expect(budget.stats(s)).toMatchObject({ budgetStop: false, handoffCompactions: 1, compactions: 0 })
+      const note = contextInput(s, 100)
+      await context(note)
+      const text = note.system.map((part) => part.text).join("\n")
+      expect(text).toContain("cold-miss/cost stop is still active")
+      expect(text).toContain("start a new session")
+      expect(text).not.toContain("Continue this same slice")
       await expect(before({ sessionID: s, tool: "shell", input: {} })).rejects.toThrow(/blocked/)
     } finally {
       await budget.cleanup()

@@ -583,7 +583,9 @@ late redelivery of an evicted message id is ignored rather than counted from zer
 `band` is the highest
 budget level reached (`0` below the soft threshold); `budgetStop` means the hard
 budget (`hardPromptTokens`, default 200k) was reached; it stays `true` after the
-estimate falls and the note is delivered once. `estimatePartial` is `true` when
+estimate falls until a confirmed handoff compaction clears
+`budgetStop`/`hardStopWarned`/`pendingHardStop`; the note is one-shot per stop
+and arms again when the context grows after the reset. `estimatePartial` is `true` when
 `session.context.tools` had an unknown shape and was left out of the estimate.
 `hardStopMode` and `blockedTools` report the effective hard-stop policy and the
 number of refused calls; `hardStopUnknown` counts fail-open decisions made while
@@ -959,8 +961,9 @@ current `maxCompactions`; `maxCompactions: 0` disables only the lossy limit.
 are instance-scoped: a reload resets them, so an old handoff may become stale
 and fall back to native (fail-closed); on Windows mtime has a 5 s tolerance.
 With several plugin instances on one location, only the instance that owns the
-pending credits the handoff; the others see an untagged ended event without a
-pending and classify it as lossy (fail-closed), so the persisted lossy count may
+pending credits the handoff; the others see an ended event without their own
+pending (a top-level tag is not trusted) and classify it as lossy (fail-closed),
+so the persisted lossy count may
 be over-counted. The supported mode is one instance per location; cross-process
 lossy counters are best-effort. If the model window is
 smaller than 150k tokens, set `promptTokensSoft` below the host auto-compaction
