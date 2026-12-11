@@ -20,7 +20,9 @@ import {
   compareMetrics,
   countMajorFindings,
   extractFindings,
+  kitRunOk,
   majorFindingsFromReport,
+  mergeKitRunJson,
   parseKitResultsDir,
   parseW9bStream,
   shouldStopForBudget,
@@ -547,6 +549,93 @@ describe("w9b run id", () => {
     expect(wrapperRunId("20261211-111005", "same-a")).toBe("w9b-20261211-111005-same-a")
     expect(wrapperRunId("20261211-111005", "same-b")).toBe("w9b-20261211-111005-same-b")
     expect(wrapperRunId("20261211-111005", "")).toBe("w9b-20261211-111005")
+  })
+})
+
+describe("w9b kit process merge", () => {
+  test("merges both role run.json files, sums totals and drops duplicate case::role::repeat", () => {
+    const empiric = {
+      provenance: { commit: "first" },
+      runs: [
+        { case: "c", role: "empiric", repeat: 1 },
+        { case: "c", role: "empiric", repeat: 2 },
+      ],
+      totals: {
+        runs: 2,
+        costUsd: 0.1,
+        tokensInput: 10,
+        tokensOutput: 20,
+        validReports: 2,
+        budgetLimitUsd: 0.5,
+        budgetExceeded: false,
+      },
+    }
+    const invariant = {
+      provenance: { commit: "second" },
+      runs: [
+        { case: "c", role: "invariant", repeat: 1 },
+        { case: "c", role: "invariant", repeat: 2 },
+        { case: "c", role: "empiric", repeat: 1 },
+      ],
+      totals: {
+        runs: 3,
+        costUsd: 0.2,
+        tokensInput: 30,
+        tokensOutput: 40,
+        validReports: 2,
+        budgetLimitUsd: 0.5,
+        budgetExceeded: false,
+      },
+    }
+    const merged = mergeKitRunJson(
+      [
+        { role: "empiric", runJson: empiric },
+        { role: "invariant", runJson: invariant },
+      ],
+      4,
+    )
+    expect(merged.runs).toHaveLength(4)
+    expect(merged.roles).toEqual(["empiric", "invariant"])
+    expect(merged.provenance).toEqual({ commit: "first" })
+    expect(merged.totals).toMatchObject({
+      runs: 4,
+      executedRuns: 4,
+      plannedRuns: 4,
+      costUsd: expect.closeTo(0.3, 10),
+      tokensInput: 40,
+      tokensOutput: 60,
+      validReports: 4,
+      budgetExceeded: false,
+    })
+  })
+
+  test("one failed role is recorded without losing the other and invalidates kit", () => {
+    const empiric = {
+      runs: [{ case: "c", role: "empiric", repeat: 1 }],
+      totals: { runs: 1, costUsd: 0.1, tokensInput: 5, tokensOutput: 7, validReports: 1 },
+    }
+    const merged = mergeKitRunJson(
+      [
+        { role: "empiric", runJson: empiric },
+        { role: "invariant", runJson: null },
+      ],
+      2,
+    )
+    expect(merged.runs).toHaveLength(1)
+    expect((merged.totals as Record<string, unknown>).executedRuns).toBe(1)
+    expect(
+      kitRunOk([
+        { runJson: empiric, error: null },
+        { runJson: null, error: "eval/run.ts rc=127" },
+      ]),
+    ).toBe(false)
+    expect(kitRunOk([{ runJson: empiric, error: null }])).toBe(false)
+    expect(
+      kitRunOk([
+        { runJson: empiric, error: null },
+        { runJson: { runs: [] }, error: null },
+      ]),
+    ).toBe(true)
   })
 })
 

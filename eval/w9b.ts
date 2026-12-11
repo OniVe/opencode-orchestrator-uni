@@ -784,21 +784,34 @@ async function runBaselineCell(input: BaselineCellInput): Promise<BaselineRecord
 // Kit subprocess
 // ---------------------------------------------------------------------------
 
-interface KitRun {
-  runJson: Record<string, unknown>
-  resultsDir: string
-  stdout: string
-  stderr: string
+interface KitProcess {
+  role: string
+  tag: string
+  resultsDir: string | null
+  runJson: Record<string, unknown> | null
+  exitCode: number | null
+  timedOut: boolean
+  error: string | null
+  stderrTail: string | null
 }
 
-function kitArgs(options: Options, caseIds: readonly string[], tag: string): string[] {
+interface KitRun {
+  runJson: Record<string, unknown>
+  resultsDir: string | null
+  resultsDirs: Record<string, string | null>
+  processes: KitProcess[]
+  errors: string[]
+  ok: boolean
+}
+
+function kitArgs(options: Options, caseIds: readonly string[], tag: string, role: string): string[] {
   // run.ts принимает --model только как <role>=<model>; `*` — модель всех ролей.
   return [
     path.join(EVAL_DIR, "run.ts"),
     "--cases",
     caseIds.join(","),
     "--roles",
-    ROLES.join(","),
+    role,
     "--model",
     `*=${options.model}`,
     "--repeats",
@@ -806,31 +819,171 @@ function kitArgs(options: Options, caseIds: readonly string[], tag: string): str
     "--limit-usd",
     String(options.limitUsd),
     "--tag",
-    `w9b-kit-${tag}`,
+    `w9b-kit-${tag}-${role}`,
     "--locale",
     options.locale,
   ]
 }
 
-async function runKit(options: Options, caseIds: readonly string[], tag: string): Promise<KitRun> {
-  const command = [process.execPath, ...kitArgs(options, caseIds, tag)]
-  console.log(`kit: ${command.join(" ")}`)
-  const proc = Bun.spawn(command, { cwd: KIT_ROOT, stdout: "pipe", stderr: "pipe", env: process.env })
+function numberOrZero(value: unknown): number {
+  return typeof value === "number" && Number.isFinite(value) ? value : 0
+}
+
+function runRecordKey(run: Record<string, unknown>, index: number): string {
+  const caseId = typeof run.case === "string" ? run.case : ""
+  const role = typeof run.role === "string" ? run.role : ""
+  const repeat = typeof run.repeat === "number" ? run.repeat : 1
+  return caseId !== "" && role !== "" ? `${caseId}::${role}::${repeat}` : `invalid::${index}`
+}
+
+/**
+ * Слить run.json двух role-процессов: `runs` — concat без дублей
+ * `case::role::repeat`, `totals` — суммы cost/tokens/runs, planned/executed.
+ * Provenance/options/commit берутся из первого доступного run.json.
+ */
+export function mergeKitRunJson(
+  parts: readonly { role: string; runJson: Record<string, unknown> | null }[],
+  plannedRuns: number,
+): Record<string, unknown> {
+  const runs: unknown[] = []
+  const seen = new Set<string>()
+  let index = 0
+  for (const part of parts) {
+    const list = Array.isArray(part.runJson?.runs) ? (part.runJson.runs as unknown[]) : []
+    for (const raw of list) {
+      const key =
+        raw !== null && typeof raw === "object"
+          ? runRecordKey(raw as Record<string, unknown>, index)
+          : `invalid::${index}`
+      index += 1
+      if (seen.has(key)) continue
+      seen.add(key)
+      runs.push(raw)
+    }
+  }
+  const base = parts.find((part) => part.runJson !== null)?.runJson ?? {}
+  const totals = parts.map((part) => part.runJson?.totals as Record<string, unknown> | undefined)
+  const firstLimit = totals.find((value) => typeof value?.budgetLimitUsd === "number")?.budgetLimitUsd
+  return {
+    ...base,
+    runs,
+    roles: parts.map((part) => part.role),
+    totals: {
+      runs: runs.length,
+      costUsd: totals.reduce((sum, value) => sum + numberOrZero(value?.costUsd), 0),
+      tokensInput: totals.reduce((sum, value) => sum + numberOrZero(value?.tokensInput), 0),
+      tokensOutput: totals.reduce((sum, value) => sum + numberOrZero(value?.tokensOutput), 0),
+      validReports: totals.reduce((sum, value) => sum + numberOrZero(value?.validReports), 0),
+      budgetLimitUsd: typeof firstLimit === "number" ? firstLimit : 0,
+      budgetExceeded: totals.some((value) => value?.budgetExceeded === true),
+      plannedRuns,
+      executedRuns: runs.length,
+    },
+  }
+}
+
+/** Kit валиден только если оба role-процесса завершились и дали run.json. */
+export function kitRunOk(parts: readonly { runJson: Record<string, unknown> | null; error: string | null }[]): boolean {
+  return parts.length === ROLES.length && parts.every((part) => part.runJson !== null && part.error === null)
+}
+
+async function runKitRole(
+  options: Options,
+  caseIds: readonly string[],
+  tag: string,
+  role: string,
+): Promise<KitProcess> {
+  const roleTag = `w9b-kit-${tag}-${role}`
+  const command = [process.execPath, ...kitArgs(options, caseIds, tag, role)]
+  console.log(`kit ${role}: ${command.join(" ")}`)
+  let proc: ReturnType<typeof Bun.spawn> | null = null
+  try {
+    proc = Bun.spawn(command, { cwd: KIT_ROOT, stdout: "pipe", stderr: "pipe", env: process.env })
+  } catch (error) {
+    return {
+      role,
+      tag: roleTag,
+      resultsDir: null,
+      runJson: null,
+      exitCode: null,
+      timedOut: false,
+      error: `spawn failed: ${(error as Error).message}`,
+      stderrTail: null,
+    }
+  }
+  let timedOut = false
+  // run.ts уже ограничивает каждый прогон 12 минутами; внешний потолок — все
+  // повторы роли плюс запас на служебные операции.
+  const timeoutMs = RUN_TIMEOUT_MS * Math.max(1, options.repeats) + 120_000
+  const timer = setTimeout(() => {
+    timedOut = true
+    try {
+      proc?.kill()
+    } catch {
+      // процесс уже завершился
+    }
+  }, timeoutMs)
   const [stdout, stderr] = await Promise.all([
     new Response(proc.stdout as ReadableStream).text(),
     new Response(proc.stderr as ReadableStream).text(),
   ])
   const exitCode = await proc.exited
+  clearTimeout(timer)
   if (stdout.trim() !== "") console.log(stdout.trimEnd())
-  if (exitCode !== 0) {
-    throw new Error(`eval/run.ts завершился rc=${exitCode}\n${stderr.trim().slice(-2000)}`)
-  }
+
   const resultsDir = parseKitResultsDir(stdout)
-  if (resultsDir === null) throw new Error("eval/run.ts: строка 'результаты: <dir>' не найдена в stdout")
-  const runJsonPath = path.join(resultsDir, "run.json")
-  if (!existsSync(runJsonPath)) throw new Error(`kit: run.json не найден: ${runJsonPath}`)
-  const runJson = JSON.parse(await readFile(runJsonPath, "utf8")) as Record<string, unknown>
-  return { runJson, resultsDir, stdout, stderr }
+  let runJson: Record<string, unknown> | null = null
+  let error: string | null = null
+  if (resultsDir !== null) {
+    const runJsonPath = path.join(resultsDir, "run.json")
+    if (existsSync(runJsonPath)) {
+      try {
+        runJson = JSON.parse(await readFile(runJsonPath, "utf8")) as Record<string, unknown>
+      } catch (parseError) {
+        error = `run.json parse failed: ${(parseError as Error).message}`
+      }
+    } else {
+      error = `run.json not found: ${runJsonPath}`
+    }
+  }
+  if (timedOut) error = `timeout after ${Math.round(timeoutMs / 1000)}s`
+  else if (exitCode !== 0) error = `eval/run.ts rc=${exitCode}`
+  else if (resultsDir === null) error = "результаты: <dir> not found in stdout"
+  else if (runJson === null && error === null) error = "run.json unavailable"
+  return {
+    role,
+    tag: roleTag,
+    resultsDir,
+    runJson,
+    exitCode,
+    timedOut,
+    error,
+    stderrTail: stderr.trim() === "" ? null : stderr.trim().slice(-2000),
+  }
+}
+
+async function runKit(options: Options, caseIds: readonly string[], tag: string): Promise<KitRun> {
+  const processes: KitProcess[] = []
+  for (const role of ROLES) processes.push(await runKitRole(options, caseIds, tag, role))
+  const plannedRuns = caseIds.length * ROLES.length * options.repeats
+  const runJson = mergeKitRunJson(
+    processes.map((process) => ({ role: process.role, runJson: process.runJson })),
+    plannedRuns,
+  )
+  const totals = runJson.totals as Record<string, unknown>
+  if (typeof totals.budgetLimitUsd !== "number" || totals.budgetLimitUsd === 0) totals.budgetLimitUsd = options.limitUsd
+  const resultsDirs = Object.fromEntries(processes.map((process) => [process.role, process.resultsDir]))
+  const resultsDir = processes.find((process) => process.resultsDir !== null)?.resultsDir ?? null
+  return {
+    runJson,
+    resultsDir,
+    resultsDirs,
+    processes,
+    errors: processes
+      .filter((process): process is KitProcess & { error: string } => process.error !== null)
+      .map((process) => `${process.role}: ${process.error}`),
+    ok: kitRunOk(processes),
+  }
 }
 
 interface KitRecord {
@@ -857,11 +1010,15 @@ function stringArray(value: unknown): string[] {
 function extractKitRuns(runJson: Record<string, unknown>): KitRecord[] {
   const runs = Array.isArray(runJson.runs) ? runJson.runs : []
   const records: KitRecord[] = []
+  const seen = new Set<string>()
   for (const raw of runs) {
     if (raw === null || typeof raw !== "object") continue
     const run = raw as Record<string, unknown>
     if (typeof run.case !== "string" || typeof run.role !== "string") continue
     const repeat = typeof run.repeat === "number" && Number.isInteger(run.repeat) ? run.repeat : 1
+    const key = `${run.case}::${run.role}::${repeat}`
+    if (seen.has(key)) continue
+    seen.add(key)
     records.push({
       case: run.case,
       role: run.role,
@@ -887,6 +1044,7 @@ function kitCellMetrics(
   caseId: string,
   repeat: number,
   manifest: CaseManifest,
+  processOk: boolean,
 ): ConditionMetrics | null {
   const cell = records.filter((record) => record.case === caseId && record.repeat === repeat)
   if (cell.length === 0) return null
@@ -911,7 +1069,7 @@ function kitCellMetrics(
     recallMajor: union.recallMajor,
     costUsd: union.costUsd,
     durationMs: union.durationMs,
-    valid: complete && union.valid,
+    valid: processOk && complete && union.valid,
     findings: union.findings,
     findingsMajor,
     falsePositives: manifest.defects.length === 0 ? findingsMajor : null,
@@ -1203,8 +1361,11 @@ async function main(): Promise<void> {
   console.log(`  лимит:      $${options.limitUsd}`)
   console.log(`  песочницы:  ${sandboxRoot}`)
   console.log(`  результаты: ${resultsDir}`)
-  if (options.conditions.has("kit"))
-    console.log(`  план kit:    ${[process.execPath, ...kitArgs(options, caseIds, tag)].join(" ")}`)
+  if (options.conditions.has("kit")) {
+    for (const role of ROLES) {
+      console.log(`  план kit ${role}: ${[process.execPath, ...kitArgs(options, caseIds, tag, role)].join(" ")}`)
+    }
+  }
   if (options.conditions.has("baseline")) {
     for (const caseId of caseIds) {
       for (let repeat = 1; repeat <= options.repeats; repeat += 1) {
@@ -1228,6 +1389,7 @@ async function main(): Promise<void> {
   let budgetExceeded = false
   if (options.conditions.has("kit")) {
     kit = await runKit(options, caseIds, tag)
+    for (const error of kit.errors) console.warn(`  kit: ${error}`)
     kitRecords = extractKitRuns(kit.runJson)
     const schemas = await loadSchemas()
     const totals = kit.runJson.totals as Record<string, unknown> | undefined
@@ -1237,17 +1399,22 @@ async function main(): Promise<void> {
         : kitRecords.reduce((sum, record) => sum + (record.costUsd ?? 0), 0)
     if (totals?.budgetExceeded === true || shouldStopForBudget(kitSpent, options.limitUsd)) budgetExceeded = true
     for (const record of kitRecords) {
-      // SGR-отчёт роли: severity считает схема, не regex по тексту.
-      const reportFile = path.join(kit.resultsDir, `${record.case}.${record.role}.r${record.repeat}.md`)
+      // Каждая роль пишет свой resultsDir; SGR-отчёт ищется там же.
+      const roleResultsDir = kit.resultsDirs[record.role] ?? null
       if (!record.reportValid) {
         record.severityError = "report invalid (run.json)"
-      } else if (!existsSync(reportFile)) {
-        record.severityError = `report not found: ${path.basename(reportFile)}`
+      } else if (roleResultsDir === null) {
+        record.severityError = `resultsDir not found for role ${record.role}`
       } else {
-        const major = majorFindingsFromReport(await readFile(reportFile, "utf8"), record.role, schemas)
-        record.findingsMajor = major.findingsMajor
-        record.findingsMajorValid = major.findingsMajor !== null
-        record.severityError = major.error
+        const reportFile = path.join(roleResultsDir, `${record.case}.${record.role}.r${record.repeat}.md`)
+        if (!existsSync(reportFile)) {
+          record.severityError = `report not found: ${path.basename(reportFile)}`
+        } else {
+          const major = majorFindingsFromReport(await readFile(reportFile, "utf8"), record.role, schemas)
+          record.findingsMajor = major.findingsMajor
+          record.findingsMajorValid = major.findingsMajor !== null
+          record.severityError = major.error
+        }
       }
       // Kit-песочницы остаются на диске: проверяем read-only постфактум.
       const manifest = manifests.get(record.case)
@@ -1314,7 +1481,9 @@ async function main(): Promise<void> {
   for (const caseId of caseIds) {
     const manifest = manifests.get(caseId)!
     for (let repeat = 1; repeat <= options.repeats; repeat += 1) {
-      const kitMetrics = options.conditions.has("kit") ? kitCellMetrics(kitRecords, caseId, repeat, manifest) : null
+      const kitMetrics = options.conditions.has("kit")
+        ? kitCellMetrics(kitRecords, caseId, repeat, manifest, kit?.ok === true)
+        : null
       const baselineRecord = baselineRecords.find((record) => record.case === caseId && record.repeat === repeat)
       const baseline = baselineRecord ? baselineMetrics(baselineRecord) : null
       rows.push({
@@ -1374,7 +1543,21 @@ async function main(): Promise<void> {
         : {
             tag: `w9b-kit-${tag}`,
             resultsDir: kit.resultsDir,
+            resultsDirs: kit.resultsDirs,
             totals: kit.runJson.totals ?? null,
+            plannedRuns: caseIds.length * ROLES.length * options.repeats,
+            executedRuns: kitRecords.length,
+            ok: kit.ok,
+            errors: kit.errors,
+            processes: kit.processes.map((process) => ({
+              role: process.role,
+              tag: process.tag,
+              resultsDir: process.resultsDir,
+              exitCode: process.exitCode,
+              timedOut: process.timedOut,
+              error: process.error,
+              stderrTail: process.stderrTail,
+            })),
             runs: kitRecords,
           },
     baseline: { runs: baselineRecords },

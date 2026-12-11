@@ -339,6 +339,15 @@ JSON-блок находок. Recall считается общим `matchDefects
 по кейсам с дельтами kit − baseline); исходный `--tag` в JSON/отчёте не
 меняется.
 
+Kit-условие запускает `eval/run.ts` **отдельным процессом на роль**
+(`empiric`, `invariant`) с тегами `w9b-kit-<tag>-<role>`: длинная серия
+`opencode run --standalone` в одном процессе нестабильна на этой машине.
+`run.json` обоих процессов сливается (`runs` без дублей `case::role::repeat`,
+`totals` — сумма cost/tokens, `plannedRuns`/`executedRuns`); каждый resultsDir
+сохраняется в `comparison.json.kit.resultsDirs`. Ошибка/таймаут одной роли не
+теряет вторую: она попадает в `kit.errors`/`kit.processes`, а `kit.ok=false`
+делает ячейки kit невалидными.
+
 **Clean-кейсы** (`manifest.defects = []`, «чистые двойники» с исправленными
 дефектами) измеряют H3 — false positives, а не полноту. Для них
 `recall`/`recallMajor = null` (N/A; прежняя формула 0/0 давала ложный 1.0),
