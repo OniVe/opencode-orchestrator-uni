@@ -5,7 +5,7 @@
   - freeze commit `22a8c8f6a2f6eff7571585fb0173e4fc78e0b3f8`
 - Harness:
   - `eval/w9b.ts` v2 + FP (`cdc8ff5`)
-  - analyzer `def2553`
+  - analyzer `def2553`, duplicate samples `0490ab0` (`--allow-duplicate-repeats`)
   - run-dir isolation `6fe76a0` (run.ts), `e1076c2` (wrapper)
   - split kit roles per process `076144c` (empiric / invariant отдельно, merge run.json)
 - Task set: 16 (8 defect + 8 clean); commits `55ac353`, `161ea65`, `f3a1210`, `2cea4e2`.
@@ -20,6 +20,7 @@
   - v4-pro 6: csv-split-line, normalize-tags-clean, bounded-cache-clean, parse-duration, retry-budget, event-journal-clean.
 - Current test: `parse-duration` flash 3 repeats with split-role (`w9b-confirm2-flash-parse-duration`), log `$TEMP/w9b-confirm/split-role-test.log`.
   - Pass criterion: comparison.json с 3/3 kit valid и 3/3 baseline valid, rc=0.
-- If pass: rerun the 13 missing/incomplete task-model cells with split-role, 2 workers; new tags `w9b-confirm2-*`; analyzer `--tag-prefix w9b-confirm` picks both.
-- Then: inventory 16 flash ×3 + 8 v4-pro ×2; analyzer; benchmark doc; publication only after confirmation.
-- Note: Worker B was cancelled by an OpenCode server restart; some `rc=127` may be environmental, not only harness.
+- 3-repeat test result: empiric 3/3 OK, invariant process rc=127 → 4-й запуск модели подряд нестабилен.
+- Operational fallback (без изменения матрицы): недостающие 13 task-model ячеек выполняются как независимые 1-repeat вызовы (3 сэмпла flash / 2 v4-pro). 9 flash-задач и 2 v4-pro уже имеют полный набор и не перезапускаются.
+- Rerun workers: `ra.log` (parse, retry, normalize-clean, merge; v4pro csv, normalize-clean), `rb.log` (event-journal, merge-clean, event-journal-clean; v4pro bounded-cache-clean, parse, retry, event-journal-clean).
+- Analysis: `bun eval/w9b-analyze.ts --tag-prefix w9b-confirm --allow-duplicate-repeats`.
