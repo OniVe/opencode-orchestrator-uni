@@ -318,6 +318,29 @@ flash-матрицы против flash-baseline: 4/4 valid, recall 1.00, `gate:
 кейс, 2 повтора и 2 модели проверяют стенд и ключ end-to-end, но не являются
 доказательством качества на реальных задачах.
 
+## W9b — kit vs single agent
+
+`eval/w9b.ts` сравнивает два условия на одном наборе кейсов и одной модели:
+C1 **kit** — `eval/run.ts` (роли `empiric` + `invariant`) в subprocess; C2
+**baseline** — один агент `build` без плагина (`opencode.json` с `plugins: []`),
+тот же `case.md`, но финальный абзац контракта отчёта заменён на markdown +
+JSON-блок находок. Recall считается общим `matchDefects` по полному тексту,
+стоимость/токены — readonly-запросом к `session_v2`. Итог:
+`eval/results/w9b-<ts>/comparison.json` и `report.md` (таблица по кейсам с
+дельтами kit − baseline).
+
+```bash
+bun eval/w9b.ts --dry --cases merge-intervals --conditions both
+bun eval/w9b.ts --cases merge-intervals --repeats 2 --tag pilot
+bun eval/w9b.ts --cases all --model deepseek/deepseek-flash --limit-usd 2.00
+```
+
+`--limit-usd` — общий: перед каждым baseline-запуском проверяется накопленная
+стоимость kit + baseline; при достижении лимита прогон останавливается и
+`budgetExceeded = true`. Baseline-песочницы лежат в
+`$TEMP/opencode/eval-runs/w9b-<ts>/`, а `filesModified` фиксирует изменение
+файлов кейса (сигнал нарушения read-only).
+
 ## Gate
 
 `--gate` — консервативная проверка регрессии относительно baseline. Каждая ячейка
