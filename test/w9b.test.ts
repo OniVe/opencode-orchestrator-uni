@@ -432,6 +432,29 @@ describe("w9b analyze", () => {
     expect(clean.delta?.recall).toBeNull()
   })
 
+  test("tag-prefix matches inside run-id dirs and skips dirs without comparison.json", async () => {
+    const suffix = `${Date.now()}-${Math.random().toString(16).slice(2)}`
+    const prefix = `w9b-confirm-test-${suffix}`
+    const resultsDir = path.resolve(import.meta.dir, "..", "eval", "results")
+    const matching = await writeComparison(
+      resultsDir,
+      `w9b-20261211-000000-${prefix}-case`,
+      [row("prefix-case", 1, false, metrics({ recall: 0.5 }), metrics({ recall: 0.2 }))],
+      { cases: ["prefix-case"] },
+    )
+    const missing = path.join(resultsDir, `w9b-20261211-000000-${prefix}-missing`)
+    await mkdir(missing, { recursive: true })
+    const other = await writeComparison(resultsDir, `w9b-pilot-${suffix}`, [], { cases: ["pilot"] })
+    try {
+      const paths = await resolveComparisonPaths({ tagPrefix: prefix })
+      expect(paths).toEqual([path.join(matching, "comparison.json")])
+      expect(paths).not.toContain(path.join(other, "comparison.json"))
+      expect(paths).not.toContain(path.join(missing, "comparison.json"))
+    } finally {
+      await Promise.all([matching, missing, other].map((directory) => rm(directory, { recursive: true, force: true })))
+    }
+  })
+
   test("excludes invalid runs from means and lists them with reasons", async () => {
     const root = await tempRoot()
     const d2 = await writeComparison(

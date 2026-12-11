@@ -385,9 +385,12 @@ bun eval/w9b-analyze.ts --tag-prefix w9b-confirm --allow-duplicate-repeats
 bun eval/w9b-analyze.ts --results eval/results/w9b-confirm-20261211-120000
 ```
 
-Анализатор находит `eval/results/w9b-confirm-*/comparison.json` (или явные
-`--results <dir...>`), группирует по `model × case`, усредняет метрики по
-валидным повторам, считает paired Δ kit−baseline по case, bootstrap 95% CI
+Анализатор находит каталоги `eval/results/*`, в имени которых встречается
+`--tag-prefix` (`w9b-confirm`) и которые содержат `comparison.json` — run-id
+фикс переносит тег внутрь имени (`w9b-<ts>-w9b-confirm-<case>`); явные
+`--results <dir...>` по-прежнему работают напрямую. Далее анализатор
+группирует по `model × case`, усредняет метрики по валидным повторам, считает
+paired Δ kit−baseline по case, bootstrap 95% CI
 (10 000 resamples, seed `20261211`), Wilcoxon signed-rank (exact для n ≤ 10,
 иначе normal approximation), effect size и H4 IQR/min/max по sample-level Δ.
 Невалидные записи (`reportValid=false`, clean без `findingsMajor`) исключаются

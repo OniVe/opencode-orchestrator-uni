@@ -269,9 +269,11 @@ export async function resolveComparisonPaths(input: {
   } else {
     const prefix = (input.tagPrefix ?? DEFAULT_TAG_PREFIX).replace(/\*+$/, "")
     for (const entry of await readdir(RESULTS_DIR, { withFileTypes: true })) {
-      if (entry.isDirectory() && entry.name.startsWith(prefix)) {
-        files.add(path.join(RESULTS_DIR, entry.name, "comparison.json"))
-      }
+      // Run-id фикс перенёс тег внутрь имени: `w9b-<ts>-<tag>-<case>`.
+      // Поэтому ищем prefix в любом месте имени, но только там, где есть comparison.json.
+      if (!entry.isDirectory() || !entry.name.includes(prefix)) continue
+      const file = path.join(RESULTS_DIR, entry.name, "comparison.json")
+      if (existsSync(file)) files.add(file)
     }
   }
   return [...files].sort()
