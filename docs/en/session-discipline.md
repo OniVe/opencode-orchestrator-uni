@@ -176,18 +176,26 @@ set of bans:
   signal is invented — no false "limit reached" on that path. `guard` exposes
   the source, liveness and stream failures.
 - handoff compaction (`sessionGuard.compactionTransfer`, default `"handoff"`) —
-  `session.compaction` looks for a fresh `handoff-*.md`/`state.md` in
-  `docs/planning`, the root and `audit-*` (at most 32 directories; mtime ≥
-  baseline − 5 s, baseline is `lastCompactionAt` or `firstSeenAt`), reads it
-  bounded (≤200 KB per file, summary ≤20k chars) and writes `result.summary`
-  with the relative path and the "verbatim" marker. The location comes from a
-  bounded `session.get`; an unknown location keeps the native path without
-  guessing. A confirmed `session.compaction.ended` raises `handoffCompactions`
-  and queues one note for the next context; `compactions` and the lossy limit
-  do not move. No fresh file, a failed lookup or `"native"` — the host
-  compaction is lossy and the current limit applies. `handoffCompactions` is
-  not persisted: a reload resets the baseline, so an old handoff may become
-  stale and fall back to native (fail-closed). The host applying `result` is
+  `session.compaction` looks for fresh `handoff-*.md`/`state.md` in
+  `docs/planning`, the root and `audit-*` (at most 32 directories; `state.md` is
+  accepted in `audit-*` too; mtime ≥ baseline − 5 s, baseline is
+  `lastCompactionAt` or `firstSeenAt`) and picks the **globally newest** file by
+  mtime — there is no per-location priority. The scan is bounded (≤512 `lstat`
+  probes and ≤64 candidates per slot), otherwise the native fallback applies.
+  `docs/planning` is read as-is: a junction/symlink follows outside, read-side
+  containment is not guaranteed (the workspace is trusted). It reads bounded
+  (≤200 KB per file, summary ≤20k chars) and writes `result.summary` with the
+  relative path and the "verbatim" marker. The location comes from a bounded
+  `session.get`; an unknown location keeps the native path without guessing. A
+  confirmed `session.compaction.ended` (pending or `metadata.source`;
+  `data.model` is not a lossy marker) raises `handoffCompactions`, clears the
+  sticky hard stop (`budgetStop`/`hardStopWarned`/`pendingHardStop` — a fresh
+  context in the same session, including `block`/`handoff`) and queues one
+  in-memory note for the next context; a reload loses the note, while
+  `compactions` and the lossy limit do not move. No fresh file, a failed
+  lookup or `"native"` — the host compaction is lossy and the current limit
+  applies. `handoffCompactions` is not persisted: a reload resets the baseline,
+  so an old handoff may become stale and fall back to native (fail-closed). The host applying `result` is
   confirmed by the 2.0.28 types, docs and a live smoke on OpenCode 2.5.1 (the
   summary was applied verbatim); other 2.x hosts were not checked; mtime on
   Windows has a 5 s tolerance.

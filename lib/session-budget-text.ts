@@ -222,7 +222,8 @@ export function compactionText(locale: Locale, count: number, config: SessionBud
  * Note after a confirmed handoff-backed compaction: the summary is the handoff
  * itself, the slice continues in this session, and the limit counts only lossy
  * compactions. `handoffCompactions` and `lossyCompactions` are reported
- * separately: a handoff compaction never spends the lossy limit.
+ * separately: a handoff compaction never spends the lossy limit. When the
+ * summary hit the 20k cap, `truncated` adds a warning naming the full file.
  */
 export function handoffCompactionText(
   locale: Locale,
@@ -231,26 +232,30 @@ export function handoffCompactionText(
   handoffCompactions: number,
   lossyCompactions: number,
   maxCompactions: number,
+  truncated = false,
 ): string {
+  const size = chars > 0 ? (locale === "ru" ? ` (${chars} символов)` : ` (${chars} chars)`) : ""
   if (locale === "ru") {
     const counts =
       maxCompactions > 0
         ? `Handoff-компакций: ${handoffCompactions}; lossy: ${lossyCompactions}/${maxCompactions}.`
         : `Handoff-компакций: ${handoffCompactions}; lossy: ${lossyCompactions} (лимит отключён).`
+    const cut = truncated ? ` Внимание: summary усечён до 20k символов; полный файл — ${path}.` : ""
     return (
-      `[Гигиена сессии] Компакция перенесена из handoff ${path} (${chars} символов): ` +
+      `[Гигиена сессии] Компакция перенесена из handoff ${path}${size}: ` +
       "summary — сам handoff, не пересказ. Продолжай этот же срез в этой же сессии; " +
-      `перед следующей компакцией обнови handoff/state. ${counts}`
+      `перед следующей компакцией обнови handoff/state. ${counts}${cut}`
     )
   }
   const counts =
     maxCompactions > 0
       ? `Handoff compactions: ${handoffCompactions}; lossy: ${lossyCompactions}/${maxCompactions}.`
       : `Handoff compactions: ${handoffCompactions}; lossy: ${lossyCompactions} (limit disabled).`
+  const cut = truncated ? ` Warning: the summary was truncated to 20k chars; the full file is at ${path}.` : ""
   return (
-    `[Session hygiene] Compaction carried the handoff ${path} (${chars} chars): ` +
+    `[Session hygiene] Compaction carried the handoff ${path}${size}: ` +
     "the summary is the handoff itself, not a paraphrase. Continue this same slice in this same session; " +
-    `refresh handoff/state before the next compaction. ${counts}`
+    `refresh handoff/state before the next compaction. ${counts}${cut}`
   )
 }
 

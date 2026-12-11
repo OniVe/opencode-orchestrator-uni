@@ -83,6 +83,20 @@ describe("session-budget-text", () => {
     expect(en.length).toBeLessThan(600)
   })
 
+  test("handoff compaction note: a truncated summary warns about the 20k cap and names the full file", () => {
+    const ru = handoffCompactionText("ru", "docs/planning/handoff-big.md", 20_000, 1, 0, 1, true)
+    expect(ru).toContain("summary усечён до 20k")
+    expect(ru).toContain("полный файл — docs/planning/handoff-big.md")
+
+    const en = handoffCompactionText("en", "handoff-big.md", 20_000, 1, 0, 1, true)
+    expect(en).toContain("truncated to 20k chars")
+    expect(en).toContain("the full file is at handoff-big.md")
+
+    expect(handoffCompactionText("en", "handoff-ok.md", 100, 1, 0, 1)).not.toContain("truncated to 20k")
+    // A tagged event without a pending slot has no size to report: never print "0 chars".
+    expect(handoffCompactionText("ru", "handoff-x.md", 0, 0, 0, 1)).not.toContain("0 символов")
+  })
+
   test("transfer wording: reminder and hard stop keep the native variants intact", () => {
     const nativeReminder = reminderText("en", 1, DEFAULT_CONFIG)
     expect(nativeReminder).toContain("Close the slice now")

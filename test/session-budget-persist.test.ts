@@ -23,6 +23,7 @@ function mutableState(sessionID = "s"): MutableCounters {
     promptTokensMax: 0,
     samples: [],
     band: 0,
+    budgetEpoch: 0,
     budgetStop: false,
     hardStopWarned: false,
     pendingHardStop: false,
@@ -127,6 +128,7 @@ describe("session-budget-persist", () => {
     expect(doc).toBeDefined()
     expect(doc?.v).toBe(2)
     expect(doc?.instances).toEqual(["a", "b"])
+    expect(doc?.budgetEpoch).toBe(0)
     expect(doc?.budgetStop).toBe(true)
     expect(doc?.hardStopWarned).toBe(false)
     expect(doc?.compactions).toBe(2)
@@ -222,6 +224,7 @@ describe("session-budget-persist", () => {
   test("persistedFromState round-trips through JSON and parse", () => {
     const state = mutableState()
     state.budgetStop = true
+    state.budgetEpoch = 2
     state.compactions = 3
     state.sessionOutputStop = true
     state.toolOutputChars = 42
@@ -250,6 +253,7 @@ describe("session-budget-persist", () => {
     expect(document.v).toBe(2)
     expect(document.instances).toEqual(["i1", "i2", "i3"])
     expect(document.outputPersisted).toBe(false)
+    expect(document.budgetEpoch).toBe(2)
     expect(document.usage.messages).toHaveLength(1)
 
     const parsed = parsePersistedState(JSON.parse(JSON.stringify(document)))
@@ -266,6 +270,59 @@ describe("session-budget-persist", () => {
     expect(restored.usage.cacheRead).toBe(4)
     expect(restored.instances).toEqual(new Set(["s", "i1", "i2", "i3"]))
     expect(restored.persisted).toBe(true)
+  })
+
+  test("budgetEpoch: a newer document clears the stop flags; an older sibling cannot resurrect them", () => {
+    const reset = parsePersistedState({
+      v: 2,
+      budgetEpoch: 1,
+      budgetStop: false,
+      hardStopWarned: false,
+      pendingHardStop: false,
+      outputPersisted: true,
+    })
+    const stale = parsePersistedState({
+      v: 2,
+      budgetEpoch: 0,
+      budgetStop: true,
+      hardStopWarned: true,
+      pendingHardStop: true,
+      outputPersisted: true,
+    })
+    expect(reset).toBeDefined()
+    expect(stale).toBeDefined()
+
+    // Reload of the live state that still holds the pre-reset flags: the newer
+    // stored document wins outright (a handoff compaction cleared the stop).
+    const live = mutableState()
+    live.budgetStop = true
+    live.hardStopWarned = true
+    live.pendingHardStop = true
+    mergePersistedIntoState(live, reset!, 64)
+    expect(live.budgetEpoch).toBe(1)
+    expect(live.budgetStop).toBe(false)
+    expect(live.hardStopWarned).toBe(false)
+    expect(live.pendingHardStop).toBe(false)
+
+    // A stale sibling document written after the reset must not OR the flag back.
+    mergePersistedIntoState(live, stale!, 64)
+    expect(live.budgetEpoch).toBe(1)
+    expect(live.budgetStop).toBe(false)
+    expect(live.hardStopWarned).toBe(false)
+    expect(live.pendingHardStop).toBe(false)
+
+    // Equal epochs keep the historical max/OR semantics.
+    const equal = parsePersistedState({ v: 2, budgetEpoch: 1, budgetStop: true, outputPersisted: true })
+    mergePersistedIntoState(live, equal!, 64)
+    expect(live.budgetStop).toBe(true)
+
+    // The same rule holds for two stored documents in either merge direction.
+    const newerFirst = mergePersistedDocuments(reset!, stale!)
+    expect(newerFirst.budgetEpoch).toBe(1)
+    expect(newerFirst.budgetStop).toBe(false)
+    const newerSecond = mergePersistedDocuments(stale!, reset!)
+    expect(newerSecond.budgetEpoch).toBe(1)
+    expect(newerSecond.budgetStop).toBe(false)
   })
 
   test("mergePersistedDocuments merges instances, sticky flags and message maxima", () => {

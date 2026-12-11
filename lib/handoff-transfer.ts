@@ -30,6 +30,21 @@ const FRESHNESS_SLACK_MS = 5_000
 /** Bound on scanned `audit-*` directories. */
 const MAX_AUDIT_DIRECTORIES = 32
 
+/**
+ * Bound on `lstat` calls of candidate-looking names per `findHandoffTransfer`
+ * call (all locations together). Exceeding it means the workspace cannot be
+ * classified cheaply, so the caller falls back to the native host compaction.
+ */
+export const MAX_SCAN_CANDIDATES = 512
+
+/**
+ * Bound on fresh candidates collected per slot (handoff/state). Exceeding it
+ * returns `undefined` (native fallback): picking a "newest" file out of a
+ * truncated listing would be a guess, and every further file would only add
+ * reads.
+ */
+export const MAX_CANDIDATES_PER_SLOT = 64
+
 /** Reserved room so a fresh handoff does not swallow a fresh `state.md` entirely. */
 const STATE_RESERVE_CHARS = 400
 
@@ -72,6 +87,11 @@ export interface HandoffTransferOptions {
   readonly sinceMs: number
   /** Per-source character cap; defaults to `HANDOFF_SUMMARY_MAX_CHARS`. */
   readonly maxChars?: number
+  /**
+   * Override of `MAX_CANDIDATES_PER_SLOT` (tests and unusual layouts); the
+   * global `MAX_SCAN_CANDIDATES` bound still applies.
+   */
+  readonly maxCandidates?: number
 }
 
 type Slot = "handoff" | "state"
@@ -146,12 +166,26 @@ async function readCandidate(candidate: Candidate, limit: number): Promise<Hando
   }
 }
 
+/** Mutable scan budget: one `lstat` counter and one overflow flag for all locations. */
+interface ScanLimits {
+  readonly perSlot: number
+  lstatCount: number
+  overflow: boolean
+}
+
+/** A finite positive integer override, or `undefined` (default applies). */
+function positiveCount(value: number | undefined): number | undefined {
+  if (typeof value !== "number" || !Number.isFinite(value) || value <= 0) return undefined
+  return Math.floor(value)
+}
+
 /** Collect fresh candidates of one directory; a missing/unreadable directory is empty. */
 async function scanDirectory(
   directory: string,
   workspace: string,
   sinceMs: number,
   found: Record<Slot, Candidate[]>,
+  limits: ScanLimits,
 ): Promise<void> {
   let entries: Dirent<string>[]
   try {
@@ -167,11 +201,23 @@ async function scanDirectory(
     const slot: Slot | undefined =
       lower === STATE_NAME ? "state" : lower.startsWith(HANDOFF_PREFIX) && lower.endsWith(".md") ? "handoff" : undefined
     if (slot === undefined) continue
+    // The scan itself is bounded: a workspace with thousands of matching names
+    // must not turn one compaction into thousands of `lstat` calls. Hitting the
+    // bound is a native fallback, not an error and not a guess.
+    if (limits.lstatCount >= MAX_SCAN_CANDIDATES) {
+      limits.overflow = true
+      return
+    }
+    limits.lstatCount += 1
     const absolutePath = path.join(directory, entry.name)
     try {
       const info = await lstat(absolutePath)
       if (!info.isFile()) continue
       if (!(info.mtimeMs >= sinceMs - FRESHNESS_SLACK_MS)) continue
+      if (found[slot].length >= limits.perSlot) {
+        limits.overflow = true
+        return
+      }
       found[slot].push({
         slot,
         absolutePath,
@@ -201,11 +247,14 @@ async function firstReadable(candidates: readonly Candidate[], limit: number): P
 }
 
 /**
- * Find the newest fresh handoff and `state.md` in `<directory>/docs/planning`,
- * the directory root and up to 32 `audit-*` directories. Handoff and state are
- * selected independently; a handoff is preferred by the caller when both exist.
- * Returns `undefined` when no fresh regular file can be read — the caller falls
- * back to the native host compaction.
+ * Find the newest fresh handoff and `state.md` across `<directory>/docs/planning`,
+ * the directory root and up to 32 `audit-*` directories. The newest file wins
+ * globally across those locations; there is no per-location priority. Handoff
+ * and state are selected independently; a handoff is preferred by the caller
+ * when both exist. The scan is bounded (at most 512 `lstat` calls and 64
+ * candidates per slot): hitting the bound returns `undefined` — the caller
+ * falls back to the native host compaction instead of guessing or reading
+ * further files.
  */
 export async function findHandoffTransfer(
   directory: string,
@@ -216,8 +265,13 @@ export async function findHandoffTransfer(
   const sinceMs = Number.isFinite(options.sinceMs) ? options.sinceMs : 0
   const limit = contentLimit(options.maxChars)
   const found: Record<Slot, Candidate[]> = { handoff: [], state: [] }
-  await scanDirectory(path.join(workspace, "docs", "planning"), workspace, sinceMs, found)
-  await scanDirectory(workspace, workspace, sinceMs, found)
+  const limits: ScanLimits = {
+    perSlot: positiveCount(options.maxCandidates) ?? MAX_CANDIDATES_PER_SLOT,
+    lstatCount: 0,
+    overflow: false,
+  }
+  await scanDirectory(path.join(workspace, "docs", "planning"), workspace, sinceMs, found, limits)
+  await scanDirectory(workspace, workspace, sinceMs, found, limits)
   let auditDirectories: string[] = []
   try {
     const entries = await readdir(workspace, { withFileTypes: true })
@@ -230,8 +284,11 @@ export async function findHandoffTransfer(
     // The workspace root itself is unreadable: no audit candidates.
   }
   for (const name of auditDirectories) {
-    await scanDirectory(path.join(workspace, name), workspace, sinceMs, found)
+    if (limits.overflow) break
+    await scanDirectory(path.join(workspace, name), workspace, sinceMs, found, limits)
   }
+  // A truncated listing cannot prove it saw the newest file: native fallback.
+  if (limits.overflow) return undefined
   const handoff = await firstReadable(found.handoff, limit)
   const state = await firstReadable(found.state, limit)
   if (handoff === undefined && state === undefined) return undefined

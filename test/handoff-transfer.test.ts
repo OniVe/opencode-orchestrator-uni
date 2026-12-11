@@ -1,8 +1,9 @@
 /**
  * handoff-transfer: the compaction payload is the actual checkpoint, not a
  * paraphrase. These tests pin the bounded search (three locations, one newest
- * file per slot), freshness, handoff-over-state priority, truncation and the
- * locale summary shape; the hook wiring is covered by `session-budget.test.ts`.
+ * file per slot, a hard candidate/lstat cap with native fallback), freshness,
+ * handoff-over-state priority, BOM/truncation and the locale summary shape; the
+ * hook wiring is covered by `session-budget.test.ts`.
  */
 import { afterEach, describe, expect, test } from "bun:test"
 import { mkdir, mkdtemp, rm, utimes, writeFile } from "node:fs/promises"
@@ -122,6 +123,57 @@ describe("findHandoffTransfer", () => {
   test("a missing directory is not an error", async () => {
     const missing = path.join(tmpdir(), `orch-missing-${Date.now()}-${Math.random().toString(16).slice(2)}`)
     expect(await findHandoffTransfer(missing, { sinceMs: Date.now() })).toBeUndefined()
+  })
+
+  test("a UTF-8 BOM is stripped from the checkpoint text", async () => {
+    const directory = await workspace()
+    const now = Date.now()
+    await writeCheckpoint(directory, "docs/planning/handoff-bom.md", "\uFEFF# Handoff BOM", now)
+
+    const transfer = await findHandoffTransfer(directory, { sinceMs: now - 10_000 })
+    expect(transfer?.handoff?.content).toBe("# Handoff BOM")
+  })
+
+  test("a source above the 200 KB read bound is truncated to the 20k summary cap", async () => {
+    const directory = await workspace()
+    const now = Date.now()
+    await writeCheckpoint(directory, "docs/planning/handoff-huge.md", "z".repeat(250 * 1024), now)
+
+    const transfer = await findHandoffTransfer(directory, { sinceMs: now - 10_000 })
+    expect(transfer?.handoff?.truncated).toBe(true)
+    expect(transfer?.handoff?.content.length).toBe(HANDOFF_SUMMARY_MAX_CHARS)
+    expect(transfer?.handoff?.chars).toBe(HANDOFF_SUMMARY_MAX_CHARS)
+  })
+
+  test("the scan is bounded: more candidates than the cap falls back to native", async () => {
+    const directory = await workspace()
+    const now = Date.now()
+    const planning = path.join(directory, "docs", "planning")
+    await mkdir(planning, { recursive: true })
+    // 1000 fresh names, all whitespace except one readable body: a scan cap must
+    // stop before opening them and must not pick a "newest" from a truncated list.
+    await Promise.all(
+      Array.from({ length: 1000 }, (_, index) =>
+        writeFile(
+          path.join(planning, `handoff-${String(index).padStart(4, "0")}.md`),
+          index === 999 ? "# late" : " ",
+          "utf8",
+        ),
+      ),
+    )
+    expect(await findHandoffTransfer(directory, { sinceMs: now - 10_000 })).toBeUndefined()
+
+    // A cap small enough for a unit test behaves the same once exceeded.
+    const five = await workspace()
+    for (let index = 0; index < 5; index += 1) {
+      await writeCheckpoint(five, `handoff-${index}.md`, `# ${index}`, now)
+    }
+    expect(await findHandoffTransfer(five, { sinceMs: now - 10_000, maxCandidates: 4 })).toBeUndefined()
+    const three = await workspace()
+    for (let index = 0; index < 3; index += 1) {
+      await writeCheckpoint(three, `handoff-${index}.md`, `# ${index}`, now)
+    }
+    expect((await findHandoffTransfer(three, { sinceMs: now - 10_000, maxCandidates: 4 }))?.handoff).toBeDefined()
   })
 })
 

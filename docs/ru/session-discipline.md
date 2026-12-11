@@ -172,17 +172,25 @@ Guard — это хуки плагина и подписка на события
   ложного «лимит исчерпан» не бывает. Источник, liveness и сбои потока видны в
   `guard`.
 - handoff-компакция (`sessionGuard.compactionTransfer`, дефолт `"handoff"`) —
-  `session.compaction` ищет свежий `handoff-*.md`/`state.md` в `docs/planning`,
-  корне и `audit-*` (не более 32 каталогов; mtime ≥ baseline − 5 с, baseline —
-  `lastCompactionAt` или `firstSeenAt`), читает bounded (≤200 KB на файл,
-  summary ≤20k символов) и записывает `result.summary` с относительным путём и
-  пометкой «дословно». Локация — bounded `session.get`; неизвестна — native без
-  угадывания. Подтверждённый `session.compaction.ended` растит
-  `handoffCompactions` и ставит один note на следующий контекст;
-  `compactions` и лимит lossy-компакций не меняются. Нет свежего файла, lookup
-  упал или `"native"` — host-компакция lossy и действует текущий лимит.
-  `handoffCompactions` не персистится: reload сбрасывает baseline, поэтому
-  старый handoff может стать несвежим и уйти в native (fail-closed).
+  `session.compaction` ищет свежие `handoff-*.md`/`state.md` в `docs/planning`,
+  корне и `audit-*` (не более 32 каталогов; `state.md` принимается и в
+  `audit-*`; mtime ≥ baseline − 5 с, baseline — `lastCompactionAt` или
+  `firstSeenAt`) и выбирает **глобально самый свежий** файл — приоритета
+  локаций нет. Скан bounded: ≤512 `lstat` и ≤64 кандидатов на слот, иначе
+  native fallback. `docs/planning` читается как есть: junction/symlink ведёт
+  чтение наружу, read-side containment не гарантируется (workspace доверенный).
+  Читает bounded (≤200 KB на файл, summary ≤20k символов) и записывает
+  `result.summary` с относительным путём и пометкой «дословно». Локация —
+  bounded `session.get`; неизвестна — native без угадывания. Подтверждённый
+  `session.compaction.ended` (pending или `metadata.source`; `data.model` — не
+  признак lossy) растит `handoffCompactions`, снимает sticky hard stop
+  (`budgetStop`/`hardStopWarned`/`pendingHardStop` — свежий контекст в этой же
+  сессии, включая `block`/`handoff`) и ставит один in-memory note на следующий
+  контекст; reload теряет note, а `compactions` и лимит lossy-компакций не
+  меняются. Нет свежего файла, lookup упал или `"native"` — host-компакция
+  lossy и действует текущий лимит. `handoffCompactions` не персистится: reload
+  сбрасывает baseline, поэтому старый handoff может стать несвежим и уйти в
+  native (fail-closed).
   Применение `result` хостом подтверждено типами 2.0.28, docs и live smoke на
   OpenCode 2.5.1 (summary применён дословно); другие 2.x хосты не проверялись;
   mtime на Windows имеет допуск 5 с.

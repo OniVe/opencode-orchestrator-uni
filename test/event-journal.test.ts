@@ -15,6 +15,7 @@ import {
   JOURNAL_KEY_PREFIX,
   MAX_JOURNAL_EVENTS,
   readSessionJournalOptions,
+  sanitizeEvent,
 } from "../lib/event-journal"
 import { encodeStorageKeySegment, MAX_ENCODED_SESSION_ID } from "../lib/storage-keys"
 
@@ -75,6 +76,20 @@ describe("event journal persistence", () => {
     expect(snapshot.events).toHaveLength(1)
     expect(snapshot.events[0]).toMatchObject({ kind: "compaction", count: 0, handoff: true })
     expect(snapshot.events[0]).not.toHaveProperty("limitReached")
+  })
+
+  test("a handoff mismatch event keeps only the boolean flag", async () => {
+    const storage = memoryStorage()
+    const journal = new EventJournal(storage)
+    await journal.append("ses_mismatch", { kind: "compaction", count: 1, handoffMismatch: true })
+    // A non-boolean value is dropped by the sanitizer, never coerced.
+    expect(sanitizeEvent({ kind: "compaction", count: 1, handoffMismatch: "yes" })).not.toHaveProperty(
+      "handoffMismatch",
+    )
+    await journal.flush()
+    const snapshot = await journal.read("ses_mismatch")
+    expect(snapshot.events).toHaveLength(1)
+    expect(snapshot.events[0]).toMatchObject({ kind: "compaction", count: 1, handoffMismatch: true })
   })
 
   test("the ring drops old events but keeps the all-time counts", async () => {

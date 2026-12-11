@@ -909,26 +909,37 @@ request increments `errors` and emits a warning; it never fails the context
 hook.
 
 **Handoff compaction.** `sessionGuard.compactionTransfer` (default `"handoff"`)
-— the `session.compaction` hook looks for a fresh checkpoint in the session
-directory: `docs/planning/handoff-*.md`/`state.md`, then the root, then
-`audit-*/handoff-*.md` (at most 32 directories). Freshness is
+— the `session.compaction` hook looks for fresh `handoff-*.md`/`state.md` in
+`docs/planning`, the session root and at most 32 `audit-*` directories (one
+search rule for all three places; `state.md` is accepted in `audit-*` too).
+The **globally newest** file by `mtime` across all locations wins: there is no
+per-location priority. Freshness is
 `mtime >= baseline - 5 s`, where the baseline is the last confirmed compaction
 (`lastCompactionAt`) or the first touch (`firstSeenAt`). Handoff and state are
-selected independently; the handoff is preferred. Files are read bounded (at
-most 200 KB per file), the summary is capped at 20k chars and truncated with an
-explicit marker. On a hit the hook writes
+selected independently; the handoff is preferred. The scan is bounded (at most
+512 `lstat` probes and 64 candidates per slot); hitting the bound keeps the
+native fallback without guessing. Files are read bounded (at most 200 KB per
+file), the summary is capped at 20k chars and truncated with an explicit marker
+(the note names the full file). `docs/planning` is read as-is: a junction/symlink
+follows outside, so read-side containment is not guaranteed — the workspace is
+trusted. On a hit the hook writes
 `event.result = { summary, metadata: { source: "orch_uni.handoff", handoff, state? } }`;
 the host applies the summary and skips the model call.
-`session.compaction.ended` confirms the handoff compaction:
+`session.compaction.ended` confirms the handoff compaction (from its own pending
+slot or from top-level `metadata.source`; `data.model` is not a lossy marker):
 `handoffCompactions` and `lastCompactionAt` grow, `compactions` and the lossy
-limit do not move, and the next `session.context` gets one note with the
-relative path and size. The location comes from a bounded `session.get`; an
-unknown location or a failed lookup keeps the native fallback without guessing.
-No fresh file means a native compaction and the current `maxCompactions`;
-`maxCompactions: 0` disables only the lossy limit. `"native"` restores the
-0.11.1 behaviour. `handoffCompactions` and the baselines are instance-scoped: a
-reload resets them, so an old handoff may become stale and fall back to native
-(fail-closed); on Windows mtime has a 5 s tolerance. If the model window is
+limit do not move, and the sticky hard stop (`budgetStop`, `hardStopWarned`,
+`pendingHardStop`) is cleared — the fresh context continues the same slice in
+the same session (including `hardStopMode: "block"|"handoff"`). The next
+`session.context` gets one in-memory note with the relative path and size; a
+reload loses that one-shot (the host already applied the compaction). The
+location comes from a bounded `session.get`; an unknown location or a failed
+lookup keeps the native fallback without guessing. No fresh file means a native
+compaction and the current `maxCompactions`; `maxCompactions: 0` disables only
+the lossy limit. `"native"` restores the 0.11.1 behaviour. `handoffCompactions`
+and the baselines are instance-scoped: a reload resets them, so an old handoff
+may become stale and fall back to native (fail-closed); on Windows mtime has a
+5 s tolerance. If the model window is
 smaller than 150k tokens, set `promptTokensSoft` below the host auto-compaction
 threshold; otherwise the first compaction may run before a fresh handoff exists
 and fall back to native. The host applying `result` is confirmed by the `@opencode/plugin` 2.0.28 types,
@@ -944,7 +955,11 @@ message snapshots for reload deduplication) are stored per session (document
 `v2`; a `v1` document still loads but marks the output subset `partial`). A
 repeat setup or a
 later process merges the document with max/OR — a reload cannot reset
-`budgetStop` or `sessionOutputStop`, nor double count a repeated message. The snapshot window is bounded:
+`budgetStop` or `sessionOutputStop`, nor double count a repeated message. The
+hard-stop flag triple is the exception: it is stored with `budgetEpoch`; a
+document with a **higher** epoch wins outright (a reset after a confirmed
+handoff compaction survives a reload), equal epochs merge with OR, and an older
+document cannot resurrect a cleared flag. The snapshot window is bounded:
 a redelivery older than the last 64 messages can be counted again after a reload
 (fail-open in the direction of counting). The same document is removed by
 `session.deleted`; a storage error disables persistence with one warning and

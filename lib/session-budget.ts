@@ -33,7 +33,8 @@
  *   same hook looks up a fresh handoff/state checkpoint (bounded read, summary
  *   capped at 20k chars) and writes it as `result.summary`; the host records it
  *   verbatim and skips the model. `session.compaction.ended` credits
- *   `handoffCompactions` without spending the lossy `maxCompactions` budget and
+ *   `handoffCompactions` without spending the lossy `maxCompactions` budget,
+ *   clears the sticky hard stop (a fresh context in the same session) and
  *   queues one context note. A missing/stale checkpoint, an unknown session
  *   location or `"native"` keeps the host's lossy summary;
  * - `tool.execute.after` — cap the model-facing content of configured tools
@@ -542,6 +543,8 @@ interface SessionEventLike {
   readonly id?: unknown
   readonly type?: unknown
   readonly data?: { readonly sessionID?: unknown; readonly info?: unknown }
+  /** Host-side event metadata; a handoff-ended event carries `source: "orch_uni.handoff"`. */
+  readonly metadata?: unknown
   readonly durable?: SessionDurableEnvelopeLike
 }
 
@@ -1000,6 +1003,7 @@ export async function createSessionBudget(
       promptTokensMax: 0,
       samples: [],
       band: 0,
+      budgetEpoch: 0,
       budgetStop: false,
       hardStopWarned: false,
       pendingHardStop: false,
@@ -1449,15 +1453,49 @@ export async function createSessionBudget(
                 } else if (type === "session.compaction.ended") {
                   const key = compactionEventKey(record)
                   if (key !== undefined && !firstSighting(state, key)) continue
+                  const data = asRecord(record.data)
+                  const metadata = asRecord(record.metadata)
+                  // Live 2.5.1 shape: a handoff-ended event carries top-level
+                  // `metadata.source = "orch_uni.handoff"` and no tokens/cost,
+                  // while a native ended event carries tokens/cost and no
+                  // metadata. `data.model` is present on both, so it cannot
+                  // mark a lossy compaction. The event - not only our own
+                  // pending slot - decides: after a reload the pending is gone,
+                  // but the tagged event must still credit the handoff.
+                  const tagged = metadata?.source === "orch_uni.handoff"
+                  const modelRan = data?.tokens !== undefined || data?.cost !== undefined
                   const pendingHandoff = state.handoffCompactionPending
                   state.handoffCompactionPending = undefined
-                  if (pendingHandoff !== undefined) {
+                  if ((pendingHandoff !== undefined || tagged) && !modelRan) {
                     // The summary was the handoff itself: the slice continues in
                     // this session, so the lossy-compaction count and limit stay
                     // untouched. The note is delivered once on the next context.
                     state.handoffCompactions += 1
                     state.lastCompactionAt = Date.now()
-                    state.pendingHandoffNote = pendingHandoff
+                    // A confirmed handoff is a fresh context: clear the sticky
+                    // hard stop so shell/read/execute/MCP work again in this
+                    // same session. The epoch makes the reset survive a reload
+                    // and stops an older persisted document from OR-ing the
+                    // flags back on.
+                    state.budgetEpoch += 1
+                    state.budgetStop = false
+                    state.hardStopWarned = false
+                    state.pendingHardStop = false
+                    const notePath =
+                      pendingHandoff?.path ??
+                      (typeof metadata?.handoff === "string"
+                        ? metadata.handoff
+                        : typeof metadata?.state === "string"
+                          ? metadata.state
+                          : undefined)
+                    state.pendingHandoffNote =
+                      notePath === undefined
+                        ? undefined
+                        : {
+                            path: notePath,
+                            chars: pendingHandoff?.chars ?? 0,
+                            truncated: pendingHandoff?.truncated === true,
+                          }
                     state.tentative = false
                     requestPersist(sessionID)
                     // Fire-and-forget: journaling is fail-open and must not block
@@ -1466,6 +1504,22 @@ export async function createSessionBudget(
                       kind: "compaction",
                       count: state.compactions,
                       handoff: true,
+                    })
+                  } else if (pendingHandoff !== undefined || tagged) {
+                    // Anomaly: a handoff was pending or the event is tagged, but
+                    // the model ran (tokens/cost present), so the host ignored
+                    // the transfer. Count it as a lossy compaction, journal the
+                    // mismatch and queue no handoff note.
+                    state.compactions += 1
+                    state.pendingConfirmed = state.compactions
+                    state.tentative = false
+                    state.lastCompactionAt = Date.now()
+                    requestPersist(sessionID)
+                    void journal?.append(sessionID, {
+                      kind: "compaction",
+                      count: state.compactions,
+                      limitReached: compactionLimitReached(config, state.compactions),
+                      handoffMismatch: true,
                     })
                   } else {
                     state.compactions += 1
@@ -1683,6 +1737,7 @@ export async function createSessionBudget(
                   state.handoffCompactions,
                   state.compactions,
                   config.session.maxCompactions,
+                  handoffPending.truncated,
                 ),
               )
               sessionPart = true

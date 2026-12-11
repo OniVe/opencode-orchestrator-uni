@@ -903,25 +903,37 @@ v0.9: напоминание — единственное действие. `tru
 контекста от этого не падает.
 
 **Handoff-компакция.** `sessionGuard.compactionTransfer` (по умолчанию
-`"handoff"`) — хук `session.compaction` ищет свежий checkpoint в каталоге
-сессии: `docs/planning/handoff-*.md`/`state.md`, затем корень, затем
-`audit-*/handoff-*.md` (не более 32 каталогов). Свежесть:
+`"handoff"`) — хук `session.compaction` ищет свежие `handoff-*.md`/`state.md`
+в `docs/planning`, корне сессии и не более 32 каталогах `audit-*` (правило
+поиска одно для всех трёх мест, `state.md` принимается и в `audit-*`).
+Выбирается **глобально самый свежий** файл по `mtime` среди всех локаций:
+приоритета локаций нет. Свежесть:
 `mtime >= baseline - 5 с`, baseline — время последней подтверждённой
 компакции (`lastCompactionAt`), иначе первого касания (`firstSeenAt`).
-Handoff и state выбираются раздельно; handoff приоритетнее. Файлы читаются
-bounded (не более 200 KB на файл), summary ограничен 20k символов и усекается
-с явным маркером. При находке хук записывает
+Handoff и state выбираются раздельно; handoff приоритетнее. Скан bounded:
+не более 512 `lstat`-проверок и 64 кандидатов на слот; при исчерпании —
+native fallback без угадывания. Файлы читаются bounded (не более 200 KB на
+файл), summary ограничен 20k символов и усекается с явным маркером (note
+называет полный файл). `docs/planning` читается как есть: junction/symlink
+ведёт чтение наружу, read-side containment не гарантируется — workspace
+считается доверенным. При находке хук записывает
 `event.result = { summary, metadata: { source: "orch_uni.handoff", handoff, state? } }`;
 хост применяет summary и пропускает вызов модели. `session.compaction.ended`
-подтверждает такую компакцию: растут `handoffCompactions` и
-`lastCompactionAt`, `compactions` и лимит lossy-компакций не меняются, а
-следующий `session.context` получает один note с относительным путём и
-размером. Локация берётся bounded `session.get`; неизвестна или lookup упал —
-native fallback без угадывания. Нет свежего файла — native-компакция и
-текущий `maxCompactions`; `maxCompactions: 0` отключает только lossy-лимит.
-`"native"` возвращает поведение 0.11.1. `handoffCompactions` и baseline —
-instance-scoped: reload сбрасывает их, поэтому старый handoff может стать
-несвежим и уйти в native (fail-closed); на Windows mtime имеет допуск 5 с.
+подтверждает такую компакцию (по своему pending или по top-level
+`metadata.source`; `data.model` признаком lossy-компакции не является):
+растут `handoffCompactions` и `lastCompactionAt`, `compactions` и лимит
+lossy-компакций не меняются, а sticky hard stop (`budgetStop`,
+`hardStopWarned`, `pendingHardStop`) снимается — свежий контекст продолжает
+тот же срез в той же сессии (включая `hardStopMode: "block"|"handoff"`).
+Следующий `session.context` получает один in-memory note с относительным
+путём и размером; reload теряет этот one-shot (сама компакция уже
+применена хостом). Локация берётся bounded `session.get`; неизвестна или
+lookup упал — native fallback без угадывания. Нет свежего файла —
+native-компакция и текущий `maxCompactions`; `maxCompactions: 0` отключает
+только lossy-лимит. `"native"` возвращает поведение 0.11.1.
+`handoffCompactions` и baseline — instance-scoped: reload сбрасывает их,
+поэтому старый handoff может стать несвежим и уйти в native (fail-closed);
+на Windows mtime имеет допуск 5 с.
 Если окно модели меньше 150k токенов, поставь `promptTokensSoft` ниже порога
 авто-компакции хоста: иначе первая компакция может пройти до появления свежего
 handoff и уйти в native.
@@ -938,7 +950,11 @@ handoff и уйти в native.
 ещё загружается, но помечает output-подмножество `partial`). Повторный setup или следующий
 процесс сливает документ по max/OR — reload не сбрасывает `budgetStop` или
 `sessionOutputStop` и не
-удваивает повторное сообщение. Окно снимков ограничено: повторная доставка
+удваивает повторное сообщение. Исключение — тройка hard-stop флагов: вместе с
+ней хранится `budgetEpoch`; документ с **большим** epoch выигрывает (сброс
+после подтверждённой handoff-компакции переживает reload), равные epoch
+сливаются через OR, документ со старым epoch не воскрешает снятый флаг.
+Окно снимков ограничено: повторная доставка
 старше последних 64 сообщений может пересчитаться после reload (fail-open в
 сторону счёта). `session.deleted` удаляет документ; ошибка хранилища выключает
 персист с одним warning и помечает отчёты `partial`. Это отдельно от журнала
