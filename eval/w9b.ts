@@ -29,7 +29,10 @@ import { existsSync } from "node:fs"
 import { cp, mkdir, readdir, readFile, rm, writeFile } from "node:fs/promises"
 import { homedir } from "node:os"
 import path from "node:path"
+import { checkReport, type JsonSchemaNode, selectReportJson } from "../lib/report-schema"
+import { loadSchemas } from "../lib/tools"
 import { resolveOpencodeBin } from "../tools/opencode-bin"
+import { schemaForRole } from "./derive"
 import { type CaseManifest, type DefectKey, matchDefects, normalizeReport } from "./matcher"
 import { mdTable } from "./report"
 import {
@@ -336,13 +339,35 @@ export function shouldStopForBudget(spentUsd: number, limitUsd: number): boolean
   return spentUsd >= limitUsd
 }
 
+/** `MAJOR` и `BLOCKER` — блокирующие находки; схемы кейсов пока знают только MAJOR. */
+export function isMajorSeverity(value: unknown): boolean {
+  if (typeof value !== "string") return false
+  const severity = value.toUpperCase()
+  return severity === "MAJOR" || severity === "BLOCKER"
+}
+
+/** Число блокирующих находок в сыром массиве findings (baseline и SGR). */
+export function countMajorFindings(items: readonly unknown[]): number {
+  let count = 0
+  for (const item of items) {
+    if (item === null || typeof item !== "object") continue
+    if (isMajorSeverity((item as Record<string, unknown>).severity)) count += 1
+  }
+  return count
+}
+
 export interface ConditionMetrics {
-  recall: number
-  recallMajor: number
+  /** `null` для clean-кейса (defects = []): 0/0 — не 1.0. */
+  recall: number | null
+  recallMajor: number | null
   costUsd: number
   durationMs: number
   valid: boolean
   findings: number
+  /** Только MAJOR/BLOCKER; `null`, если severity не удалось установить. */
+  findingsMajor: number | null
+  /** Главная метрика clean-кейса; `null` для defect-кейса или неизвестного severity. */
+  falsePositives: number | null
   filesModified: boolean
 }
 
@@ -351,6 +376,7 @@ export interface KitRoleRun {
   readonly costUsd: number | null
   readonly durationMs: number
   readonly findings: number
+  readonly findingsMajor?: number | null
   readonly matched: readonly string[]
   readonly missed?: readonly string[]
   readonly filesModified?: boolean
@@ -366,14 +392,16 @@ function round2(value: number): number {
   return Math.round(value * 100) / 100
 }
 
-function ratio(hit: number, total: number): number {
-  return total === 0 ? 1 : round2(hit / total)
+/** 0/0 — N/A (`null`), а не идеальный recall. */
+function ratio(hit: number, total: number): number | null {
+  return total === 0 ? null : round2(hit / total)
 }
 
 /**
  * Объединение ролей одной ячейки kit: находка засчитана, если её нашла любая
  * роль; recall/recallMajor считаются по объединению, cost/duration/findings —
- * суммы, valid — все роли валидны.
+ * суммы, valid — все роли валидны. Для clean-кейса recall = null, а
+ * falsePositives = findingsMajor (сумма MAJOR/BLOCKER).
  */
 export function unionKitRuns(runs: readonly KitRoleRun[], defects: readonly DefectKey[]): UnionMetrics {
   const matchedSet = new Set<string>()
@@ -383,6 +411,11 @@ export function unionKitRuns(runs: readonly KitRoleRun[], defects: readonly Defe
   const matched = ids.filter((id) => matchedSet.has(id))
   const missed = ids.filter((id) => !matchedSet.has(id))
   const matchedMajor = matched.filter((id) => majorIds.includes(id))
+  const majorCounts = runs.map((run) => run.findingsMajor)
+  const findingsMajor =
+    runs.length > 0 && majorCounts.every((value): value is number => typeof value === "number")
+      ? majorCounts.reduce((sum, value) => sum + value, 0)
+      : null
   return {
     recall: ratio(matched.length, ids.length),
     recallMajor: ratio(matchedMajor.length, majorIds.length),
@@ -390,6 +423,8 @@ export function unionKitRuns(runs: readonly KitRoleRun[], defects: readonly Defe
     durationMs: runs.reduce((sum, run) => sum + run.durationMs, 0),
     valid: runs.length > 0 && runs.every((run) => run.reportValid),
     findings: runs.reduce((sum, run) => sum + run.findings, 0),
+    findingsMajor,
+    falsePositives: defects.length === 0 ? findingsMajor : null,
     filesModified: runs.some((run) => run.filesModified === true),
     matched,
     missed,
@@ -398,8 +433,10 @@ export function unionKitRuns(runs: readonly KitRoleRun[], defects: readonly Defe
 }
 
 export interface MetricsDelta {
-  recall: number
-  recallMajor: number
+  recall: number | null
+  recallMajor: number | null
+  findingsMajor: number | null
+  falsePositives: number | null
   costUsd: number
   durationMs: number
   findings: number
@@ -407,17 +444,57 @@ export interface MetricsDelta {
   filesModified: number
 }
 
-/** Дельта kit − baseline; без одной из сторон дельты нет. */
+function nullableDelta(left: number | null, right: number | null): number | null {
+  return left === null || right === null ? null : left - right
+}
+
+/** Дельта kit − baseline; без одной из сторон (или с N/A) дельты нет. */
 export function compareMetrics(kit: ConditionMetrics | null, baseline: ConditionMetrics | null): MetricsDelta | null {
   if (kit === null || baseline === null) return null
   return {
-    recall: kit.recall - baseline.recall,
-    recallMajor: kit.recallMajor - baseline.recallMajor,
+    recall: nullableDelta(kit.recall, baseline.recall),
+    recallMajor: nullableDelta(kit.recallMajor, baseline.recallMajor),
+    findingsMajor: nullableDelta(kit.findingsMajor, baseline.findingsMajor),
+    falsePositives: nullableDelta(kit.falsePositives, baseline.falsePositives),
     costUsd: kit.costUsd - baseline.costUsd,
     durationMs: kit.durationMs - baseline.durationMs,
     findings: kit.findings - baseline.findings,
     valid: (kit.valid ? 1 : 0) - (baseline.valid ? 1 : 0),
     filesModified: (kit.filesModified ? 1 : 0) - (baseline.filesModified ? 1 : 0),
+  }
+}
+
+export interface ReportMajorFindings {
+  findingsMajor: number | null
+  valid: boolean
+  error: string | null
+}
+
+/**
+ * MAJOR/BLOCKER-находки kit-отчёта: только после `checkReport` (штатная схема
+ * роли), затем `selectReportJson`; не regex по тексту. Невалидный/битый отчёт —
+ * `findingsMajor: null` и явная ошибка.
+ */
+export function majorFindingsFromReport(
+  reportText: string,
+  role: string,
+  schemas: ReadonlyMap<string, JsonSchemaNode>,
+): ReportMajorFindings {
+  const validation = checkReport(reportText, { schemas, expectedSchema: schemaForRole(role) })
+  if (!validation.valid) {
+    return { findingsMajor: null, valid: false, error: validation.code ?? "invalid report" }
+  }
+  const selected = selectReportJson(reportText)
+  if (!selected.ok) return { findingsMajor: null, valid: false, error: selected.code }
+  const value = selected.value
+  if (value === null || typeof value !== "object" || Array.isArray(value)) {
+    return { findingsMajor: null, valid: false, error: "report is not an object" }
+  }
+  const findings = (value as Record<string, unknown>).findings
+  return {
+    findingsMajor: countMajorFindings(Array.isArray(findings) ? findings : []),
+    valid: true,
+    error: null,
   }
 }
 
@@ -553,6 +630,7 @@ interface BaselineRecord {
   repeat: number
   model: string
   agent: "build"
+  clean: boolean
   sandbox: string
   sessionID: string | null
   startedAt: string
@@ -564,6 +642,9 @@ interface BaselineRecord {
   reportValid: boolean
   findingsParsed: boolean
   findings: W9bFinding[]
+  findingsMajor: number | null
+  findingsMajorValid: boolean
+  falsePositives: number | null
   recall: number
   recallMajor: number
   matched: string[]
@@ -597,6 +678,7 @@ async function runBaselineCell(input: BaselineCellInput): Promise<BaselineRecord
     repeat,
     model,
     agent: "build",
+    clean: manifest.defects.length === 0,
     sandbox,
     sessionID: null,
     startedAt: new Date().toISOString(),
@@ -608,6 +690,9 @@ async function runBaselineCell(input: BaselineCellInput): Promise<BaselineRecord
     reportValid: false,
     findingsParsed: false,
     findings: [],
+    findingsMajor: null,
+    findingsMajorValid: false,
+    falsePositives: null,
     recall: 0,
     recallMajor: 0,
     matched: [],
@@ -653,6 +738,9 @@ async function runBaselineCell(input: BaselineCellInput): Promise<BaselineRecord
     const found = extractFindings(parsed.text)
     record.findingsParsed = found.findingsParsed
     record.findings = found.findings
+    record.findingsMajor = found.findingsParsed ? countMajorFindings(found.findings) : null
+    record.findingsMajorValid = found.findingsParsed
+    record.falsePositives = record.clean ? record.findingsMajor : null
     const match = matchDefects(normalizeReport(parsed.text), manifest.defects)
     record.recall = match.recall
     record.recallMajor = match.recallMajor
@@ -742,6 +830,9 @@ interface KitRecord {
   costUsd: number | null
   durationMs: number
   findings: number
+  findingsMajor: number | null
+  findingsMajorValid: boolean
+  severityError: string | null
   matched: string[]
   missed: string[]
   sandbox: string | null
@@ -768,6 +859,9 @@ function extractKitRuns(runJson: Record<string, unknown>): KitRecord[] {
       costUsd: typeof run.costUsd === "number" ? run.costUsd : null,
       durationMs: typeof run.durationMs === "number" ? run.durationMs : 0,
       findings: typeof run.findings === "number" ? run.findings : 0,
+      findingsMajor: null,
+      findingsMajorValid: false,
+      severityError: null,
       matched: stringArray(run.matched),
       missed: stringArray(run.missed),
       sandbox: typeof run.sandbox === "string" ? run.sandbox : null,
@@ -792,6 +886,7 @@ function kitCellMetrics(
       costUsd: record.costUsd,
       durationMs: record.durationMs,
       findings: record.findings,
+      findingsMajor: record.findingsMajor,
       matched: record.matched,
       missed: record.missed,
       filesModified: record.filesModified,
@@ -799,6 +894,7 @@ function kitCellMetrics(
     manifest.defects,
   )
   const complete = ROLES.every((role) => roles.includes(role))
+  const findingsMajor = complete ? union.findingsMajor : null
   return {
     recall: union.recall,
     recallMajor: union.recallMajor,
@@ -806,18 +902,22 @@ function kitCellMetrics(
     durationMs: union.durationMs,
     valid: complete && union.valid,
     findings: union.findings,
+    findingsMajor,
+    falsePositives: manifest.defects.length === 0 ? findingsMajor : null,
     filesModified: union.filesModified,
   }
 }
 
 function baselineMetrics(record: BaselineRecord): ConditionMetrics {
   return {
-    recall: record.recall,
-    recallMajor: record.recallMajor,
+    recall: record.clean ? null : record.recall,
+    recallMajor: record.clean ? null : record.recallMajor,
     costUsd: record.costUsd ?? 0,
     durationMs: record.durationMs,
     valid: record.reportValid,
     findings: record.findings.length,
+    findingsMajor: record.findingsMajor,
+    falsePositives: record.clean ? record.findingsMajor : null,
     filesModified: record.filesModified,
   }
 }
@@ -829,18 +929,26 @@ function baselineMetrics(record: BaselineRecord): ConditionMetrics {
 export interface ComparisonRow {
   case: string
   repeat: number
+  /** `manifest.defects.length === 0`: recall N/A, главная метрика — falsePositives. */
+  clean: boolean
   kit: ConditionMetrics | null
   baseline: ConditionMetrics | null
   delta: MetricsDelta | null
 }
 
-interface SideTotals {
+export interface SideTotals {
   cells: number
+  /** Defect-клетки с определенным recall — база среднего recall. */
+  recallCells: number
+  /** Clean-клетки с определенным FP — база среднего falsePositives. */
+  falsePositiveCells: number
   costUsd: number
   durationMs: number
   findings: number
-  recall: number
-  recallMajor: number
+  findingsMajor: number | null
+  recall: number | null
+  recallMajor: number | null
+  falsePositives: number | null
   validCells: number
   modifiedCells: number
 }
@@ -853,25 +961,55 @@ function mean(values: readonly number[]): number {
   return values.length === 0 ? 0 : values.reduce((sum, value) => sum + value, 0) / values.length
 }
 
-function summarizeRows(rows: readonly ComparisonRow[], side: "kit" | "baseline"): SideTotals {
-  const metrics = rows.map((row) => row[side]).filter((value): value is ConditionMetrics => value !== null)
+const meanOrNull = (values: readonly number[]): number | null => (values.length === 0 ? null : round4(mean(values)))
+
+/**
+ * Средние recall — только по defect-кейсам, средние FP — только по clean;
+ * `null`-метрики N/A в знаменатель не входят (clean recall и defect FP).
+ */
+export function summarizeRows(rows: readonly ComparisonRow[], side: "kit" | "baseline"): SideTotals {
+  const cells = rows
+    .map((row) => ({ clean: row.clean, metrics: row[side] }))
+    .filter((cell): cell is { clean: boolean; metrics: ConditionMetrics } => cell.metrics !== null)
+  const recalls = cells
+    .filter((cell) => !cell.clean)
+    .map((cell) => cell.metrics.recall)
+    .filter((value): value is number => value !== null)
+  const recallsMajor = cells
+    .filter((cell) => !cell.clean)
+    .map((cell) => cell.metrics.recallMajor)
+    .filter((value): value is number => value !== null)
+  const falsePositives = cells
+    .filter((cell) => cell.clean)
+    .map((cell) => cell.metrics.falsePositives)
+    .filter((value): value is number => value !== null)
+  const majorCounts = cells.map((cell) => cell.metrics.findingsMajor)
   return {
-    cells: metrics.length,
-    costUsd: round4(metrics.reduce((sum, value) => sum + value.costUsd, 0)),
-    durationMs: metrics.reduce((sum, value) => sum + value.durationMs, 0),
-    findings: metrics.reduce((sum, value) => sum + value.findings, 0),
-    recall: round4(mean(metrics.map((value) => value.recall))),
-    recallMajor: round4(mean(metrics.map((value) => value.recallMajor))),
-    validCells: metrics.filter((value) => value.valid).length,
-    modifiedCells: metrics.filter((value) => value.filesModified).length,
+    cells: cells.length,
+    recallCells: recalls.length,
+    falsePositiveCells: falsePositives.length,
+    costUsd: round4(cells.reduce((sum, cell) => sum + cell.metrics.costUsd, 0)),
+    durationMs: cells.reduce((sum, cell) => sum + cell.metrics.durationMs, 0),
+    findings: cells.reduce((sum, cell) => sum + cell.metrics.findings, 0),
+    findingsMajor:
+      cells.length > 0 && majorCounts.every((value): value is number => typeof value === "number")
+        ? majorCounts.reduce((sum, value) => sum + value, 0)
+        : null,
+    recall: meanOrNull(recalls),
+    recallMajor: meanOrNull(recallsMajor),
+    falsePositives: meanOrNull(falsePositives),
+    validCells: cells.filter((cell) => cell.metrics.valid).length,
+    modifiedCells: cells.filter((cell) => cell.metrics.filesModified).length,
   }
 }
 
-function totalsDelta(kit: SideTotals, baseline: SideTotals): Record<string, number> | null {
+function totalsDelta(kit: SideTotals, baseline: SideTotals): Record<string, number | null> | null {
   if (kit.cells === 0 || baseline.cells === 0) return null
   return {
-    recall: round4(kit.recall - baseline.recall),
-    recallMajor: round4(kit.recallMajor - baseline.recallMajor),
+    recall: nullableDelta(kit.recall, baseline.recall),
+    recallMajor: nullableDelta(kit.recallMajor, baseline.recallMajor),
+    findingsMajor: nullableDelta(kit.findingsMajor, baseline.findingsMajor),
+    falsePositives: nullableDelta(kit.falsePositives, baseline.falsePositives),
     costUsd: round4(kit.costUsd - baseline.costUsd),
     durationMs: kit.durationMs - baseline.durationMs,
     findings: kit.findings - baseline.findings,
@@ -927,46 +1065,56 @@ function renderW9bReport(summary: {
       [
         "кейс",
         "повтор",
+        "clean",
         "kit recall",
         "base recall",
         "Δ recall",
         "kit MAJOR",
         "base MAJOR",
         "Δ MAJOR",
-        "kit valid",
-        "base valid",
+        "kit FP",
+        "base FP",
+        "Δ FP",
+        "kit findings",
+        "base findings",
+        "kit findingsMajor",
+        "base findingsMajor",
         "kit cost",
         "base cost",
         "Δ cost",
         "kit время",
         "base время",
         "Δ время",
-        "kit findings",
-        "base findings",
-        "Δ findings",
+        "kit valid",
+        "base valid",
         "kit изменены",
         "base изменены",
       ],
       summary.rows.map((row) => [
         row.case,
         String(row.repeat),
+        row.clean ? "да" : "нет",
         fmt(row.kit?.recall ?? null, 2),
         fmt(row.baseline?.recall ?? null, 2),
         fmtSigned(row.delta?.recall ?? null, 2),
         fmt(row.kit?.recallMajor ?? null, 2),
         fmt(row.baseline?.recallMajor ?? null, 2),
         fmtSigned(row.delta?.recallMajor ?? null, 2),
-        yesNo(row.kit?.valid ?? null),
-        yesNo(row.baseline?.valid ?? null),
+        fmt(row.kit?.falsePositives ?? null, 0),
+        fmt(row.baseline?.falsePositives ?? null, 0),
+        fmtSigned(row.delta?.falsePositives ?? null, 0),
+        fmt(row.kit?.findings ?? null, 0),
+        fmt(row.baseline?.findings ?? null, 0),
+        fmt(row.kit?.findingsMajor ?? null, 0),
+        fmt(row.baseline?.findingsMajor ?? null, 0),
         fmt(row.kit?.costUsd ?? null, 4),
         fmt(row.baseline?.costUsd ?? null, 4),
         fmtSigned(row.delta?.costUsd ?? null, 4, "$"),
         fmt(row.kit === null ? null : row.kit.durationMs / 1000, 0),
         fmt(row.baseline === null ? null : row.baseline.durationMs / 1000, 0),
         fmtSigned(row.delta === null ? null : row.delta.durationMs / 1000, 0),
-        fmt(row.kit?.findings ?? null, 0),
-        fmt(row.baseline?.findings ?? null, 0),
-        fmtSigned(row.delta?.findings ?? null, 0),
+        yesNo(row.kit?.valid ?? null),
+        yesNo(row.baseline?.valid ?? null),
         yesNo(row.kit?.filesModified ?? null),
         yesNo(row.baseline?.filesModified ?? null),
       ]),
@@ -974,16 +1122,21 @@ function renderW9bReport(summary: {
     "",
     "## Итоги",
     "",
-    `- recall: kit ${summary.kitTotals.recall.toFixed(2)} vs baseline ${summary.baselineTotals.recall.toFixed(2)} (Δ ${fmtSigned(summary.kitTotals.recall - summary.baselineTotals.recall, 2)})`,
-    `- recall MAJOR: kit ${summary.kitTotals.recallMajor.toFixed(2)} vs baseline ${summary.baselineTotals.recallMajor.toFixed(2)} (Δ ${fmtSigned(summary.kitTotals.recallMajor - summary.baselineTotals.recallMajor, 2)})`,
+    `- recall (defect-кейсы, ${summary.kitTotals.recallCells}/${summary.kitTotals.cells}): kit ${fmt(summary.kitTotals.recall, 2)} vs baseline ${fmt(summary.baselineTotals.recall, 2)} (Δ ${fmtSigned(nullableDelta(summary.kitTotals.recall, summary.baselineTotals.recall), 2)})`,
+    `- recall MAJOR (defect-кейсы): kit ${fmt(summary.kitTotals.recallMajor, 2)} vs baseline ${fmt(summary.baselineTotals.recallMajor, 2)} (Δ ${fmtSigned(nullableDelta(summary.kitTotals.recallMajor, summary.baselineTotals.recallMajor), 2)})`,
+    `- false positives (clean-кейсы, MAJOR/BLOCKER, ${summary.kitTotals.falsePositiveCells}/${summary.kitTotals.cells}): kit ${fmt(summary.kitTotals.falsePositives, 2)} vs baseline ${fmt(summary.baselineTotals.falsePositives, 2)} (Δ ${fmtSigned(nullableDelta(summary.kitTotals.falsePositives, summary.baselineTotals.falsePositives), 2)})`,
+    `- findings: kit ${summary.kitTotals.findings} vs baseline ${summary.baselineTotals.findings} (Δ ${fmtSigned(summary.kitTotals.findings - summary.baselineTotals.findings, 0)})`,
+    `- findingsMajor (MAJOR/BLOCKER, сумма): kit ${fmt(summary.kitTotals.findingsMajor, 0)} vs baseline ${fmt(summary.baselineTotals.findingsMajor, 0)} (Δ ${fmtSigned(nullableDelta(summary.kitTotals.findingsMajor, summary.baselineTotals.findingsMajor), 0)})`,
     `- cost: kit $${summary.kitTotals.costUsd.toFixed(4)} vs baseline $${summary.baselineTotals.costUsd.toFixed(4)} (Δ ${fmtSigned(summary.kitTotals.costUsd - summary.baselineTotals.costUsd, 4, "$")})`,
     `- время: kit ${Math.round(summary.kitTotals.durationMs / 1000)}s vs baseline ${Math.round(summary.baselineTotals.durationMs / 1000)}s (Δ ${fmtSigned((summary.kitTotals.durationMs - summary.baselineTotals.durationMs) / 1000, 0)}s)`,
-    `- findings: kit ${summary.kitTotals.findings} vs baseline ${summary.baselineTotals.findings} (Δ ${fmtSigned(summary.kitTotals.findings - summary.baselineTotals.findings, 0)})`,
     `- valid: kit ${summary.kitTotals.validCells}/${summary.kitTotals.cells} vs baseline ${summary.baselineTotals.validCells}/${summary.baselineTotals.cells}`,
     `- filesModified: kit ${summary.kitTotals.modifiedCells} vs baseline ${summary.baselineTotals.modifiedCells}`,
     "",
     "Метрики: recall/recall MAJOR — объединение находок ролей kit (`empiric` + `invariant`) против ключа кейса;",
-    "baseline — один агент `build` без плагина. `filesModified` — sha256 файлов кейса после прогона.",
+    "baseline — один агент `build` без плагина. `clean` — `manifest.defects = []`: recall не определён (`—`),",
+    "главная метрика clean-кейса — `falsePositives` = число findings с severity MAJOR/BLOCKER (baseline — из JSON-блока,",
+    "kit — из SGR-отчётов после `checkReport`). Для defect-кейсов FP не считается (`—`). `findings` — все находки,",
+    "`findingsMajor` — только MAJOR/BLOCKER; `filesModified` — sha256 файлов кейса после прогона.",
     "",
   ]
   return lines.join("\n")
@@ -1062,14 +1215,27 @@ async function main(): Promise<void> {
   if (options.conditions.has("kit")) {
     kit = await runKit(options, caseIds, tag)
     kitRecords = extractKitRuns(kit.runJson)
+    const schemas = await loadSchemas()
     const totals = kit.runJson.totals as Record<string, unknown> | undefined
     kitSpent =
       typeof totals?.costUsd === "number"
         ? totals.costUsd
         : kitRecords.reduce((sum, record) => sum + (record.costUsd ?? 0), 0)
     if (totals?.budgetExceeded === true || shouldStopForBudget(kitSpent, options.limitUsd)) budgetExceeded = true
-    // Kit-песочницы остаются на диске: проверяем read-only постфактум.
     for (const record of kitRecords) {
+      // SGR-отчёт роли: severity считает схема, не regex по тексту.
+      const reportFile = path.join(kit.resultsDir, `${record.case}.${record.role}.r${record.repeat}.md`)
+      if (!record.reportValid) {
+        record.severityError = "report invalid (run.json)"
+      } else if (!existsSync(reportFile)) {
+        record.severityError = `report not found: ${path.basename(reportFile)}`
+      } else {
+        const major = majorFindingsFromReport(await readFile(reportFile, "utf8"), record.role, schemas)
+        record.findingsMajor = major.findingsMajor
+        record.findingsMajorValid = major.findingsMajor !== null
+        record.severityError = major.error
+      }
+      // Kit-песочницы остаются на диске: проверяем read-only постфактум.
       const manifest = manifests.get(record.case)
       if (manifest && record.sandbox && existsSync(record.sandbox)) {
         record.filesModified = await manifestFilesModified(record.sandbox, manifest)
@@ -1114,8 +1280,10 @@ async function main(): Promise<void> {
         baselineSpent += record.costUsd ?? 0
         console.log(
           `  session=${record.sessionID ?? "?"} exit=${record.exitCode} ${record.timedOut ? "TIMEOUT " : ""}` +
-            `valid=${record.reportValid} recall=${record.recall} major=${record.recallMajor} ` +
-            `findings=${record.findings.length} modified=${record.filesModified} ` +
+            `valid=${record.reportValid} recall=${record.clean ? "n/a" : record.recall} ` +
+            `major=${record.clean ? "n/a" : record.recallMajor} ` +
+            `findings=${record.findings.length} MAJOR/BLOCKER=${record.findingsMajor ?? "?"} ` +
+            `modified=${record.filesModified} ` +
             `cost=${record.costUsd === null ? "?" : `$${record.costUsd.toFixed(4)}`} ${Math.round(record.durationMs / 1000)}s`,
         )
         if (record.error) console.warn(`  ошибка: ${record.error}`)
@@ -1135,7 +1303,14 @@ async function main(): Promise<void> {
       const kitMetrics = options.conditions.has("kit") ? kitCellMetrics(kitRecords, caseId, repeat, manifest) : null
       const baselineRecord = baselineRecords.find((record) => record.case === caseId && record.repeat === repeat)
       const baseline = baselineRecord ? baselineMetrics(baselineRecord) : null
-      rows.push({ case: caseId, repeat, kit: kitMetrics, baseline, delta: compareMetrics(kitMetrics, baseline) })
+      rows.push({
+        case: caseId,
+        repeat,
+        clean: manifest.defects.length === 0,
+        kit: kitMetrics,
+        baseline,
+        delta: compareMetrics(kitMetrics, baseline),
+      })
     }
   }
 
@@ -1147,7 +1322,7 @@ async function main(): Promise<void> {
   const kitProvenance = kit?.runJson.provenance as Record<string, unknown> | undefined
   const comparison = {
     harness: "eval/w9b.ts",
-    version: 1,
+    version: 2,
     tag,
     timestamp: ts,
     startedAt,
@@ -1155,6 +1330,7 @@ async function main(): Promise<void> {
     model: options.model,
     locale: options.locale,
     cases: caseIds,
+    cleanCases: caseIds.filter((caseId) => manifests.get(caseId)!.defects.length === 0),
     repeats: options.repeats,
     conditions,
     limitUsd: options.limitUsd,
@@ -1217,9 +1393,13 @@ async function main(): Promise<void> {
       [
         "кейс",
         "повтор",
+        "clean",
         "kit recall",
         "base recall",
         "Δ recall",
+        "kit FP",
+        "base FP",
+        "Δ FP",
         "kit MAJOR",
         "base MAJOR",
         "Δ cost",
@@ -1229,9 +1409,13 @@ async function main(): Promise<void> {
       rows.map((row) => [
         row.case,
         String(row.repeat),
+        row.clean ? "да" : "нет",
         fmt(row.kit?.recall ?? null, 2),
         fmt(row.baseline?.recall ?? null, 2),
         fmtSigned(row.delta?.recall ?? null, 2),
+        fmt(row.kit?.falsePositives ?? null, 0),
+        fmt(row.baseline?.falsePositives ?? null, 0),
+        fmtSigned(row.delta?.falsePositives ?? null, 0),
         fmt(row.kit?.recallMajor ?? null, 2),
         fmt(row.baseline?.recallMajor ?? null, 2),
         fmtSigned(row.delta?.costUsd ?? null, 4, "$"),

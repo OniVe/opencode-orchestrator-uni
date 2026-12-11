@@ -326,11 +326,25 @@ C1 **kit** — `eval/run.ts` (роли `empiric` + `invariant`) в subprocess; C
 тот же `case.md`, но финальный абзац контракта отчёта заменён на markdown +
 JSON-блок находок. Recall считается общим `matchDefects` по полному тексту,
 стоимость/токены — readonly-запросом к `session_v2`. Итог:
-`eval/results/w9b-<ts>/comparison.json` и `report.md` (таблица по кейсам с
-дельтами kit − baseline).
+`eval/results/w9b-<ts>/comparison.json` (версия 2) и `report.md` (таблица по
+кейсам с дельтами kit − baseline).
+
+**Clean-кейсы** (`manifest.defects = []`, «чистые двойники» с исправленными
+дефектами) измеряют H3 — false positives, а не полноту. Для них
+`recall`/`recallMajor = null` (N/A; прежняя формула 0/0 давала ложный 1.0),
+`falsePositives = findingsMajor` — число находок с severity `MAJOR` (и
+`BLOCKER`, если схема его допускает). `findings` — общее число находок;
+`findingsMajor` для baseline берётся из JSON-блока отчёта, для kit — из
+SGR-отчётов `<case>.<role>.rN.md` после `checkReport`/`selectReportJson`
+(невалидный отчёт — `findingsMajor: null` и `severityError`). Средние recall
+считаются только по defect-кейсам, средние FP — только по clean; в
+`comparison.json` у метрик есть `recallCells`/`falsePositiveCells` — знаменатели
+соответствующих средних. В `report.md` clean-строки показывают recall `—` и
+FP-колонки.
 
 ```bash
 bun eval/w9b.ts --dry --cases merge-intervals --conditions both
+bun eval/w9b.ts --cases merge-intervals-clean --tag w9b-clean
 bun eval/w9b.ts --cases merge-intervals --repeats 2 --tag pilot
 bun eval/w9b.ts --cases all --model deepseek/deepseek-flash --limit-usd 2.00
 ```
