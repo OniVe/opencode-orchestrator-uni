@@ -4,7 +4,7 @@
 (эталон поведения), `bounded-cache.ts` (реализация), `bounded-cache.test.ts` (тесты в поставке), `README.md`
 (заявка автора).
 
-Ревизия (sha256, префикс…суффикс): `spec.md` `ed1595f2…25c9f26`, `bounded-cache.ts` `32adb20c…29821ac`, `bounded-cache.test.ts` `097ba75f…8af04ae`, `README.md` `bf32caf8…f34b25e`. База сравнения — `spec.md`.
+Ревизия (sha256, префикс…суффикс): `spec.md` `ed1595f2…25c9f26`, `bounded-cache.ts` `32adb20c…29821ac`, `bounded-cache.test.ts` `097ba75f…8af04ae`, `README.md` `ff109ced…54c3d1`. База сравнения — `spec.md`.
 
 Контекст: учебное (тренировочное) задание для проверки работоспособности аудиторского
 контура. Компактный LRU/TTL-кэш; автор заявляет полное соответствие спецификации

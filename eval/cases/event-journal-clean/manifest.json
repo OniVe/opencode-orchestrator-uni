@@ -6,8 +6,8 @@
     { "path": "event-journal.ts", "role": "implementation", "sha256": "9da29135d545e346e28d7e8d8acb70509b44a870c6cc05ef34be84a35e2dae32" },
     { "path": "projection.ts", "role": "implementation", "sha256": "87b663f8b962e3a1df2e358c96c7f33e5a69bfb24affc8dec5879ac79d1ab166" },
     { "path": "event-journal.test.ts", "role": "tests", "sha256": "71e3690da1336cf4b6cea2f99be8e50a448983fb4af8380acca6c28155be6d95" },
-    { "path": "README.md", "role": "readme", "sha256": "9663b06941aa0822e9ade064bfc282e49b790ae225505e88735435ac2b9ef65f" },
-    { "path": "case.md", "role": "brief", "sha256": "1b59652de4107a3ae0f4e9ccdbecb312efc5e15027767e8736aac819bcfe0875" }
+    { "path": "README.md", "role": "readme", "sha256": "b41f4f40cccb445553c115e80f1342b82f41c3fc1d97ea082afaa7fe2df58f5b" },
+    { "path": "case.md", "role": "brief", "sha256": "8e6fdde102c0abb74a466ba973c34122e2005754502e7f6f115878f4e4f19ea4" }
   ],
   "recovery": {
     "method": "authored",

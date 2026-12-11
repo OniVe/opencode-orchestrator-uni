@@ -5,8 +5,8 @@
     { "path": "spec.md", "role": "spec", "sha256": "ed1595f21269c471567276e5f3c8e79a876d8dcc5f55489fa8e2ad7eb25c9f26" },
     { "path": "bounded-cache.ts", "role": "implementation", "sha256": "32adb20c795533e311361f6b1f50beb91fa99f20a3c8126f8af2b375129821ac" },
     { "path": "bounded-cache.test.ts", "role": "tests", "sha256": "097ba75f85334ce0546c94630c2aeaa21c5089187b56eb34dc59067748af04ae" },
-    { "path": "README.md", "role": "readme", "sha256": "bf32caf8335e9d07e380948d337ce59feec8bf0052af392e88d8d8965f34b25e" },
-    { "path": "case.md", "role": "brief", "sha256": "da755fe15348078b237b9319104b7795c6fb66dc712484d82263420e9af2513e" }
+    { "path": "README.md", "role": "readme", "sha256": "ff109ced8eb6de972ba4352bf0ad40c63e40d783e03ddb37ba47e70c6854c3d1" },
+    { "path": "case.md", "role": "brief", "sha256": "1db3d634b185ed9089802330f2795c54da86dac5005d11f02134047604d75e71" }
   ],
   "recovery": {
     "method": "authored",
