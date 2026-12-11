@@ -3,7 +3,7 @@
 - Дата: 2026-12-09
 - База: `324de05` (= tag `v0.10.0`), npm latest `0.10.0`
 - Основание: критический разбор проекта (сессия 2026-12-09)
-- Статус: W1–W9a, W8a–W8b-4, W6b external oracle и audit-loop реализованы; финальная пара `empiric ∥ invariant` — `ready` без MAJOR. PR #6/#7 merged, релизы `v0.11.0`/`v0.11.1` опубликованы (npm latest 0.11.1), `docs/planning` вне npm. Остаются W8c (runtime hooks), W9b benchmark, live CI auth и macOS (см. `docs/planning/handoff-2026-12-09.md`)
+- Статус: W1–W9a, W8a–W8b-4, W6b external oracle, audit-loop и **W9b benchmark** выполнены. PR #6/#7 merged, релизы `v0.11.0`/`v0.11.1` опубликованы; main — `0.12.0` (PR #9, handoff compaction). W9b: flash Δ recall +11.8 п.п. (CI 2.8–21.5) при 6.11× cost; v4-pro не подтверждён (CI включает 0); рекомендация D1 — личный/нишевый kit. Публикация W9b ждёт решения владельца. Остаются W8c, live CI auth, macOS (см. `docs/planning/handoff-2026-12-09.md`, `docs/planning/benchmark-2026-12-11.md`)
 
 ## 1. Цель
 
@@ -263,9 +263,10 @@ bun -e 'import {decideEdit} from "./lib/write-guard.ts"; console.log(decideEdit(
 
 - [ ] новый пользователь проходит пример аудита < 10 минут;
 - [ ] README-обещания подтверждены тестами/eval;
-- [ ] benchmark воспроизводим и опубликован;
-- [ ] prereg закоммичен до прогона; raw data, CI и effect size опубликованы;
-- [ ] решение D1 зафиксировано.
+- [x] benchmark воспроизводим локально (prereg + analyzer + 39 comparison.json);
+- [ ] benchmark опубликован (push/PR/merge ждёт решения владельца);
+- [x] prereg закоммичен до прогона; CI и effect size — в `benchmark-2026-12-11.md`; raw data локально (gitignored);
+- [x] решение D1 зафиксировано: рекомендация — личный/нишевый audit kit, не общий продукт.
 
 ## 7. Порядок и зависимости
 
