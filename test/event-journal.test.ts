@@ -66,6 +66,17 @@ describe("event journal persistence", () => {
     expect(snapshot.events[1]).toMatchObject({ kind: "compaction", count: 1, limitReached: true })
   })
 
+  test("a handoff compaction event keeps the boolean flag", async () => {
+    const storage = memoryStorage()
+    const journal = new EventJournal(storage)
+    await journal.append("ses_handoff", { kind: "compaction", count: 0, handoff: true })
+    await journal.flush()
+    const snapshot = await journal.read("ses_handoff")
+    expect(snapshot.events).toHaveLength(1)
+    expect(snapshot.events[0]).toMatchObject({ kind: "compaction", count: 0, handoff: true })
+    expect(snapshot.events[0]).not.toHaveProperty("limitReached")
+  })
+
   test("the ring drops old events but keeps the all-time counts", async () => {
     const storage = memoryStorage()
     const journal = new EventJournal(storage, { enabled: true, maxEvents: 2 })

@@ -105,6 +105,8 @@ export type JournalEventInput =
       readonly count: number
       readonly limitReached?: boolean
       readonly failed?: boolean
+      /** The summary was a handoff checkpoint, not a lossy model paraphrase. */
+      readonly handoff?: boolean
     }
   | {
       readonly kind: "command"
@@ -213,12 +215,14 @@ export function sanitizeEvent(input: unknown, at: number = Date.now()): JournalE
       if (!isCount(count)) return undefined
       const limitReached = record?.limitReached
       const failed = record?.failed
+      const handoff = record?.handoff
       return {
         kind: "compaction",
         at: timestamp,
         count,
         ...(typeof limitReached === "boolean" ? { limitReached } : {}),
         ...(typeof failed === "boolean" ? { failed } : {}),
+        ...(typeof handoff === "boolean" ? { handoff } : {}),
       }
     }
     case "command": {

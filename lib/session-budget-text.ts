@@ -24,10 +24,16 @@ export function hardStopText(
   hardPromptTokens: number,
   mode: HardStopMode = "note",
   enforced = false,
+  transfer = false,
 ): string {
   const threshold = formatThreshold(hardPromptTokens)
-  const closing =
-    mode === "handoff"
+  const closing = transfer
+    ? locale === "ru"
+      ? `${mode === "handoff" ? "Закрой срез сейчас" : "Останови сбор"}: запиши handoff/state; ` +
+        "следующая компакция перенесёт свежий файл в эту же сессию; не начинай новые циклы сбора."
+      : `${mode === "handoff" ? "Close the slice now" : "Stop collecting"}: write handoff/state; ` +
+        "the next compaction will transfer the fresh checkpoint into this same session; do not start new collection cycles."
+    : mode === "handoff"
       ? locale === "ru"
         ? "Закрой срез сейчас: handoff/state, фиксация решений и рисков; не начинай новые циклы."
         : "Close the slice now: write handoff/state, pin decisions and risks; do not start new cycles."
@@ -51,19 +57,24 @@ export function hardStopText(
 }
 
 /** Refusal text for a hard-stop `block`/`handoff` decision (the tool call is aborted). */
-export function hardStopBlockText(locale: Locale, tool: string, mode: HardStopMode): string {
+export function hardStopBlockText(locale: Locale, tool: string, mode: HardStopMode, transfer = false): string {
+  const closing = transfer
+    ? locale === "ru"
+      ? "Закрой срез: handoff/state, отчёт/заметки; следующая компакция перенесёт его в эту же сессию. "
+      : "Close the slice: handoff/state, reports/notes; the next compaction will transfer it into this same session. "
+    : locale === "ru"
+      ? "Закрой срез: handoff/state, отчёт/заметки, затем новая сессия. "
+      : "Close the slice: handoff/state, reports/notes, then a new session. "
   if (locale === "ru") {
     return (
       `[Гигиена сессии] Жёсткий бюджет среза достигнут (${mode}): вызов "${tool}" заблокирован. ` +
-      "Закрой срез: handoff/state, отчёт/заметки, затем новая сессия. " +
-      "Разрешены orch_uni.*, question и запись artifact-путей (reports/, docs/planning/**, " +
+      `${closing}Разрешены orch_uni.*, question и запись artifact-путей (reports/, docs/planning/**, ` +
       "artifact-файлы внутри audit-*/, case-*, risks-*, handoff-*, decisions-*, state.md)."
     )
   }
   return (
     `[Session hygiene] Hard slice budget reached (${mode}): "${tool}" is blocked. ` +
-    "Close the slice: handoff/state, reports/notes, then a new session. " +
-    "orch_uni.*, question and artifact-path writes remain available (reports/, docs/planning/**, " +
+    `${closing}orch_uni.*, question and artifact-path writes remain available (reports/, docs/planning/**, ` +
     "artifact files inside audit-*/, case-*, risks-*, handoff-*, decisions-*, state.md)."
   )
 }
@@ -165,19 +176,27 @@ export function costNoteText(locale: Locale, coldMisses: SessionColdMisses): str
   )
 }
 
-export function reminderText(locale: Locale, band: number, config: SessionBudgetConfig): string {
+export function reminderText(locale: Locale, band: number, config: SessionBudgetConfig, transfer = false): string {
   const threshold = formatThreshold(config.session.promptTokensSoft)
   const max = config.toolOutput.maxChars
   if (locale === "ru") {
+    const closing = transfer
+      ? "Запиши/обнови handoff по session-discipline.md: следующая компакция перенесёт его в эту же сессию; " +
+        "без свежего handoff — lossy-компакция и лимит. "
+      : "Закрой срез сейчас: handoff по session-discipline.md → коммит → новая сессия. "
     return (
       `[Гигиена сессии] Оценка контекста выше бюджета (уровень ${band}×${threshold} токенов). ` +
-      "Закрой срез сейчас: handoff по session-discipline.md → коммит → новая сессия. " +
+      closing +
       `Батчинг: ≥3 независимых команд за ход; вывод больше ${max} символов — в файл.`
     )
   }
+  const closing = transfer
+    ? "Write/refresh the handoff per session-discipline.md: the next compaction will transfer it into this same " +
+      "session; without a fresh handoff — a lossy compaction and the limit. "
+    : "Close the slice now: handoff per session-discipline.md → commit → new session. "
   return (
     `[Session hygiene] Estimated context is above the budget (level ${band}×${threshold} tokens). ` +
-    "Close the slice now: handoff per session-discipline.md → commit → new session. " +
+    closing +
     `Batch: ≥3 independent commands per turn; output over ${max} chars → file.`
   )
 }
@@ -196,6 +215,42 @@ export function compactionText(locale: Locale, count: number, config: SessionBud
     `[Session hygiene] Compaction #${count} (${max > 0 ? `limit ${max}` : "limit disabled"}). Compaction is lossy: ` +
     `pin decisions, risks and the next step ` +
     `to the handoff; do not trust the summary.${over ? " Limit reached — start a new session." : ""}`
+  )
+}
+
+/**
+ * Note after a confirmed handoff-backed compaction: the summary is the handoff
+ * itself, the slice continues in this session, and the limit counts only lossy
+ * compactions. `handoffCompactions` and `lossyCompactions` are reported
+ * separately: a handoff compaction never spends the lossy limit.
+ */
+export function handoffCompactionText(
+  locale: Locale,
+  path: string,
+  chars: number,
+  handoffCompactions: number,
+  lossyCompactions: number,
+  maxCompactions: number,
+): string {
+  if (locale === "ru") {
+    const counts =
+      maxCompactions > 0
+        ? `Handoff-компакций: ${handoffCompactions}; lossy: ${lossyCompactions}/${maxCompactions}.`
+        : `Handoff-компакций: ${handoffCompactions}; lossy: ${lossyCompactions} (лимит отключён).`
+    return (
+      `[Гигиена сессии] Компакция перенесена из handoff ${path} (${chars} символов): ` +
+      "summary — сам handoff, не пересказ. Продолжай этот же срез в этой же сессии; " +
+      `перед следующей компакцией обнови handoff/state. ${counts}`
+    )
+  }
+  const counts =
+    maxCompactions > 0
+      ? `Handoff compactions: ${handoffCompactions}; lossy: ${lossyCompactions}/${maxCompactions}.`
+      : `Handoff compactions: ${handoffCompactions}; lossy: ${lossyCompactions} (limit disabled).`
+  return (
+    `[Session hygiene] Compaction carried the handoff ${path} (${chars} chars): ` +
+    "the summary is the handoff itself, not a paraphrase. Continue this same slice in this same session; " +
+    `refresh handoff/state before the next compaction. ${counts}`
   )
 }
 

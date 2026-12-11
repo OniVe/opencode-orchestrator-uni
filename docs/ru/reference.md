@@ -419,6 +419,7 @@ reload не теряет записи. Чтение хранилища, не о�
   "counters": {
     "requests": 12, "promptTokensLast": 151204, "promptTokensMax": 161002,
     "promptTokensMedian": 148900, "band": 1, "budgetStop": false, "compactions": 1,
+    "handoffCompactions": 0,
     "compactionAttempts": 1, "compactionFailures": 0, "compactionSource": "event",
     "reminders": 2, "toolCalls": 31, "outputsCapped": 1,
     "outputCharsSaved": 18422, "outputCharsSavedEstimate": 18422,
@@ -444,6 +445,7 @@ reload не теряет записи. Чтение хранилища, не о�
     }
   },
   "limits": { "promptTokensSoft": 150000, "hardPromptTokens": 200000, "maxCompactions": 1,
+              "compactionTransfer": "handoff",
               "hardStopMode": "note", "hardStopEnforced": false, "scope": "slice",
               "maxToolOutputChars": 20000,
               "maxCharsPerSession": 0, "sessionMode": "note", "advisoryChars": 50000,
@@ -707,7 +709,8 @@ coldMissPromptTokens` (150k). `coldMisses.inputTokens` — сумма `fresh`. �
 
 Плагин реализует протокол [`session-discipline.md`](./session-discipline.md):
 сессия = один срез, мягкий бюджет промпта ≤150k токенов, жёсткий стоп 200k,
-≤1 компакция, вывод инструментов — в файл, в конце среза — handoff.
+≤1 lossy-компакция; handoff-компакция продолжает ту же сессию, вывод
+инструментов — в файл, в конце среза — handoff.
 
 Runtime-часть — четыре хука (`session.context`, `session.compaction`,
 `tool.execute.after` и опциональный `tool.execute.before` для
@@ -720,7 +723,9 @@ Runtime-часть — четыре хука (`session.context`, `session.compac
   переходе уровня**, а не в каждом запросе; внутри уровня текст стабилен, поэтому
   префикс-кэш не рвётся. При достижении `hardPromptTokens` (по умолчанию 200k)
   ставится `budgetStop=true` и один раз добавляется жёсткое напоминание:
-  остановить сбор, записать handoff/state, вернуть итог.
+  остановить сбор, записать handoff/state; при `compactionTransfer: "handoff"`
+  следующая компакция перенесёт его в эту же сессию, иначе — lossy/новая
+  сессия.
   `sessionGuard.hardStopMode` решает, остаются ли инструменты доступны (см.
   ниже). На первом переходе мягкого порога guard также просит у хоста одну
   компакцию, если включён `autoCompact` (по умолчанию выключен) и есть
@@ -897,6 +902,33 @@ v0.9: напоминание — единственное действие. `tru
 остаётся только note. Упавший запрос увеличивает `errors` и даёт warning; хук
 контекста от этого не падает.
 
+**Handoff-компакция.** `sessionGuard.compactionTransfer` (по умолчанию
+`"handoff"`) — хук `session.compaction` ищет свежий checkpoint в каталоге
+сессии: `docs/planning/handoff-*.md`/`state.md`, затем корень, затем
+`audit-*/handoff-*.md` (не более 32 каталогов). Свежесть:
+`mtime >= baseline - 5 с`, baseline — время последней подтверждённой
+компакции (`lastCompactionAt`), иначе первого касания (`firstSeenAt`).
+Handoff и state выбираются раздельно; handoff приоритетнее. Файлы читаются
+bounded (не более 200 KB на файл), summary ограничен 20k символов и усекается
+с явным маркером. При находке хук записывает
+`event.result = { summary, metadata: { source: "orch_uni.handoff", handoff, state? } }`;
+хост применяет summary и пропускает вызов модели. `session.compaction.ended`
+подтверждает такую компакцию: растут `handoffCompactions` и
+`lastCompactionAt`, `compactions` и лимит lossy-компакций не меняются, а
+следующий `session.context` получает один note с относительным путём и
+размером. Локация берётся bounded `session.get`; неизвестна или lookup упал —
+native fallback без угадывания. Нет свежего файла — native-компакция и
+текущий `maxCompactions`; `maxCompactions: 0` отключает только lossy-лимит.
+`"native"` возвращает поведение 0.11.1. `handoffCompactions` и baseline —
+instance-scoped: reload сбрасывает их, поэтому старый handoff может стать
+несвежим и уйти в native (fail-closed); на Windows mtime имеет допуск 5 с.
+Если окно модели меньше 150k токенов, поставь `promptTokensSoft` ниже порога
+авто-компакции хоста: иначе первая компакция может пройти до появления свежего
+handoff и уйти в native.
+Применение `result` хостом подтверждено типами `@opencode/plugin` 2.0.28, docs
+и live smoke на OpenCode 2.5.1 (summary применён дословно); другие 2.x хосты не
+проверялись.
+
 **Персист счётчиков.** `budgetStop`, `hardStopWarned`, `pendingHardStop`,
 `compactions`, `compactionAttempts`, `compactionRequests`, флаг авто-компакции,
 счётчики блокировок, session-output подмножество (`sessionOutputStop`,
@@ -912,7 +944,7 @@ v0.9: напоминание — единственное действие. `tru
 персист с одним warning и помечает отчёты `partial`. Это отдельно от журнала
 событий и не содержит текста промпта.
 
-`maxCompactions: 0` отключает лимит компакций. `guard.toolOutputEnabled` равен
+`maxCompactions: 0` отключает лимит lossy-компакций. `guard.toolOutputEnabled` равен
 `true` только когда приватный корень создан **и** эффективный список инструментов
 непуст; `guard.toolOutputTools` — этот список, `guard.unkeyedCalls` — вызовы
 хуков без непустого `sessionID` (отбрасываются, а не сливаются в бакет `""`).
@@ -930,6 +962,7 @@ v0.9: напоминание — единственное действие. `tru
           "promptTokensSoft": 150000,
           "hardPromptTokens": 200000,
           "maxCompactions": 1,
+          "compactionTransfer": "handoff",
           "hardStopMode": "note",
           "scope": "slice",
           "autoCompact": false
