@@ -33,12 +33,20 @@ export type SessionGuardScope = "session" | "slice"
  */
 export type SessionOutputMode = "note" | "stop"
 
-/** Session guard defaults: 150k soft prompt tokens, a 200k hard stop, at most one compaction. */
+/**
+ * How the next compaction is satisfied: `handoff` (default) writes a fresh
+ * handoff/state checkpoint as the host compaction summary and keeps the session;
+ * `native` leaves the host's lossy summary untouched (the v0.11.1 behaviour).
+ */
+export type SessionCompactionTransfer = "handoff" | "native"
+
+/** Session guard defaults: 150k soft prompt tokens, a 200k hard stop, at most one lossy compaction. */
 export const DEFAULT_SESSION_GUARD = {
   enabled: true,
   promptTokensSoft: 150_000,
   hardPromptTokens: 200_000,
   maxCompactions: 1,
+  compactionTransfer: "handoff",
   hardStopMode: "note",
   /** `slice` (default) sums root + indexed descendants; `session` keeps per-session accounting. */
   scope: "slice",
@@ -105,6 +113,8 @@ export interface SessionGuardConfig {
   /** Hard slice budget in estimated prompt tokens; `0` disables the stop. */
   readonly hardPromptTokens: number
   readonly maxCompactions: number
+  /** `handoff` (default) transfers a fresh checkpoint; `native` keeps the host summary. */
+  readonly compactionTransfer: SessionCompactionTransfer
   /** `note` (default), `block` or `handoff`; see `readSessionBudgetOptions`. */
   readonly hardStopMode: HardStopMode
   /** `slice` (default) or `session`; see `SessionGuardScope`. */
@@ -291,6 +301,17 @@ function readHardStopMode(value: unknown, warn: Warn): HardStopMode {
   return DEFAULT_SESSION_GUARD.hardStopMode
 }
 
+/** `options.sessionGuard.compactionTransfer`: `handoff` (default) or `native`. */
+function readCompactionTransfer(value: unknown, warn: Warn): SessionCompactionTransfer {
+  if (value === undefined) return DEFAULT_SESSION_GUARD.compactionTransfer
+  if (value === "handoff" || value === "native") return value
+  warn(
+    `options.sessionGuard.compactionTransfer: expected handoff|native, got ${safeJson(value)}, ` +
+      `using ${DEFAULT_SESSION_GUARD.compactionTransfer}`,
+  )
+  return DEFAULT_SESSION_GUARD.compactionTransfer
+}
+
 /** `options.sessionGuard.scope`: `slice` (default) or `session`. */
 function readSessionGuardScope(value: unknown, warn: Warn): SessionGuardScope {
   if (value === undefined) return DEFAULT_SESSION_GUARD.scope
@@ -385,6 +406,7 @@ export function readSessionBudgetOptions(options: unknown, warn: Warn): SessionB
       ),
     ),
     hardStopMode: readHardStopMode(sessionRaw?.hardStopMode, warn),
+    compactionTransfer: readCompactionTransfer(sessionRaw?.compactionTransfer, warn),
     scope: readSessionGuardScope(sessionRaw?.scope, warn),
     autoCompact: booleanOption(
       sessionRaw?.autoCompact,

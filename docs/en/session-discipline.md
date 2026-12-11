@@ -29,19 +29,26 @@ A session is one slice with a measurable DoD, not the whole project.
 | --- | --- |
 | Estimated prompt budget | ≤ 150k tokens |
 | Hard stop | 200k tokens (note, no tool block) |
-| Compactions per slice | ≤ 1 |
-| Stop signal | the first compaction |
+| Compactions per slice | ≤ 1 lossy |
+| Stop signal | the first lossy compaction |
 | Required output | handoff + commit |
 
-- At the first sign of approaching the budget, close the slice instead of pushing
-  on: handoff, commit, new session.
+- At the first sign of approaching the budget, do not push on: write/refresh the
+  handoff and commit. A fresh checkpoint → the handoff compaction continues this
+  same session; a lossy compaction or no fresh handoff → the slice closes with a
+  new session.
 - At the hard threshold (`sessionGuard.hardPromptTokens`, default 200k) the plugin
-  queues one note ("stop collecting, write handoff/state, return the result") and
+  queues one note ("stop collecting, write handoff/state; with
+  `compactionTransfer: "handoff"` the next compaction transfers it into this same
+  session, otherwise lossy/new session") and
   sets `budgetStop`. With the default `hardStopMode: "note"` tools are not
   blocked and the history is not cut; opt-in `"block"`/`"handoff"` refuse
   expensive tools until the slice is closed (artifact writes stay allowed).
-- After the first compaction the slice always closes: the summary has already lost
-  details and further work runs on a paraphrase.
+- A lossy compaction is a stop signal: the slice always closes afterwards because
+  the summary has already lost details. A handoff compaction (the default,
+  `compactionTransfer: "handoff"`) transfers a fresh handoff/state into the
+  summary verbatim and does not spend the limit — the slice continues in this
+  same session.
 - Cut work by waves, gates or fix batches; a phase change (plan → implementation →
   acceptance) always starts a new session.
 
@@ -101,6 +108,11 @@ the number of small steps.
   `docs/planning/decisions-<YYYY-MM-DD>.md`.
 - `state` — branch, gates, open risks, the next three steps; refreshed before a
   new session; default path `docs/planning/state.md`.
+- A fresh handoff/state is the payload of the next compaction: the guard writes
+  its text as the summary instead of a lossy paraphrase. The file must be
+  refreshed after the first touch of the session or the last compaction (mtime
+  tolerance 5 s); otherwise the host compaction is lossy again and
+  `maxCompactions` applies.
 - A new session starts from `state` and the target SPEC section, not from a
   retelling of the previous session.
 
@@ -163,6 +175,22 @@ set of bans:
   registered, so attempts keep counting, while no confirmed compaction or stop
   signal is invented — no false "limit reached" on that path. `guard` exposes
   the source, liveness and stream failures.
+- handoff compaction (`sessionGuard.compactionTransfer`, default `"handoff"`) —
+  `session.compaction` looks for a fresh `handoff-*.md`/`state.md` in
+  `docs/planning`, the root and `audit-*` (at most 32 directories; mtime ≥
+  baseline − 5 s, baseline is `lastCompactionAt` or `firstSeenAt`), reads it
+  bounded (≤200 KB per file, summary ≤20k chars) and writes `result.summary`
+  with the relative path and the "verbatim" marker. The location comes from a
+  bounded `session.get`; an unknown location keeps the native path without
+  guessing. A confirmed `session.compaction.ended` raises `handoffCompactions`
+  and queues one note for the next context; `compactions` and the lossy limit
+  do not move. No fresh file, a failed lookup or `"native"` — the host
+  compaction is lossy and the current limit applies. `handoffCompactions` is
+  not persisted: a reload resets the baseline, so an old handoff may become
+  stale and fall back to native (fail-closed). The host applying `result` is
+  confirmed by the 2.0.28 types, docs and a live smoke on OpenCode 2.5.1 (the
+  summary was applied verbatim); other 2.x hosts were not checked; mtime on
+  Windows has a 5 s tolerance.
 - `tool.execute.after` — caps the output of the configured tools and stores the
   full text in a private per-instance root
   `os.tmpdir()/opencode-tool-output-<pid>-<random>/` (POSIX 0700 for the root and
@@ -196,7 +224,8 @@ Configuration (defaults):
     "enabled": true,
     "promptTokensSoft": 150000,
     "hardPromptTokens": 200000,
-    "maxCompactions": 1
+    "maxCompactions": 1,
+    "compactionTransfer": "handoff"
   },
   "toolOutputGuard": {
     "enabled": true,
@@ -210,7 +239,7 @@ Configuration (defaults):
 }
 ```
 
-`maxCompactions: 0` disables the compaction limit. `guard.toolOutputEnabled` is
+`maxCompactions: 0` disables the lossy-compaction limit. `guard.toolOutputEnabled` is
 `true` only when the private root exists **and** the effective tool list is not
 empty; `guard.toolOutputTools` is that list (normalized, protected and kit names
 removed, trailing-`*` prefixes kept) and `guard.unkeyedCalls` counts hook calls

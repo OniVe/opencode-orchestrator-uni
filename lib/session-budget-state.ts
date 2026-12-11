@@ -74,8 +74,14 @@ export interface SessionBudgetCounters {
   readonly band: number
   /** The hard slice budget (`sessionGuard.hardPromptTokens`) was reached; the note is one-shot. */
   readonly budgetStop: boolean
-  /** Confirmed compactions only: `session.compaction.ended` events on an event host. */
+  /** Confirmed **lossy** compactions only; handoff-backed compactions are in `handoffCompactions`. */
   readonly compactions: number
+  /**
+   * Confirmed handoff-backed compactions (the summary was the handoff itself).
+   * Instance-scoped: not persisted, so a reload resets it; diagnostic, never a
+   * verdict.
+   */
+  readonly handoffCompactions: number
   /** Compaction attempts observed through the always-registered hook. */
   readonly compactionAttempts: number
   readonly compactionFailures: number
@@ -198,6 +204,13 @@ export interface MutableUsage {
   evictedMessages: number
 }
 
+/** One handoff checkpoint carried into a compaction; `path` is relative to the session directory. */
+export interface HandoffCompactionNote {
+  readonly path: string
+  readonly chars: number
+  readonly truncated: boolean
+}
+
 export interface MutableCounters {
   sessionID: string
   requests: number
@@ -214,6 +227,16 @@ export interface MutableCounters {
   compactions: number
   compactionAttempts: number
   compactionFailures: number
+  /** First time this instance touched the session; the fallback freshness baseline. */
+  firstSeenAt: number
+  /** Last confirmed compaction (handoff or native); `0` until one is confirmed. */
+  lastCompactionAt: number
+  /** Confirmed handoff-backed compactions (instance-scoped). */
+  handoffCompactions: number
+  /** A handoff summary was written by the hook; waiting for `session.compaction.ended`. */
+  handoffCompactionPending: HandoffCompactionNote | undefined
+  /** A confirmed handoff compaction whose note is waiting for the next context. */
+  pendingHandoffNote: HandoffCompactionNote | undefined
   /** Confirmed compactions whose lossy note was not delivered yet. */
   pendingConfirmed: number
   /** An attempt is in flight: a terminal event has not arrived yet. */
@@ -661,6 +684,7 @@ export function emptyCounters(sessionID: string, source: CompactionSource): Sess
     band: 0,
     budgetStop: false,
     compactions: 0,
+    handoffCompactions: 0,
     compactionAttempts: 0,
     compactionFailures: 0,
     compactionSource: source,

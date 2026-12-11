@@ -303,6 +303,24 @@ function contextInput(sessionID: string, chars: number) {
   }
 }
 
+/** The compaction hook payload: `result` is the mutable field the host applies. */
+function compactionInput(sessionID: string) {
+  return {
+    sessionID,
+    system: [] as { type: "text"; text: string }[],
+    messages: [] as unknown[],
+    result: undefined as { summary: string; metadata?: Record<string, unknown> } | undefined,
+  }
+}
+
+/** Write a checkpoint into a temp session directory; the mtime defaults to now. */
+async function writeCheckpoint(directory: string, relative: string, content: string): Promise<string> {
+  const absolute = path.join(directory, relative)
+  await mkdir(path.dirname(absolute), { recursive: true })
+  await writeFile(absolute, content, "utf8")
+  return absolute
+}
+
 function toolCall(
   sessionID: string,
   id: string,
@@ -2696,6 +2714,219 @@ describe("hooks", () => {
     await budget.cleanup()
   })
 
+  test("handoff transfer: a fresh checkpoint becomes result.summary; ended confirms it without spending the lossy limit", async () => {
+    const directory = await mkdtemp(path.join(tmpdir(), "orch-handoff-budget-"))
+    const harness = createBudgetHarness({
+      events: true,
+      workspace: directory,
+      sessionGet: async () => ({ location: { directory } }),
+    })
+    const budget = await createSessionBudget(harness.ctx, config(), "ru")
+    try {
+      const context = harness.hooks.get("session.context") as HookCallback
+      const compaction = harness.hooks.get("session.compaction") as HookCallback
+      const s = sessionFor("handoff_fresh")
+      // The first touch pins `firstSeenAt`; the checkpoint must be written after it.
+      await context(contextInput(s, 100))
+      await writeCheckpoint(
+        directory,
+        "docs/planning/handoff-2026-12-11.md",
+        "# Handoff\n\nСледующий шаг: закрыть срез.",
+      )
+
+      const input = compactionInput(s)
+      await compaction(input)
+      expect(input.result?.summary).toContain("Handoff checkpoint (дословно)")
+      expect(input.result?.summary).toContain("Следующий шаг: закрыть срез.")
+      expect(input.result?.summary).toContain("не lossy-пересказ")
+      expect(input.result?.metadata).toMatchObject({
+        source: "orch_uni.handoff",
+        handoff: "docs/planning/handoff-2026-12-11.md",
+      })
+      expect(budget.stats(s)).toMatchObject({
+        handoffCompactions: 0,
+        compactions: 0,
+        compactionAttempts: 1,
+      })
+
+      harness.events.push({ id: "evt_handoff_fresh", type: "session.compaction.ended", data: { sessionID: s } })
+      await drain(harness)
+      expect(budget.stats(s)).toMatchObject({
+        handoffCompactions: 1,
+        compactions: 0,
+        compactionFailures: 0,
+      })
+
+      // The note is delivered once and names the verbatim checkpoint.
+      const note = contextInput(s, 100)
+      await context(note)
+      const text = note.system.find((part) => part.text.includes("Компакция перенесена"))?.text ?? ""
+      expect(text).toContain("docs/planning/handoff-2026-12-11.md")
+      expect(text).toContain("не пересказ")
+      expect(text).toContain("этой же сессии")
+      expect(text).toContain("Handoff-компакций: 1; lossy: 0/1")
+
+      const again = contextInput(s, 100)
+      await context(again)
+      expect(again.system).toHaveLength(0)
+    } finally {
+      await budget.cleanup()
+      await rm(directory, { recursive: true, force: true })
+    }
+  })
+
+  test("handoff transfer: a fresh state.md alone is a checkpoint (state fallback)", async () => {
+    const directory = await mkdtemp(path.join(tmpdir(), "orch-handoff-state-"))
+    const harness = createBudgetHarness({
+      events: true,
+      workspace: directory,
+      sessionGet: async () => ({ location: { directory } }),
+    })
+    const budget = await createSessionBudget(harness.ctx, config(), "en")
+    try {
+      const context = harness.hooks.get("session.context") as HookCallback
+      const compaction = harness.hooks.get("session.compaction") as HookCallback
+      const s = sessionFor("handoff_state")
+      await context(contextInput(s, 100))
+      await writeCheckpoint(directory, "docs/planning/state.md", "# State\n\nNext: run the tests.")
+
+      const input = compactionInput(s)
+      await compaction(input)
+      expect(input.result?.summary).toContain("Handoff checkpoint (verbatim): docs/planning/state.md")
+      expect(input.result?.summary).toContain("## State: docs/planning/state.md")
+      expect(input.result?.summary).toContain("Next: run the tests.")
+      expect(input.result?.metadata).toMatchObject({
+        source: "orch_uni.handoff",
+        state: "docs/planning/state.md",
+      })
+
+      harness.events.push({ id: "evt_handoff_state", type: "session.compaction.ended", data: { sessionID: s } })
+      await drain(harness)
+      expect(budget.stats(s)).toMatchObject({ handoffCompactions: 1, compactions: 0 })
+    } finally {
+      await budget.cleanup()
+      await rm(directory, { recursive: true, force: true })
+    }
+  })
+
+  test("handoff transfer: stale, missing, unknown location and no session.get stay native", async () => {
+    const cases = ["stale", "missing", "unknown", "no-get"] as const
+    for (const label of cases) {
+      const directory = await mkdtemp(path.join(tmpdir(), `orch-handoff-${label}-`))
+      const harness = createBudgetHarness({
+        events: true,
+        workspace: directory,
+        ...(label === "no-get"
+          ? {}
+          : {
+              sessionGet: async () => (label === "unknown" ? { location: {} } : { location: { directory } }),
+            }),
+      })
+      const budget = await createSessionBudget(harness.ctx, config(), "ru")
+      try {
+        const context = harness.hooks.get("session.context") as HookCallback
+        const compaction = harness.hooks.get("session.compaction") as HookCallback
+        const s = sessionFor(`handoff_${label}`)
+        await context(contextInput(s, 100))
+        if (label === "stale") {
+          const stale = path.join(directory, "docs", "planning", "handoff-stale.md")
+          await writeCheckpoint(directory, "docs/planning/handoff-stale.md", "# stale")
+          await utimes(stale, new Date(Date.now() - 120_000), new Date(Date.now() - 120_000))
+        } else if (label === "unknown" || label === "no-get") {
+          // The file is fresh on disk, but an unknown location must not be guessed.
+          await writeCheckpoint(directory, "docs/planning/handoff-unreachable.md", "# unreachable")
+        }
+
+        const input = compactionInput(s)
+        await compaction(input)
+        expect(input.result).toBeUndefined()
+        expect(budget.stats(s)).toMatchObject({ handoffCompactions: 0, compactions: 0 })
+
+        harness.events.push({ id: `evt_${label}`, type: "session.compaction.ended", data: { sessionID: s } })
+        await drain(harness)
+        expect(budget.stats(s)).toMatchObject({ handoffCompactions: 0, compactions: 1 })
+
+        const note = contextInput(s, 100)
+        await context(note)
+        const text = note.system.map((part) => part.text).join("\n")
+        expect(text).toContain("Компакция #1")
+        expect(text).toContain("Лимит исчерпан")
+      } finally {
+        await budget.cleanup()
+        await rm(directory, { recursive: true, force: true })
+      }
+    }
+  })
+
+  test("handoff transfer: compactionTransfer native leaves the host result untouched", async () => {
+    const directory = await mkdtemp(path.join(tmpdir(), "orch-handoff-native-"))
+    const harness = createBudgetHarness({
+      events: true,
+      workspace: directory,
+      sessionGet: async () => ({ location: { directory } }),
+    })
+    const budget = await createSessionBudget(
+      harness.ctx,
+      config({ session: { ...DEFAULT_SESSION_GUARD, compactionTransfer: "native" } }),
+      "ru",
+    )
+    try {
+      const context = harness.hooks.get("session.context") as HookCallback
+      const compaction = harness.hooks.get("session.compaction") as HookCallback
+      const s = sessionFor("handoff_native")
+      await context(contextInput(s, 100))
+      await writeCheckpoint(directory, "docs/planning/handoff-2026-12-11.md", "# Handoff\n\nНе трогать.")
+
+      const input = compactionInput(s)
+      await compaction(input)
+      expect(input.result).toBeUndefined()
+
+      harness.events.push({ id: "evt_handoff_native", type: "session.compaction.ended", data: { sessionID: s } })
+      await drain(harness)
+      expect(budget.stats(s)).toMatchObject({ handoffCompactions: 0, compactions: 1 })
+    } finally {
+      await budget.cleanup()
+      await rm(directory, { recursive: true, force: true })
+    }
+  })
+
+  test("handoff transfer: a failed compaction clears the pending handoff transfer", async () => {
+    const directory = await mkdtemp(path.join(tmpdir(), "orch-handoff-failed-"))
+    const harness = createBudgetHarness({
+      events: true,
+      workspace: directory,
+      sessionGet: async () => ({ location: { directory } }),
+    })
+    const budget = await createSessionBudget(harness.ctx, config(), "ru")
+    try {
+      const context = harness.hooks.get("session.context") as HookCallback
+      const compaction = harness.hooks.get("session.compaction") as HookCallback
+      const s = sessionFor("handoff_failed")
+      await context(contextInput(s, 100))
+      await writeCheckpoint(directory, "docs/planning/handoff-2026-12-11.md", "# Handoff")
+
+      const input = compactionInput(s)
+      await compaction(input)
+      expect(input.result?.summary).toContain("Handoff checkpoint")
+      harness.events.push({ id: "evt_handoff_failed", type: "session.compaction.failed", data: { sessionID: s } })
+      await drain(harness)
+      expect(budget.stats(s)).toMatchObject({
+        handoffCompactions: 0,
+        compactions: 0,
+        compactionFailures: 1,
+      })
+
+      // A later ended event must count as a normal lossy compaction, not as the
+      // failed attempt's handoff transfer.
+      harness.events.push({ id: "evt_handoff_after_failed", type: "session.compaction.ended", data: { sessionID: s } })
+      await drain(harness)
+      expect(budget.stats(s)).toMatchObject({ handoffCompactions: 0, compactions: 1 })
+    } finally {
+      await budget.cleanup()
+      await rm(directory, { recursive: true, force: true })
+    }
+  })
+
   test("a large configured tool result is capped and the full text is written to a file", async () => {
     const harness = createBudgetHarness()
     const budget = await createSessionBudget(
@@ -4034,6 +4265,7 @@ describe("orch_uni_session_stats", () => {
     band: 1,
     budgetStop: false,
     compactions: 1,
+    handoffCompactions: 0,
     compactionAttempts: 1,
     compactionFailures: 0,
     compactionSource: "event",
@@ -5374,6 +5606,7 @@ describe("v0.10 hardening: session_stats contract", () => {
     band: 1,
     budgetStop: true,
     compactions: 1,
+    handoffCompactions: 0,
     compactionAttempts: 1,
     compactionFailures: 0,
     compactionSource: "event",
@@ -6343,6 +6576,7 @@ describe("R2 hardening", () => {
       promptTokensSoft: 150_000,
       hardPromptTokens: 200_000,
       maxCompactions: 1,
+      compactionTransfer: "handoff",
       hardStopMode: "note",
       scope: "slice",
       autoCompact: false,

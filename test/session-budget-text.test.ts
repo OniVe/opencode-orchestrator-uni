@@ -7,6 +7,7 @@ import { describe, expect, test } from "bun:test"
 import { DEFAULT_CONFIG } from "../lib/session-budget-options"
 import {
   compactionText,
+  handoffCompactionText,
   hardStopBlockText,
   hardStopText,
   reminderText,
@@ -63,5 +64,43 @@ describe("session-budget-text", () => {
     const ru = sessionOutputText("ru", 100, 50, "note", false)
     expect(ru).toContain("Вывод инструментов за сессию достиг 100 символов")
     expect(ru).toContain("лимит 50")
+  })
+
+  test("handoff compaction note: path, verbatim summary, same session and separate counters", () => {
+    const ru = handoffCompactionText("ru", "docs/planning/handoff-2026-12-11.md", 12_345, 1, 0, 1)
+    expect(ru).toContain("docs/planning/handoff-2026-12-11.md")
+    expect(ru).toContain("12345 символов")
+    expect(ru).toContain("сам handoff, не пересказ")
+    expect(ru).toContain("этой же сессии")
+    expect(ru).toContain("Handoff-компакций: 1; lossy: 0/1.")
+    expect(ru).not.toContain("Lossy-компакций: 1/1")
+    expect(ru.length).toBeLessThan(600)
+
+    const en = handoffCompactionText("en", "handoff-2026-12-11.md", 700, 2, 3, 0)
+    expect(en).toContain("handoff-2026-12-11.md")
+    expect(en).toContain("the summary is the handoff itself, not a paraphrase")
+    expect(en).toContain("Handoff compactions: 2; lossy: 3 (limit disabled).")
+    expect(en.length).toBeLessThan(600)
+  })
+
+  test("transfer wording: reminder and hard stop keep the native variants intact", () => {
+    const nativeReminder = reminderText("en", 1, DEFAULT_CONFIG)
+    expect(nativeReminder).toContain("Close the slice now")
+    expect(nativeReminder).not.toContain("transfer")
+
+    const transferReminder = reminderText("en", 1, DEFAULT_CONFIG, true)
+    expect(transferReminder).toContain("transfer it into this same session")
+    expect(transferReminder).toContain("without a fresh handoff")
+
+    const ruTransfer = reminderText("ru", 1, DEFAULT_CONFIG, true)
+    expect(ruTransfer).toContain("перенесёт его в эту же сессию")
+
+    const transferHardStop = hardStopText("en", 200_000, "handoff", false, true)
+    expect(transferHardStop).toContain("Close the slice now")
+    expect(transferHardStop).toContain("this same session")
+
+    const transferBlock = hardStopBlockText("en", "shell", "block", true)
+    expect(transferBlock).toContain("this same session")
+    expect(hardStopBlockText("en", "shell", "block")).toContain("then a new session")
   })
 })

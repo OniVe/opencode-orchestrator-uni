@@ -422,6 +422,7 @@ answers `{items: [...]}` is never reported as an authoritative empty list.
   "counters": {
     "requests": 12, "promptTokensLast": 151204, "promptTokensMax": 161002,
     "promptTokensMedian": 148900, "band": 1, "budgetStop": false, "compactions": 1,
+    "handoffCompactions": 0,
     "compactionAttempts": 1, "compactionFailures": 0, "compactionSource": "event",
     "reminders": 2, "toolCalls": 31, "outputsCapped": 1,
     "outputCharsSaved": 18422, "outputCharsSavedEstimate": 18422,
@@ -447,6 +448,7 @@ answers `{items: [...]}` is never reported as an authoritative empty list.
     }
   },
   "limits": { "promptTokensSoft": 150000, "hardPromptTokens": 200000, "maxCompactions": 1,
+              "compactionTransfer": "handoff",
               "hardStopMode": "note", "hardStopEnforced": false, "scope": "slice",
               "maxToolOutputChars": 20000,
               "maxCharsPerSession": 0, "sessionMode": "note", "advisoryChars": 50000,
@@ -712,7 +714,8 @@ The threshold is a heuristic and the metric is diagnostic, not a verdict.
 
 The plugin implements the [`session-discipline.md`](./session-discipline.md)
 protocol: a session is one slice, the soft prompt budget is ≤150k tokens, the
-hard stop is 200k, at most one compaction, tool output goes to a file, and a
+hard stop is 200k, at most one lossy compaction; a handoff compaction continues
+the same session, tool output goes to a file, and a
 slice ends with a handoff.
 
 The runtime part is four hooks (`session.context`, `session.compaction`,
@@ -725,8 +728,10 @@ plus a compaction-event subscription:
   short reminder. The reminder is injected **once, when a new level is crossed**,
   not on every request; within a level the text is stable, so the prefix cache is
   not broken. Reaching `hardPromptTokens` (default 200k) sets `budgetStop=true`
-  and adds one hard note: stop collecting, write handoff/state, return the
-  result. `sessionGuard.hardStopMode` decides whether tools stay usable (see
+  and adds one hard note: stop collecting, write handoff/state; with
+  `compactionTransfer: "handoff"` the next compaction transfers it into this same
+  session, otherwise lossy/new session.
+  `sessionGuard.hardStopMode` decides whether tools stay usable (see
   below). At the first soft-band crossing the guard also asks the host for one
   compaction when `autoCompact` is on (off by default) and
   `ctx.session.compact` exists; the reminder is still delivered because
@@ -903,6 +908,33 @@ existed. The default keeps the v0.9 behaviour: the reminder is the only action.
 request increments `errors` and emits a warning; it never fails the context
 hook.
 
+**Handoff compaction.** `sessionGuard.compactionTransfer` (default `"handoff"`)
+— the `session.compaction` hook looks for a fresh checkpoint in the session
+directory: `docs/planning/handoff-*.md`/`state.md`, then the root, then
+`audit-*/handoff-*.md` (at most 32 directories). Freshness is
+`mtime >= baseline - 5 s`, where the baseline is the last confirmed compaction
+(`lastCompactionAt`) or the first touch (`firstSeenAt`). Handoff and state are
+selected independently; the handoff is preferred. Files are read bounded (at
+most 200 KB per file), the summary is capped at 20k chars and truncated with an
+explicit marker. On a hit the hook writes
+`event.result = { summary, metadata: { source: "orch_uni.handoff", handoff, state? } }`;
+the host applies the summary and skips the model call.
+`session.compaction.ended` confirms the handoff compaction:
+`handoffCompactions` and `lastCompactionAt` grow, `compactions` and the lossy
+limit do not move, and the next `session.context` gets one note with the
+relative path and size. The location comes from a bounded `session.get`; an
+unknown location or a failed lookup keeps the native fallback without guessing.
+No fresh file means a native compaction and the current `maxCompactions`;
+`maxCompactions: 0` disables only the lossy limit. `"native"` restores the
+0.11.1 behaviour. `handoffCompactions` and the baselines are instance-scoped: a
+reload resets them, so an old handoff may become stale and fall back to native
+(fail-closed); on Windows mtime has a 5 s tolerance. If the model window is
+smaller than 150k tokens, set `promptTokensSoft` below the host auto-compaction
+threshold; otherwise the first compaction may run before a fresh handoff exists
+and fall back to native. The host applying `result` is confirmed by the `@opencode/plugin` 2.0.28 types,
+docs and a live smoke on OpenCode 2.5.1 (the summary was applied verbatim);
+other 2.x hosts were not checked.
+
 **Persisted counters.** `budgetStop`, `hardStopWarned`, `pendingHardStop`,
 `compactions`, `compactionAttempts`, `compactionRequests`, the auto-compaction
 flag, blocked/unknown counters, the session-output subset
@@ -919,7 +951,7 @@ a redelivery older than the last 64 messages can be counted again after a reload
 marks reports `partial`. This is separate from the event journal and stores no
 prompt text.
 
-`maxCompactions: 0` disables the compaction limit. `guard.toolOutputEnabled` is
+`maxCompactions: 0` disables the lossy-compaction limit. `guard.toolOutputEnabled` is
 `true` only when the private root was created **and** the effective tool list is
 non-empty; `guard.toolOutputTools` is that list, and `guard.unkeyedCalls` counts
 hook calls without a non-empty `sessionID` (they are dropped, not merged into an
@@ -938,6 +970,7 @@ part can be disabled with its `enabled` flag:
           "promptTokensSoft": 150000,
           "hardPromptTokens": 200000,
           "maxCompactions": 1,
+          "compactionTransfer": "handoff",
           "hardStopMode": "note",
           "scope": "slice",
           "autoCompact": false

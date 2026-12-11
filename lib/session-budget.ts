@@ -29,6 +29,13 @@
  *   reports the failure in `guard.streamFailures`; on a host without an event
  *   stream attempts grow but no confirmed compaction or stop signal appears, so a
  *   failed attempt is never mistaken for a lossy summary;
+ * - handoff compaction — under the default `compactionTransfer: "handoff"` the
+ *   same hook looks up a fresh handoff/state checkpoint (bounded read, summary
+ *   capped at 20k chars) and writes it as `result.summary`; the host records it
+ *   verbatim and skips the model. `session.compaction.ended` credits
+ *   `handoffCompactions` without spending the lossy `maxCompactions` budget and
+ *   queues one context note. A missing/stale checkpoint, an unknown session
+ *   location or `"native"` keeps the host's lossy summary;
  * - `tool.execute.after` — cap the model-facing content of configured tools
  *   (exact names and trailing-`*` prefixes such as `browse_*`/`mcp.*`; defaults
  *   `shell`/`bash`/`webfetch`/`grep`/`websearch`). The full output is written to
@@ -70,6 +77,7 @@ import { tmpdir } from "node:os"
 import path from "node:path"
 import type { Plugin } from "@opencode/plugin"
 import type { EventJournal } from "./event-journal"
+import { buildHandoffSummary, findHandoffTransfer } from "./handoff-transfer"
 import type { Locale } from "./locale"
 import {
   ADVISORY_TOOLS,
@@ -138,6 +146,7 @@ import {
   auditBudgetText,
   compactionText,
   costNoteText,
+  handoffCompactionText,
   hardStopBlockText,
   hardStopText,
   reminderText,
@@ -179,6 +188,7 @@ export type {
   CostGuardConfig,
   HardStopMode,
   SessionBudgetConfig,
+  SessionCompactionTransfer,
   SessionGuardConfig,
   SessionGuardScope,
   SessionOutputMode,
@@ -851,6 +861,12 @@ export async function createSessionBudget(
   /** `block`/`handoff` are opt-in: nothing extra is wired for the default `note`. */
   const hardStopConfigured = config.session.enabled && config.session.hardStopMode !== "note"
   /**
+   * Handoff-backed compaction is the default: the compaction hook writes a
+   * fresh checkpoint into `result.summary` instead of letting the host run a
+   * lossy model summary. `native` keeps the v0.11.1 behaviour.
+   */
+  const handoffTransferConfigured = config.session.enabled && config.session.compactionTransfer === "handoff"
+  /**
    * Session output budget (C1): counted even without a private root because it
    * never rewrites a result; `stop` shares the `execute.before` policy with the
    * hard stop. A hand-built config is sanitized here so a non-numeric value
@@ -889,23 +905,24 @@ export async function createSessionBudget(
   /** Setup location: fail-open fallback when the session directory cannot be read. */
   const setupLocation = String((ctx as { location?: { directory?: unknown } }).location?.directory ?? "")
   /** One warning per instance for a missing/failing `session.get` location lookup. */
-  let hardStopLocationWarned = false
-  const warnHardStopLocationOnce = (message: string): void => {
-    if (hardStopLocationWarned) return
-    hardStopLocationWarned = true
+  let locationLookupWarned = false
+  const warnLocationLookupOnce = (message: string): void => {
+    if (locationLookupWarned) return
+    locationLookupWarned = true
     warn(message)
   }
   /**
-   * Current session directory for hard-stop artifact checks. A moved session
-   * would otherwise deny a handoff in its new location. The lookup runs only
-   * after the stop is active (rare), is bounded, and falls back to the setup
+   * Current session directory for hard-stop artifact checks and for the
+   * handoff-transfer lookup. A moved session would otherwise read a handoff in
+   * the wrong location. The lookup is bounded and falls back to the setup
    * location with one warning — the write guard's fail-open contract. `known:
-   * false` marks a fallback: an absolute artifact path is then accepted by shape
-   * and counted in `hardStopUnknown` instead of being blocked by a failed lookup.
+   * false` marks a fallback: hard stop then accepts an absolute artifact path by
+   * shape (counted in `hardStopUnknown`), while the handoff transfer refuses to
+   * guess and keeps the native host compaction.
    */
-  const hardStopLocationFor = async (sessionID: string): Promise<{ directory: string; known: boolean }> => {
+  const sessionLocationFor = async (sessionID: string): Promise<{ directory: string; known: boolean }> => {
     if (sessionGet === undefined) {
-      warnHardStopLocationOnce("hard stop: ctx.session.get is unavailable, using the setup location")
+      warnLocationLookupOnce("session guard: ctx.session.get is unavailable, the session location is unknown")
       return { directory: setupLocation, known: false }
     }
     let timer: ReturnType<typeof setTimeout> | undefined
@@ -922,13 +939,11 @@ export async function createSessionBudget(
         | undefined
       const directory = info?.location?.directory
       if (typeof directory === "string" && directory !== "") return { directory, known: true }
-      warnHardStopLocationOnce("hard stop: the session reports no location directory, using the setup location")
+      warnLocationLookupOnce("session guard: the session reports no location directory, the location is unknown")
       return { directory: setupLocation, known: false }
     } catch (error) {
       // Fail-open: a moved/unreadable session must not block the handoff.
-      warnHardStopLocationOnce(
-        `hard stop: cannot read the session directory, using the setup location: ${errorMessage(error)}`,
-      )
+      warnLocationLookupOnce(`session guard: cannot read the session directory: ${errorMessage(error)}`)
       return { directory: setupLocation, known: false }
     } finally {
       if (timer !== undefined) clearTimeout(timer)
@@ -991,6 +1006,11 @@ export async function createSessionBudget(
       compactions: 0,
       compactionAttempts: 0,
       compactionFailures: 0,
+      firstSeenAt: Date.now(),
+      lastCompactionAt: 0,
+      handoffCompactions: 0,
+      handoffCompactionPending: undefined,
+      pendingHandoffNote: undefined,
       pendingConfirmed: 0,
       tentative: false,
       reminders: 0,
@@ -1429,24 +1449,46 @@ export async function createSessionBudget(
                 } else if (type === "session.compaction.ended") {
                   const key = compactionEventKey(record)
                   if (key !== undefined && !firstSighting(state, key)) continue
-                  state.compactions += 1
-                  state.pendingConfirmed = state.compactions
-                  state.tentative = false
-                  requestPersist(sessionID)
-                  // Fire-and-forget: journaling is fail-open and must not block
-                  // the event stream on a hung storage.
-                  void journal?.append(sessionID, {
-                    kind: "compaction",
-                    count: state.compactions,
-                    limitReached: compactionLimitReached(config, state.compactions),
-                  })
+                  const pendingHandoff = state.handoffCompactionPending
+                  state.handoffCompactionPending = undefined
+                  if (pendingHandoff !== undefined) {
+                    // The summary was the handoff itself: the slice continues in
+                    // this session, so the lossy-compaction count and limit stay
+                    // untouched. The note is delivered once on the next context.
+                    state.handoffCompactions += 1
+                    state.lastCompactionAt = Date.now()
+                    state.pendingHandoffNote = pendingHandoff
+                    state.tentative = false
+                    requestPersist(sessionID)
+                    // Fire-and-forget: journaling is fail-open and must not block
+                    // the event stream on a hung storage.
+                    void journal?.append(sessionID, {
+                      kind: "compaction",
+                      count: state.compactions,
+                      handoff: true,
+                    })
+                  } else {
+                    state.compactions += 1
+                    state.pendingConfirmed = state.compactions
+                    state.tentative = false
+                    state.lastCompactionAt = Date.now()
+                    requestPersist(sessionID)
+                    // Fire-and-forget: journaling is fail-open and must not block
+                    // the event stream on a hung storage.
+                    void journal?.append(sessionID, {
+                      kind: "compaction",
+                      count: state.compactions,
+                      limitReached: compactionLimitReached(config, state.compactions),
+                    })
+                  }
                 } else if (type === "session.compaction.failed") {
                   const key = compactionEventKey(record)
                   if (key !== undefined && !firstSighting(state, key)) continue
                   state.compactionFailures += 1
-                  // A failed attempt produces no lossy summary: drop only the tentative
-                  // slot; a confirmed compaction still waiting for delivery is kept.
+                  // A failed attempt produces no summary: drop both the tentative
+                  // slot and an unconfirmed handoff transfer.
                   state.tentative = false
+                  state.handoffCompactionPending = undefined
                   requestPersist(sessionID)
                   void journal?.append(sessionID, {
                     kind: "compaction",
@@ -1586,7 +1628,13 @@ export async function createSessionBudget(
             hardPending = state.pendingHardStop
             if (hardPending) {
               parts.push(
-                hardStopText(locale, config.session.hardPromptTokens, config.session.hardStopMode, hardStopEnforced),
+                hardStopText(
+                  locale,
+                  config.session.hardPromptTokens,
+                  config.session.hardStopMode,
+                  hardStopEnforced,
+                  handoffTransferConfigured,
+                ),
               )
               sessionPart = true
             }
@@ -1617,7 +1665,7 @@ export async function createSessionBudget(
                   warn(`auto-compaction request failed: ${errorMessage(error)}`)
                 }
               }
-              parts.push(reminderText(locale, band, config))
+              parts.push(reminderText(locale, band, config, handoffTransferConfigured))
               level = band
               sessionPart = true
             }
@@ -1625,6 +1673,20 @@ export async function createSessionBudget(
             // `pendingConfirmed`, so the number and the limit are facts even if the
             // event stream died after the event arrived. Otherwise an attempt note
             // goes out without a number and without a limit claim.
+            const handoffPending = state.pendingHandoffNote
+            if (handoffPending !== undefined) {
+              parts.push(
+                handoffCompactionText(
+                  locale,
+                  handoffPending.path,
+                  handoffPending.chars,
+                  state.handoffCompactions,
+                  state.compactions,
+                  config.session.maxCompactions,
+                ),
+              )
+              sessionPart = true
+            }
             const confirmedNote = state.pendingConfirmed > 0
             const tentativeNote = !confirmedNote && state.tentative
             if (confirmedNote) {
@@ -1665,6 +1727,7 @@ export async function createSessionBudget(
           if (config.session.enabled) {
             state.band = level
             if (deliveredCompactions > 0) state.pendingConfirmed = 0
+            if (state.pendingHandoffNote !== undefined) state.pendingHandoffNote = undefined
             if (sessionNote) state.tentative = false
             if (hardPending) {
               state.hardStopWarned = true
@@ -1713,7 +1776,13 @@ export async function createSessionBudget(
     // `session.compaction.ended` (event hosts), and only that count raises the limit.
     registrations.push(
       await ctx.session.hook("compaction", async (input) => {
-        const payload = input as { sessionID?: unknown } | null | undefined
+        const payload = input as
+          | {
+              sessionID?: unknown
+              result?: { summary: string; metadata?: Record<string, unknown> }
+            }
+          | null
+          | undefined
         if (payload === null || payload === undefined) return
         const sessionID = payload.sessionID
         if (typeof sessionID !== "string" || sessionID === "") {
@@ -1726,10 +1795,47 @@ export async function createSessionBudget(
           await loadForHook(sessionID)
           state = stateFor(sessionID)
           state.compactionAttempts += 1
+          // A previous attempt's transfer must never confirm this one.
+          state.handoffCompactionPending = undefined
           // Tentative: the nearest primary after an attempt gets an attempt note even
           // when the terminal event is delayed. Never touches `compactions` or a
           // confirmed note that is still waiting for delivery.
           state.tentative = true
+          if (handoffTransferConfigured) {
+            try {
+              // No guessing: an unknown session location keeps the native path.
+              const location = await sessionLocationFor(sessionID)
+              if (location.known) {
+                const baseline = state.lastCompactionAt > 0 ? state.lastCompactionAt : state.firstSeenAt
+                const transfer = await findHandoffTransfer(location.directory, { sinceMs: baseline })
+                const primary = transfer?.handoff ?? transfer?.state
+                if (transfer !== undefined && primary !== undefined) {
+                  const summary = buildHandoffSummary(transfer, locale)
+                  if (summary !== "") {
+                    const metadata: Record<string, unknown> = { source: "orch_uni.handoff" }
+                    if (transfer.handoff !== undefined) metadata.handoff = transfer.handoff.relativePath
+                    if (transfer.state !== undefined) metadata.state = transfer.state.relativePath
+                    const assigned = { summary, metadata }
+                    payload.result = assigned
+                    // A host may expose a frozen/readonly result: only a successful
+                    // assignment arms the handoff confirmation.
+                    if (payload.result !== assigned) throw new Error("compaction result is readonly")
+                    state.handoffCompactionPending = {
+                      path: primary.relativePath,
+                      chars: primary.chars,
+                      truncated:
+                        primary.truncated || transfer.handoff?.truncated === true || transfer.state?.truncated === true,
+                    }
+                  }
+                }
+              }
+            } catch {
+              // Fail-open: no result and no pending confirmation, so the terminal
+              // event keeps the native count and the limit.
+              state.handoffCompactionPending = undefined
+              state.errors += 1
+            }
+          }
           requestPersist(sessionID)
         } catch {
           if (state !== undefined) state.errors += 1
@@ -1797,7 +1903,7 @@ export async function createSessionBudget(
               // the artifact shape; the current directory is read below when the
               // write guard's realpath check needs it.
               let location = absolutePath
-                ? await hardStopLocationFor(sessionID)
+                ? await sessionLocationFor(sessionID)
                 : { directory: setupLocation, known: true }
               let decision = classifyHardStopTool(tool, payload.input, location.directory, mcpServers, location.known)
               if (decision.action === "allow") {
@@ -1827,19 +1933,26 @@ export async function createSessionBudget(
                 // exactly like an absolute path, and the degraded relative
                 // allow is counted in `hardStopUnknown`.
                 if (hardArmed && pathBearingWrite && !absolutePath && sessionGet !== undefined) {
-                  location = await hardStopLocationFor(sessionID)
+                  location = await sessionLocationFor(sessionID)
                   decision = classifyHardStopTool(tool, payload.input, location.directory, mcpServers, location.known)
                 }
                 if (decision.action === "allow") {
                   if (hardArmed && location.known && pathBearingWrite) {
                     const onDisk = await decideEditOnDisk(candidatePath, location.directory, process.platform, {
-                      warn: warnHardStopLocationOnce,
+                      warn: warnLocationLookupOnce,
                     })
                     if (onDisk === "deny") {
                       state.blockedTools += 1
                       state.hardStopUnknown += 1
                       requestPersist(sessionID)
-                      throw new Error(hardStopBlockText(locale, decision.tool, config.session.hardStopMode))
+                      throw new Error(
+                        hardStopBlockText(
+                          locale,
+                          decision.tool,
+                          config.session.hardStopMode,
+                          handoffTransferConfigured,
+                        ),
+                      )
                     }
                   }
                   // Fail-open by contract: a write whose destination cannot be
@@ -1858,7 +1971,7 @@ export async function createSessionBudget(
               requestPersist(sessionID)
               throw new Error(
                 hardArmed
-                  ? hardStopBlockText(locale, decision.tool, config.session.hardStopMode)
+                  ? hardStopBlockText(locale, decision.tool, config.session.hardStopMode, handoffTransferConfigured)
                   : sessionOutputBlockText(locale, decision.tool),
               )
             }),
@@ -2166,6 +2279,7 @@ export async function createSessionBudget(
         band: state.band,
         budgetStop: state.budgetStop,
         compactions: state.compactions,
+        handoffCompactions: state.handoffCompactions,
         compactionAttempts: state.compactionAttempts,
         compactionFailures: state.compactionFailures,
         compactionSource,
