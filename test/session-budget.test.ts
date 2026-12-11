@@ -4296,6 +4296,56 @@ describe("v0.12.1: a confirmed handoff compaction resets the hard stop", () => {
     }
   })
 
+  test("a slice-armed prompt budget drops the same-session promise in the handoff note", async () => {
+    const directory = await mkdtemp(path.join(tmpdir(), "orch-handoff-slice-"))
+    const root = sessionFor("slice_note_root")
+    const child = sessionFor("slice_note_child")
+    const tree: SessionTreeLookup = {
+      rootOf: (id) => (id === child ? root : id),
+      descendantsOf: (id) => (id === root ? [child] : []),
+    }
+    const harness = createBudgetHarness({
+      events: true,
+      workspace: directory,
+      sessionGet: async () => ({ location: { directory } }),
+    })
+    const budget = await createSessionBudget(
+      harness.ctx,
+      config({
+        session: { ...DEFAULT_SESSION_GUARD, hardPromptTokens: 1000, hardStopMode: "block", scope: "slice" },
+      }),
+      "en",
+      () => {},
+      { tree },
+    )
+    try {
+      const context = harness.hooks.get("session.context") as HookCallback
+      const compaction = harness.hooks.get("session.compaction") as HookCallback
+      const before = harness.hooks.get("tool.execute.before") as HookCallback
+      // The child alone crosses the threshold; the root's own prompt stays small.
+      await context(contextInput(child, 10_000))
+      await context(contextInput(root, 100))
+      await writeCheckpoint(directory, "docs/planning/handoff-slice.md", "# Handoff")
+      await compaction(compactionInput(root))
+      harness.events.push({ id: "evt_slice_note", type: "session.compaction.ended", data: { sessionID: root } })
+      await drain(harness)
+      expect(budget.stats(root).budgetStop).toBe(false)
+
+      // The root is small, but the slice sum is still over the hard threshold:
+      // the handoff note must not promise a same-session continuation.
+      const note = contextInput(root, 100)
+      await context(note)
+      const handoffNote = note.system.find((part) => part.text.includes("Compaction carried the handoff"))?.text ?? ""
+      expect(handoffNote).toContain("another stop")
+      expect(handoffNote).not.toContain("Continue this same slice")
+      expect(note.system.some((part) => part.text.includes("Hard slice budget reached"))).toBe(true)
+      await expect(before({ sessionID: root, tool: "shell", input: {} })).rejects.toThrow(/blocked/)
+    } finally {
+      await budget.cleanup()
+      await rm(directory, { recursive: true, force: true })
+    }
+  })
+
   test("a session-output stop drops the same-session promise in the handoff note", async () => {
     const directory = await mkdtemp(path.join(tmpdir(), "orch-handoff-output-"))
     const harness = createBudgetHarness({

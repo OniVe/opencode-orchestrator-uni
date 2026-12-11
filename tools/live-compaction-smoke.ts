@@ -26,8 +26,10 @@
  * child process is killed and awaited before the error is reported.
  *
  * Exit codes: 0 = OK, 1 = FAIL, 2 = SKIP (no `opencode` binary found — an
- * explicit skip, not a success). The server password is read from stdout and
- * sent as HTTP Basic (`opencode:<password>`), exactly like the host does.
+ * explicit skip, not a success), 3 = the smoke passed but a cleanup step
+ * failed (session DELETE, process tree kill or temp removal). The server
+ * password is read from stdout and sent as HTTP Basic (`opencode:<password>`),
+ * exactly like the host does.
  *
  * Usage:
  *   bun tools/live-compaction-smoke.ts [--model <provider/model>] [--keep]
@@ -50,7 +52,7 @@ const TURN_TIMEOUT_MS = 180_000
 const STOP_TIMEOUT_MS = 5_000
 const OUTPUT_TAIL_CHARS = 3000
 const SEED_PROMPT = "Reply with exactly SEED-OK and nothing else. Do not call any tools."
-const CONTINUE_PROMPT = "Continue from the handoff. Reply with exactly CONTINUE-OK and nothing else."
+const CONTINUE_PROMPT = "Reply with exactly CONT-OK and nothing else."
 const HANDOFF_PATH = "docs/planning/handoff-live.md"
 
 interface Options {
@@ -71,8 +73,9 @@ function usage(): void {
       "  OPENCODE_BIN                    путь к бинарю opencode",
       "  OPENCODE_SMOKE_MODEL            модель по умолчанию, если --model не задан",
       "  OPENCODE_SMOKE_START_TIMEOUT_MS таймаут старта сервера, мс (по умолчанию 30000)",
+      "  OPENCODE_SMOKE_STOP_TIMEOUT_MS  ожидание остановки процесса, мс (по умолчанию 5000)",
       "",
-      "коды выхода: 0 = OK, 1 = FAIL, 2 = SKIP (opencode не найден)",
+      "коды выхода: 0 = OK, 1 = FAIL, 2 = SKIP (opencode не найден), 3 = smoke OK, но cleanup failed",
     ].join("\n"),
   )
 }
@@ -125,19 +128,16 @@ function spawnCommand(bin: string, args: readonly string[]): string[] {
   return [bin, ...args]
 }
 
-/** Reserve a free loopback port by binding and immediately releasing it. */
-function freePort(): number {
-  const server = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => new Response("") })
-  const port = server.port
-  server.stop(true)
-  if (port === undefined) throw new Error("cannot reserve a loopback port")
-  return port
-}
-
 /** Server start timeout in milliseconds (`OPENCODE_SMOKE_START_TIMEOUT_MS` override). */
 function startTimeoutMs(): number {
   const raw = Number(process.env.OPENCODE_SMOKE_START_TIMEOUT_MS)
   return Number.isFinite(raw) && raw > 0 ? Math.floor(raw) : DEFAULT_START_TIMEOUT_MS
+}
+
+/** Per-phase stop wait (`OPENCODE_SMOKE_STOP_TIMEOUT_MS` override, tests). */
+function stopTimeoutMs(): number {
+  const raw = Number(process.env.OPENCODE_SMOKE_STOP_TIMEOUT_MS)
+  return Number.isFinite(raw) && raw > 0 ? Math.floor(raw) : STOP_TIMEOUT_MS
 }
 
 function errorMessage(error: unknown): string {
@@ -145,13 +145,16 @@ function errorMessage(error: unknown): string {
 }
 
 /**
- * Remove credentials from any diagnostic text: the `server password` line and
- * `Authorization: Basic` headers never survive into logs.
+ * Remove credentials from any diagnostic text: the `server password` line
+ * (any case, optional `:`/`=` separator), `Authorization Basic` headers
+ * (with or without a colon) and URL userinfo (`scheme://user:pass@host`)
+ * never survive into logs.
  */
 export function redactSecret(text: string): string {
   return text
-    .replace(/server password\s+\S+/g, "server password [redacted]")
-    .replace(/Authorization:\s*Basic\s+[^\r\n]*/gi, "Authorization: Basic [redacted]")
+    .replace(/(server\s+password)\s*(?:[:=]\s*)?\S*/gi, "$1 [redacted]")
+    .replace(/Authorization\s*:?\s*Basic\s+[^\r\n]*/gi, "Authorization: Basic [redacted]")
+    .replace(/([a-z][a-z0-9+.-]*:\/\/)[^\s/@:]+:[^\s/@]*@/gi, "$1[redacted]@")
 }
 
 function tail(text: string): string {
@@ -168,45 +171,66 @@ function safeTail(text: string): string {
 interface Killable {
   readonly pid?: number
   readonly exitCode: number | null
-  kill: () => void
+  kill: (signal?: NodeJS.Signals) => void
+}
+
+/** Absolute taskkill path: a PATH shim must never decide whether the tree dies. */
+function taskkillBinary(): string {
+  const root = process.env.SystemRoot ?? process.env.windir ?? "C:\\Windows"
+  return path.join(root, "System32", "taskkill.exe")
+}
+
+/** Run `taskkill /T /F`; `false` means the tree kill was not confirmed. */
+function runTaskkill(pid: number): boolean {
+  try {
+    const result = Bun.spawnSync([taskkillBinary(), "/PID", String(pid), "/T", "/F"], {
+      stdout: "ignore",
+      stderr: "ignore",
+    })
+    return result.exitCode === 0
+  } catch {
+    return false
+  }
 }
 
 /**
- * Kill the whole process tree. On Windows `taskkill /T /F` is checked and a
- * non-zero rc falls back to `proc.kill()`; on POSIX the child is spawned as a
- * process-group leader, so `kill(-pid)` reaches its children (a plain
- * `proc.kill()` remains the fallback).
+ * Kill the whole process tree. On Windows the absolute `taskkill /T /F` result
+ * is checked; rc != 0 falls back to `proc.kill()` and one repeated absolute
+ * taskkill. On POSIX the child is a process-group leader: SIGTERM, then
+ * SIGKILL on the group in the hard pass. Returns whether the tree kill was
+ * confirmed (a direct `proc.kill()` alone on Windows does not prove the tree).
  */
-function killTree(proc: Killable): void {
+function killTree(proc: Killable, hard = false): boolean {
   const pid = proc.pid
   if (process.platform === "win32" && pid !== undefined) {
+    if (runTaskkill(pid)) return true
     try {
-      const result = Bun.spawnSync(["taskkill", "/PID", String(pid), "/T", "/F"], {
-        stdout: "ignore",
-        stderr: "ignore",
-      })
-      if (result.exitCode === 0) return
+      proc.kill()
     } catch {
-      // fall through to the direct kill
+      // already exited
     }
-  } else if (pid !== undefined) {
+    return runTaskkill(pid)
+  }
+  if (pid !== undefined) {
     try {
-      process.kill(-pid, "SIGTERM")
-      return
+      process.kill(-pid, hard ? "SIGKILL" : "SIGTERM")
+      return true
     } catch {
       // not a process-group leader — fall back to the direct kill
     }
   }
   try {
-    proc.kill()
+    if (hard) proc.kill("SIGKILL")
+    else proc.kill()
+    return true
   } catch {
-    // already exited
+    return false
   }
 }
 
-/** Kill the child (tree) and wait for its exit, with a bounded second attempt. */
-async function stopProcess(proc: Killable): Promise<boolean> {
-  killTree(proc)
+/** Kill the child (tree) and wait for its exit, with SIGKILL/taskkill retry. */
+export async function stopProcess(proc: Killable): Promise<boolean> {
+  let treeKilled = killTree(proc, false)
   const waitExit = async (timeoutMs: number): Promise<boolean> => {
     const deadline = Date.now() + timeoutMs
     while (proc.exitCode === null && Date.now() < deadline) {
@@ -214,9 +238,11 @@ async function stopProcess(proc: Killable): Promise<boolean> {
     }
     return proc.exitCode !== null
   }
-  if (await waitExit(STOP_TIMEOUT_MS)) return true
-  killTree(proc)
-  return waitExit(STOP_TIMEOUT_MS)
+  const timeout = stopTimeoutMs()
+  if (await waitExit(timeout)) return treeKilled
+  treeKilled = killTree(proc, true) || treeKilled
+  const exited = await waitExit(timeout)
+  return exited && treeKilled
 }
 
 /** Poll `predicate` until it is true or the deadline passes. */
@@ -230,6 +256,11 @@ async function waitFor(predicate: () => boolean, timeoutMs: number, what: string
 
 type ServerProcess = ReturnType<typeof Bun.spawn>
 
+/** Mutable cleanup outcome: a failure after a successful smoke turns exit 0 into 3. */
+interface CleanupState {
+  failed: boolean
+}
+
 interface ServerHandle {
   readonly proc: ServerProcess
   readonly baseUrl: string
@@ -239,7 +270,7 @@ interface ServerHandle {
 }
 
 /** Boot `opencode serve`, read the password/listen lines and wait for `/api/info`. */
-async function startServer(bin: string, project: string, port: number): Promise<ServerHandle> {
+async function startServer(bin: string, project: string, port: number, cleanup: CleanupState): Promise<ServerHandle> {
   const stdout: string[] = []
   const stderr: string[] = []
   const proc = Bun.spawn(spawnCommand(bin, ["serve", "--hostname", "127.0.0.1", "--port", String(port)]), {
@@ -280,22 +311,28 @@ async function startServer(bin: string, project: string, port: number): Promise<
       "server banner and listening URL",
     )
   } catch (error) {
-    await stopProcess(proc)
+    if (!(await stopProcess(proc))) {
+      cleanup.failed = true
+      console.error("live-compaction-smoke: server process cleanup failed after a start error")
+    }
     throw new Error(`${errorMessage(error)}; exit=${proc.exitCode ?? "?"}\n${safeTail(stderr.join(""))}`)
   }
   if (state.password === undefined || state.baseUrl === undefined) {
-    await stopProcess(proc)
+    if (!(await stopProcess(proc))) {
+      cleanup.failed = true
+      console.error("live-compaction-smoke: server process cleanup failed before listening")
+    }
     throw new Error(`server exited before listening (exit=${proc.exitCode ?? "?"})\n${safeTail(stderr.join(""))}`)
   }
   let parsed: URL
   try {
     parsed = new URL(state.baseUrl)
   } catch {
-    await stopProcess(proc)
+    if (!(await stopProcess(proc))) cleanup.failed = true
     throw new Error(`server printed an unparsable url: ${safeTail(state.baseUrl)}`)
   }
-  if (parsed.port !== String(port)) {
-    await stopProcess(proc)
+  if (port !== 0 && parsed.port !== String(port)) {
+    if (!(await stopProcess(proc))) cleanup.failed = true
     throw new Error(`server listened on ${state.baseUrl}, expected the reserved port ${port}`)
   }
   return { proc, baseUrl: state.baseUrl, password: state.password, stdout, stderr }
@@ -348,7 +385,20 @@ function contextMessages(context: Record<string, unknown>): Record<string, unkno
   return data.map(asRecord).filter((item): item is Record<string, unknown> => item !== undefined)
 }
 
-async function run(handle: ServerHandle, project: string): Promise<void> {
+/** All assistant text parts from a context response, joined for the turn checks. */
+function assistantText(messages: readonly Record<string, unknown>[]): string {
+  const texts: string[] = []
+  for (const message of messages) {
+    if (message.type !== "assistant" || !Array.isArray(message.content)) continue
+    for (const part of message.content) {
+      const record = asRecord(part)
+      if (record?.type === "text" && typeof record.text === "string") texts.push(record.text)
+    }
+  }
+  return texts.join("\n")
+}
+
+async function run(handle: ServerHandle, project: string, cleanup: CleanupState): Promise<void> {
   const api = apiClient(handle)
   const info = await api.get("/api/info")
   const version = typeof info.version === "string" ? info.version : "unknown"
@@ -365,6 +415,15 @@ async function run(handle: ServerHandle, project: string): Promise<void> {
   try {
     await api.post(`/api/session/${sessionID}/prompt`, { text: SEED_PROMPT })
     await api.post(`/api/experimental/session/${sessionID}/wait`)
+    // Q5: the seed turn must really answer before the checkpoint is written.
+    const seedMessages = contextMessages(await api.get(`/api/session/${sessionID}/context`))
+    const seedText = assistantText(seedMessages)
+    if (!seedText.includes("SEED-OK")) {
+      throw new Error(
+        `seed turn did not answer SEED-OK (types: ${seedMessages.map((m) => String(m.type)).join(",")}; ` +
+          `text: ${redactSecret(seedText.slice(0, 200))})`,
+      )
+    }
     console.log("live-compaction-smoke: seed turn done; writing the handoff")
 
     const sentinel = `LIVE-COMPACTION-${randomUUID()}`
@@ -386,6 +445,10 @@ async function run(handle: ServerHandle, project: string): Promise<void> {
     console.log("live-compaction-smoke: compaction turn done; checking the context")
 
     const messages = contextMessages(await api.get(`/api/session/${sessionID}/context`))
+    const continueText = assistantText(messages)
+    if (!continueText.includes("CONT-OK")) {
+      throw new Error(`continue turn did not answer CONT-OK: ${redactSecret(continueText.slice(0, 200))}`)
+    }
     const compaction = messages.find((message) => message.type === "compaction" && message.status === "completed")
     if (compaction === undefined) {
       throw new Error(`no completed compaction in the context (${messages.map((m) => m.type).join(", ")})`)
@@ -399,10 +462,11 @@ async function run(handle: ServerHandle, project: string): Promise<void> {
     }
     console.log("live-compaction-smoke: OK (handoff summary + metadata confirmed)")
   } finally {
-    // E3: the session delete is part of the smoke, not a silent best effort.
+    // Q4: the session delete is part of the verdict, not a silent best effort.
     try {
       await api.remove(`/api/session/${sessionID}`)
     } catch (error) {
+      cleanup.failed = true
       console.warn(`live-compaction-smoke: session ${sessionID} cleanup failed: ${redactSecret(errorMessage(error))}`)
     }
   }
@@ -422,7 +486,9 @@ async function main(): Promise<number> {
   const model = options.model ?? process.env.OPENCODE_SMOKE_MODEL ?? undefined
 
   const project = await mkdtemp(path.join(tmpdir(), "opencode-live-compaction-"))
+  const cleanup: CleanupState = { failed: false }
   let handle: ServerHandle | undefined
+  let code = 1
   try {
     const config: Record<string, unknown> = {
       $schema: "https://opencode.ai/config.json",
@@ -439,9 +505,11 @@ async function main(): Promise<number> {
     console.log(`live-compaction-smoke: plugin  ${pathToFileURL(ROOT).href}`)
     if (model) console.log(`live-compaction-smoke: model   ${model}`)
 
-    handle = await startServer(bin, project, freePort())
-    await run(handle, project)
-    return 0
+    // Port 0 lets the OS pick a free port: no reserve/release race, and the
+    // printed `server listening on …` URL is the authority for the client.
+    handle = await startServer(bin, project, 0, cleanup)
+    await run(handle, project, cleanup)
+    code = 0
   } catch (error) {
     console.error(`live-compaction-smoke: FAIL (${redactSecret(errorMessage(error))})`)
     if (handle !== undefined) {
@@ -450,11 +518,14 @@ async function main(): Promise<number> {
       if (out) console.error(`--- server stdout (tail) ---\n${out}`)
       if (err) console.error(`--- server stderr (tail) ---\n${err}`)
     }
-    return 1
+    code = 1
   } finally {
     if (handle !== undefined) {
-      const exited = await stopProcess(handle.proc)
-      if (!exited) console.error("live-compaction-smoke: server process did not exit after the kill")
+      const stopped = await stopProcess(handle.proc)
+      if (!stopped) {
+        cleanup.failed = true
+        console.error("live-compaction-smoke: cleanup failed: server process tree kill not confirmed")
+      }
     }
     if (options.keep) {
       console.log(`live-compaction-smoke: kept ${project}`)
@@ -462,10 +533,16 @@ async function main(): Promise<number> {
       try {
         await rm(project, { recursive: true, force: true })
       } catch (error) {
+        cleanup.failed = true
         console.error(`live-compaction-smoke: cleanup failed for ${project}: ${redactSecret(errorMessage(error))}`)
       }
     }
   }
+  if (cleanup.failed) {
+    console.error("live-compaction-smoke: cleanup failure")
+    return code === 0 ? 3 : 1
+  }
+  return code
 }
 
 if (import.meta.main) process.exit(await main())

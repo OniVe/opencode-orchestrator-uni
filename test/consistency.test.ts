@@ -311,12 +311,12 @@ describe("agent prompt caps match the tool", () => {
 // R6-5/R7-7: both READMEs state the same shipped test count and the same file
 // count, and the English count equals the pinned constant, so a round that adds
 // tests cannot leave both locales stale at the same old number.
-const SHIPPED_TEST_COUNT = 969
+const SHIPPED_TEST_COUNT = 974
 describe("README test count", () => {
   test("both READMEs agree on the shipped test count and 31 files", async () => {
     const guards = [
       { name: "README.md", pattern: /\*\*(\d+) tests in (\d+) files\*\*/ },
-      { name: "README.ru.md", pattern: /\*\*(\d+) тест(?:ов|а)? в (\d+) файлах\*\*/ },
+      { name: "README.ru.md", pattern: /\*\*(\d+) тест(?:ов|а)? в (\d+) файл(?:ах|е|ов|а)?\*\*/ },
     ]
     const counts: { readonly name: string; readonly tests: number; readonly files: number }[] = []
     for (const { name, pattern } of guards) {

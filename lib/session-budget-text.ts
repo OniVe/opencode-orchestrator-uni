@@ -226,8 +226,8 @@ export function compactionText(locale: Locale, count: number, config: SessionBud
  * summary hit the 20k cap, `truncated` adds a warning naming the full file;
  * `truncatedPath` names the source actually cut (a state cut must not point
  * at the handoff). When `toolsBlocked` is true another prompt-blocking stop is
- * active and the note does not promise a same-session continuation: only the
- * prompt-budget stop was cleared, while a cold-miss/cost, re-armed budget or
+ * active and the note does not promise a same-session continuation: the
+ * handoff reset was applied, but a cold-miss/cost, re-armed budget or
  * session-output stop still refuses expensive tools. `toolsBlocked` is false
  * whenever the host has no active refusal hook, so note-mode sessions never
  * claim that tools are blocked.
@@ -254,8 +254,8 @@ export function handoffCompactionText(
         : `Handoff-компакций: ${handoffCompactions}; lossy: ${lossyCompactions} (лимит отключён).`
     const cut = truncated ? ` Внимание: summary усечён до 20k символов; полный файл — ${full}.` : ""
     const guidance = toolsBlocked
-      ? "Prompt-budget stop снят, но другой stop (cold-miss/cost, повторно взведённый budget или " +
-        "session-output) всё ещё блокирует дорогие инструменты; закрой срез или начни новую сессию. " +
+      ? "Handoff-reset применён, но другой stop (cold-miss/cost, повторно взведённый budget или " +
+        "session-output) активен и всё ещё блокирует дорогие инструменты; закрой срез или начни новую сессию. " +
         "Перед следующей компакцией обнови handoff/state."
       : "Продолжай этот же срез в этой же сессии; перед следующей компакцией обнови handoff/state."
     return (
@@ -269,8 +269,8 @@ export function handoffCompactionText(
       : `Handoff compactions: ${handoffCompactions}; lossy: ${lossyCompactions} (limit disabled).`
   const cut = truncated ? ` Warning: the summary was truncated to 20k chars; the full file is at ${full}.` : ""
   const guidance = toolsBlocked
-    ? "The prompt-budget stop is cleared, but another stop (cold-miss/cost, a re-armed budget, or the " +
-      "session-output stop) still blocks expensive tools; close the slice or start a new session. " +
+    ? "A handoff reset was applied, but another stop (cold-miss/cost, a re-armed budget, or the " +
+      "session-output stop) is active and still blocks expensive tools; close the slice or start a new session. " +
       "Refresh handoff/state before the next compaction."
     : "Continue this same slice in this same session; refresh handoff/state before the next compaction."
   return (

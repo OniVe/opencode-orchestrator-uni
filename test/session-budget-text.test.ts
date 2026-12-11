@@ -103,14 +103,16 @@ describe("session-budget-text", () => {
 
   test("handoff compaction note: another active stop drops the same-session promise", () => {
     const ru = handoffCompactionText("ru", "handoff.md", 100, 1, 0, 1, false, undefined, true)
-    expect(ru).toContain("другой stop (cold-miss/cost")
+    expect(ru).toContain("Handoff-reset применён, но другой stop")
     expect(ru).toContain("начни новую сессию")
     expect(ru).not.toContain("Продолжай этот же срез")
+    expect(ru).not.toContain("Prompt-budget stop снят")
 
     const en = handoffCompactionText("en", "handoff.md", 100, 1, 0, 1, false, undefined, true)
-    expect(en).toContain("another stop (cold-miss/cost")
+    expect(en).toContain("A handoff reset was applied, but another stop")
     expect(en).toContain("start a new session")
     expect(en).not.toContain("Continue this same slice")
+    expect(en).not.toContain("The prompt-budget stop is cleared")
 
     // Without an active refusal hook the same-session wording is unchanged.
     expect(handoffCompactionText("ru", "handoff.md", 100, 1, 0, 1)).toContain("Продолжай этот же срез")

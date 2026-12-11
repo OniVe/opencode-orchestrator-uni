@@ -28,7 +28,7 @@ const RUN_SUMMARY = /\bRan (\d+) tests? across (\d+) files?\b/
 /** The README phrases, one per locale. */
 const README_PATTERNS: Readonly<Record<TestCountLocale, RegExp>> = {
   en: /\*\*(\d+) tests? in (\d+) files?\*\*/,
-  ru: /\*\*(\d+) тест(?:ов|а)? в (\d+) файлах?\*\*/,
+  ru: /\*\*(\d+) тест(?:ов|а)? в (\d+) файл(?:ах|е|ов|а)?\*\*/,
 }
 
 function toCount(match: RegExpExecArray | null): TestCount | undefined {

@@ -1,8 +1,9 @@
 /**
  * live-compaction-smoke: the live server smoke must not leak the server
- * password, and a binary that never starts must be killed, awaited and removed
- * before the script reports FAIL. The real happy path is exercised by the
- * opt-in `bun tools/live-compaction-smoke.ts` on a live host, not by unit tests.
+ * password, must fail loudly when a turn does not answer, and must treat a
+ * failed cleanup as part of the verdict (exit 3). The real happy path is
+ * exercised by the opt-in `bun tools/live-compaction-smoke.ts` on a live host;
+ * these tests use a fake `opencode serve`.
  */
 
 import { describe, expect, test } from "bun:test"
@@ -10,23 +11,86 @@ import { existsSync } from "node:fs"
 import { chmod, mkdtemp, readFile, rm, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import path from "node:path"
-import { redactSecret } from "../tools/live-compaction-smoke"
+import { redactSecret, stopProcess } from "../tools/live-compaction-smoke"
 
 const ROOT = path.resolve(import.meta.dir, "..")
+const FAKE_SERVER = path.join(ROOT, "test", "support", "fake-opencode-server.ts")
 
 function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms))
 }
 
+/** A wrapper that runs the fake server through Bun; on Windows a `.cmd` shim. */
+async function fakeBinary(directory: string): Promise<string> {
+  if (process.platform === "win32") {
+    const bin = path.join(directory, "fake-opencode.cmd")
+    await writeFile(bin, `@echo off\r\nbun "${FAKE_SERVER}" %*\r\n`, "utf8")
+    return bin
+  }
+  const bin = path.join(directory, "fake-opencode.sh")
+  await writeFile(bin, `#!/bin/sh\nexec bun "${FAKE_SERVER}" "$@"\n`, "utf8")
+  await chmod(bin, 0o755)
+  return bin
+}
+
+interface ScriptRun {
+  readonly stdout: string
+  readonly stderr: string
+  readonly exitCode: number
+}
+
+/** Run the smoke script as a child so exit codes and cleanup are observable. */
+async function runScript(env: Record<string, string>): Promise<ScriptRun> {
+  const proc = Bun.spawn([process.execPath, path.join(ROOT, "tools", "live-compaction-smoke.ts")], {
+    cwd: ROOT,
+    env: { ...process.env, ...env },
+    stdout: "pipe",
+    stderr: "pipe",
+  })
+  const [stdout, stderr, exitCode] = await Promise.all([
+    new Response(proc.stdout as ReadableStream).text(),
+    new Response(proc.stderr as ReadableStream).text(),
+    proc.exited,
+  ])
+  return { stdout, stderr, exitCode }
+}
+
+async function readPid(pidFile: string): Promise<number | undefined> {
+  for (let attempt = 0; attempt < 50; attempt += 1) {
+    if (existsSync(pidFile)) {
+      const pid = Number(await readFile(pidFile, "utf8"))
+      if (Number.isInteger(pid) && pid > 0) return pid
+    }
+    await sleep(20)
+  }
+  return undefined
+}
+
 describe("live-compaction-smoke", () => {
-  test("redacts the server password and Basic auth from diagnostics", () => {
-    const text = ["server password s3cr3t-token", "Authorization: Basic dXNlcjpwYXNz", "unrelated line"].join("\n")
+  test("redacts password/auth variants and URL userinfo", () => {
+    const text = [
+      "server password s3cr3t-token",
+      "Server Password: case-secret",
+      "SERVER PASSWORD=equals-secret",
+      "Authorization: Basic dXNlcjpwYXNz",
+      "Authorization Basic auth-nocolon",
+      "https://user:url-secret2@example.com/x",
+      "no credentials here",
+    ].join("\n")
     const redacted = redactSecret(text)
-    expect(redacted).toContain("server password [redacted]")
-    expect(redacted).toContain("Authorization: Basic [redacted]")
-    expect(redacted).not.toContain("s3cr3t-token")
-    expect(redacted).not.toContain("dXNlcjpwYXNz")
-    expect(redacted).toContain("unrelated line")
+    for (const secret of [
+      "s3cr3t-token",
+      "case-secret",
+      "equals-secret",
+      "dXNlcjpwYXNz",
+      "auth-nocolon",
+      "url-secret2",
+    ]) {
+      expect(redacted).not.toContain(secret)
+    }
+    expect(redacted).toContain("https://[redacted]@example.com/x")
+    expect(redacted).toContain("no credentials here")
+    expect(redacted).toContain("[redacted]")
   })
 
   test("a binary that never listens is killed, its project removed and rc=1", async () => {
@@ -39,7 +103,10 @@ describe("live-compaction-smoke", () => {
         'import { writeFileSync } from "node:fs"',
         "writeFileSync(process.env.FAKE_PID_FILE, String(process.pid))",
         'console.log("server password FAKE-SECRET")',
-        'console.error("server password FAKE-SECRET")',
+        'console.log("Server Password: CASE-SECRET")',
+        'console.log("SERVER PASSWORD=EQUALS-SECRET")',
+        'console.error("Authorization Basic AUTH-SECRET")',
+        'console.error("https://user:URL-SECRET@example.com/x")',
         "await Bun.sleep(30_000)",
         "",
       ].join("\n"),
@@ -57,45 +124,27 @@ describe("live-compaction-smoke", () => {
 
     try {
       const started = Date.now()
-      const proc = Bun.spawn([process.execPath, path.join(ROOT, "tools", "live-compaction-smoke.ts")], {
-        cwd: ROOT,
-        env: {
-          ...process.env,
-          OPENCODE_BIN: bin,
-          OPENCODE_SMOKE_START_TIMEOUT_MS: "400",
-          FAKE_PID_FILE: pidFile,
-        },
-        stdout: "pipe",
-        stderr: "pipe",
+      const result = await runScript({
+        OPENCODE_BIN: bin,
+        OPENCODE_SMOKE_START_TIMEOUT_MS: "400",
+        FAKE_PID_FILE: pidFile,
       })
-      const [stdout, stderr, exitCode] = await Promise.all([
-        new Response(proc.stdout as ReadableStream).text(),
-        new Response(proc.stderr as ReadableStream).text(),
-        proc.exited,
-      ])
-      const output = `${stdout}\n${stderr}`
+      const output = `${result.stdout}\n${result.stderr}`
 
-      expect(exitCode).toBe(1)
+      expect(result.exitCode).toBe(1)
       expect(Date.now() - started).toBeLessThan(15_000)
       expect(output).toContain("timeout waiting for server banner and listening URL")
-      // E1: neither the fake password nor its parsed form may reach the log.
-      expect(output).not.toContain("FAKE-SECRET")
-      expect(output).toContain("server password [redacted]")
+      for (const secret of ["FAKE-SECRET", "CASE-SECRET", "EQUALS-SECRET", "AUTH-SECRET", "URL-SECRET"]) {
+        expect(output).not.toContain(secret)
+      }
+      expect(output).toContain("[redacted]")
 
       // E2: the temp project is removed after the child process has exited.
-      const project = /live-compaction-smoke: project (.+)/.exec(stdout)?.[1]?.trim()
+      const project = /live-compaction-smoke: project (.+)/.exec(result.stdout)?.[1]?.trim()
       expect(project).toBeDefined()
       expect(existsSync(project!)).toBe(false)
 
-      // The fake wrote its real pid before sleeping; the whole tree must be dead.
-      let pid: number | undefined
-      for (let attempt = 0; attempt < 50 && pid === undefined; attempt += 1) {
-        if (existsSync(pidFile)) {
-          pid = Number(await readFile(pidFile, "utf8"))
-          break
-        }
-        await sleep(20)
-      }
+      const pid = await readPid(pidFile)
       expect(pid).toBeDefined()
       await sleep(200)
       let alive = true
@@ -109,4 +158,91 @@ describe("live-compaction-smoke", () => {
       await rm(directory, { recursive: true, force: true }).catch(() => undefined)
     }
   })
+
+  test("a passing smoke with a failing session DELETE exits 3 and warns with the session id", async () => {
+    const directory = await mkdtemp(path.join(tmpdir(), "fake-opencode-"))
+    const bin = await fakeBinary(directory)
+    try {
+      const result = await runScript({ OPENCODE_BIN: bin, FAKE_DELETE_STATUS: "500" })
+      expect(result.exitCode).toBe(3)
+      expect(result.stdout).toContain("OK (handoff summary + metadata confirmed)")
+      expect(result.stderr).toContain("session ses_fake cleanup failed")
+      expect(result.stderr).toContain("cleanup failure")
+    } finally {
+      await rm(directory, { recursive: true, force: true }).catch(() => undefined)
+    }
+  })
+
+  test("a seed turn without SEED-OK fails the smoke and keeps the tail redacted", async () => {
+    const directory = await mkdtemp(path.join(tmpdir(), "fake-opencode-"))
+    const bin = await fakeBinary(directory)
+    try {
+      const result = await runScript({ OPENCODE_BIN: bin, FAKE_SEED_REPLY: "WRONG-ANSWER" })
+      const output = `${result.stdout}\n${result.stderr}`
+      expect(result.exitCode).toBe(1)
+      expect(output).toContain("seed turn did not answer SEED-OK")
+      expect(output).toContain("WRONG-ANSWER")
+      expect(output).not.toContain("FAKE-PASS")
+    } finally {
+      await rm(directory, { recursive: true, force: true }).catch(() => undefined)
+    }
+  })
+
+  test("stopProcess confirms a normal tree kill", async () => {
+    const child = Bun.spawn([process.execPath, "-e", "await Bun.sleep(30_000)"], {
+      stdout: "ignore",
+      stderr: "ignore",
+    })
+    try {
+      expect(await stopProcess(child)).toBe(true)
+      expect(child.exitCode).not.toBeNull()
+    } finally {
+      try {
+        child.kill()
+      } catch {
+        // already exited
+      }
+    }
+  })
+
+  test.skipIf(process.platform !== "win32")(
+    "a broken taskkill path reports stopProcess=false (honest cleanup failure)",
+    async () => {
+      const directory = await mkdtemp(path.join(tmpdir(), "no-system32-"))
+      const realTaskkill = path.join(process.env.SystemRoot ?? "C:\\Windows", "System32", "taskkill.exe")
+      const child = Bun.spawn([process.execPath, "-e", "await Bun.sleep(30_000)"], {
+        stdout: "ignore",
+        stderr: "ignore",
+      })
+      const originalRoot = process.env.SystemRoot
+      const originalStopTimeout = process.env.OPENCODE_SMOKE_STOP_TIMEOUT_MS
+      try {
+        process.env.SystemRoot = directory
+        process.env.OPENCODE_SMOKE_STOP_TIMEOUT_MS = "300"
+        // The absolute taskkill path is broken, and Bun's direct kill does not
+        // prove the tree: the honest result is `false` (the caller turns that
+        // into a visible cleanup failure, exit 3).
+        expect(await stopProcess(child)).toBe(false)
+      } finally {
+        if (originalRoot === undefined) delete process.env.SystemRoot
+        else process.env.SystemRoot = originalRoot
+        if (originalStopTimeout === undefined) delete process.env.OPENCODE_SMOKE_STOP_TIMEOUT_MS
+        else process.env.OPENCODE_SMOKE_STOP_TIMEOUT_MS = originalStopTimeout
+        // The direct Bun child survives a failed taskkill on Windows; the test
+        // cleans it with the real absolute taskkill captured before the override.
+        if (child.pid !== undefined) {
+          Bun.spawnSync([realTaskkill, "/PID", String(child.pid), "/T", "/F"], {
+            stdout: "ignore",
+            stderr: "ignore",
+          })
+        }
+        try {
+          child.kill()
+        } catch {
+          // already exited
+        }
+        await rm(directory, { recursive: true, force: true }).catch(() => undefined)
+      }
+    },
+  )
 })
