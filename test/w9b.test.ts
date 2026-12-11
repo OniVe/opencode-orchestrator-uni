@@ -39,6 +39,7 @@ import {
   h3Verdict,
   loadComparisonDocs,
   resolveComparisonPaths,
+  spreadStats,
   wilcoxonSignedRank,
 } from "../eval/w9b-analyze"
 import { loadSchemas } from "../lib/tools"
@@ -531,6 +532,103 @@ describe("w9b analyze", () => {
     expect(h3Pass.effectSize).not.toBeNull()
     expect(h3Verdict([3, 3], [1, 1]).status).toBe("fail")
     expect(h3Verdict([], []).status).toBe("insufficient")
+  })
+
+  test("duplicate repeats are ignored by default and become samples with the flag", async () => {
+    const root = await tempRoot()
+    const dirs: string[] = []
+    for (let index = 1; index <= 3; index += 1) {
+      dirs.push(
+        await writeComparison(
+          root,
+          `w9b-confirm-dup-${index}`,
+          [
+            row(
+              "dup",
+              1,
+              false,
+              metrics({ recall: 0.2 * index, costUsd: 0.1 }),
+              metrics({ recall: 0.1 * index, costUsd: 0.05 }),
+            ),
+          ],
+          { cases: ["dup"] },
+        ),
+      )
+    }
+    const loaded = await loadComparisonDocs(await resolveComparisonPaths({ results: dirs }))
+    const ignored = analyzeComparisons(loaded.docs, loaded.issues)
+    const ignoredCase = ignored.models[0]!.cases[0]!
+    expect(ignored.allowDuplicateRepeats).toBe(false)
+    expect(ignoredCase.cells).toBe(1)
+    expect(ignoredCase.kit.n).toBe(1)
+    expect(ignored.invalid.some((issue) => issue.reason.includes("duplicate repeat ignored"))).toBe(true)
+
+    const allowed = analyzeComparisons(loaded.docs, loaded.issues, { allowDuplicateRepeats: true })
+    const allowedCase = allowed.models[0]!.cases[0]!
+    expect(allowed.allowDuplicateRepeats).toBe(true)
+    expect(allowedCase.cells).toBe(3)
+    expect(allowedCase.kit.n).toBe(3)
+    expect(allowedCase.baseline.n).toBe(3)
+    expect(allowedCase.sampleLabels).toEqual(["r1#1", "r1#2", "r1#3"])
+    expect(allowedCase.kit.recall).toBeCloseTo(0.4, 10)
+    expect(allowedCase.baseline.recall).toBeCloseTo(0.2, 10)
+    expect(allowedCase.delta?.recall).toBeCloseTo(0.2, 10)
+    expect(allowed.models[0]!.h1.n).toBe(1)
+    expect(allowed.models[0]!.samples).toEqual({ cells: 3, kit: 3, baseline: 3 })
+    expect(allowed.invalid.some((issue) => issue.reason.includes("duplicate repeat ignored"))).toBe(false)
+  })
+
+  test("two duplicate documents give two samples; H4 IQR uses samples and missing repeat is still reported", async () => {
+    const root = await tempRoot()
+    const dirs: string[] = []
+    for (const [index, recall] of [0.3, 0.5].entries()) {
+      dirs.push(
+        await writeComparison(
+          root,
+          `w9b-confirm-two-${index + 1}`,
+          [row("two", 1, false, metrics({ recall }), metrics({ recall: 0.1 }))],
+          { cases: ["two"] },
+        ),
+      )
+    }
+    const loaded = await loadComparisonDocs(await resolveComparisonPaths({ results: dirs }))
+    const analysis = analyzeComparisons(loaded.docs, loaded.issues, { allowDuplicateRepeats: true })
+    const model = analysis.models[0]!
+    const caseAnalysis = model.cases[0]!
+    expect(caseAnalysis.cells).toBe(2)
+    expect(caseAnalysis.sampleLabels).toEqual(["r1#1", "r1#2"])
+    expect(caseAnalysis.delta?.recall).toBeCloseTo(0.3, 10)
+    expect(model.h1.n).toBe(1)
+    expect(model.h1.meanDelta).toBeCloseTo(0.3, 10)
+    expect(model.h1.ci?.mean).toBeCloseTo(0.3, 10)
+    expect(model.h4.defect.n).toBe(2)
+    expect(model.h4.defect.iqr).toBeCloseTo(0.1, 10)
+    const spread = spreadStats([0.2, 0.4])
+    expect(spread).toMatchObject({ n: 2, min: 0.2, max: 0.4 })
+    expect(spread.iqr).toBeCloseTo(0.1, 10)
+
+    const partialRoot = await tempRoot()
+    const partial = await writeComparison(
+      partialRoot,
+      "w9b-confirm-partial",
+      [row("partial", 1, false, metrics({ recall: 0.4 }), metrics({ recall: 0.2 }))],
+      { cases: ["partial"], repeats: 3 },
+    )
+    const partialLoaded = await loadComparisonDocs(await resolveComparisonPaths({ results: [partial] }))
+    const partialAnalysis = analyzeComparisons(partialLoaded.docs, partialLoaded.issues, {
+      allowDuplicateRepeats: true,
+    })
+    expect(partialAnalysis.models[0]!.cases[0]!.cells).toBe(1)
+    expect(
+      partialAnalysis.invalid.some(
+        (issue) => issue.case === "partial" && issue.repeat === 2 && issue.reason === "missing repeat",
+      ),
+    ).toBe(true)
+    expect(
+      partialAnalysis.invalid.some(
+        (issue) => issue.case === "partial" && issue.repeat === 3 && issue.reason === "missing repeat",
+      ),
+    ).toBe(true)
   })
 })
 

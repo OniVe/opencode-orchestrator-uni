@@ -41,6 +41,7 @@ interface Options {
   results: string[]
   out: string | null
   dry: boolean
+  allowDuplicateRepeats: boolean
 }
 
 function usage(): never {
@@ -50,6 +51,7 @@ function usage(): never {
       "  --tag-prefix <prefix>   префикс каталогов в eval/results (по умолчанию w9b-confirm)",
       "  --results <dir...>      явные каталоги/файлы comparison.json (через пробел или запятую)",
       "  --out <dir>             каталог анализа (по умолчанию eval/results/w9b-analysis-<ts>)",
+      "  --allow-duplicate-repeats  одинаковый repeat из разных файлов — независимые сэмплы",
       "  --dry                   найти файлы и показать план, ничего не писать",
     ].join("\n"),
   )
@@ -62,6 +64,7 @@ function parseArgs(argv: string[]): Options {
     results: [],
     out: null,
     dry: false,
+    allowDuplicateRepeats: false,
   }
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i]!
@@ -98,6 +101,9 @@ function parseArgs(argv: string[]): Options {
       }
       case "--out":
         options.out = next()
+        break
+      case "--allow-duplicate-repeats":
+        options.allowDuplicateRepeats = true
         break
       case "--dry":
         options.dry = true
@@ -332,6 +338,35 @@ function quantile(sorted: readonly number[], q: number): number {
   const low = Math.floor(position)
   const high = Math.ceil(position)
   return sorted[low]! + (sorted[high]! - sorted[low]!) * (position - low)
+}
+
+export interface SpreadStats {
+  n: number
+  min: number | null
+  q1: number | null
+  median: number | null
+  q3: number | null
+  max: number | null
+  iqr: number | null
+}
+
+/** H4: разброс значений (min/Q1/median/Q3/max/IQR); пустой вход — null. */
+export function spreadStats(values: readonly number[]): SpreadStats {
+  const finite = values.filter((value) => Number.isFinite(value)).sort((left, right) => left - right)
+  if (finite.length === 0) {
+    return { n: 0, min: null, q1: null, median: null, q3: null, max: null, iqr: null }
+  }
+  const q1 = quantile(finite, 0.25)
+  const q3 = quantile(finite, 0.75)
+  return {
+    n: finite.length,
+    min: finite[0]!,
+    q1,
+    median: quantile(finite, 0.5),
+    q3,
+    max: finite[finite.length - 1]!,
+    iqr: q3 - q1,
+  }
 }
 
 /** Bootstrap 95% CI среднего по case; детерминированный mulberry32(seed). */
@@ -617,6 +652,10 @@ export interface CaseAnalysis {
   case: string
   clean: boolean
   files: string[]
+  /** Число сэмплов (не повторов-как-ключей). */
+  cells: number
+  /** `r<repeat>#<sample>`: sample — внутренний индекс независимого прогона. */
+  sampleLabels: string[]
   kit: MeanMetrics
   baseline: MeanMetrics
   delta: CaseDelta | null
@@ -630,16 +669,25 @@ export interface H0Result {
   reason: string
 }
 
+export interface H4Result {
+  /** Разброс sample-level Δ recall по defect-сэмплам. */
+  defect: SpreadStats
+  /** Разброс sample-level Δ falsePositives по clean-сэмплам. */
+  clean: SpreadStats
+}
+
 export interface ModelAnalysis {
   model: string
   label: string
   primary: boolean
   files: string[]
   cases: CaseAnalysis[]
+  samples: { cells: number; kit: number; baseline: number }
   h0: H0Result
   h1: H1Result
   h2: H2Result
   h3: H3Result
+  h4: H4Result
 }
 
 export interface Analysis {
@@ -649,6 +697,7 @@ export interface Analysis {
   seed: number
   resamples: number
   thresholds: { h1: number; h2: number; h3: number }
+  allowDuplicateRepeats: boolean
   files: { path: string; tag: string; model: string; label: string; cases: string[]; repeats: number }[]
   models: ModelAnalysis[]
   invalid: AnalysisIssue[]
@@ -703,7 +752,10 @@ function caseDelta(kit: MeanMetrics, baseline: MeanMetrics, clean: boolean): Cas
 
 interface RepeatCell {
   path: string
+  /** Физический repeat из comparison.json (не меняется). */
   repeat: number
+  /** Внутренний индекс независимого сэмпла в пределах case. */
+  sample: number
   clean: boolean
   kit: ConditionMetrics | null
   baseline: ConditionMetrics | null
@@ -713,7 +765,21 @@ function groupRepeats(
   rows: readonly ComparisonRow[],
   pathByCase: ReadonlyMap<string, string[]>,
   model: string,
+  allowDuplicateRepeats: boolean,
 ): { cells: RepeatCell[]; issues: AnalysisIssue[] } {
+  if (allowDuplicateRepeats) {
+    return {
+      cells: rows.map((row, index) => ({
+        path: pathByCase.get(row.case)?.[0] ?? "",
+        repeat: row.repeat,
+        sample: index + 1,
+        clean: row.clean,
+        kit: row.kit,
+        baseline: row.baseline,
+      })),
+      issues: [],
+    }
+  }
   const byRepeat = new Map<number, RepeatCell>()
   const issues: AnalysisIssue[] = []
   for (const row of rows) {
@@ -732,12 +798,13 @@ function groupRepeats(
     byRepeat.set(row.repeat, {
       path: path ?? "",
       repeat: row.repeat,
+      sample: row.repeat,
       clean: row.clean,
       kit: row.kit,
       baseline: row.baseline,
     })
   }
-  return { cells: [...byRepeat.values()].sort((left, right) => left.repeat - right.repeat), issues }
+  return { cells: [...byRepeat.values()].sort((left, right) => left.sample - right.sample), issues }
 }
 
 function analyzeCase(
@@ -785,6 +852,8 @@ function analyzeCase(
     case: caseId,
     clean,
     files,
+    cells: cells.length,
+    sampleLabels: cells.map((cell) => `r${cell.repeat}#${cell.sample}`),
     kit,
     baseline,
     delta: complete ? caseDelta(kit, baseline, clean) : null,
@@ -835,10 +904,37 @@ interface GroupedCase {
   cells: RepeatCell[]
 }
 
+/** H4 по всем валидным сэмплам: Δ recall (defect) и Δ FP (clean). */
+function h4FromCases(caseMap: ReadonlyMap<string, GroupedCase>): H4Result {
+  const recallDeltas: number[] = []
+  const fpDeltas: number[] = []
+  for (const entry of caseMap.values()) {
+    for (const cell of entry.cells) {
+      if (cell.kit === null || cell.baseline === null) continue
+      if (metricInvalid(cell.kit, entry.clean) !== null || metricInvalid(cell.baseline, entry.clean) !== null) continue
+      if (entry.clean) {
+        if (cell.kit.findingsMajor !== null && cell.baseline.findingsMajor !== null) {
+          fpDeltas.push(cell.kit.findingsMajor - cell.baseline.findingsMajor)
+        }
+      } else if (cell.kit.recall !== null && cell.baseline.recall !== null) {
+        recallDeltas.push(cell.kit.recall - cell.baseline.recall)
+      }
+    }
+  }
+  return { defect: spreadStats(recallDeltas), clean: spreadStats(fpDeltas) }
+}
+
+export interface AnalyzeOptions {
+  /** Одинаковый repeat из разных документов — независимые сэмплы, не дубликаты. */
+  allowDuplicateRepeats?: boolean
+}
+
 export function analyzeComparisons(
   docs: readonly ComparisonDoc[],
   initialIssues: readonly AnalysisIssue[] = [],
+  options: AnalyzeOptions = {},
 ): Analysis {
+  const allowDuplicateRepeats = options.allowDuplicateRepeats === true
   const issues: AnalysisIssue[] = [...initialIssues]
   const grouped = new Map<string, Map<string, GroupedCase>>()
   for (const doc of docs) {
@@ -864,7 +960,7 @@ export function analyzeComparisons(
           })
         }
       }
-      const groupedRepeats = groupRepeats(rows, filesByCase, doc.model)
+      const groupedRepeats = groupRepeats(rows, filesByCase, doc.model, allowDuplicateRepeats)
       issues.push(...groupedRepeats.issues)
       const caseMap: Map<string, GroupedCase> = grouped.get(doc.model) ?? new Map()
       grouped.set(doc.model, caseMap)
@@ -886,22 +982,29 @@ export function analyzeComparisons(
             reason: "clean flag mismatch across documents",
           })
         }
-        const repeats = new Set(existing.cells.map((cell) => cell.repeat))
-        for (const cell of groupedRepeats.cells) {
-          if (repeats.has(cell.repeat)) {
-            issues.push({
-              path: cell.path,
-              model: doc.model,
-              case: caseId,
-              repeat: cell.repeat,
-              side: "file",
-              reason: "duplicate repeat ignored across documents",
-            })
-            continue
+        if (allowDuplicateRepeats) {
+          existing.cells.push(...groupedRepeats.cells)
+          existing.cells.forEach((cell, index) => {
+            cell.sample = index + 1
+          })
+        } else {
+          const repeats = new Set(existing.cells.map((cell) => cell.repeat))
+          for (const cell of groupedRepeats.cells) {
+            if (repeats.has(cell.repeat)) {
+              issues.push({
+                path: cell.path,
+                model: doc.model,
+                case: caseId,
+                repeat: cell.repeat,
+                side: "file",
+                reason: "duplicate repeat ignored across documents",
+              })
+              continue
+            }
+            existing.cells.push(cell)
           }
-          existing.cells.push(cell)
+          existing.cells.sort((left, right) => left.repeat - right.repeat)
         }
-        existing.cells.sort((left, right) => left.repeat - right.repeat)
       }
     }
   }
@@ -939,16 +1042,23 @@ export function analyzeComparisons(
       cleanCases.map((entry) => entry.kit.falsePositives!),
       cleanCases.map((entry) => entry.baseline.falsePositives!),
     )
+    const samples = {
+      cells: cases.reduce((sum, entry) => sum + entry.cells, 0),
+      kit: cases.reduce((sum, entry) => sum + entry.kit.n, 0),
+      baseline: cases.reduce((sum, entry) => sum + entry.baseline.n, 0),
+    }
     models.push({
       model,
       label: modelLabel(model),
       primary: modelLabel(model) === "flash",
       files: docPaths.sort(),
       cases,
+      samples,
       h0: h0Audit(modelDocs),
       h1,
       h2,
       h3,
+      h4: h4FromCases(caseMap),
     })
   }
   models.sort((left, right) => {
@@ -963,6 +1073,7 @@ export function analyzeComparisons(
     seed: DEFAULT_SEED,
     resamples: DEFAULT_RESAMPLES,
     thresholds: { h1: H1_THRESHOLD, h2: H2_THRESHOLD, h3: H3_THRESHOLD },
+    allowDuplicateRepeats,
     files: docs
       .map((doc) => ({
         path: doc.path,
@@ -1004,6 +1115,7 @@ export function renderAnalysisReport(analysis: Analysis): string {
     `- Сгенерировано: ${analysis.generatedAt}`,
     `- Файлов comparison.json: ${analysis.files.length}`,
     `- Bootstrap: ${analysis.resamples} resamples, seed ${analysis.seed}`,
+    `- Дубликаты repeat: ${analysis.allowDuplicateRepeats ? "независимые сэмплы (r<repeat>#<sample>)" : "игнорируются (first document wins)"}`,
     `- Пороги: H1 Δrecall ≥ ${analysis.thresholds.h1}; H2 overhead ≤ ${analysis.thresholds.h2}×; H3 FP kit ≤ FP base + ${analysis.thresholds.h3}`,
     "",
     "## Overall",
@@ -1013,8 +1125,9 @@ export function renderAnalysisReport(analysis: Analysis): string {
         "model",
         "role",
         "files",
-        "defect n",
-        "clean n",
+        "defect tasks",
+        "clean tasks",
+        "samples kit/base (cells)",
         "Δ recall",
         "95% CI",
         "Wilcoxon p",
@@ -1022,6 +1135,8 @@ export function renderAnalysisReport(analysis: Analysis): string {
         "Δ FP",
         "FP 95% CI",
         "FP p",
+        "H4 recall IQR",
+        "H4 FP IQR",
         "cost ×",
         "H1",
         "H2",
@@ -1033,6 +1148,7 @@ export function renderAnalysisReport(analysis: Analysis): string {
         String(model.files.length),
         String(model.h1.n),
         String(model.h3.n),
+        `${model.samples.kit}/${model.samples.baseline} (${model.samples.cells})`,
         fmtSigned(model.h1.meanDelta, 3),
         fmtCI(model.h1.ci),
         fmt(model.h1.wilcoxon?.p ?? null, 4),
@@ -1040,6 +1156,8 @@ export function renderAnalysisReport(analysis: Analysis): string {
         fmtSigned(model.h3.meanDelta, 2),
         fmtCI(model.h3.ci),
         fmt(model.h3.wilcoxon?.p ?? null, 4),
+        fmt(model.h4.defect.iqr, 2),
+        fmt(model.h4.clean.iqr, 2),
         fmt(model.h2.overhead, 2),
         model.h1.status,
         model.h2.status,
@@ -1054,13 +1172,15 @@ export function renderAnalysisReport(analysis: Analysis): string {
       `- H1: **${model.h1.status}** — ${model.h1.reason}; n=${model.h1.n}, CI ${fmtCI(model.h1.ci)}, Wilcoxon p=${fmt(model.h1.wilcoxon?.p ?? null, 4)}, effect ${fmtSigned(model.h1.effectSize, 2)}`,
       `- H2: **${model.h2.status}** — ${model.h2.reason}; n=${model.h2.n}`,
       `- H3: **${model.h3.status}** — ${model.h3.reason}; n=${model.h3.n}, Δ ${fmtSigned(model.h3.meanDelta, 2)}, CI ${fmtCI(model.h3.ci)}, Wilcoxon p=${fmt(model.h3.wilcoxon?.p ?? null, 4)}, effect ${fmtSigned(model.h3.effectSize, 2)}`,
+      `- H4: defect Δ recall IQR ${fmt(model.h4.defect.iqr, 2)} [${fmt(model.h4.defect.min, 2)}; ${fmt(model.h4.defect.max, 2)}], n=${model.h4.defect.n}; clean Δ FP IQR ${fmt(model.h4.clean.iqr, 2)} [${fmt(model.h4.clean.min, 2)}; ${fmt(model.h4.clean.max, 2)}], n=${model.h4.clean.n}`,
       `- H0: **${model.h0.status}** — ${model.h0.reason}`,
       "",
       mdTable(
         [
           "case",
           "clean",
-          "n kit/base",
+          "samples",
+          "valid kit/base",
           "kit recall",
           "base recall",
           "Δ recall",
@@ -1078,6 +1198,7 @@ export function renderAnalysisReport(analysis: Analysis): string {
         model.cases.map((entry) => [
           entry.case,
           entry.clean ? "да" : "нет",
+          entry.sampleLabels.join(", "),
           `${entry.kit.n}/${entry.baseline.n}`,
           fmt(entry.kit.recall, 2),
           fmt(entry.baseline.recall, 2),
@@ -1114,7 +1235,10 @@ export function renderAnalysisReport(analysis: Analysis): string {
     "",
     "Метрики: defect — recall/recallMajor, paired Δ по case; clean — falsePositives (MAJOR/BLOCKER), recall N/A.",
     "H1 — Δ recall ≥ 0.10 и bootstrap CI low > 0; H2 — mean kit cost / mean baseline cost ≤ 10×;",
-    "H3 — mean FP kit ≤ mean FP baseline + 0.5. v4-pro — secondary.",
+    "H3 — mean FP kit ≤ mean FP baseline + 0.5; H4 — IQR/min/max по sample-level Δ. v4-pro — secondary.",
+    analysis.allowDuplicateRepeats
+      ? "Повторы с одинаковым repeat из разных comparison.json — независимые сэмплы (r1#1, r1#2, …); n задач не растёт."
+      : "Повторы с одинаковым repeat из разных comparison.json игнорируются (first document wins); включите --allow-duplicate-repeats для независимых сэмплов.",
     "",
   )
   return lines.join("\n")
@@ -1138,6 +1262,7 @@ async function main(): Promise<void> {
   const paths = await resolveComparisonPaths({ tagPrefix: options.tagPrefix, results: options.results })
   console.log("eval/w9b-analyze.ts — confirmatory W9b")
   console.log(`  файлов:  ${paths.length}`)
+  console.log(`  дубликаты repeat: ${options.allowDuplicateRepeats ? "независимые сэмплы" : "игнорируются"}`)
   console.log(`  выход:   ${out}${options.dry ? " (dry: не пишется)" : ""}`)
   for (const file of paths) console.log(`  - ${file}`)
   if (options.dry) {
@@ -1156,7 +1281,9 @@ async function main(): Promise<void> {
     process.exitCode = 1
     return
   }
-  const analysis = analyzeComparisons(loaded.docs, loaded.issues)
+  const analysis = analyzeComparisons(loaded.docs, loaded.issues, {
+    allowDuplicateRepeats: options.allowDuplicateRepeats,
+  })
   analysis.tagPrefix = options.tagPrefix
   await mkdir(out, { recursive: true })
   await writeFile(path.join(out, "analysis.json"), JSON.stringify(analysis, null, 2), "utf8")

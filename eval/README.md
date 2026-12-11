@@ -381,6 +381,7 @@ bun eval/w9b.ts --cases all --model deepseek/deepseek-flash --limit-usd 2.00
 ```bash
 bun eval/w9b-analyze.ts --dry --tag-prefix w9b-confirm
 bun eval/w9b-analyze.ts --tag-prefix w9b-confirm
+bun eval/w9b-analyze.ts --tag-prefix w9b-confirm --allow-duplicate-repeats
 bun eval/w9b-analyze.ts --results eval/results/w9b-confirm-20261211-120000
 ```
 
@@ -388,12 +389,19 @@ bun eval/w9b-analyze.ts --results eval/results/w9b-confirm-20261211-120000
 `--results <dir...>`), группирует по `model × case`, усредняет метрики по
 валидным повторам, считает paired Δ kit−baseline по case, bootstrap 95% CI
 (10 000 resamples, seed `20261211`), Wilcoxon signed-rank (exact для n ≤ 10,
-иначе normal approximation) и effect size. Невалидные записи
-(`reportValid=false`, clean без `findingsMajor`) исключаются из средних и
-перечисляются в отчёте. H1/H2/H3 проверяются по замороженным порогам prereg
-(H1 Δ recall ≥ 0.10 и CI low > 0; H2 overhead ≤ 10×; H3 FP kit ≤ FP baseline +
-0.5); v4-pro помечен secondary. Результат — `analysis.json` и `analysis.md` в
-`eval/results/w9b-analysis-<ts>/` (или `--out`, или рядом с `--results`).
+иначе normal approximation), effect size и H4 IQR/min/max по sample-level Δ.
+Невалидные записи (`reportValid=false`, clean без `findingsMajor`) исключаются
+из средних и перечисляются в отчёте. H1/H2/H3 проверяются по замороженным
+порогам prereg (H1 Δ recall ≥ 0.10 и CI low > 0; H2 overhead ≤ 10×; H3 FP kit
+≤ FP baseline + 0.5); v4-pro помечен secondary.
+
+По умолчанию одинаковый `repeat` из разных документов считается дубликатом
+(`first document wins`). `--allow-duplicate-repeats` превращает каждый такой row
+в независимый сэмпл с внутренним индексом: физический `repeat` не меняется, в
+отчёте он показывается как `r1#1`, `r1#2`, …; `n` гипотез остаётся числом
+задач, а число сэмплов выводится отдельно. Результат — `analysis.json` и
+`analysis.md` в `eval/results/w9b-analysis-<ts>/` (или `--out`, или рядом с
+`--results`).
 
 ## Gate
 
