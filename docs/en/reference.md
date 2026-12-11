@@ -947,7 +947,12 @@ sticky **prompt-budget** stop (`budgetStop`, `hardStopWarned`,
 `pendingHardStop`) is cleared — the fresh context continues the same slice in
 the same session (including `hardStopMode: "block"|"handoff"`). A cold-miss/cost
 stop is a separate cumulative signal: the handoff reset does not clear it, so
-`block`/`handoff` may keep refusing tools. If a pending exists but
+`block`/`handoff` may keep refusing tools. The same holds for a re-armed
+prompt-budget stop and the session-output stop: when at least one of them really
+blocks (the `tool.execute.before` hook is active), the handoff note does not
+promise a same-session continuation and advises closing the slice or starting a
+new session. In `note` mode (no before-hook) the note never claims that tools
+are blocked. If a pending exists but
 `data.tokens`/`data.cost` are present, the model did run: the compaction counts
 as lossy (`compactions++`, the limit is spent), the pending is dropped, no note
 is queued, and the fact is journaled as `handoffMismatch: true`. The next

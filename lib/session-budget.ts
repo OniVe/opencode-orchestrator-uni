@@ -1715,15 +1715,24 @@ export async function createSessionBudget(
             // `pendingConfirmed`, so the number and the limit are facts even if the
             // event stream died after the event arrived. Otherwise an attempt note
             // goes out without a number and without a limit claim.
-            // The handoff note must not promise a same-session continuation
-            // while the separate cumulative cold-miss/cost stop still blocks
-            // expensive tools.
-            const coldStop =
+            // The handoff note may promise a same-session continuation only
+            // when no refusal hook is currently blocking tools. A cold-miss/cost
+            // stop, a re-armed prompt budget and the session-output stop are
+            // separate signals after the handoff reset; note mode (no
+            // before-hook) never claims that tools are blocked.
+            const coldLimit =
               config.costGuard.enabled &&
               coldMissLimitReached(config.costGuard, {
                 count: state.usage.coldMissCount,
                 costUsd: state.usage.coldMissCostUsd,
               })
+            const sliceArmed =
+              hardStopConfigured &&
+              config.session.hardPromptTokens > 0 &&
+              budgetTokens >= config.session.hardPromptTokens
+            const promptBlocked = hardStopEnforced && (state.budgetStop || coldLimit || sliceArmed)
+            const outputBlocked = sessionOutputStopEnforced && state.sessionOutputStop
+            const toolsBlocked = promptBlocked || outputBlocked
             const handoffPending = state.pendingHandoffNote
             if (handoffPending !== undefined) {
               parts.push(
@@ -1736,7 +1745,7 @@ export async function createSessionBudget(
                   config.session.maxCompactions,
                   handoffPending.truncated,
                   handoffPending.truncatedPath,
-                  coldStop,
+                  toolsBlocked,
                 ),
               )
               sessionPart = true

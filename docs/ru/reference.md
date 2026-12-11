@@ -939,7 +939,12 @@ lossy-компакций не меняются, а sticky **prompt-budget** stop
 `hardStopWarned`, `pendingHardStop`) снимается — свежий контекст продолжает
 тот же срез в той же сессии (включая `hardStopMode: "block"|"handoff"`).
 Cold-miss/cost stop — отдельный кумулятивный сигнал: handoff-сброс его не
-снимает, `block`/`handoff` может продолжать отклонять инструменты. Если
+снимает, `block`/`handoff` может продолжать отклонять инструменты. То же для
+повторно взведённого prompt-budget stop и session-output stop: если хотя бы
+один из них реально блокирует (`tool.execute.before` активен), handoff-note не
+обещает same-session, а советует закрыть срез или начать новую сессию. В
+`note`-режиме (before-hook не зарегистрирован) note не утверждает, что
+инструменты заблокированы. Если
 pending есть, а `data.tokens`/`data.cost` присутствуют, модель всё-таки
 запускалась: компакция считается lossy (`compactions++`, лимит расходуется),
 pending очищается, note не ставится, а факт пишется в журнал как

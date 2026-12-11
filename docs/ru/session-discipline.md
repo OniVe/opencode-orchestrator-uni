@@ -194,7 +194,10 @@ Guard — это хуки плагина и подписка на события
   `handoffCompactions`, снимается sticky **prompt-budget** stop
   (`budgetStop`/`hardStopWarned`/`pendingHardStop` — свежий контекст в этой же
   сессии, включая `block`/`handoff`), а cold-miss/cost stop остаётся отдельным
-  кумулятивным сигналом и может продолжать блокировать. Pending +
+  кумулятивным сигналом и может продолжать блокировать. То же для повторно
+  взведённого prompt-budget stop и session-output stop; если хотя бы один из
+  них реально блокирует, note не обещает same-session, а советует закрыть срез
+  или начать новую сессию (в `note`-режиме note не заявляет блокировку). Pending +
   `tokens`/`cost` → lossy, журнал `handoffMismatch: true`, note не ставится.
   Note — один in-memory на stop; после reset новый рост контекста снова arms;
   reload теряет note, а `compactions` и лимит lossy-компакций не

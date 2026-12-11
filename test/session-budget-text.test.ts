@@ -101,18 +101,18 @@ describe("session-budget-text", () => {
     expect(handoffCompactionText("ru", "handoff-x.md", 0, 0, 0, 1)).not.toContain("0 символов")
   })
 
-  test("handoff compaction note: an active cold-miss stop drops the same-session promise", () => {
+  test("handoff compaction note: another active stop drops the same-session promise", () => {
     const ru = handoffCompactionText("ru", "handoff.md", 100, 1, 0, 1, false, undefined, true)
-    expect(ru).toContain("cold-miss/cost stop остаётся активным")
+    expect(ru).toContain("другой stop (cold-miss/cost")
     expect(ru).toContain("начни новую сессию")
     expect(ru).not.toContain("Продолжай этот же срез")
 
     const en = handoffCompactionText("en", "handoff.md", 100, 1, 0, 1, false, undefined, true)
-    expect(en).toContain("cold-miss/cost stop is still active")
+    expect(en).toContain("another stop (cold-miss/cost")
     expect(en).toContain("start a new session")
     expect(en).not.toContain("Continue this same slice")
 
-    // Without the cold stop the same-session wording is unchanged.
+    // Without an active refusal hook the same-session wording is unchanged.
     expect(handoffCompactionText("ru", "handoff.md", 100, 1, 0, 1)).toContain("Продолжай этот же срез")
     expect(handoffCompactionText("en", "handoff.md", 100, 1, 0, 1)).toContain("Continue this same slice")
   })

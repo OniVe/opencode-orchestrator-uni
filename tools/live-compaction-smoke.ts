@@ -15,6 +15,16 @@
  *      `summary` carries the sentinel + the "Handoff checkpoint" header and
  *      whose `metadata.source` is `orch_uni.handoff`.
  *
+ * Isolation is intentionally narrow: `OPENCODE_CONFIG_DIR` points at the temp
+ * project, but it isolates the **config** source only. The data directory,
+ * cache, provider auth and the session store still come from the host's global
+ * OpenCode state. The script therefore deletes its session with
+ * `DELETE /api/session/:id` and reports a cleanup failure with the session id.
+ *
+ * Diagnostic output is redacted: the server password and `Authorization: Basic`
+ * values never reach stdout/stderr (see `redactSecret`). On a start timeout the
+ * child process is killed and awaited before the error is reported.
+ *
  * Exit codes: 0 = OK, 1 = FAIL, 2 = SKIP (no `opencode` binary found — an
  * explicit skip, not a success). The server password is read from stdout and
  * sent as HTTP Basic (`opencode:<password>`), exactly like the host does.
@@ -23,8 +33,9 @@
  *   bun tools/live-compaction-smoke.ts [--model <provider/model>] [--keep]
  *
  * Env:
- *   OPENCODE_BIN         explicit CLI path (a `.cmd` shim is run via ComSpec)
- *   OPENCODE_SMOKE_MODEL default model when `--model` is absent
+ *   OPENCODE_BIN                  explicit CLI path (a `.cmd` shim runs via ComSpec)
+ *   OPENCODE_SMOKE_MODEL          default model when `--model` is absent
+ *   OPENCODE_SMOKE_START_TIMEOUT_MS server start timeout (default 30000)
  */
 import { randomUUID } from "node:crypto"
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises"
@@ -34,8 +45,9 @@ import { pathToFileURL } from "node:url"
 import { resolveOpencodeBin } from "./opencode-bin"
 
 const ROOT = path.resolve(import.meta.dir, "..")
-const START_TIMEOUT_MS = 30_000
+const DEFAULT_START_TIMEOUT_MS = 30_000
 const TURN_TIMEOUT_MS = 180_000
+const STOP_TIMEOUT_MS = 5_000
 const OUTPUT_TAIL_CHARS = 3000
 const SEED_PROMPT = "Reply with exactly SEED-OK and nothing else. Do not call any tools."
 const CONTINUE_PROMPT = "Continue from the handoff. Reply with exactly CONTINUE-OK and nothing else."
@@ -56,8 +68,9 @@ function usage(): void {
       "  --help                    показать эту справку",
       "",
       "окружение:",
-      "  OPENCODE_BIN              путь к бинарю opencode",
-      "  OPENCODE_SMOKE_MODEL      модель по умолчанию, если --model не задан",
+      "  OPENCODE_BIN                    путь к бинарю opencode",
+      "  OPENCODE_SMOKE_MODEL            модель по умолчанию, если --model не задан",
+      "  OPENCODE_SMOKE_START_TIMEOUT_MS таймаут старта сервера, мс (по умолчанию 30000)",
       "",
       "коды выхода: 0 = OK, 1 = FAIL, 2 = SKIP (opencode не найден)",
     ].join("\n"),
@@ -121,25 +134,67 @@ function freePort(): number {
   return port
 }
 
+/** Server start timeout in milliseconds (`OPENCODE_SMOKE_START_TIMEOUT_MS` override). */
+function startTimeoutMs(): number {
+  const raw = Number(process.env.OPENCODE_SMOKE_START_TIMEOUT_MS)
+  return Number.isFinite(raw) && raw > 0 ? Math.floor(raw) : DEFAULT_START_TIMEOUT_MS
+}
+
+function errorMessage(error: unknown): string {
+  return error instanceof Error ? error.message : String(error)
+}
+
+/**
+ * Remove credentials from any diagnostic text: the `server password` line and
+ * `Authorization: Basic` headers never survive into logs.
+ */
+export function redactSecret(text: string): string {
+  return text
+    .replace(/server password\s+\S+/g, "server password [redacted]")
+    .replace(/Authorization:\s*Basic\s+[^\r\n]*/gi, "Authorization: Basic [redacted]")
+}
+
 function tail(text: string): string {
   const trimmed = text.trim()
   if (trimmed.length <= OUTPUT_TAIL_CHARS) return trimmed
   return `…${trimmed.slice(-OUTPUT_TAIL_CHARS)}`
 }
 
+/** Redacted and bounded diagnostic text for error paths. */
+function safeTail(text: string): string {
+  return tail(redactSecret(text))
+}
+
 interface Killable {
   readonly pid?: number
+  readonly exitCode: number | null
   kill: () => void
 }
 
-/** Kill the whole process tree: on Windows `taskkill /T /F`, elsewhere `proc.kill()`. */
+/**
+ * Kill the whole process tree. On Windows `taskkill /T /F` is checked and a
+ * non-zero rc falls back to `proc.kill()`; on POSIX the child is spawned as a
+ * process-group leader, so `kill(-pid)` reaches its children (a plain
+ * `proc.kill()` remains the fallback).
+ */
 function killTree(proc: Killable): void {
-  if (process.platform === "win32" && proc.pid !== undefined) {
+  const pid = proc.pid
+  if (process.platform === "win32" && pid !== undefined) {
     try {
-      Bun.spawnSync(["taskkill", "/PID", String(proc.pid), "/T", "/F"], { stdout: "ignore", stderr: "ignore" })
-      return
+      const result = Bun.spawnSync(["taskkill", "/PID", String(pid), "/T", "/F"], {
+        stdout: "ignore",
+        stderr: "ignore",
+      })
+      if (result.exitCode === 0) return
     } catch {
       // fall through to the direct kill
+    }
+  } else if (pid !== undefined) {
+    try {
+      process.kill(-pid, "SIGTERM")
+      return
+    } catch {
+      // not a process-group leader — fall back to the direct kill
     }
   }
   try {
@@ -147,6 +202,21 @@ function killTree(proc: Killable): void {
   } catch {
     // already exited
   }
+}
+
+/** Kill the child (tree) and wait for its exit, with a bounded second attempt. */
+async function stopProcess(proc: Killable): Promise<boolean> {
+  killTree(proc)
+  const waitExit = async (timeoutMs: number): Promise<boolean> => {
+    const deadline = Date.now() + timeoutMs
+    while (proc.exitCode === null && Date.now() < deadline) {
+      await new Promise((resolve) => setTimeout(resolve, 25))
+    }
+    return proc.exitCode !== null
+  }
+  if (await waitExit(STOP_TIMEOUT_MS)) return true
+  killTree(proc)
+  return waitExit(STOP_TIMEOUT_MS)
 }
 
 /** Poll `predicate` until it is true or the deadline passes. */
@@ -158,8 +228,10 @@ async function waitFor(predicate: () => boolean, timeoutMs: number, what: string
   }
 }
 
+type ServerProcess = ReturnType<typeof Bun.spawn>
+
 interface ServerHandle {
-  readonly proc: ReturnType<typeof Bun.spawn>
+  readonly proc: ServerProcess
   readonly baseUrl: string
   readonly password: string
   readonly stdout: string[]
@@ -177,6 +249,8 @@ async function startServer(bin: string, project: string, port: number): Promise<
     env: { ...process.env, PWD: project, OPENCODE_CONFIG_DIR: project },
     stdout: "pipe",
     stderr: "pipe",
+    // A POSIX process group lets killTree(-pid) reach the server's children.
+    detached: process.platform !== "win32",
   })
   const state = { password: undefined as string | undefined, baseUrl: undefined as string | undefined }
   const pump = async (stream: ReadableStream<Uint8Array>, sink: string[]): Promise<void> => {
@@ -198,15 +272,33 @@ async function startServer(bin: string, project: string, port: number): Promise<
   void pump(proc.stderr as ReadableStream<Uint8Array>, stderr)
 
   try {
+    // Fail fast when the server exits (port race, broken binary) instead of
+    // waiting for the full start timeout.
     await waitFor(
-      () => state.password !== undefined && state.baseUrl !== undefined,
-      START_TIMEOUT_MS,
-      "server password/listening",
+      () => (state.password !== undefined && state.baseUrl !== undefined) || proc.exitCode !== null,
+      startTimeoutMs(),
+      "server banner and listening URL",
     )
   } catch (error) {
-    throw new Error(`${(error as Error).message}; exit=${proc.exitCode ?? "?"}\n${tail(stderr.join(""))}`)
+    await stopProcess(proc)
+    throw new Error(`${errorMessage(error)}; exit=${proc.exitCode ?? "?"}\n${safeTail(stderr.join(""))}`)
   }
-  return { proc, baseUrl: state.baseUrl!, password: state.password!, stdout, stderr }
+  if (state.password === undefined || state.baseUrl === undefined) {
+    await stopProcess(proc)
+    throw new Error(`server exited before listening (exit=${proc.exitCode ?? "?"})\n${safeTail(stderr.join(""))}`)
+  }
+  let parsed: URL
+  try {
+    parsed = new URL(state.baseUrl)
+  } catch {
+    await stopProcess(proc)
+    throw new Error(`server printed an unparsable url: ${safeTail(state.baseUrl)}`)
+  }
+  if (parsed.port !== String(port)) {
+    await stopProcess(proc)
+    throw new Error(`server listened on ${state.baseUrl}, expected the reserved port ${port}`)
+  }
+  return { proc, baseUrl: state.baseUrl, password: state.password, stdout, stderr }
 }
 
 interface ApiClient {
@@ -226,7 +318,7 @@ function apiClient(handle: ServerHandle): ApiClient {
     })
     if (!response.ok) {
       const text = await response.text()
-      throw new Error(`${method} ${pathname} → ${response.status}: ${text.slice(0, 500)}`)
+      throw new Error(`${method} ${pathname} → ${response.status}: ${redactSecret(text.slice(0, 500))}`)
     }
     return response
   }
@@ -256,7 +348,7 @@ function contextMessages(context: Record<string, unknown>): Record<string, unkno
   return data.map(asRecord).filter((item): item is Record<string, unknown> => item !== undefined)
 }
 
-async function run(handle: ServerHandle, project: string, model: string | undefined): Promise<void> {
+async function run(handle: ServerHandle, project: string): Promise<void> {
   const api = apiClient(handle)
   const info = await api.get("/api/info")
   const version = typeof info.version === "string" ? info.version : "unknown"
@@ -307,10 +399,11 @@ async function run(handle: ServerHandle, project: string, model: string | undefi
     }
     console.log("live-compaction-smoke: OK (handoff summary + metadata confirmed)")
   } finally {
+    // E3: the session delete is part of the smoke, not a silent best effort.
     try {
       await api.remove(`/api/session/${sessionID}`)
-    } catch {
-      // A failed cleanup must not hide the smoke verdict.
+    } catch (error) {
+      console.warn(`live-compaction-smoke: session ${sessionID} cleanup failed: ${redactSecret(errorMessage(error))}`)
     }
   }
 }
@@ -347,25 +440,32 @@ async function main(): Promise<number> {
     if (model) console.log(`live-compaction-smoke: model   ${model}`)
 
     handle = await startServer(bin, project, freePort())
-    await run(handle, project, model)
+    await run(handle, project)
     return 0
   } catch (error) {
-    console.error(`live-compaction-smoke: FAIL (${(error as Error).message})`)
+    console.error(`live-compaction-smoke: FAIL (${redactSecret(errorMessage(error))})`)
     if (handle !== undefined) {
-      const out = tail(handle.stdout.join(""))
-      const err = tail(handle.stderr.join(""))
+      const out = safeTail(handle.stdout.join(""))
+      const err = safeTail(handle.stderr.join(""))
       if (out) console.error(`--- server stdout (tail) ---\n${out}`)
       if (err) console.error(`--- server stderr (tail) ---\n${err}`)
     }
     return 1
   } finally {
-    if (handle !== undefined) killTree(handle.proc)
+    if (handle !== undefined) {
+      const exited = await stopProcess(handle.proc)
+      if (!exited) console.error("live-compaction-smoke: server process did not exit after the kill")
+    }
     if (options.keep) {
       console.log(`live-compaction-smoke: kept ${project}`)
     } else {
-      await rm(project, { recursive: true, force: true }).catch(() => undefined)
+      try {
+        await rm(project, { recursive: true, force: true })
+      } catch (error) {
+        console.error(`live-compaction-smoke: cleanup failed for ${project}: ${redactSecret(errorMessage(error))}`)
+      }
     }
   }
 }
 
-process.exit(await main())
+if (import.meta.main) process.exit(await main())

@@ -199,7 +199,10 @@ set of bans:
   `handoffCompactions` grows, the sticky **prompt-budget** stop
   (`budgetStop`/`hardStopWarned`/`pendingHardStop` — a fresh context in the same
   session, including `block`/`handoff`) is cleared, while the cold-miss/cost stop
-  is a separate cumulative signal and may keep blocking. Pending +
+  is a separate cumulative signal and may keep blocking. The same holds for a
+  re-armed prompt-budget stop and the session-output stop; when at least one of
+  them really blocks, the note does not promise same-session and advises closing
+  the slice or starting a new session (in `note` mode it never claims blocking). Pending +
   `tokens`/`cost` → lossy, journaled as `handoffMismatch: true`, no note. The
   note is one in-memory note per stop; after a reset a new context growth arms it
   again; a reload loses the note, while
