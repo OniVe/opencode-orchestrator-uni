@@ -13,7 +13,8 @@
  * остальной текст не меняется. Recall считается общим матчером (`matchDefects`)
  * по полному тексту ответа, стоимость/токены — readonly-запросом к `session_v2`.
  *
- * Результат: `eval/results/w9b-<ts>/comparison.json` и `report.md`.
+ * Результат: `eval/results/w9b-<ts>-<safeTag>/comparison.json` и `report.md`
+ * (без тега — `w9b-<ts>`).
  *
  * Примеры:
  *   bun eval/w9b.ts --dry --cases merge-intervals
@@ -35,6 +36,7 @@ import { resolveOpencodeBin } from "../tools/opencode-bin"
 import { schemaForRole } from "./derive"
 import { type CaseManifest, type DefectKey, matchDefects, normalizeReport } from "./matcher"
 import { mdTable } from "./report"
+import { sanitizeRunTag } from "./run"
 import {
   SANDBOX_CONFIG_FILE,
   SANDBOX_CONFIG_SCHEMA,
@@ -192,6 +194,15 @@ function timestamp(): string {
     `${now.getFullYear()}${pad(now.getMonth() + 1)}${pad(now.getDate())}` +
     `-${pad(now.getHours())}${pad(now.getMinutes())}${pad(now.getSeconds())}`
   )
+}
+
+/**
+ * Run-id wrapper-каталога W9b: `w9b-<ts>-<safeTag>` (тот же sanitize, что у
+ * eval/run.ts); без тега — `w9b-<ts>`. Исходный `--tag` в JSON/отчёт не меняется.
+ */
+export function wrapperRunId(ts: string, tag: string): string {
+  const safeTag = sanitizeRunTag(tag)
+  return safeTag === "" ? `w9b-${ts}` : `w9b-${ts}-${safeTag}`
 }
 
 function tempRoot(): string {
@@ -1174,10 +1185,13 @@ async function main(): Promise<void> {
 
   const ts = timestamp()
   const tag = options.tag || ts
-  const resultsDir = path.join(RESULTS_DIR, `w9b-${ts}`)
+  // Параллельные воркеры с разными тегами не должны делить wrapper-каталог:
+  // run-id включает безопасный тег, исходный --tag остаётся в JSON/отчёте.
+  const runId = wrapperRunId(ts, options.tag)
+  const resultsDir = path.join(RESULTS_DIR, runId)
   const bin = resolveOpencodeBin() ?? "opencode"
   const conditions = CONDITIONS.filter((condition) => options.conditions.has(condition))
-  const sandboxRoot = path.join(tempRoot(), "opencode", "eval-runs", `w9b-${ts}`)
+  const sandboxRoot = path.join(tempRoot(), "opencode", "eval-runs", runId)
 
   console.log("eval/w9b.ts — benchmark kit vs single agent")
   console.log(`  бинарь:     ${bin}`)

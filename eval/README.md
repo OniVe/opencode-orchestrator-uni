@@ -332,9 +332,12 @@ C1 **kit** — `eval/run.ts` (роли `empiric` + `invariant`) в subprocess; C
 **baseline** — один агент `build` без плагина (`opencode.json` с `plugins: []`),
 тот же `case.md`, но финальный абзац контракта отчёта заменён на markdown +
 JSON-блок находок. Recall считается общим `matchDefects` по полному тексту,
-стоимость/токены — readonly-запросом к `session_v2`. Итог:
-`eval/results/w9b-<ts>/comparison.json` (версия 2) и `report.md` (таблица по
-кейсам с дельтами kit − baseline).
+стоимость/токены — readonly-запросом к `session_v2`. Wrapper run-id —
+`w9b-<ts>-<safeTag>` (`safeTag` — тот же sanitize, что у `eval/run.ts`; без тега
+— `w9b-<ts>`), он же используется для `$TEMP/opencode/eval-runs/<run-id>/`.
+Итог: `eval/results/<run-id>/comparison.json` (версия 2) и `report.md` (таблица
+по кейсам с дельтами kit − baseline); исходный `--tag` в JSON/отчёте не
+меняется.
 
 **Clean-кейсы** (`manifest.defects = []`, «чистые двойники» с исправленными
 дефектами) измеряют H3 — false positives, а не полноту. Для них
@@ -359,7 +362,7 @@ bun eval/w9b.ts --cases all --model deepseek/deepseek-flash --limit-usd 2.00
 `--limit-usd` — общий: перед каждым baseline-запуском проверяется накопленная
 стоимость kit + baseline; при достижении лимита прогон останавливается и
 `budgetExceeded = true`. Baseline-песочницы лежат в
-`$TEMP/opencode/eval-runs/w9b-<ts>/`, а `filesModified` фиксирует изменение
+`$TEMP/opencode/eval-runs/<run-id>/`, а `filesModified` фиксирует изменение
 файлов кейса (сигнал нарушения read-only).
 
 ### Анализ confirmatory (`eval/w9b-analyze.ts`)

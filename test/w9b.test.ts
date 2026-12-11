@@ -27,6 +27,7 @@ import {
   summarizeRows,
   unionKitRuns,
   W9B_REPORT_CONTRACT,
+  wrapperRunId,
 } from "../eval/w9b"
 import {
   analyzeComparisons,
@@ -542,6 +543,10 @@ describe("w9b run id", () => {
     expect(makeRunId("20261211-111005", "")).toBe("20261211-111005")
     const ids = ["w1", "w2", "w3", "w4"].map((tag) => makeRunId("20261211-111005", tag))
     expect(new Set(ids).size).toBe(4)
+
+    expect(wrapperRunId("20261211-111005", "same-a")).toBe("w9b-20261211-111005-same-a")
+    expect(wrapperRunId("20261211-111005", "same-b")).toBe("w9b-20261211-111005-same-b")
+    expect(wrapperRunId("20261211-111005", "")).toBe("w9b-20261211-111005")
   })
 })
 
