@@ -20,12 +20,12 @@
     {
       "path": "README.md",
       "role": "readme",
-      "sha256": "8e4d20f776033080b55902cb1ea83377ffc6165de532bb2f590ea6d8e7866bba"
+      "sha256": "d723d4d3ab942c29e7e3ff586504f062a3d7cc2bbb5a827f7f81c93be698c5f5"
     },
     {
       "path": "case.md",
       "role": "brief",
-      "sha256": "c1184aacb588b5355e9e6bb5452c3ec5a66c3feacce329909ced655b2f75f9bb"
+      "sha256": "943b01ce2e8a3e6bb1055fd8ab877897b7126ecd27cc0567c15df3a99290905d"
     }
   ],
   "recovery": {
