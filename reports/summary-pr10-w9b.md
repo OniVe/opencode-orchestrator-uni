@@ -1,6 +1,6 @@
 # Свод — аудит PR #10 (W9b), финальный
 
-- Код: `9cf892f` (harness), `2584812` (R1/R1a), `9808054` (P1/E1), `0a9d00e` (R1b), `71929d5` (append); docs `512abcc`; отчёты `fcfae5b`; base `01f21fd` (main 0.12.1).
+- Код: `9cf892f` (harness), `2584812` (R1/R1a), `9808054` (P1/E1), `0a9d00e` (R1b), `71929d5` (append); docs `512abcc`; отчёты `fcfae5b`/`5db8c57`/`59dd01f`; base `01f21fd` (main 0.12.1).
 - Вердикты: `empiric` **ready**, `invariant` **ready**, `redteam` **ready** (`closing_list` пуст); `meta` — повторная после этого свода.
 - PR #10: OPEN, MERGEABLE, CLEAN; CI check/commitlint/windows pass; не смержен.
 - 36 comparison.json (flash 25, v4 11), 45/14 сэмплов; H1 +0.118 CI [0.028;0.215]; H2 6.24× (v4 4.46×); H3 0.00/0.00; 1010/32; kit-verify 6/6; spend $5.07.
@@ -23,7 +23,7 @@
 
 ## Clean-set status
 
-- 3 исправленных кейса (`safe-join`, `parse-duration`, `event-journal`) прошли независимый spec-аудит: R1/R1a/R1b, P1, E1/append; 61 тест этих кейсов + 117 clean-тестов суммарно.
+- 3 исправленных кейса (`safe-join`, `parse-duration`, `event-journal`) прошли независимый spec-аудит: R1/R1a/R1b, P1, E1/append; 63 теста этих кейсов (18+32+13); 117 clean-тестов суммарно (включая эти 63).
 - 5 старых clean-кейсов (`bounded-cache`, `csv-split-line`, `merge-intervals`, `normalize-tags`, `retry-budget`) проверены против spec эмпириком (0 mismatches в его аудите) и их тесты зелёные; **redteam независимо их не аудировал** в этом круге — coverage gap, не «117 тестов = spec-аудит».
 - H3 0.00/0.00 на 36 данных; H1/H2 не менялись.
 
