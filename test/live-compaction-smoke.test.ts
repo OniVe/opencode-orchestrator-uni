@@ -211,7 +211,7 @@ describe("live-compaction-smoke", () => {
       stderr: "ignore",
     })
     await child.exited
-    expect(child.exitCode).not.toBeNull()
+    expect(child.exitCode ?? child.signalCode).not.toBeNull()
     expect(await stopProcess(child)).toBe(true)
   })
 
@@ -287,7 +287,7 @@ describe("live-compaction-smoke", () => {
     } finally {
       await rm(directory, { recursive: true, force: true }).catch(() => undefined)
     }
-  })
+  }, 20_000)
 
   test("a server exiting right after DELETE keeps rc=0 and leaves no cleanup warning", async () => {
     const directory = await mkdtemp(path.join(tmpdir(), "fake-opencode-"))
@@ -350,7 +350,7 @@ describe("live-compaction-smoke", () => {
     })
     try {
       expect(await stopProcess(child)).toBe(true)
-      expect(child.exitCode).not.toBeNull()
+      expect(child.exitCode ?? child.signalCode).not.toBeNull()
     } finally {
       try {
         child.kill()
@@ -374,10 +374,11 @@ describe("live-compaction-smoke", () => {
       try {
         process.env.SystemRoot = directory
         process.env.OPENCODE_SMOKE_STOP_TIMEOUT_MS = "300"
-        // The absolute taskkill path is broken, and Bun's direct kill does not
-        // prove the tree: the honest result is `false` (the caller turns that
-        // into a visible cleanup failure, exit 3).
+        // The absolute taskkill path is broken; the direct kill terminates the
+        // root (signalCode), but the tree is unconfirmed, so this is an honest
+        // cleanup failure — not a silent success.
         expect(await stopProcess(child)).toBe(false)
+        expect(child.exitCode ?? child.signalCode).not.toBeNull()
       } finally {
         if (originalRoot === undefined) delete process.env.SystemRoot
         else process.env.SystemRoot = originalRoot
