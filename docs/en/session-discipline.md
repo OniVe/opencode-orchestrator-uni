@@ -43,7 +43,11 @@ A session is one slice with a measurable DoD, not the whole project.
   session, otherwise lossy/new session") and
   sets `budgetStop`. With the default `hardStopMode: "note"` tools are not
   blocked and the history is not cut; opt-in `"block"`/`"handoff"` refuse
-  expensive tools until the slice is closed (artifact writes stay allowed).
+  expensive tools until the slice is closed or a confirmed handoff reset
+  (artifact writes stay allowed). A
+  confirmed handoff compaction clears the prompt-budget stop; the cold-miss/cost
+  stop is a separate cumulative signal and remains. The note is one-shot per
+  stop; after a reset a new context growth arms it again.
 - A lossy compaction is a stop signal: the slice always closes afterwards because
   the summary has already lost details. A handoff compaction (the default,
   `compactionTransfer: "handoff"`) transfers a fresh handoff/state into the
@@ -176,18 +180,41 @@ set of bans:
   signal is invented — no false "limit reached" on that path. `guard` exposes
   the source, liveness and stream failures.
 - handoff compaction (`sessionGuard.compactionTransfer`, default `"handoff"`) —
-  `session.compaction` looks for a fresh `handoff-*.md`/`state.md` in
-  `docs/planning`, the root and `audit-*` (at most 32 directories; mtime ≥
-  baseline − 5 s, baseline is `lastCompactionAt` or `firstSeenAt`), reads it
-  bounded (≤200 KB per file, summary ≤20k chars) and writes `result.summary`
-  with the relative path and the "verbatim" marker. The location comes from a
-  bounded `session.get`; an unknown location keeps the native path without
-  guessing. A confirmed `session.compaction.ended` raises `handoffCompactions`
-  and queues one note for the next context; `compactions` and the lossy limit
-  do not move. No fresh file, a failed lookup or `"native"` — the host
-  compaction is lossy and the current limit applies. `handoffCompactions` is
-  not persisted: a reload resets the baseline, so an old handoff may become
-  stale and fall back to native (fail-closed). The host applying `result` is
+  `session.compaction` looks for fresh `handoff-*.md`/`state.md` in
+  `docs/planning`, the root and `audit-*` (at most 32 directories; `state.md` is
+  accepted in `audit-*` too; mtime ≥ baseline − 5 s, baseline is
+  `lastCompactionAt` or `firstSeenAt`) and picks the **globally newest** file by
+  mtime — there is no per-location priority. The scan is bounded (≤512 `lstat`
+  probes on the scan plus up to 128 `lstat` calls when reading candidates, 64
+  per slot), otherwise the native fallback applies.
+  `docs/planning` is read as-is: a junction/symlink follows outside, read-side
+  containment is not guaranteed (the workspace is trusted). It reads bounded
+  (≤200 KB per file, summary ≤20k chars) and writes `result.summary` with the
+  relative path and the "verbatim" marker; the truncation note names the source
+  actually cut. The location comes from a bounded
+  `session.get`; an unknown location keeps the native path without guessing. A
+  confirmed `session.compaction.ended` is credited only with its own pending
+  result and no `data.tokens`/`data.cost`; a top-level `metadata.source` without
+  a pending is not trusted (native/lossy, fail-closed). On confirmation
+  `handoffCompactions` grows, the sticky **prompt-budget** stop
+  (`budgetStop`/`hardStopWarned`/`pendingHardStop` — a fresh context in the same
+  session, including `block`/`handoff`) is cleared, while the cold-miss/cost stop
+  is a separate cumulative signal and may keep blocking. The same holds for a
+  re-armed prompt-budget stop and the session-output stop; when at least one of
+  them really blocks, the note does not promise same-session and advises closing
+  the slice or starting a new session (in `note` mode it never claims blocking). Pending +
+  `tokens`/`cost` → lossy, journaled as `handoffMismatch: true`, no note. The
+  note is one in-memory note per stop; after a reset a new context growth arms it
+  again; a reload loses the note, while
+  `compactions` and the lossy limit do not move. With several instances on one
+  location only the instance owning the pending credits the handoff; the others
+  see an ended event without their own pending (a top-level tag is not trusted)
+  and count it lossy (the persisted
+  lossy count may be over-counted; one instance per location is the supported
+  mode). No fresh file, a failed
+  lookup or `"native"` — the host compaction is lossy and the current limit
+  applies. `handoffCompactions` is not persisted: a reload resets the baseline,
+  so an old handoff may become stale and fall back to native (fail-closed). The host applying `result` is
   confirmed by the 2.0.28 types, docs and a live smoke on OpenCode 2.5.1 (the
   summary was applied verbatim); other 2.x hosts were not checked; mtime on
   Windows has a 5 s tolerance.

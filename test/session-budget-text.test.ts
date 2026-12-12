@@ -83,6 +83,42 @@ describe("session-budget-text", () => {
     expect(en.length).toBeLessThan(600)
   })
 
+  test("handoff compaction note: a truncated summary warns about the 20k cap and names the full file", () => {
+    const ru = handoffCompactionText("ru", "docs/planning/handoff-big.md", 20_000, 1, 0, 1, true)
+    expect(ru).toContain("summary усечён до 20k")
+    expect(ru).toContain("полный файл — docs/planning/handoff-big.md")
+
+    const en = handoffCompactionText("en", "handoff-big.md", 20_000, 1, 0, 1, true)
+    expect(en).toContain("truncated to 20k chars")
+    expect(en).toContain("the full file is at handoff-big.md")
+
+    expect(handoffCompactionText("en", "handoff-ok.md", 100, 1, 0, 1)).not.toContain("truncated to 20k")
+    // A state cut must be named, not the primary handoff.
+    const stateCut = handoffCompactionText("en", "handoff-big.md", 15_000, 1, 0, 1, true, "state.md")
+    expect(stateCut).toContain("full file is at state.md")
+    expect(stateCut).not.toContain("full file is at handoff-big.md")
+    // A tagged event without a pending slot has no size to report: never print "0 chars".
+    expect(handoffCompactionText("ru", "handoff-x.md", 0, 0, 0, 1)).not.toContain("0 символов")
+  })
+
+  test("handoff compaction note: another active stop drops the same-session promise", () => {
+    const ru = handoffCompactionText("ru", "handoff.md", 100, 1, 0, 1, false, undefined, true)
+    expect(ru).toContain("Handoff-reset применён, но другой stop")
+    expect(ru).toContain("начни новую сессию")
+    expect(ru).not.toContain("Продолжай этот же срез")
+    expect(ru).not.toContain("Prompt-budget stop снят")
+
+    const en = handoffCompactionText("en", "handoff.md", 100, 1, 0, 1, false, undefined, true)
+    expect(en).toContain("A handoff reset was applied, but another stop")
+    expect(en).toContain("start a new session")
+    expect(en).not.toContain("Continue this same slice")
+    expect(en).not.toContain("The prompt-budget stop is cleared")
+
+    // Without an active refusal hook the same-session wording is unchanged.
+    expect(handoffCompactionText("ru", "handoff.md", 100, 1, 0, 1)).toContain("Продолжай этот же срез")
+    expect(handoffCompactionText("en", "handoff.md", 100, 1, 0, 1)).toContain("Continue this same slice")
+  })
+
   test("transfer wording: reminder and hard stop keep the native variants intact", () => {
     const nativeReminder = reminderText("en", 1, DEFAULT_CONFIG)
     expect(nativeReminder).toContain("Close the slice now")

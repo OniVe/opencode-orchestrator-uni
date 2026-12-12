@@ -21,6 +21,7 @@ describe("test-count", () => {
       files: 28,
     })
     expect(parseReadmeCount("ru", "**921 тест в 29 файлах**")).toEqual({ tests: 921, files: 29 })
+    expect(parseReadmeCount("ru", "**969 тестов в 31 файле**")).toEqual({ tests: 969, files: 31 })
     expect(parseReadmeCount("en", "no count")).toBeUndefined()
     expect(parseReadmeCount("ru", "no count")).toBeUndefined()
   })

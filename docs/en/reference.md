@@ -583,7 +583,9 @@ late redelivery of an evicted message id is ignored rather than counted from zer
 `band` is the highest
 budget level reached (`0` below the soft threshold); `budgetStop` means the hard
 budget (`hardPromptTokens`, default 200k) was reached; it stays `true` after the
-estimate falls and the note is delivered once. `estimatePartial` is `true` when
+estimate falls until a confirmed handoff compaction clears
+`budgetStop`/`hardStopWarned`/`pendingHardStop`; the note is one-shot per stop
+and arms again when the context grows after the reset. `estimatePartial` is `true` when
 `session.context.tools` had an unknown shape and was left out of the estimate.
 `hardStopMode` and `blockedTools` report the effective hard-stop policy and the
 number of refused calls; `hardStopUnknown` counts fail-open decisions made while
@@ -730,7 +732,9 @@ plus a compaction-event subscription:
   not broken. Reaching `hardPromptTokens` (default 200k) sets `budgetStop=true`
   and adds one hard note: stop collecting, write handoff/state; with
   `compactionTransfer: "handoff"` the next compaction transfers it into this same
-  session, otherwise lossy/new session.
+  session, otherwise lossy/new session. `budgetStop` stays sticky until a
+  confirmed handoff compaction clears the prompt-budget stop; a new context
+  growth after the reset arms the note again.
   `sessionGuard.hardStopMode` decides whether tools stay usable (see
   below). At the first soft-band crossing the guard also asks the host for one
   compaction when `autoCompact` is on (off by default) and
@@ -808,7 +812,9 @@ picks the behaviour:
   blocked, history is not cut, no compaction is triggered.
 - `"block"` — the same note plus a registered `tool.execute.before`: while
   `budgetStop` is true (or the configured cold-miss limit is reached), expensive
-  calls are refused: `shell`, `bash`, `read`, `execute`, `subagent`, any other
+  calls are refused. A confirmed handoff compaction clears only the
+  prompt-budget stop; the cold-miss/cost stop is a separate cumulative signal
+  and remains, so `block`/`handoff` may keep blocking: `shell`, `bash`, `read`, `execute`, `subagent`, any other
   tool that carries a path-like input (treated as write-like: the path must be an
   artifact), and MCP/browse tools (`mcp*`, `browse*`, and names
   starting with a configured MCP server prefix such as `context7_`). Allowed:
@@ -846,8 +852,12 @@ picks the behaviour:
   pin decisions and risks; do not start new cycles"). The refusal text names the
   mode.
 
-The note never repeats; if the `system` push fails, pending is kept and retried on
-the next context, while `budgetStop` is already `true`. `blockedTools` counts
+The note is one-shot per stop: without a reset it never repeats; after a
+confirmed handoff compaction (prompt-budget reset) a new context growth queues it
+again. If the `system` push fails, pending is kept and retried on
+the next context, while `budgetStop` is already `true`. "Until the slice is
+closed" for `block`/`handoff` means the prompt-budget stop until a confirmed
+handoff reset; the cold-miss stop is not cleared by that reset. `blockedTools` counts
 refused calls. With `sessionGuard.enabled: false` the hard note and `budgetStop`
 do not fire and no before-hook is registered. `hardPromptTokens <
 promptTokensSoft` is allowed: the hard note may arrive before the soft one. A
@@ -909,26 +919,58 @@ request increments `errors` and emits a warning; it never fails the context
 hook.
 
 **Handoff compaction.** `sessionGuard.compactionTransfer` (default `"handoff"`)
-— the `session.compaction` hook looks for a fresh checkpoint in the session
-directory: `docs/planning/handoff-*.md`/`state.md`, then the root, then
-`audit-*/handoff-*.md` (at most 32 directories). Freshness is
+— the `session.compaction` hook looks for fresh `handoff-*.md`/`state.md` in
+`docs/planning`, the session root and at most 32 `audit-*` directories (one
+search rule for all three places; `state.md` is accepted in `audit-*` too).
+The **globally newest** file by `mtime` across all locations wins: there is no
+per-location priority. Freshness is
 `mtime >= baseline - 5 s`, where the baseline is the last confirmed compaction
 (`lastCompactionAt`) or the first touch (`firstSeenAt`). Handoff and state are
-selected independently; the handoff is preferred. Files are read bounded (at
-most 200 KB per file), the summary is capped at 20k chars and truncated with an
-explicit marker. On a hit the hook writes
+selected independently; the handoff is preferred. The scan is bounded (at most
+512 `lstat` probes plus up to 128 `lstat` calls when reading candidates, 64 per
+slot); hitting the bound keeps the native fallback without guessing. Files are
+read bounded (at most 200 KB per file), the summary is capped at 20k chars and
+truncated with an explicit marker; the note names the file that was actually cut
+(source-level or `state.md`, not always the handoff). `docs/planning` is read
+as-is: a junction/symlink follows outside, so read-side containment is not
+guaranteed — the workspace is trusted. On a hit the hook writes
 `event.result = { summary, metadata: { source: "orch_uni.handoff", handoff, state? } }`;
 the host applies the summary and skips the model call.
-`session.compaction.ended` confirms the handoff compaction:
-`handoffCompactions` and `lastCompactionAt` grow, `compactions` and the lossy
-limit do not move, and the next `session.context` gets one note with the
-relative path and size. The location comes from a bounded `session.get`; an
-unknown location or a failed lookup keeps the native fallback without guessing.
-No fresh file means a native compaction and the current `maxCompactions`;
-`maxCompactions: 0` disables only the lossy limit. `"native"` restores the
-0.11.1 behaviour. `handoffCompactions` and the baselines are instance-scoped: a
-reload resets them, so an old handoff may become stale and fall back to native
-(fail-closed); on Windows mtime has a 5 s tolerance. If the model window is
+`session.compaction.ended` confirms the handoff **only with its own pending
+result** (this instance wrote the summary) and no `data.tokens`/`data.cost`
+(the "model did not run" gate). A top-level
+`metadata.source = "orch_uni.handoff"` without a local pending is not proof and
+is never injected into the note: such an event stays native/lossy (fail-closed,
+the 0.12.0 behaviour). On confirmation `handoffCompactions` and
+`lastCompactionAt` grow, `compactions` and the lossy limit do not move, and the
+sticky **prompt-budget** stop (`budgetStop`, `hardStopWarned`,
+`pendingHardStop`) is cleared — the fresh context continues the same slice in
+the same session (including `hardStopMode: "block"|"handoff"`). A cold-miss/cost
+stop is a separate cumulative signal: the handoff reset does not clear it, so
+`block`/`handoff` may keep refusing tools. The same holds for a re-armed
+prompt-budget stop and the session-output stop: when at least one of them really
+blocks (the `tool.execute.before` hook is active), the handoff note does not
+promise a same-session continuation and advises closing the slice or starting a
+new session. In `note` mode (no before-hook) the note never claims that tools
+are blocked. If a pending exists but
+`data.tokens`/`data.cost` are present, the model did run: the compaction counts
+as lossy (`compactions++`, the limit is spent), the pending is dropped, no note
+is queued, and the fact is journaled as `handoffMismatch: true`. The next
+`session.context` gets one in-memory note per stop with the relative path and
+size; after a reset a new context growth arms the note again; a reload loses the
+one-shot (the host already applied the compaction). The location comes from a
+bounded `session.get`; an unknown location or a failed lookup keeps the native
+fallback without guessing. No fresh file means a native compaction and the
+current `maxCompactions`; `maxCompactions: 0` disables only the lossy limit.
+`"native"` restores the 0.11.1 behaviour. `handoffCompactions` and the baselines
+are instance-scoped: a reload resets them, so an old handoff may become stale
+and fall back to native (fail-closed); on Windows mtime has a 5 s tolerance.
+With several plugin instances on one location, only the instance that owns the
+pending credits the handoff; the others see an ended event without their own
+pending (a top-level tag is not trusted) and classify it as lossy (fail-closed),
+so the persisted lossy count may
+be over-counted. The supported mode is one instance per location; cross-process
+lossy counters are best-effort. If the model window is
 smaller than 150k tokens, set `promptTokensSoft` below the host auto-compaction
 threshold; otherwise the first compaction may run before a fresh handoff exists
 and fall back to native. The host applying `result` is confirmed by the `@opencode/plugin` 2.0.28 types,
@@ -944,7 +986,11 @@ message snapshots for reload deduplication) are stored per session (document
 `v2`; a `v1` document still loads but marks the output subset `partial`). A
 repeat setup or a
 later process merges the document with max/OR — a reload cannot reset
-`budgetStop` or `sessionOutputStop`, nor double count a repeated message. The snapshot window is bounded:
+`budgetStop` or `sessionOutputStop`, nor double count a repeated message. The
+hard-stop flag triple is the exception: it is stored with `budgetEpoch`; a
+document with a **higher** epoch wins outright (a reset after a confirmed
+handoff compaction survives a reload), equal epochs merge with OR, and an older
+document cannot resurrect a cleared flag. The snapshot window is bounded:
 a redelivery older than the last 64 messages can be counted again after a reload
 (fail-open in the direction of counting). The same document is removed by
 `session.deleted`; a storage error disables persistence with one warning and
