@@ -416,10 +416,12 @@ CI работает на Ubuntu и Windows. Live-smoke workflow — opt-in: ну
   расхождение; проверка HEAD по умолчанию смотрит рабочее дерево, а каждый
   следующий релиз проверяется по своему тегу.
 - **Prompt budget — проверяемый контракт, а не runtime-лимит.** Тесты требуют
-  orchestrator ≤ 2450 оценочных токенов, call-mechanics ≤ 4250,
-  process-ready-loop ≤ 1127, root-runbook ≤ 3200, instruction-other-session
-  ≤ 2250, а обязательные процессные документы (orchestrator + call-mechanics +
-  process-ready-loop) ≤ 7900 суммарно; у on-demand документов свои потолки.
+  orchestrator ≤ 2350 оценочных токенов, call-mechanics ≤ 3350,
+  process-ready-loop ≤ 1000, root-runbook ≤ 3200, instruction-other-session
+  ≤ 2250, каждый промпт роли (factcheck, empiric, invariant, arbiter, meta,
+  redteam, fix-runner, context-lint) в своём потолке, а обязательные процессные
+  документы (orchestrator + call-mechanics + process-ready-loop) ≤ 6650
+  суммарно; у on-demand документов свои потолки.
 - **Платформы:** CI покрывает Windows и Linux. macOS не заявлен и не
   тестируется.
 - **Один maintainer:** ревью и исправления могут занимать время; support-контракта

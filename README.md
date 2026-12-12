@@ -409,10 +409,12 @@ acceptance; they are still LLM agents, not a formal verifier.
   reports the mismatch; the default HEAD check verifies the working tree, and
   every later release is checked against its own tag.
 - **Prompt budget is a tested contract, not a runtime cap.** The test suite
-  enforces orchestrator ≤ 2450 estimated tokens, call-mechanics ≤ 4250,
-  process-ready-loop ≤ 1127, root-runbook ≤ 3200, instruction-other-session
-  ≤ 2250, and the mandatory process docs (orchestrator + call-mechanics +
-  process-ready-loop) ≤ 7900 combined; on-demand docs have separate ceilings.
+  enforces orchestrator ≤ 2350 estimated tokens, call-mechanics ≤ 3350,
+  process-ready-loop ≤ 1000, root-runbook ≤ 3200, instruction-other-session
+  ≤ 2250, every role prompt (factcheck, empiric, invariant, arbiter, meta,
+  redteam, fix-runner, context-lint) within its own ceiling, and the mandatory
+  process docs (orchestrator + call-mechanics + process-ready-loop) ≤ 6650
+  combined; on-demand docs have separate ceilings.
 - **Platforms:** CI covers Windows and Linux. macOS is not claimed or tested.
 - **Single maintainer:** reviews and fixes may take time; there is no support
   contract.
