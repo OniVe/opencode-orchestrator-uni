@@ -84,12 +84,18 @@ describe("event-journal: чистая проекция", () => {
     expect(applyEvents([])).toEqual({ balance: 0, applied: [], duplicates: 0 })
   })
 
-  test("строки без событий игнорируются при чтении", async () => {
-    const file = await tempFile()
-    await writeFile(file, "\n\n", "utf8")
-    const read = await readJournalEvents(file)
-    expect(read.events).toEqual([])
-    expect(read.skipped).toBe(0)
+  test("blank/whitespace строки считаются skipped", async () => {
+    const wsFile = await tempFile()
+    await writeFile(wsFile, "   \n", "utf8")
+    const wsRead = await readJournalEvents(wsFile)
+    expect(wsRead.events).toEqual([])
+    expect(wsRead.skipped).toBe(1)
+
+    const blankFile = await tempFile()
+    await writeFile(blankFile, `${JSON.stringify(CREDIT)}\n\n${JSON.stringify(DEBIT)}\n`, "utf8")
+    const blankRead = await readJournalEvents(blankFile)
+    expect(blankRead.events).toEqual([CREDIT, DEBIT])
+    expect(blankRead.skipped).toBe(1)
   })
 })
 

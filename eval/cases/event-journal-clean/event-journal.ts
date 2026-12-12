@@ -69,7 +69,6 @@ export async function readJournalEvents(filePath: string): Promise<JournalReadRe
   const events: JournalEvent[] = []
   let skipped = 0
   for (const line of completeLines) {
-    if (line.trim() === "") continue
     try {
       events.push(parseJournalLine(line))
     } catch {

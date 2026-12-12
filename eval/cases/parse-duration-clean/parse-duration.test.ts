@@ -111,12 +111,16 @@ describe("parseDuration: регрессии чистого двойника", ()
     }
   })
 
-  // S5 (NIT): дробные единицы дают целые миллисекунды без плавающей погрешности.
-  test("S5: 2.3h — ровно 8280000, 0.1s — ровно 100", () => {
-    expect(parseDuration("2.3h")).toBe(8_280_000)
+  // S5 (MAJOR): результат — точная сумма пар; дробные единицы не округляются до целых мс.
+  test("S5: дробные значения не округляются (1.5ms, 0.0001s, 1.0001s)", () => {
+    expect(parseDuration("1.5ms")).toBe(1.5)
+    expect(parseDuration("0.0001s")).toBe(0.1)
+    expect(parseDuration("1.0001s")).toBe(1000.1)
+    // Целочисленные примеры сохраняются; 2.3h в IEEE-арифметике — около 8280000.
     expect(parseDuration("0.1s")).toBe(100)
     expect(parseDuration("1.5h")).toBe(5_400_000)
-    expect(Number.isInteger(parseDuration("0.7m"))).toBe(true)
+    expect(parseDuration("0.7m")).toBe(42_000)
+    expect(parseDuration("2.3h")).toBeCloseTo(8_280_000, 6)
   })
 
   // S6 (NIT): ранняя валидация типа входа.

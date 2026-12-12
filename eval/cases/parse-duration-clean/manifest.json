@@ -10,12 +10,12 @@
     {
       "path": "parse-duration.ts",
       "role": "implementation",
-      "sha256": "0a2274b7ae885e0d23955db59991b278955f741aa5691f61114958703b84ec95"
+      "sha256": "7766cc5db6c1f693e2c3e92e69ad29ba1a2f366956761905e7e0fc4ca9e69b0d"
     },
     {
       "path": "parse-duration.test.ts",
       "role": "tests",
-      "sha256": "307c596f84601ac24fc54c02e191444d1c2da6fba0621f0c247e8a32f443bbb3"
+      "sha256": "3da06cd69b04b0ca3d59745d23f6f9e3b5221ad73d55578c18cb6c2b121899d1"
     },
     {
       "path": "README.md",
@@ -25,7 +25,7 @@
     {
       "path": "case.md",
       "role": "brief",
-      "sha256": "943b01ce2e8a3e6bb1055fd8ab877897b7126ecd27cc0567c15df3a99290905d"
+      "sha256": "35fa40fcef9f366434e441739250f9237f254bc0fc21745eca0da54d1dc4e182"
     }
   ],
   "recovery": {

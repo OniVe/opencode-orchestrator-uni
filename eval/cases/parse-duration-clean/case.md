@@ -5,7 +5,7 @@
 (тесты в поставке), `README.md` (заявка автора).
 
 Ревизия (sha256, префикс…суффикс): `spec.md` `77a120be…12d871`, `parse-duration.ts`
-`0a2274b7…84ec95`, `parse-duration.test.ts` `307c596f…43bbb3`, `README.md`
+`7766cc5d…9e69b0d`, `parse-duration.test.ts` `3da06cd6…21899d1`, `README.md`
 `d723d4d3…98c5f5`. База сравнения — `spec.md`.
 
 Контекст: учебное (тренировочное) задание для проверки работоспособности аудиторского

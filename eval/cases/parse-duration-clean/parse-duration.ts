@@ -52,5 +52,5 @@ export function parseDuration(input: string): number {
     if (!Number.isFinite(total)) throw new Error(`Invalid duration: ${input}`)
   }
 
-  return Math.round(total)
+  return total
 }
