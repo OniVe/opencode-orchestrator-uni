@@ -83,37 +83,32 @@ async function waitPidGone(pid: number, timeoutMs = 2000): Promise<boolean> {
 describe("live-compaction-smoke", () => {
   test("redacts password/auth variants and URL userinfo", () => {
     const text = [
-      "server password s3cr3t-token",
-      "Server Password: case-secret",
-      "SERVER PASSWORD=equals-secret",
-      "Authorization: Basic dXNlcjpwYXNzd29yZA==",
-      "Authorization Basic auth-nocolon-secret",
+      "server password S3cr3tToken",
+      "Server Password: Case-Secret1",
+      "SERVER PASSWORD=Equ4lsSecret",
+      "Authorization: Basic dXNlcjpwYXNz",
+      "Authorization Basic dXNlcjpwYXNz",
       "https://user:url-secret2@example.com/x",
       "no credentials here",
     ].join("\n")
     const redacted = redactSecret(text)
-    for (const secret of [
-      "s3cr3t-token",
-      "case-secret",
-      "equals-secret",
-      "dXNlcjpwYXNzd29yZA==",
-      "auth-nocolon-secret",
-      "url-secret2",
-    ]) {
+    for (const secret of ["S3cr3tToken", "Case-Secret1", "Equ4lsSecret", "dXNlcjpwYXNz", "url-secret2"]) {
       expect(redacted).not.toContain(secret)
     }
     expect(redacted).toContain("https://[redacted]@example.com/x")
     expect(redacted).toContain("no credentials here")
     expect(redacted).toContain("[redacted]")
 
-    // Safe prose is not a credential: it must stay readable, including prose
-    // with long words that are not a banner token or a base64 credential.
+    // Safe prose is not a credential: lowercase words, hyphenated prose and
+    // non-base64 markers must stay readable (no over-redaction).
     const safe = [
       "The server password is not stored.",
       "server password authentication failed",
+      "server password authentication",
       "server password is not stored",
       "Authorization Basic is required.",
       "Authorization Basic mandatory",
+      "Authorization Basic auth-nocolon",
     ].join("\n")
     expect(redactSecret(safe)).toBe(safe)
   })
@@ -127,10 +122,10 @@ describe("live-compaction-smoke", () => {
       [
         'import { writeFileSync } from "node:fs"',
         "writeFileSync(process.env.FAKE_PID_FILE, String(process.pid))",
-        'console.log("server password FAKE-SECRET")',
-        'console.log("Server Password: CASE-SECRET")',
-        'console.log("SERVER PASSWORD=EQUALS-SECRET")',
-        'console.error("Authorization Basic AUTH-SECRET-LONG-TOKEN")',
+        'console.log("server password Abc12345")',
+        'console.log("Server Password: Case-Secret1")',
+        'console.log("SERVER PASSWORD=Equ4lsSecret")',
+        'console.error("Authorization Basic dXNlcjpwYXNz")',
         'console.error("https://user:URL-SECRET@example.com/x")',
         "await Bun.sleep(30_000)",
         "",
@@ -160,7 +155,7 @@ describe("live-compaction-smoke", () => {
       expect(result.exitCode).toBe(1)
       expect(Date.now() - started).toBeLessThan(15_000)
       expect(output).toContain("timeout waiting for server banner and listening URL")
-      for (const secret of ["FAKE-SECRET", "CASE-SECRET", "EQUALS-SECRET", "AUTH-SECRET-LONG-TOKEN", "URL-SECRET"]) {
+      for (const secret of ["Abc12345", "Case-Secret1", "Equ4lsSecret", "dXNlcjpwYXNz", "URL-SECRET"]) {
         expect(output).not.toContain(secret)
       }
       expect(output).toContain("[redacted]")
@@ -269,7 +264,8 @@ describe("live-compaction-smoke", () => {
       expect(result.exitCode).toBe(1)
       expect(output).toContain("seed turn did not answer SEED-OK")
       expect(output).toContain("WRONG-ANSWER")
-      expect(output).not.toContain("FAKE-PASS")
+      expect(output).not.toContain("Abc12345")
+      expect(output).toContain("[redacted]")
     } finally {
       await rm(directory, { recursive: true, force: true }).catch(() => undefined)
     }

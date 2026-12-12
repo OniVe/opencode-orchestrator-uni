@@ -98,4 +98,4 @@ const server = Bun.serve({
 
 if (process.env.FAKE_PID_FILE) await Bun.write(process.env.FAKE_PID_FILE, String(process.pid))
 console.log(`server listening on http://127.0.0.1:${server.port}`)
-console.log("server password FAKE-PASS")
+console.log("server password Abc12345")

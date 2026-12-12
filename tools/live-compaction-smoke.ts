@@ -145,20 +145,44 @@ function errorMessage(error: unknown): string {
 }
 
 /**
+ * A base64-like Basic credential: at least 8 chars from the base64 alphabet
+ * with a `+`/`/`/`=` marker or a mixed upper+lower shape. The canonical short
+ * `dXNlcjpwYXNz` (user:pass) has no digit, so a digit requirement would leak
+ * it; plain lowercase prose and hyphenated tokens are not base64 and stay safe.
+ */
+function looksLikeBasicSecret(token: string): boolean {
+  if (token.length < 8 || !/^[A-Za-z0-9+/=]+$/.test(token)) return false
+  if (/[+/=]/.test(token)) return true
+  return /[a-z]/.test(token) && /[A-Z]/.test(token)
+}
+
+/**
+ * A banner password: at least 6 non-space chars with a `+`/`/`/`=` marker or a
+ * mixed lower+upper+digit shape. A lowercase word ("authentication") and a
+ * hyphen-only uppercase token are prose, not a credential.
+ */
+function looksLikePasswordSecret(token: string): boolean {
+  if (token.length < 6) return false
+  if (/[+/=]/.test(token)) return true
+  return /[a-z]/.test(token) && /[A-Z]/.test(token) && /[0-9]/.test(token)
+}
+
+/**
  * Remove credentials from any diagnostic text: the server banner/credential
  * line (a whole line starting with `server password`, any case, optional
- * `:`/`=`, a token of at least 8 chars at the end of the line),
- * `Authorization Basic` credentials (a base64-like token of at least 16 chars
- * or one containing `=`) and URL userinfo (`scheme://user:pass@host`) never
- * survive into logs. Safe prose such as "The server password is not stored",
- * "server password authentication failed" or "Authorization Basic is required"
+ * `:`/`=`, a ≥6-char token at the end of the line that looks like a secret),
+ * `Authorization Basic` base64-like credentials and URL userinfo
+ * (`scheme://user:pass@host`) never survive into logs. Safe prose such as
+ * "server password authentication failed" or "Authorization Basic mandatory"
  * is left untouched.
  */
 export function redactSecret(text: string): string {
   return text
-    .replace(/^([ \t]*server\s+password\s*[:=]?\s*)\S{8,}\s*$/gim, "$1[redacted]")
+    .replace(/^([ \t]*server\s+password\s*[:=]?\s*)(\S+)\s*$/gim, (match, prefix: string, token: string) =>
+      looksLikePasswordSecret(token) ? `${prefix}[redacted]` : match,
+    )
     .replace(/Authorization\s*:?\s*Basic\s+([^\s\r\n]+)/gi, (match, token: string) =>
-      token.length >= 16 || token.includes("=") ? "Authorization: Basic [redacted]" : match,
+      looksLikeBasicSecret(token) ? "Authorization: Basic [redacted]" : match,
     )
     .replace(/([a-z][a-z0-9+.-]*:\/\/)[^\s/@:]+:[^\s/@]*@/gi, "$1[redacted]@")
 }
