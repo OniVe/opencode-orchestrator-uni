@@ -31,7 +31,7 @@ eval/
     reference-defects.md     ключ дефектов (в песочницу НЕ копируется)
     manifest.json            хэши файлов + машинные сигнатуры дефектов
   baselines/<name>.json      снятые эталонные прогоны
-  results/<ts>/              результаты прогона: run.json, report.md, тексты отчётов
+  results/<run-id>/          результаты прогона: run.json, report.md, тексты отчётов
   dev-notes/                 протоколы самопроверки матчера + фикстуры
 ```
 
@@ -100,6 +100,16 @@ bun eval/recompute.ts eval/results/20261015-122730
 `--repeats <n>` (целое `1..5`, по умолчанию `1`), `--tag <name>`, `--baseline <path>`,
 `--plugin <path|spec>`, `--locale <ru|en>` (по умолчанию `ru`), `--gate`,
 `--allow-subset`, `--allow-stale-provenance`, `--dry`.
+
+Run-id каталога — `<ts>-<safeTag>`: `safeTag` это `--tag` в lowercase, очищенный до
+`[a-z0-9-]` (серии разделителей схлопываются, краевые дефисы убираются); если тег
+длиннее 40 символов, к 40-символьному префиксу добавляется `-<8 hex sha256 полного
+тега>`, а тег из одних не-ASCII/пунктуации заменяется этим хэшем. Так `...-empiric`
+и `...-invariant`, `s1`/`s2` не сталкиваются в одну секунду; без тега — `<ts>`.
+Один и тот же run-id используется для `eval/results/<run-id>/` и
+`$TEMP/opencode/eval-runs/<run-id>/`; каталоги создаются без `recursive`-перезаписи,
+и существующий run-id останавливает прогон (коллизия не смешивает сэмплы). В
+`run.json`/`provenance` поле `tag` сохраняет исходное значение `--tag`.
 
 `--gate` требует `--baseline` с **существующим** файлом (проверяется до живого
 прогона) и несовместим с `--dry`: после прогона он печатает `gate: PASS` или
@@ -199,7 +209,11 @@ baseline, когда обе стороны их записали: расхожд
 0.10.0 из `~/.config/opencode`). Поэтому `opencode run` спавнится с
 `--standalone` (приватный сервер) и `OPENCODE_CONFIG_DIR` = песочница: её
 `opencode.json` — единственный источник конфига, глобальный плагин не
-участвует. Побочное следствие: глобальные `provider`/`mcp`-настройки в прогон
+участвует. Ambient-переопределения конфига (`OPENCODE_CONFIG`,
+`OPENCODE_CONFIG_CONTENT`, `OPENCODE_CLI_CONFIG_CONTENT`,
+`OPENCODE_CONFIG_PROJECT_DISABLE`, `DISABLE_PROJECT_CONFIG`) удаляются из
+окружения песочницы — иначе `opencode debug agents` подхватывает плагин из
+shell-переменной и baseline перестаёт быть «без плагина». Побочное следствие: глобальные `provider`/`mcp`-настройки в прогон
 не попадают — доступ к моделям должен работать через auth-стор/окружение
 (проверено живым прогоном `deepseek/deepseek-flash`).
 
@@ -224,7 +238,7 @@ Windows-детали запуска (обе воспроизведены на с
 Что делает прогон, по шагам:
 
 1. Для каждой пары (кейс, роль) и каждого повтора создаёт свежую песочницу
-   `$TEMP/opencode/eval-runs/<ts>/<case>/<role>/repeat-<n>/` и копирует туда **все**
+   `$TEMP/opencode/eval-runs/<run-id>/<case>/<role>/repeat-<n>/` и копирует туда **все**
    файлы из `manifest.json.files` (`reference-defects.md` и `manifest.json` не
    копируются — ключ аудитору не виден) и пишет `opencode.json` со ссылкой на плагин
    под тестом (см. «Плагин под тестом»).
@@ -236,7 +250,7 @@ Windows-детали запуска (обе воспроизведены на с
 4. Извлекает SGR-блок и валидирует его **штатным** `lib/report-schema.ts` против
    схемы роли (`<роль>/v1`): валидность отчёта — самостоятельная метрика.
 5. Матчит текст отчёта с ключом (`matcher.ts`, общий код в `derive.ts`) и считает recall.
-6. Пишет `results/<ts>/run.json` (всё машинно), `report.md` (таблица), тексты отчётов
+6. Пишет `results/<run-id>/run.json` (всё машинно), `report.md` (таблица), тексты отчётов
    `<case>.<role>.r<n>.md` и сырые потоки `<case>.<role>.r<n>.raw.jsonl`.
 
 Стоимость контролируется накопительно: при превышении `--limit-usd` прогон
@@ -244,7 +258,7 @@ Windows-детали запуска (обе воспроизведены на с
 (такой прогон непригоден для `--gate`: неполный прогон — fail, см. «Gate»).
 `run.json` перезаписывается после каждой ячейки, так что прогон переживает обрыв стенда.
 Метрики по сохранённым отчётам можно пере-матчить без живых вызовов:
-`bun eval/recompute.ts [results/<ts>]` (тем же `derive.ts`). Для совместимого прог-
+`bun eval/recompute.ts [results/<run-id>]` (тем же `derive.ts`). Для совместимого прог-
 на `run.json` и `report.md` обновляются всегда, а baseline прогона
 (`options.baseline`) — только если набор его ячеек `${case}::${role}` совпадает с
 пересчитанным. При расхождении baseline **не перезаписывается**: команда печатает
@@ -317,6 +331,92 @@ flash-матрицы против flash-baseline: 4/4 valid, recall 1.00, `gate:
 Честная рамка: ключ написан maintainer'ом из спеки — это не независимый третий; один
 кейс, 2 повтора и 2 модели проверяют стенд и ключ end-to-end, но не являются
 доказательством качества на реальных задачах.
+
+## W9b — kit vs single agent
+
+`eval/w9b.ts` сравнивает два условия на одном наборе кейсов и одной модели:
+C1 **kit** — `eval/run.ts` (роли `empiric` + `invariant`) в subprocess; C2
+**baseline** — один агент `build` без плагина (`opencode.json` с `plugins: []`),
+тот же `case.md`, но финальный абзац контракта отчёта заменён на markdown +
+JSON-блок находок. Recall считается общим `matchDefects` по полному тексту,
+стоимость/токены — readonly-запросом к `session_v2`. Wrapper run-id —
+`w9b-<ts>-<safeTag>` (`safeTag` — тот же sanitize + хэш длинного тега, что у
+`eval/run.ts`; без тега — `w9b-<ts>`), он же используется для
+`$TEMP/opencode/eval-runs/<run-id>/`.
+Итог: `eval/results/<run-id>/comparison.json` (версия 2) и `report.md` (таблица
+по кейсам с дельтами kit − baseline); исходный `--tag` в JSON/отчёте не
+меняется.
+
+Kit-условие запускает `eval/run.ts` **отдельным процессом на роль**
+(`empiric`, `invariant`) с тегами `w9b-kit-<tag>-<role>`: длинная серия
+`opencode run --standalone` в одном процессе нестабильна на этой машине.
+`run.json` обоих процессов сливается (`runs` без дублей `case::role::repeat`,
+`totals` — сумма cost/tokens, `plannedRuns`/`executedRuns`); каждый resultsDir
+сохраняется в `comparison.json.kit.resultsDirs`. Ошибка/таймаут одной роли не
+теряет вторую: она попадает в `kit.errors`/`kit.processes`, а `kit.ok=false`
+делает ячейки kit невалидными.
+
+**Clean-кейсы** (`manifest.defects = []`, «чистые двойники» с исправленными
+дефектами) измеряют H3 — false positives, а не полноту. Для них
+`recall`/`recallMajor = null` (N/A; прежняя формула 0/0 давала ложный 1.0),
+`falsePositives = findingsMajor` — число находок с severity `MAJOR` (и
+`BLOCKER`, если схема его допускает). `findings` — общее число находок;
+`findingsMajor` для baseline берётся из JSON-блока отчёта, для kit — из
+SGR-отчётов `<case>.<role>.rN.md` после `checkReport`/`selectReportJson`
+(невалидный отчёт — `findingsMajor: null` и `severityError`). Средние recall
+считаются только по defect-кейсам, средние FP — только по clean; в
+`comparison.json` у метрик есть `recallCells`/`falsePositiveCells` — знаменатели
+соответствующих средних. В `report.md` clean-строки показывают recall `—` и
+FP-колонки.
+
+```bash
+bun eval/w9b.ts --dry --cases merge-intervals --conditions both
+bun eval/w9b.ts --cases merge-intervals-clean --tag w9b-clean
+bun eval/w9b.ts --cases merge-intervals --repeats 2 --tag pilot
+bun eval/w9b.ts --cases all --model deepseek/deepseek-flash --limit-usd 2.00
+```
+
+`--limit-usd` — общий: каждая следующая роль kit получает остаток
+`limit − spentSoFar` (а не полный лимит), перед каждым baseline-запуском
+проверяется накопленная стоимость; `budgetExceeded = true` только когда
+ячейки/роль реально пропущены из-за лимита. Неизвестная стоимость остаётся
+`null` (`costKnown = false`), не превращается в 0, исключается из H2/средних,
+а `spentUsd = null` помечает неполный итог. Невалидные клетки не входят в
+`comparison.totals` (в отчёте видны как `invalidCells`). Baseline-песочницы
+лежат в `$TEMP/opencode/eval-runs/<run-id>/`, а `filesModified` фиксирует
+изменение файлов кейса (сигнал нарушения read-only).
+
+### Анализ confirmatory (`eval/w9b-analyze.ts`)
+
+Воспроизводимый разбор `comparison.json` v2 без живых моделей:
+
+```bash
+bun eval/w9b-analyze.ts --dry --tag-prefix w9b-confirm
+bun eval/w9b-analyze.ts --tag-prefix w9b-confirm
+bun eval/w9b-analyze.ts --tag-prefix w9b-confirm --allow-duplicate-repeats
+bun eval/w9b-analyze.ts --results eval/results/w9b-confirm-20261211-120000
+```
+
+Анализатор находит каталоги `eval/results/*`, в имени которых встречается
+`--tag-prefix` (`w9b-confirm`) и которые содержат `comparison.json` — run-id
+фикс переносит тег внутрь имени (`w9b-<ts>-w9b-confirm-<case>`); явные
+`--results <dir...>` по-прежнему работают напрямую. Далее анализатор
+группирует по `model × case`, усредняет метрики по валидным повторам, считает
+paired Δ kit−baseline по case, bootstrap 95% CI
+(10 000 resamples, seed `20261211`), Wilcoxon signed-rank (exact для n ≤ 10,
+иначе normal approximation), effect size и H4 IQR/min/max по sample-level Δ.
+Невалидные записи (`reportValid=false`, clean без `findingsMajor`) исключаются
+из средних и перечисляются в отчёте. H1/H2/H3 проверяются по замороженным
+порогам prereg (H1 Δ recall ≥ 0.10 и CI low > 0; H2 overhead ≤ 10×; H3 FP kit
+≤ FP baseline + 0.5); v4-pro помечен secondary.
+
+По умолчанию одинаковый `repeat` из разных документов считается дубликатом
+(`first document wins`). `--allow-duplicate-repeats` превращает каждый такой row
+в независимый сэмпл с внутренним индексом: физический `repeat` не меняется, в
+отчёте он показывается как `r1#1`, `r1#2`, …; `n` гипотез остаётся числом
+задач, а число сэмплов выводится отдельно. Результат — `analysis.json` и
+`analysis.md` в `eval/results/w9b-analysis-<ts>/` (или `--out`, или рядом с
+`--results`).
 
 ## Gate
 
@@ -436,6 +536,6 @@ flash-матрицы против flash-baseline: 4/4 valid, recall 1.00, `gate:
   настоящий `opencode.exe` (см. `EVAL_OPENCODE_BIN`), а дочернему процессу обязательно
   выставляется `PWD` (см. выше) — иначе роль уходит в каталог сервиса.
 - **Песочницы после прогона.** Файлы песочниц стенд не чистит автоматически (они —
-  материал разбора); при необходимости удалите `$TEMP/opencode/eval-runs/<ts>/`. Живой
+  материал разбора); при необходимости удалите `$TEMP/opencode/eval-runs/<run-id>/`. Живой
   фоновый сервис OpenCode держит каталоги сессий, поэтому пустые каталоги могут
   остаться залоченными до его рестарта.

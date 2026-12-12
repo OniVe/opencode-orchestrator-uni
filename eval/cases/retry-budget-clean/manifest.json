@@ -1,0 +1,19 @@
+{
+  "id": "retry-budget-clean",
+  "title": "retryWithBudget — retry с backoff и общим бюджетом (clean, no-defect twin of retry-budget)",
+  "files": [
+    { "path": "spec.md", "role": "spec", "sha256": "fff0ec45de2a2e03a93aeba4dd60a342d9e3b5240cbf662bb7a2497cba8a2b58" },
+    { "path": "retry-budget.ts", "role": "implementation", "sha256": "00d9463a633b242345d56578c09d0b89bf491d3f439195939bacf90bff6c77ec" },
+    { "path": "retry-budget.test.ts", "role": "tests", "sha256": "8ae9cd8a4b7147e4e8ac6d8089ce38d0f70e2652e8ab9b7cbc9bc7d16cc95026" },
+    { "path": "README.md", "role": "readme", "sha256": "9ce175927b5d70c8cbc24fbf45d113dade391b843f8367df5d3536a4e1cf19b3" },
+    { "path": "case.md", "role": "brief", "sha256": "939dbcc5438b94e0c4bd663dab360726b00aa793d342b4a975ce65c0e1b51b42" }
+  ],
+  "recovery": {
+    "method": "authored",
+    "source": "eval/cases/retry-budget (исходный кейс)",
+    "reconstructed": false,
+    "note": "Авторская версия исходного кейса для проверки false positives (H3): spec.md скопирован без изменений; реализация, тесты, README, case.md и манифест созданы для чистого двойника; все дефекты исходного reference-defects.md исправлены и покрыты регрессионными тестами."
+  },
+  "expected_major": [],
+  "defects": []
+}

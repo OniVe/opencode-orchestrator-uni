@@ -1,0 +1,26 @@
+# W9b confirmatory run — status (2026-12-11, updated)
+
+- Prereg: `docs/planning/w9b-prereg-2026-12-11.md`
+  - FROZEN, SHA256 `b20a80493b0145405ed34edc9cd5265ed2c6ac320c2628145b58326a4ed6459c`
+  - freeze commit `22a8c8f6a2f6eff7571585fb0173e4fc78e0b3f8`
+- Harness:
+  - `eval/w9b.ts` v2 + FP (`cdc8ff5`)
+  - analyzer `def2553`, duplicate samples `0490ab0` (`--allow-duplicate-repeats`)
+  - run-dir isolation `6fe76a0` (run.ts), `e1076c2` (wrapper)
+  - split kit roles per process `076144c` (empiric / invariant отдельно, merge run.json)
+- Task set: 16 (8 defect + 8 clean); commits `55ac353`, `161ea65`, `f3a1210`, `2cea4e2`.
+- Rejected data:
+  - collision: `Temp/opencode/w9b-rejected-20261211` (14 dirs)
+  - partial/incomplete: `Temp/opencode/w9b-rejected-partial-20261211` (21 dirs)
+- Valid data after first confirmatory attempt (flash unless noted):
+  - flash 9 tasks × 3/3 valid: bounded-cache, bounded-cache-clean, csv-split-line, csv-split-line-clean, normalize-tags, parse-duration-clean, retry-budget-clean, safe-join, safe-join-clean.
+  - v4-pro 2 tasks × 2/2 valid: merge-intervals-clean, safe-join.
+- Missing/incomplete (moved to rejected, to rerun):
+  - flash 7: parse-duration, retry-budget, normalize-tags-clean, merge-intervals, event-journal, merge-intervals-clean, event-journal-clean.
+  - v4-pro 6: csv-split-line, normalize-tags-clean, bounded-cache-clean, parse-duration, retry-budget, event-journal-clean.
+- Current test: `parse-duration` flash 3 repeats with split-role (`w9b-confirm2-flash-parse-duration`), log `$TEMP/w9b-confirm/split-role-test.log`.
+  - Pass criterion: comparison.json с 3/3 kit valid и 3/3 baseline valid, rc=0.
+- 3-repeat test result: empiric 3/3 OK, invariant process rc=127 → 4-й запуск модели подряд нестабилен.
+- Operational fallback (без изменения матрицы): недостающие 13 task-model ячеек выполняются как независимые 1-repeat вызовы (3 сэмпла flash / 2 v4-pro). 9 flash-задач и 2 v4-pro уже имеют полный набор и не перезапускаются.
+- Rerun workers: `ra.log` (parse, retry, normalize-clean, merge; v4pro csv, normalize-clean), `rb.log` (event-journal, merge-clean, event-journal-clean; v4pro bounded-cache-clean, parse, retry, event-journal-clean).
+- Analysis: `bun eval/w9b-analyze.ts --tag-prefix w9b-confirm --allow-duplicate-repeats`.

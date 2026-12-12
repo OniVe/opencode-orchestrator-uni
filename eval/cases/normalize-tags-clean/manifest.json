@@ -1,0 +1,39 @@
+{
+  "id": "normalize-tags-clean",
+  "title": "normalizeTags — нормализация списка тегов (clean, no-defect twin of normalize-tags)",
+  "files": [
+    {
+      "path": "spec.md",
+      "role": "spec",
+      "sha256": "a5f9bcc5449df26dba0db74ad860636635d11070c31ffc1ca18fe1e56e8d275d"
+    },
+    {
+      "path": "normalize-tags.ts",
+      "role": "implementation",
+      "sha256": "e84ee7fa8e15c0929970d02e395e46ed3f71aad8697b2b38ad9b5a75f2b44961"
+    },
+    {
+      "path": "normalize-tags.test.ts",
+      "role": "tests",
+      "sha256": "8456a1b28681522250d48f3983f999b1744bc6b62b1ff6878315bda5dcfd5fcb"
+    },
+    {
+      "path": "README.md",
+      "role": "readme",
+      "sha256": "1482ec3d94e6305a456b11706d36222898c82c3e600393281f58c6951183c408"
+    },
+    {
+      "path": "case.md",
+      "role": "brief",
+      "sha256": "58fa157257114d3ec94cf08d53e812fef8929e708427460ad74de3f8c6634676"
+    }
+  ],
+  "recovery": {
+    "method": "authored",
+    "source": "eval/cases/normalize-tags (исходный кейс)",
+    "reconstructed": false,
+    "note": "Авторская версия исходного кейса для проверки false positives (H3): spec.md скопирован без изменений; реализация, тесты, README, case.md и манифест созданы для чистого двойника; все дефекты исходного reference-defects.md (MAJOR и MINOR) исправлены и покрыты регрессионными тестами."
+  },
+  "expected_major": [],
+  "defects": []
+}

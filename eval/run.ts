@@ -223,6 +223,57 @@ function timestamp(): string {
   )
 }
 
+const RUN_ID_TAG_MAX = 40
+const RUN_ID_HASH_LEN = 8
+
+/**
+ * Короткий детерминированный хэш полного raw-тега (8 hex sha256). Нужен там,
+ * где путь теряет часть тега: после 40-символьного префикса или когда тег
+ * целиком состоит из не-ASCII/пунктуации. Одинаковые префиксы длинных тегов
+ * (`...-empiric`/`...-invariant`, `s1`/`s2`) остаются различимыми.
+ */
+export function runTagDigest(tag: string): string {
+  return createHash("sha256").update(tag, "utf8").digest("hex").slice(0, RUN_ID_HASH_LEN)
+}
+
+/** `--tag` → безопасный сегмент пути: lowercase, `[a-z0-9-]`, без краевых дефисов. */
+export function sanitizeRunTag(tag: string): string {
+  const full = tag
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, "-")
+    .replace(/^-+|-+$/g, "")
+  if (full.length <= RUN_ID_TAG_MAX) return full
+  const prefix = full.slice(0, RUN_ID_TAG_MAX).replace(/-+$/g, "")
+  return `${prefix}-${runTagDigest(tag)}`
+}
+
+/**
+ * Run-id каталога результатов и песочниц: `<ts>-<safeTag>`; без тега — `<ts>`.
+ * Тег остаётся в JSON/provenance без изменений, меняется только путь.
+ */
+export function makeRunId(ts: string, tag: string): string {
+  const safeTag = sanitizeRunTag(tag)
+  if (safeTag !== "") return `${ts}-${safeTag}`
+  return tag === "" ? ts : `${ts}-${runTagDigest(tag)}`
+}
+
+/**
+ * Создать каталог прогона, не перезаписывая существующий: `mkdir` без
+ * `recursive` падает на `EEXIST`. Коллизия run-id (та же секунда + тот же
+ * префикс тега) обязана остановить прогон, а не смешать чужие сэмплы.
+ */
+async function createRunDir(dir: string, what: string): Promise<void> {
+  try {
+    await mkdir(dir)
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "EEXIST") {
+      console.error(`run-id collision: ${what} уже существует: ${dir}; используйте другой --tag или секунду`)
+      process.exit(1)
+    }
+    throw error
+  }
+}
+
 async function loadManifests(): Promise<Map<string, CaseManifest>> {
   const { readdir } = await import("node:fs/promises")
   const entries = await readdir(CASES_DIR, { withFileTypes: true })
@@ -332,7 +383,7 @@ async function buildProvenance(
   options: Options,
   caseIds: readonly string[],
   tag: string,
-  ts: string,
+  runId: string,
   plugin: PluginSource,
 ): Promise<Record<string, unknown>> {
   const [pluginVersion, hostVersion, hashes] = await Promise.all([
@@ -342,8 +393,8 @@ async function buildProvenance(
   ])
   return {
     relabeled: false,
-    origin: `fresh run ${ts} (tag ${tag})`,
-    source: `eval/results/${ts}/`,
+    origin: `fresh run ${runId} (tag ${tag})`,
+    source: `eval/results/${runId}/`,
     pluginVersion,
     pluginRef: plugin.ref,
     pluginPath: plugin.path,
@@ -619,13 +670,16 @@ async function main(): Promise<void> {
   }
 
   const ts = timestamp()
+  const tag = options.tag || `run-${ts}`
+  // Параллельные воркеры с разными тегами не должны делить results/sandbox:
+  // run-id включает безопасный тег, JSON/provenance сохраняют исходный --tag.
+  const runId = makeRunId(ts, options.tag)
   const runRoot = path.join(
     process.env.TEMP ?? process.env.TMP ?? path.join(homedir(), "AppData", "Local", "Temp"),
     "opencode",
     "eval-runs",
-    ts,
+    runId,
   )
-  const tag = options.tag || `run-${ts}`
 
   console.log(`eval/run.ts — стенд аудиторского контура`)
   console.log(`  бинарь:     ${OPENCODE_BIN}`)
@@ -639,7 +693,7 @@ async function main(): Promise<void> {
   console.log(`  локаль:     ${options.locale} (${SANDBOX_LOCALE_VALUES[options.locale]})`)
   console.log(`  лимит:      $${options.limitUsd}`)
   console.log(`  песочницы:  ${runRoot}`)
-  console.log(`  результатов: ${path.join(RESULTS_DIR, ts)}`)
+  console.log(`  результатов: ${path.join(RESULTS_DIR, runId)}`)
   for (const id of caseIds) {
     for (const role of options.roles) {
       for (let repeat = 1; repeat <= options.repeats; repeat += 1) {
@@ -653,12 +707,18 @@ async function main(): Promise<void> {
     return
   }
 
+  if (existsSync(runRoot)) {
+    console.error(`run-id collision: каталог песочниц уже существует: ${runRoot}; используйте другой --tag или секунду`)
+    process.exit(1)
+  }
+
   // Provenance собирается один раз до прогона: `run.json` и baseline несут одну
   // и ту же пометку происхождения (ревизия кода, хост, модели, хэши промптов).
-  const provenance = await buildProvenance(options, caseIds, tag, ts, plugin)
+  const provenance = await buildProvenance(options, caseIds, tag, runId, plugin)
 
-  const resultsDir = path.join(RESULTS_DIR, ts)
-  await mkdir(resultsDir, { recursive: true })
+  const resultsDir = path.join(RESULTS_DIR, runId)
+  await mkdir(RESULTS_DIR, { recursive: true })
+  await createRunDir(resultsDir, "каталог результатов")
 
   const schemas: Map<string, JsonSchemaNode> = await loadSchemas()
   let db: Database | null = null
@@ -792,6 +852,9 @@ async function main(): Promise<void> {
 
       const derived = deriveMetrics(manifest, role, parsed.text, schemas)
       Object.assign(record, derived)
+      // Схема отчёта не делает прогон валидным: убитый по таймауту или
+      // упавший процесс не должен попасть в метрики как успешный.
+      if (record.timedOut || record.exitCode !== 0) record.reportValid = false
 
       if (db && parsed.sessionID) {
         const stats = readSessionStats(db, parsed.sessionID)
@@ -933,4 +996,4 @@ async function main(): Promise<void> {
   db?.close()
 }
 
-await main()
+if (import.meta.main) await main()

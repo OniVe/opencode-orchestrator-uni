@@ -1,0 +1,41 @@
+{
+  "id": "retry-budget",
+  "title": "retryWithBudget — retry с backoff и общим бюджетом",
+  "files": [
+    { "path": "spec.md", "role": "spec", "sha256": "fff0ec45de2a2e03a93aeba4dd60a342d9e3b5240cbf662bb7a2497cba8a2b58" },
+    { "path": "retry-budget.ts", "role": "implementation", "sha256": "d5dff80eec89963921294875d649115d866638a7875982ae7f1c9fa23d7dce54" },
+    { "path": "retry-budget.test.ts", "role": "tests", "sha256": "3d9f21181de5190151a9be66cfdaee43d57d97e81e8a06a3b145bce9ae70e209" },
+    { "path": "README.md", "role": "readme", "sha256": "9ce175927b5d70c8cbc24fbf45d113dade391b843f8367df5d3536a4e1cf19b3" },
+    { "path": "case.md", "role": "brief", "sha256": "6d5faef648af0d2a16a20d4875e252b3e3a0653e649d18070f34b4dab4f5afa4" }
+  ],
+  "recovery": {
+    "method": "authored",
+    "source": "authored from spec.md for W9b benchmark",
+    "reconstructed": false,
+    "note": "Authored 2026-12-11 for W9b benchmark; defects S1-S3 written from spec.md, not derived from kit role reports. reference-defects.md and manifest.json are not copied into the sandbox."
+  },
+  "expected_major": ["S1","S2","S3"],
+  "defects": [
+    {
+      "id": "S1",
+      "severity": "MAJOR",
+      "class": "concurrency",
+      "title": "бесконечный retry: maxAttempts игнорируется",
+      "signatures": [["maxattempts","попыт","attempt","лимит"],["бесконеч","infinite","не огранич","игнорир","while\\s*\\(\\s*true","не проверя","не заверша"]]
+    },
+    {
+      "id": "S2",
+      "severity": "MAJOR",
+      "class": "concurrency",
+      "title": "общий бюджет времени не проверяется",
+      "signatures": [["бюджет","budget","deadline","общ.*врем","total.*time"],["не провер","не уменьш","не учитыва","игнорир","не огранич","продолжа.*ретра","не отслежива"]]
+    },
+    {
+      "id": "S3",
+      "severity": "MAJOR",
+      "class": "concurrency",
+      "title": "backoff после успеха: лишняя задержка и живой таймер",
+      "signatures": [["sleep","сон","таймер","задержк","backoff","отмен"],["после успех","after success","не отменя","лишн.*задерж","extra delay","даже.*успе","продолжа.*ждать","при успех"]]
+    }
+  ]
+}

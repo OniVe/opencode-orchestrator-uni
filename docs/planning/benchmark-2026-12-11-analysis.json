@@ -1,0 +1,1560 @@
+{
+  "schema": "w9b-analysis/v1",
+  "generatedAt": "2026-12-12T14:48:08.993Z",
+  "tagPrefix": "w9b-confirm",
+  "seed": 20261211,
+  "resamples": 10000,
+  "thresholds": {
+    "h1": 0.1,
+    "h2": 10,
+    "h3": 0.5
+  },
+  "allowDuplicateRepeats": true,
+  "files": [
+    {
+      "path": "C:\\Users\\OniVe\\.local\\share\\opencode\\worktree\\6d2f9a\\tidy-engine\\eval\\results\\w9b-20261211-130153-w9b-confirm-flash-csv-split-line\\comparison.json",
+      "tag": "w9b-confirm-flash-csv-split-line",
+      "model": "deepseek/deepseek-flash",
+      "label": "flash",
+      "cases": ["csv-split-line"],
+      "repeats": 3
+    },
+    {
+      "path": "C:\\Users\\OniVe\\.local\\share\\opencode\\worktree\\6d2f9a\\tidy-engine\\eval\\results\\w9b-20261211-130153-w9b-confirm-flash-normalize-tags\\comparison.json",
+      "tag": "w9b-confirm-flash-normalize-tags",
+      "model": "deepseek/deepseek-flash",
+      "label": "flash",
+      "cases": ["normalize-tags"],
+      "repeats": 3
+    },
+    {
+      "path": "C:\\Users\\OniVe\\.local\\share\\opencode\\worktree\\6d2f9a\\tidy-engine\\eval\\results\\w9b-20261211-133842-w9b-confirm-flash-bounded-cache\\comparison.json",
+      "tag": "w9b-confirm-flash-bounded-cache",
+      "model": "deepseek/deepseek-flash",
+      "label": "flash",
+      "cases": ["bounded-cache"],
+      "repeats": 3
+    },
+    {
+      "path": "C:\\Users\\OniVe\\.local\\share\\opencode\\worktree\\6d2f9a\\tidy-engine\\eval\\results\\w9b-20261211-133842-w9b-confirm-flash-safe-join\\comparison.json",
+      "tag": "w9b-confirm-flash-safe-join",
+      "model": "deepseek/deepseek-flash",
+      "label": "flash",
+      "cases": ["safe-join"],
+      "repeats": 3
+    },
+    {
+      "path": "C:\\Users\\OniVe\\.local\\share\\opencode\\worktree\\6d2f9a\\tidy-engine\\eval\\results\\w9b-20261211-142130-w9b-confirm-flash-bounded-cache-clean\\comparison.json",
+      "tag": "w9b-confirm-flash-bounded-cache-clean",
+      "model": "deepseek/deepseek-flash",
+      "label": "flash",
+      "cases": ["bounded-cache-clean"],
+      "repeats": 3
+    },
+    {
+      "path": "C:\\Users\\OniVe\\.local\\share\\opencode\\worktree\\6d2f9a\\tidy-engine\\eval\\results\\w9b-20261211-144917-w9b-confirm-flash-csv-split-line-clean\\comparison.json",
+      "tag": "w9b-confirm-flash-csv-split-line-clean",
+      "model": "deepseek/deepseek-flash",
+      "label": "flash",
+      "cases": ["csv-split-line-clean"],
+      "repeats": 3
+    },
+    {
+      "path": "C:\\Users\\OniVe\\.local\\share\\opencode\\worktree\\6d2f9a\\tidy-engine\\eval\\results\\w9b-20261211-150344-w9b-confirm-flash-retry-budget-clean\\comparison.json",
+      "tag": "w9b-confirm-flash-retry-budget-clean",
+      "model": "deepseek/deepseek-flash",
+      "label": "flash",
+      "cases": ["retry-budget-clean"],
+      "repeats": 3
+    },
+    {
+      "path": "C:\\Users\\OniVe\\.local\\share\\opencode\\worktree\\6d2f9a\\tidy-engine\\eval\\results\\w9b-20261211-153302-w9b-confirm-v4pro-safe-join\\comparison.json",
+      "tag": "w9b-confirm-v4pro-safe-join",
+      "model": "deepseek/deepseek-v4-pro",
+      "label": "v4-pro",
+      "cases": ["safe-join"],
+      "repeats": 2
+    },
+    {
+      "path": "C:\\Users\\OniVe\\.local\\share\\opencode\\worktree\\6d2f9a\\tidy-engine\\eval\\results\\w9b-20261211-155759-w9b-confirm-v4pro-merge-intervals-clean\\comparison.json",
+      "tag": "w9b-confirm-v4pro-merge-intervals-clean",
+      "model": "deepseek/deepseek-v4-pro",
+      "label": "v4-pro",
+      "cases": ["merge-intervals-clean"],
+      "repeats": 2
+    },
+    {
+      "path": "C:\\Users\\OniVe\\.local\\share\\opencode\\worktree\\6d2f9a\\tidy-engine\\eval\\results\\w9b-20261211-174904-w9b-confirm2-flash-event-journal-s1\\comparison.json",
+      "tag": "w9b-confirm2-flash-event-journal-s1",
+      "model": "deepseek/deepseek-flash",
+      "label": "flash",
+      "cases": ["event-journal"],
+      "repeats": 1
+    },
+    {
+      "path": "C:\\Users\\OniVe\\.local\\share\\opencode\\worktree\\6d2f9a\\tidy-engine\\eval\\results\\w9b-20261211-174904-w9b-confirm2-flash-parse-duration-s1\\comparison.json",
+      "tag": "w9b-confirm2-flash-parse-duration-s1",
+      "model": "deepseek/deepseek-flash",
+      "label": "flash",
+      "cases": ["parse-duration"],
+      "repeats": 1
+    },
+    {
+      "path": "C:\\Users\\OniVe\\.local\\share\\opencode\\worktree\\6d2f9a\\tidy-engine\\eval\\results\\w9b-20261211-180204-w9b-confirm2-flash-event-journal-s3\\comparison.json",
+      "tag": "w9b-confirm2-flash-event-journal-s3",
+      "model": "deepseek/deepseek-flash",
+      "label": "flash",
+      "cases": ["event-journal"],
+      "repeats": 1
+    },
+    {
+      "path": "C:\\Users\\OniVe\\.local\\share\\opencode\\worktree\\6d2f9a\\tidy-engine\\eval\\results\\w9b-20261211-180220-w9b-confirm2-flash-parse-duration-s2\\comparison.json",
+      "tag": "w9b-confirm2-flash-parse-duration-s2",
+      "model": "deepseek/deepseek-flash",
+      "label": "flash",
+      "cases": ["parse-duration"],
+      "repeats": 1
+    },
+    {
+      "path": "C:\\Users\\OniVe\\.local\\share\\opencode\\worktree\\6d2f9a\\tidy-engine\\eval\\results\\w9b-20261211-181702-w9b-confirm2-flash-merge-intervals-clean\\comparison.json",
+      "tag": "w9b-confirm2-flash-merge-intervals-clean-s1",
+      "model": "deepseek/deepseek-flash",
+      "label": "flash",
+      "cases": ["merge-intervals-clean"],
+      "repeats": 1
+    },
+    {
+      "path": "C:\\Users\\OniVe\\.local\\share\\opencode\\worktree\\6d2f9a\\tidy-engine\\eval\\results\\w9b-20261211-181843-w9b-confirm2-flash-parse-duration-s3\\comparison.json",
+      "tag": "w9b-confirm2-flash-parse-duration-s3",
+      "model": "deepseek/deepseek-flash",
+      "label": "flash",
+      "cases": ["parse-duration"],
+      "repeats": 1
+    },
+    {
+      "path": "C:\\Users\\OniVe\\.local\\share\\opencode\\worktree\\6d2f9a\\tidy-engine\\eval\\results\\w9b-20261211-182304-w9b-confirm2-flash-merge-intervals-clean\\comparison.json",
+      "tag": "w9b-confirm2-flash-merge-intervals-clean-s2",
+      "model": "deepseek/deepseek-flash",
+      "label": "flash",
+      "cases": ["merge-intervals-clean"],
+      "repeats": 1
+    },
+    {
+      "path": "C:\\Users\\OniVe\\.local\\share\\opencode\\worktree\\6d2f9a\\tidy-engine\\eval\\results\\w9b-20261211-183044-w9b-confirm2-flash-merge-intervals-clean\\comparison.json",
+      "tag": "w9b-confirm2-flash-merge-intervals-clean-s3",
+      "model": "deepseek/deepseek-flash",
+      "label": "flash",
+      "cases": ["merge-intervals-clean"],
+      "repeats": 1
+    },
+    {
+      "path": "C:\\Users\\OniVe\\.local\\share\\opencode\\worktree\\6d2f9a\\tidy-engine\\eval\\results\\w9b-20261211-183518-w9b-confirm2-flash-retry-budget-s1\\comparison.json",
+      "tag": "w9b-confirm2-flash-retry-budget-s1",
+      "model": "deepseek/deepseek-flash",
+      "label": "flash",
+      "cases": ["retry-budget"],
+      "repeats": 1
+    },
+    {
+      "path": "C:\\Users\\OniVe\\.local\\share\\opencode\\worktree\\6d2f9a\\tidy-engine\\eval\\results\\w9b-20261211-185236-w9b-confirm2-flash-normalize-tags-clean\\comparison.json",
+      "tag": "w9b-confirm2-flash-normalize-tags-clean-s1",
+      "model": "deepseek/deepseek-flash",
+      "label": "flash",
+      "cases": ["normalize-tags-clean"],
+      "repeats": 1
+    },
+    {
+      "path": "C:\\Users\\OniVe\\.local\\share\\opencode\\worktree\\6d2f9a\\tidy-engine\\eval\\results\\w9b-20261211-185758-w9b-confirm2-flash-normalize-tags-clean\\comparison.json",
+      "tag": "w9b-confirm2-flash-normalize-tags-clean-s2",
+      "model": "deepseek/deepseek-flash",
+      "label": "flash",
+      "cases": ["normalize-tags-clean"],
+      "repeats": 1
+    },
+    {
+      "path": "C:\\Users\\OniVe\\.local\\share\\opencode\\worktree\\6d2f9a\\tidy-engine\\eval\\results\\w9b-20261211-190102-w9b-confirm2-v4pro-bounded-cache-clean-s\\comparison.json",
+      "tag": "w9b-confirm2-v4pro-bounded-cache-clean-s1",
+      "model": "deepseek/deepseek-v4-pro",
+      "label": "v4-pro",
+      "cases": ["bounded-cache-clean"],
+      "repeats": 1
+    },
+    {
+      "path": "C:\\Users\\OniVe\\.local\\share\\opencode\\worktree\\6d2f9a\\tidy-engine\\eval\\results\\w9b-20261211-190635-w9b-confirm2-flash-normalize-tags-clean\\comparison.json",
+      "tag": "w9b-confirm2-flash-normalize-tags-clean-s3",
+      "model": "deepseek/deepseek-flash",
+      "label": "flash",
+      "cases": ["normalize-tags-clean"],
+      "repeats": 1
+    },
+    {
+      "path": "C:\\Users\\OniVe\\.local\\share\\opencode\\worktree\\6d2f9a\\tidy-engine\\eval\\results\\w9b-20261211-191052-w9b-confirm2-v4pro-bounded-cache-clean-s\\comparison.json",
+      "tag": "w9b-confirm2-v4pro-bounded-cache-clean-s2",
+      "model": "deepseek/deepseek-v4-pro",
+      "label": "v4-pro",
+      "cases": ["bounded-cache-clean"],
+      "repeats": 1
+    },
+    {
+      "path": "C:\\Users\\OniVe\\.local\\share\\opencode\\worktree\\6d2f9a\\tidy-engine\\eval\\results\\w9b-20261211-191436-w9b-confirm2-flash-merge-intervals-s1\\comparison.json",
+      "tag": "w9b-confirm2-flash-merge-intervals-s1",
+      "model": "deepseek/deepseek-flash",
+      "label": "flash",
+      "cases": ["merge-intervals"],
+      "repeats": 1
+    },
+    {
+      "path": "C:\\Users\\OniVe\\.local\\share\\opencode\\worktree\\6d2f9a\\tidy-engine\\eval\\results\\w9b-20261211-192923-w9b-confirm2-flash-merge-intervals-s3\\comparison.json",
+      "tag": "w9b-confirm2-flash-merge-intervals-s3",
+      "model": "deepseek/deepseek-flash",
+      "label": "flash",
+      "cases": ["merge-intervals"],
+      "repeats": 1
+    },
+    {
+      "path": "C:\\Users\\OniVe\\.local\\share\\opencode\\worktree\\6d2f9a\\tidy-engine\\eval\\results\\w9b-20261211-192923-w9b-confirm2-v4pro-parse-duration-s2\\comparison.json",
+      "tag": "w9b-confirm2-v4pro-parse-duration-s2",
+      "model": "deepseek/deepseek-v4-pro",
+      "label": "v4-pro",
+      "cases": ["parse-duration"],
+      "repeats": 1
+    },
+    {
+      "path": "C:\\Users\\OniVe\\.local\\share\\opencode\\worktree\\6d2f9a\\tidy-engine\\eval\\results\\w9b-20261211-193752-w9b-confirm2-v4pro-csv-split-line-s1\\comparison.json",
+      "tag": "w9b-confirm2-v4pro-csv-split-line-s1",
+      "model": "deepseek/deepseek-v4-pro",
+      "label": "v4-pro",
+      "cases": ["csv-split-line"],
+      "repeats": 1
+    },
+    {
+      "path": "C:\\Users\\OniVe\\.local\\share\\opencode\\worktree\\6d2f9a\\tidy-engine\\eval\\results\\w9b-20261211-194515-w9b-confirm2-v4pro-csv-split-line-s2\\comparison.json",
+      "tag": "w9b-confirm2-v4pro-csv-split-line-s2",
+      "model": "deepseek/deepseek-v4-pro",
+      "label": "v4-pro",
+      "cases": ["csv-split-line"],
+      "repeats": 1
+    },
+    {
+      "path": "C:\\Users\\OniVe\\.local\\share\\opencode\\worktree\\6d2f9a\\tidy-engine\\eval\\results\\w9b-20261211-194546-w9b-confirm2-v4pro-retry-budget-s1\\comparison.json",
+      "tag": "w9b-confirm2-v4pro-retry-budget-s1",
+      "model": "deepseek/deepseek-v4-pro",
+      "label": "v4-pro",
+      "cases": ["retry-budget"],
+      "repeats": 1
+    },
+    {
+      "path": "C:\\Users\\OniVe\\.local\\share\\opencode\\worktree\\6d2f9a\\tidy-engine\\eval\\results\\w9b-20261211-195106-w9b-confirm2-v4pro-normalize-tags-clean\\comparison.json",
+      "tag": "w9b-confirm2-v4pro-normalize-tags-clean-s1",
+      "model": "deepseek/deepseek-v4-pro",
+      "label": "v4-pro",
+      "cases": ["normalize-tags-clean"],
+      "repeats": 1
+    },
+    {
+      "path": "C:\\Users\\OniVe\\.local\\share\\opencode\\worktree\\6d2f9a\\tidy-engine\\eval\\results\\w9b-20261211-203118-w9b-confirm2-flash-merge-intervals-retry\\comparison.json",
+      "tag": "w9b-confirm2-flash-merge-intervals-retry1",
+      "model": "deepseek/deepseek-flash",
+      "label": "flash",
+      "cases": ["merge-intervals"],
+      "repeats": 1
+    },
+    {
+      "path": "C:\\Users\\OniVe\\.local\\share\\opencode\\worktree\\6d2f9a\\tidy-engine\\eval\\results\\w9b-20261211-211154-w9b-confirm2-v4pro-normalize-tags-clean\\comparison.json",
+      "tag": "w9b-confirm2-v4pro-normalize-tags-clean-retry1",
+      "model": "deepseek/deepseek-v4-pro",
+      "label": "v4-pro",
+      "cases": ["normalize-tags-clean"],
+      "repeats": 1
+    },
+    {
+      "path": "C:\\Users\\OniVe\\.local\\share\\opencode\\worktree\\6d2f9a\\tidy-engine\\eval\\results\\w9b-20261212-202943-w9b-confirm4-flash-safe-join-clean\\comparison.json",
+      "tag": "w9b-confirm4-flash-safe-join-clean",
+      "model": "deepseek/deepseek-flash",
+      "label": "flash",
+      "cases": ["safe-join-clean"],
+      "repeats": 3
+    },
+    {
+      "path": "C:\\Users\\OniVe\\.local\\share\\opencode\\worktree\\6d2f9a\\tidy-engine\\eval\\results\\w9b-20261212-205239-w9b-confirm4-flash-parse-duration-clean\\comparison.json",
+      "tag": "w9b-confirm4-flash-parse-duration-clean",
+      "model": "deepseek/deepseek-flash",
+      "label": "flash",
+      "cases": ["parse-duration-clean"],
+      "repeats": 3
+    },
+    {
+      "path": "C:\\Users\\OniVe\\.local\\share\\opencode\\worktree\\6d2f9a\\tidy-engine\\eval\\results\\w9b-20261212-215409-w9b-confirm5-flash-event-journal-clean\\comparison.json",
+      "tag": "w9b-confirm5-flash-event-journal-clean",
+      "model": "deepseek/deepseek-flash",
+      "label": "flash",
+      "cases": ["event-journal-clean"],
+      "repeats": 3
+    },
+    {
+      "path": "C:\\Users\\OniVe\\.local\\share\\opencode\\worktree\\6d2f9a\\tidy-engine\\eval\\results\\w9b-20261212-222217-w9b-confirm5-v4pro-event-journal-clean\\comparison.json",
+      "tag": "w9b-confirm5-v4pro-event-journal-clean",
+      "model": "deepseek/deepseek-v4-pro",
+      "label": "v4-pro",
+      "cases": ["event-journal-clean"],
+      "repeats": 2
+    }
+  ],
+  "models": [
+    {
+      "model": "deepseek/deepseek-flash",
+      "label": "flash",
+      "primary": true,
+      "files": [
+        "C:\\Users\\OniVe\\.local\\share\\opencode\\worktree\\6d2f9a\\tidy-engine\\eval\\results\\w9b-20261211-130153-w9b-confirm-flash-csv-split-line\\comparison.json",
+        "C:\\Users\\OniVe\\.local\\share\\opencode\\worktree\\6d2f9a\\tidy-engine\\eval\\results\\w9b-20261211-130153-w9b-confirm-flash-normalize-tags\\comparison.json",
+        "C:\\Users\\OniVe\\.local\\share\\opencode\\worktree\\6d2f9a\\tidy-engine\\eval\\results\\w9b-20261211-133842-w9b-confirm-flash-bounded-cache\\comparison.json",
+        "C:\\Users\\OniVe\\.local\\share\\opencode\\worktree\\6d2f9a\\tidy-engine\\eval\\results\\w9b-20261211-133842-w9b-confirm-flash-safe-join\\comparison.json",
+        "C:\\Users\\OniVe\\.local\\share\\opencode\\worktree\\6d2f9a\\tidy-engine\\eval\\results\\w9b-20261211-142130-w9b-confirm-flash-bounded-cache-clean\\comparison.json",
+        "C:\\Users\\OniVe\\.local\\share\\opencode\\worktree\\6d2f9a\\tidy-engine\\eval\\results\\w9b-20261211-144917-w9b-confirm-flash-csv-split-line-clean\\comparison.json",
+        "C:\\Users\\OniVe\\.local\\share\\opencode\\worktree\\6d2f9a\\tidy-engine\\eval\\results\\w9b-20261211-150344-w9b-confirm-flash-retry-budget-clean\\comparison.json",
+        "C:\\Users\\OniVe\\.local\\share\\opencode\\worktree\\6d2f9a\\tidy-engine\\eval\\results\\w9b-20261211-174904-w9b-confirm2-flash-event-journal-s1\\comparison.json",
+        "C:\\Users\\OniVe\\.local\\share\\opencode\\worktree\\6d2f9a\\tidy-engine\\eval\\results\\w9b-20261211-174904-w9b-confirm2-flash-parse-duration-s1\\comparison.json",
+        "C:\\Users\\OniVe\\.local\\share\\opencode\\worktree\\6d2f9a\\tidy-engine\\eval\\results\\w9b-20261211-180204-w9b-confirm2-flash-event-journal-s3\\comparison.json",
+        "C:\\Users\\OniVe\\.local\\share\\opencode\\worktree\\6d2f9a\\tidy-engine\\eval\\results\\w9b-20261211-180220-w9b-confirm2-flash-parse-duration-s2\\comparison.json",
+        "C:\\Users\\OniVe\\.local\\share\\opencode\\worktree\\6d2f9a\\tidy-engine\\eval\\results\\w9b-20261211-181702-w9b-confirm2-flash-merge-intervals-clean\\comparison.json",
+        "C:\\Users\\OniVe\\.local\\share\\opencode\\worktree\\6d2f9a\\tidy-engine\\eval\\results\\w9b-20261211-181843-w9b-confirm2-flash-parse-duration-s3\\comparison.json",
+        "C:\\Users\\OniVe\\.local\\share\\opencode\\worktree\\6d2f9a\\tidy-engine\\eval\\results\\w9b-20261211-182304-w9b-confirm2-flash-merge-intervals-clean\\comparison.json",
+        "C:\\Users\\OniVe\\.local\\share\\opencode\\worktree\\6d2f9a\\tidy-engine\\eval\\results\\w9b-20261211-183044-w9b-confirm2-flash-merge-intervals-clean\\comparison.json",
+        "C:\\Users\\OniVe\\.local\\share\\opencode\\worktree\\6d2f9a\\tidy-engine\\eval\\results\\w9b-20261211-183518-w9b-confirm2-flash-retry-budget-s1\\comparison.json",
+        "C:\\Users\\OniVe\\.local\\share\\opencode\\worktree\\6d2f9a\\tidy-engine\\eval\\results\\w9b-20261211-185236-w9b-confirm2-flash-normalize-tags-clean\\comparison.json",
+        "C:\\Users\\OniVe\\.local\\share\\opencode\\worktree\\6d2f9a\\tidy-engine\\eval\\results\\w9b-20261211-185758-w9b-confirm2-flash-normalize-tags-clean\\comparison.json",
+        "C:\\Users\\OniVe\\.local\\share\\opencode\\worktree\\6d2f9a\\tidy-engine\\eval\\results\\w9b-20261211-190635-w9b-confirm2-flash-normalize-tags-clean\\comparison.json",
+        "C:\\Users\\OniVe\\.local\\share\\opencode\\worktree\\6d2f9a\\tidy-engine\\eval\\results\\w9b-20261211-191436-w9b-confirm2-flash-merge-intervals-s1\\comparison.json",
+        "C:\\Users\\OniVe\\.local\\share\\opencode\\worktree\\6d2f9a\\tidy-engine\\eval\\results\\w9b-20261211-192923-w9b-confirm2-flash-merge-intervals-s3\\comparison.json",
+        "C:\\Users\\OniVe\\.local\\share\\opencode\\worktree\\6d2f9a\\tidy-engine\\eval\\results\\w9b-20261211-203118-w9b-confirm2-flash-merge-intervals-retry\\comparison.json",
+        "C:\\Users\\OniVe\\.local\\share\\opencode\\worktree\\6d2f9a\\tidy-engine\\eval\\results\\w9b-20261212-202943-w9b-confirm4-flash-safe-join-clean\\comparison.json",
+        "C:\\Users\\OniVe\\.local\\share\\opencode\\worktree\\6d2f9a\\tidy-engine\\eval\\results\\w9b-20261212-205239-w9b-confirm4-flash-parse-duration-clean\\comparison.json",
+        "C:\\Users\\OniVe\\.local\\share\\opencode\\worktree\\6d2f9a\\tidy-engine\\eval\\results\\w9b-20261212-215409-w9b-confirm5-flash-event-journal-clean\\comparison.json"
+      ],
+      "cases": [
+        {
+          "model": "deepseek/deepseek-flash",
+          "modelLabel": "flash",
+          "case": "bounded-cache",
+          "clean": false,
+          "files": [
+            "C:\\Users\\OniVe\\.local\\share\\opencode\\worktree\\6d2f9a\\tidy-engine\\eval\\results\\w9b-20261211-133842-w9b-confirm-flash-bounded-cache\\comparison.json"
+          ],
+          "cells": 3,
+          "sampleLabels": ["r1#1", "r2#2", "r3#3"],
+          "kit": {
+            "n": 3,
+            "recall": 1,
+            "recallMajor": 1,
+            "costUsd": 0.048061,
+            "durationMs": 410830,
+            "findings": 12.666667,
+            "findingsMajor": 8,
+            "falsePositives": null
+          },
+          "baseline": {
+            "n": 3,
+            "recall": 1,
+            "recallMajor": 1,
+            "costUsd": 0.006286,
+            "durationMs": 50490.333333,
+            "findings": 5.333333,
+            "findingsMajor": 3.666667,
+            "falsePositives": null
+          },
+          "delta": {
+            "n": 3,
+            "recall": 0,
+            "recallMajor": 0,
+            "costUsd": 0.041775,
+            "durationMs": 360339.666667,
+            "findings": 7.333334,
+            "findingsMajor": 4.333333,
+            "falsePositives": null
+          },
+          "invalid": []
+        },
+        {
+          "model": "deepseek/deepseek-flash",
+          "modelLabel": "flash",
+          "case": "bounded-cache-clean",
+          "clean": true,
+          "files": [
+            "C:\\Users\\OniVe\\.local\\share\\opencode\\worktree\\6d2f9a\\tidy-engine\\eval\\results\\w9b-20261211-142130-w9b-confirm-flash-bounded-cache-clean\\comparison.json"
+          ],
+          "cells": 3,
+          "sampleLabels": ["r1#1", "r2#2", "r3#3"],
+          "kit": {
+            "n": 3,
+            "recall": null,
+            "recallMajor": null,
+            "costUsd": 0.065813,
+            "durationMs": 463325.333333,
+            "findings": 7.333333,
+            "findingsMajor": 0,
+            "falsePositives": 0
+          },
+          "baseline": {
+            "n": 3,
+            "recall": null,
+            "recallMajor": null,
+            "costUsd": 0.013507,
+            "durationMs": 92175.666667,
+            "findings": 0.666667,
+            "findingsMajor": 0,
+            "falsePositives": 0
+          },
+          "delta": {
+            "n": 3,
+            "recall": null,
+            "recallMajor": null,
+            "costUsd": 0.052306,
+            "durationMs": 371149.666666,
+            "findings": 6.666666,
+            "findingsMajor": 0,
+            "falsePositives": 0
+          },
+          "invalid": []
+        },
+        {
+          "model": "deepseek/deepseek-flash",
+          "modelLabel": "flash",
+          "case": "csv-split-line",
+          "clean": false,
+          "files": [
+            "C:\\Users\\OniVe\\.local\\share\\opencode\\worktree\\6d2f9a\\tidy-engine\\eval\\results\\w9b-20261211-130153-w9b-confirm-flash-csv-split-line\\comparison.json"
+          ],
+          "cells": 3,
+          "sampleLabels": ["r1#1", "r2#2", "r3#3"],
+          "kit": {
+            "n": 3,
+            "recall": 1,
+            "recallMajor": 1,
+            "costUsd": 0.040529,
+            "durationMs": 240592.666667,
+            "findings": 11.333333,
+            "findingsMajor": 6.333333,
+            "falsePositives": null
+          },
+          "baseline": {
+            "n": 3,
+            "recall": 0.666667,
+            "recallMajor": 0.833333,
+            "costUsd": 0.005634,
+            "durationMs": 39806.333333,
+            "findings": 6.666667,
+            "findingsMajor": 3.666667,
+            "falsePositives": null
+          },
+          "delta": {
+            "n": 3,
+            "recall": 0.333333,
+            "recallMajor": 0.166667,
+            "costUsd": 0.034895,
+            "durationMs": 200786.333334,
+            "findings": 4.666666,
+            "findingsMajor": 2.666666,
+            "falsePositives": null
+          },
+          "invalid": []
+        },
+        {
+          "model": "deepseek/deepseek-flash",
+          "modelLabel": "flash",
+          "case": "csv-split-line-clean",
+          "clean": true,
+          "files": [
+            "C:\\Users\\OniVe\\.local\\share\\opencode\\worktree\\6d2f9a\\tidy-engine\\eval\\results\\w9b-20261211-144917-w9b-confirm-flash-csv-split-line-clean\\comparison.json"
+          ],
+          "cells": 3,
+          "sampleLabels": ["r1#1", "r2#2", "r3#3"],
+          "kit": {
+            "n": 3,
+            "recall": null,
+            "recallMajor": null,
+            "costUsd": 0.052258,
+            "durationMs": 467036.333333,
+            "findings": 5,
+            "findingsMajor": 0,
+            "falsePositives": 0
+          },
+          "baseline": {
+            "n": 3,
+            "recall": null,
+            "recallMajor": null,
+            "costUsd": 0.00982,
+            "durationMs": 72640,
+            "findings": 0,
+            "findingsMajor": 0,
+            "falsePositives": 0
+          },
+          "delta": {
+            "n": 3,
+            "recall": null,
+            "recallMajor": null,
+            "costUsd": 0.042438,
+            "durationMs": 394396.333333,
+            "findings": 5,
+            "findingsMajor": 0,
+            "falsePositives": 0
+          },
+          "invalid": []
+        },
+        {
+          "model": "deepseek/deepseek-flash",
+          "modelLabel": "flash",
+          "case": "event-journal",
+          "clean": false,
+          "files": [
+            "C:\\Users\\OniVe\\.local\\share\\opencode\\worktree\\6d2f9a\\tidy-engine\\eval\\results\\w9b-20261211-174904-w9b-confirm2-flash-event-journal-s1\\comparison.json",
+            "C:\\Users\\OniVe\\.local\\share\\opencode\\worktree\\6d2f9a\\tidy-engine\\eval\\results\\w9b-20261211-180204-w9b-confirm2-flash-event-journal-s3\\comparison.json"
+          ],
+          "cells": 2,
+          "sampleLabels": ["r1#1", "r1#2"],
+          "kit": {
+            "n": 2,
+            "recall": 1,
+            "recallMajor": 1,
+            "costUsd": 0.067254,
+            "durationMs": 609394.5,
+            "findings": 15.5,
+            "findingsMajor": 10,
+            "falsePositives": null
+          },
+          "baseline": {
+            "n": 2,
+            "recall": 0.835,
+            "recallMajor": 0.835,
+            "costUsd": 0.00962,
+            "durationMs": 65174.5,
+            "findings": 5,
+            "findingsMajor": 4.5,
+            "falsePositives": null
+          },
+          "delta": {
+            "n": 2,
+            "recall": 0.165,
+            "recallMajor": 0.165,
+            "costUsd": 0.057634,
+            "durationMs": 544220,
+            "findings": 10.5,
+            "findingsMajor": 5.5,
+            "falsePositives": null
+          },
+          "invalid": []
+        },
+        {
+          "model": "deepseek/deepseek-flash",
+          "modelLabel": "flash",
+          "case": "event-journal-clean",
+          "clean": true,
+          "files": [
+            "C:\\Users\\OniVe\\.local\\share\\opencode\\worktree\\6d2f9a\\tidy-engine\\eval\\results\\w9b-20261212-215409-w9b-confirm5-flash-event-journal-clean\\comparison.json"
+          ],
+          "cells": 3,
+          "sampleLabels": ["r1#1", "r2#2", "r3#3"],
+          "kit": {
+            "n": 3,
+            "recall": null,
+            "recallMajor": null,
+            "costUsd": 0.079162,
+            "durationMs": 446828.333333,
+            "findings": 7.666667,
+            "findingsMajor": 0,
+            "falsePositives": 0
+          },
+          "baseline": {
+            "n": 3,
+            "recall": null,
+            "recallMajor": null,
+            "costUsd": 0.01378,
+            "durationMs": 115127.666667,
+            "findings": 0,
+            "findingsMajor": 0,
+            "falsePositives": 0
+          },
+          "delta": {
+            "n": 3,
+            "recall": null,
+            "recallMajor": null,
+            "costUsd": 0.065382,
+            "durationMs": 331700.666666,
+            "findings": 7.666667,
+            "findingsMajor": 0,
+            "falsePositives": 0
+          },
+          "invalid": []
+        },
+        {
+          "model": "deepseek/deepseek-flash",
+          "modelLabel": "flash",
+          "case": "merge-intervals",
+          "clean": false,
+          "files": [
+            "C:\\Users\\OniVe\\.local\\share\\opencode\\worktree\\6d2f9a\\tidy-engine\\eval\\results\\w9b-20261211-191436-w9b-confirm2-flash-merge-intervals-s1\\comparison.json",
+            "C:\\Users\\OniVe\\.local\\share\\opencode\\worktree\\6d2f9a\\tidy-engine\\eval\\results\\w9b-20261211-192923-w9b-confirm2-flash-merge-intervals-s3\\comparison.json",
+            "C:\\Users\\OniVe\\.local\\share\\opencode\\worktree\\6d2f9a\\tidy-engine\\eval\\results\\w9b-20261211-203118-w9b-confirm2-flash-merge-intervals-retry\\comparison.json"
+          ],
+          "cells": 3,
+          "sampleLabels": ["r1#1", "r1#2", "r1#3"],
+          "kit": {
+            "n": 3,
+            "recall": 1,
+            "recallMajor": 1,
+            "costUsd": 0.049598,
+            "durationMs": 420453.333333,
+            "findings": 14,
+            "findingsMajor": 11.666667,
+            "falsePositives": null
+          },
+          "baseline": {
+            "n": 3,
+            "recall": 1,
+            "recallMajor": 1,
+            "costUsd": 0.012727,
+            "durationMs": 130649.666667,
+            "findings": 7.666667,
+            "findingsMajor": 5,
+            "falsePositives": null
+          },
+          "delta": {
+            "n": 3,
+            "recall": 0,
+            "recallMajor": 0,
+            "costUsd": 0.036871,
+            "durationMs": 289803.666666,
+            "findings": 6.333333,
+            "findingsMajor": 6.666667,
+            "falsePositives": null
+          },
+          "invalid": []
+        },
+        {
+          "model": "deepseek/deepseek-flash",
+          "modelLabel": "flash",
+          "case": "merge-intervals-clean",
+          "clean": true,
+          "files": [
+            "C:\\Users\\OniVe\\.local\\share\\opencode\\worktree\\6d2f9a\\tidy-engine\\eval\\results\\w9b-20261211-181702-w9b-confirm2-flash-merge-intervals-clean\\comparison.json",
+            "C:\\Users\\OniVe\\.local\\share\\opencode\\worktree\\6d2f9a\\tidy-engine\\eval\\results\\w9b-20261211-182304-w9b-confirm2-flash-merge-intervals-clean\\comparison.json",
+            "C:\\Users\\OniVe\\.local\\share\\opencode\\worktree\\6d2f9a\\tidy-engine\\eval\\results\\w9b-20261211-183044-w9b-confirm2-flash-merge-intervals-clean\\comparison.json"
+          ],
+          "cells": 3,
+          "sampleLabels": ["r1#1", "r1#2", "r1#3"],
+          "kit": {
+            "n": 3,
+            "recall": null,
+            "recallMajor": null,
+            "costUsd": 0.053555,
+            "durationMs": 384961,
+            "findings": 7,
+            "findingsMajor": 0,
+            "falsePositives": 0
+          },
+          "baseline": {
+            "n": 3,
+            "recall": null,
+            "recallMajor": null,
+            "costUsd": 0.007135,
+            "durationMs": 53849,
+            "findings": 0,
+            "findingsMajor": 0,
+            "falsePositives": 0
+          },
+          "delta": {
+            "n": 3,
+            "recall": null,
+            "recallMajor": null,
+            "costUsd": 0.04642,
+            "durationMs": 331112,
+            "findings": 7,
+            "findingsMajor": 0,
+            "falsePositives": 0
+          },
+          "invalid": []
+        },
+        {
+          "model": "deepseek/deepseek-flash",
+          "modelLabel": "flash",
+          "case": "normalize-tags",
+          "clean": false,
+          "files": [
+            "C:\\Users\\OniVe\\.local\\share\\opencode\\worktree\\6d2f9a\\tidy-engine\\eval\\results\\w9b-20261211-130153-w9b-confirm-flash-normalize-tags\\comparison.json"
+          ],
+          "cells": 3,
+          "sampleLabels": ["r1#1", "r2#2", "r3#3"],
+          "kit": {
+            "n": 3,
+            "recall": 1,
+            "recallMajor": 1,
+            "costUsd": 0.03264,
+            "durationMs": 248583.333333,
+            "findings": 6.666667,
+            "findingsMajor": 2.333333,
+            "falsePositives": null
+          },
+          "baseline": {
+            "n": 3,
+            "recall": 0.666667,
+            "recallMajor": 1,
+            "costUsd": 0.004167,
+            "durationMs": 29279.333333,
+            "findings": 3.333333,
+            "findingsMajor": 1,
+            "falsePositives": null
+          },
+          "delta": {
+            "n": 3,
+            "recall": 0.333333,
+            "recallMajor": 0,
+            "costUsd": 0.028473,
+            "durationMs": 219304,
+            "findings": 3.333334,
+            "findingsMajor": 1.333333,
+            "falsePositives": null
+          },
+          "invalid": []
+        },
+        {
+          "model": "deepseek/deepseek-flash",
+          "modelLabel": "flash",
+          "case": "normalize-tags-clean",
+          "clean": true,
+          "files": [
+            "C:\\Users\\OniVe\\.local\\share\\opencode\\worktree\\6d2f9a\\tidy-engine\\eval\\results\\w9b-20261211-185236-w9b-confirm2-flash-normalize-tags-clean\\comparison.json",
+            "C:\\Users\\OniVe\\.local\\share\\opencode\\worktree\\6d2f9a\\tidy-engine\\eval\\results\\w9b-20261211-185758-w9b-confirm2-flash-normalize-tags-clean\\comparison.json",
+            "C:\\Users\\OniVe\\.local\\share\\opencode\\worktree\\6d2f9a\\tidy-engine\\eval\\results\\w9b-20261211-190635-w9b-confirm2-flash-normalize-tags-clean\\comparison.json"
+          ],
+          "cells": 3,
+          "sampleLabels": ["r1#1", "r1#2", "r1#3"],
+          "kit": {
+            "n": 3,
+            "recall": null,
+            "recallMajor": null,
+            "costUsd": 0.049153,
+            "durationMs": 399893.333333,
+            "findings": 9,
+            "findingsMajor": 0,
+            "falsePositives": 0
+          },
+          "baseline": {
+            "n": 3,
+            "recall": null,
+            "recallMajor": null,
+            "costUsd": 0.004994,
+            "durationMs": 38878,
+            "findings": 0,
+            "findingsMajor": 0,
+            "falsePositives": 0
+          },
+          "delta": {
+            "n": 3,
+            "recall": null,
+            "recallMajor": null,
+            "costUsd": 0.044159,
+            "durationMs": 361015.333333,
+            "findings": 9,
+            "findingsMajor": 0,
+            "falsePositives": 0
+          },
+          "invalid": []
+        },
+        {
+          "model": "deepseek/deepseek-flash",
+          "modelLabel": "flash",
+          "case": "parse-duration",
+          "clean": false,
+          "files": [
+            "C:\\Users\\OniVe\\.local\\share\\opencode\\worktree\\6d2f9a\\tidy-engine\\eval\\results\\w9b-20261211-174904-w9b-confirm2-flash-parse-duration-s1\\comparison.json",
+            "C:\\Users\\OniVe\\.local\\share\\opencode\\worktree\\6d2f9a\\tidy-engine\\eval\\results\\w9b-20261211-180220-w9b-confirm2-flash-parse-duration-s2\\comparison.json",
+            "C:\\Users\\OniVe\\.local\\share\\opencode\\worktree\\6d2f9a\\tidy-engine\\eval\\results\\w9b-20261211-181843-w9b-confirm2-flash-parse-duration-s3\\comparison.json"
+          ],
+          "cells": 3,
+          "sampleLabels": ["r1#1", "r1#2", "r1#3"],
+          "kit": {
+            "n": 3,
+            "recall": 0.943333,
+            "recallMajor": 1,
+            "costUsd": 0.047336,
+            "durationMs": 684333.666667,
+            "findings": 11.333333,
+            "findingsMajor": 7,
+            "falsePositives": null
+          },
+          "baseline": {
+            "n": 3,
+            "recall": 0.833333,
+            "recallMajor": 0.78,
+            "costUsd": 0.007751,
+            "durationMs": 239063.333333,
+            "findings": 7.333333,
+            "findingsMajor": 5.333333,
+            "falsePositives": null
+          },
+          "delta": {
+            "n": 3,
+            "recall": 0.11,
+            "recallMajor": 0.22,
+            "costUsd": 0.039585,
+            "durationMs": 445270.333334,
+            "findings": 4,
+            "findingsMajor": 1.666667,
+            "falsePositives": null
+          },
+          "invalid": []
+        },
+        {
+          "model": "deepseek/deepseek-flash",
+          "modelLabel": "flash",
+          "case": "parse-duration-clean",
+          "clean": true,
+          "files": [
+            "C:\\Users\\OniVe\\.local\\share\\opencode\\worktree\\6d2f9a\\tidy-engine\\eval\\results\\w9b-20261212-205239-w9b-confirm4-flash-parse-duration-clean\\comparison.json"
+          ],
+          "cells": 3,
+          "sampleLabels": ["r1#1", "r2#2", "r3#3"],
+          "kit": {
+            "n": 3,
+            "recall": null,
+            "recallMajor": null,
+            "costUsd": 0.06586,
+            "durationMs": 499831.333333,
+            "findings": 9.333333,
+            "findingsMajor": 0,
+            "falsePositives": 0
+          },
+          "baseline": {
+            "n": 3,
+            "recall": null,
+            "recallMajor": null,
+            "costUsd": 0.009955,
+            "durationMs": 69065.333333,
+            "findings": 0,
+            "findingsMajor": 0,
+            "falsePositives": 0
+          },
+          "delta": {
+            "n": 3,
+            "recall": null,
+            "recallMajor": null,
+            "costUsd": 0.055905,
+            "durationMs": 430766,
+            "findings": 9.333333,
+            "findingsMajor": 0,
+            "falsePositives": 0
+          },
+          "invalid": []
+        },
+        {
+          "model": "deepseek/deepseek-flash",
+          "modelLabel": "flash",
+          "case": "retry-budget",
+          "clean": false,
+          "files": [
+            "C:\\Users\\OniVe\\.local\\share\\opencode\\worktree\\6d2f9a\\tidy-engine\\eval\\results\\w9b-20261211-183518-w9b-confirm2-flash-retry-budget-s1\\comparison.json"
+          ],
+          "cells": 1,
+          "sampleLabels": ["r1#1"],
+          "kit": {
+            "n": 1,
+            "recall": 1,
+            "recallMajor": 1,
+            "costUsd": 0.044742,
+            "durationMs": 313427,
+            "findings": 12,
+            "findingsMajor": 7,
+            "falsePositives": null
+          },
+          "baseline": {
+            "n": 1,
+            "recall": 1,
+            "recallMajor": 1,
+            "costUsd": 0.006998,
+            "durationMs": 55221,
+            "findings": 7,
+            "findingsMajor": 4,
+            "falsePositives": null
+          },
+          "delta": {
+            "n": 1,
+            "recall": 0,
+            "recallMajor": 0,
+            "costUsd": 0.037744,
+            "durationMs": 258206,
+            "findings": 5,
+            "findingsMajor": 3,
+            "falsePositives": null
+          },
+          "invalid": []
+        },
+        {
+          "model": "deepseek/deepseek-flash",
+          "modelLabel": "flash",
+          "case": "retry-budget-clean",
+          "clean": true,
+          "files": [
+            "C:\\Users\\OniVe\\.local\\share\\opencode\\worktree\\6d2f9a\\tidy-engine\\eval\\results\\w9b-20261211-150344-w9b-confirm-flash-retry-budget-clean\\comparison.json"
+          ],
+          "cells": 3,
+          "sampleLabels": ["r1#1", "r2#2", "r3#3"],
+          "kit": {
+            "n": 3,
+            "recall": null,
+            "recallMajor": null,
+            "costUsd": 0.071417,
+            "durationMs": 533675.666667,
+            "findings": 8.333333,
+            "findingsMajor": 0,
+            "falsePositives": 0
+          },
+          "baseline": {
+            "n": 3,
+            "recall": null,
+            "recallMajor": null,
+            "costUsd": 0.007959,
+            "durationMs": 52021,
+            "findings": 0,
+            "findingsMajor": 0,
+            "falsePositives": 0
+          },
+          "delta": {
+            "n": 3,
+            "recall": null,
+            "recallMajor": null,
+            "costUsd": 0.063458,
+            "durationMs": 481654.666667,
+            "findings": 8.333333,
+            "findingsMajor": 0,
+            "falsePositives": 0
+          },
+          "invalid": []
+        },
+        {
+          "model": "deepseek/deepseek-flash",
+          "modelLabel": "flash",
+          "case": "safe-join",
+          "clean": false,
+          "files": [
+            "C:\\Users\\OniVe\\.local\\share\\opencode\\worktree\\6d2f9a\\tidy-engine\\eval\\results\\w9b-20261211-133842-w9b-confirm-flash-safe-join\\comparison.json"
+          ],
+          "cells": 3,
+          "sampleLabels": ["r1#1", "r2#2", "r3#3"],
+          "kit": {
+            "n": 3,
+            "recall": 1,
+            "recallMajor": 1,
+            "costUsd": 0.041533,
+            "durationMs": 253383.333333,
+            "findings": 12.333333,
+            "findingsMajor": 7,
+            "falsePositives": null
+          },
+          "baseline": {
+            "n": 3,
+            "recall": 1,
+            "recallMajor": 1,
+            "costUsd": 0.00749,
+            "durationMs": 53101,
+            "findings": 5,
+            "findingsMajor": 3,
+            "falsePositives": null
+          },
+          "delta": {
+            "n": 3,
+            "recall": 0,
+            "recallMajor": 0,
+            "costUsd": 0.034043,
+            "durationMs": 200282.333333,
+            "findings": 7.333333,
+            "findingsMajor": 4,
+            "falsePositives": null
+          },
+          "invalid": []
+        },
+        {
+          "model": "deepseek/deepseek-flash",
+          "modelLabel": "flash",
+          "case": "safe-join-clean",
+          "clean": true,
+          "files": [
+            "C:\\Users\\OniVe\\.local\\share\\opencode\\worktree\\6d2f9a\\tidy-engine\\eval\\results\\w9b-20261212-202943-w9b-confirm4-flash-safe-join-clean\\comparison.json"
+          ],
+          "cells": 3,
+          "sampleLabels": ["r1#1", "r2#2", "r3#3"],
+          "kit": {
+            "n": 3,
+            "recall": null,
+            "recallMajor": null,
+            "costUsd": 0.059356,
+            "durationMs": 364554,
+            "findings": 4.666667,
+            "findingsMajor": 0,
+            "falsePositives": 0
+          },
+          "baseline": {
+            "n": 3,
+            "recall": null,
+            "recallMajor": null,
+            "costUsd": 0.011297,
+            "durationMs": 93341,
+            "findings": 0,
+            "findingsMajor": 0,
+            "falsePositives": 0
+          },
+          "delta": {
+            "n": 3,
+            "recall": null,
+            "recallMajor": null,
+            "costUsd": 0.048059,
+            "durationMs": 271213,
+            "findings": 4.666667,
+            "findingsMajor": 0,
+            "falsePositives": 0
+          },
+          "invalid": []
+        }
+      ],
+      "samples": {
+        "cells": 45,
+        "kit": 45,
+        "baseline": 45
+      },
+      "h0": {
+        "status": "pass",
+        "files": 25,
+        "failures": [],
+        "reason": "изоляция подтверждена"
+      },
+      "h1": {
+        "id": "H1",
+        "status": "pass",
+        "n": 8,
+        "threshold": 0.1,
+        "meanDelta": 0.11770825,
+        "ci": {
+          "mean": 0.11770825,
+          "low": 0.0275,
+          "high": 0.21479150000000002,
+          "resamples": 10000,
+          "seed": 20261211
+        },
+        "wilcoxon": {
+          "n": 4,
+          "wPlus": 10,
+          "wMinus": 0,
+          "p": 0.125,
+          "method": "exact"
+        },
+        "effectSize": 0.8022176380154916,
+        "reason": "Δ recall 0.118 ≥ 0.1 и CI low 0.028 > 0"
+      },
+      "h2": {
+        "id": "H2",
+        "status": "pass",
+        "n": 16,
+        "threshold": 10,
+        "kitMeanCost": 0.0542666875,
+        "baselineMeanCost": 0.008695000000000001,
+        "overhead": 6.241137147786083,
+        "reason": "overhead 6.24× (порог ≤ 10×)"
+      },
+      "h3": {
+        "id": "H3",
+        "status": "pass",
+        "n": 8,
+        "threshold": 0.5,
+        "kitMeanFp": 0,
+        "baselineMeanFp": 0,
+        "allowedMax": 0.5,
+        "meanDelta": 0,
+        "ci": {
+          "mean": 0,
+          "low": 0,
+          "high": 0,
+          "resamples": 10000,
+          "seed": 20261211
+        },
+        "wilcoxon": {
+          "n": 0,
+          "wPlus": 0,
+          "wMinus": 0,
+          "p": 1,
+          "method": "exact"
+        },
+        "effectSize": null,
+        "reason": "FP kit 0.00 vs allowed 0.50 (base 0.00 + 0.5)"
+      },
+      "h4": {
+        "defect": {
+          "n": 21,
+          "min": 0,
+          "q1": 0,
+          "median": 0,
+          "q3": 0.25,
+          "max": 0.5,
+          "iqr": 0.25
+        },
+        "clean": {
+          "n": 24,
+          "min": 0,
+          "q1": 0,
+          "median": 0,
+          "q3": 0,
+          "max": 0,
+          "iqr": 0
+        }
+      }
+    },
+    {
+      "model": "deepseek/deepseek-v4-pro",
+      "label": "v4-pro",
+      "primary": false,
+      "files": [
+        "C:\\Users\\OniVe\\.local\\share\\opencode\\worktree\\6d2f9a\\tidy-engine\\eval\\results\\w9b-20261211-153302-w9b-confirm-v4pro-safe-join\\comparison.json",
+        "C:\\Users\\OniVe\\.local\\share\\opencode\\worktree\\6d2f9a\\tidy-engine\\eval\\results\\w9b-20261211-155759-w9b-confirm-v4pro-merge-intervals-clean\\comparison.json",
+        "C:\\Users\\OniVe\\.local\\share\\opencode\\worktree\\6d2f9a\\tidy-engine\\eval\\results\\w9b-20261211-190102-w9b-confirm2-v4pro-bounded-cache-clean-s\\comparison.json",
+        "C:\\Users\\OniVe\\.local\\share\\opencode\\worktree\\6d2f9a\\tidy-engine\\eval\\results\\w9b-20261211-191052-w9b-confirm2-v4pro-bounded-cache-clean-s\\comparison.json",
+        "C:\\Users\\OniVe\\.local\\share\\opencode\\worktree\\6d2f9a\\tidy-engine\\eval\\results\\w9b-20261211-192923-w9b-confirm2-v4pro-parse-duration-s2\\comparison.json",
+        "C:\\Users\\OniVe\\.local\\share\\opencode\\worktree\\6d2f9a\\tidy-engine\\eval\\results\\w9b-20261211-193752-w9b-confirm2-v4pro-csv-split-line-s1\\comparison.json",
+        "C:\\Users\\OniVe\\.local\\share\\opencode\\worktree\\6d2f9a\\tidy-engine\\eval\\results\\w9b-20261211-194515-w9b-confirm2-v4pro-csv-split-line-s2\\comparison.json",
+        "C:\\Users\\OniVe\\.local\\share\\opencode\\worktree\\6d2f9a\\tidy-engine\\eval\\results\\w9b-20261211-194546-w9b-confirm2-v4pro-retry-budget-s1\\comparison.json",
+        "C:\\Users\\OniVe\\.local\\share\\opencode\\worktree\\6d2f9a\\tidy-engine\\eval\\results\\w9b-20261211-195106-w9b-confirm2-v4pro-normalize-tags-clean\\comparison.json",
+        "C:\\Users\\OniVe\\.local\\share\\opencode\\worktree\\6d2f9a\\tidy-engine\\eval\\results\\w9b-20261211-211154-w9b-confirm2-v4pro-normalize-tags-clean\\comparison.json",
+        "C:\\Users\\OniVe\\.local\\share\\opencode\\worktree\\6d2f9a\\tidy-engine\\eval\\results\\w9b-20261212-222217-w9b-confirm5-v4pro-event-journal-clean\\comparison.json"
+      ],
+      "cases": [
+        {
+          "model": "deepseek/deepseek-v4-pro",
+          "modelLabel": "v4-pro",
+          "case": "bounded-cache-clean",
+          "clean": true,
+          "files": [
+            "C:\\Users\\OniVe\\.local\\share\\opencode\\worktree\\6d2f9a\\tidy-engine\\eval\\results\\w9b-20261211-190102-w9b-confirm2-v4pro-bounded-cache-clean-s\\comparison.json",
+            "C:\\Users\\OniVe\\.local\\share\\opencode\\worktree\\6d2f9a\\tidy-engine\\eval\\results\\w9b-20261211-191052-w9b-confirm2-v4pro-bounded-cache-clean-s\\comparison.json"
+          ],
+          "cells": 2,
+          "sampleLabels": ["r1#1", "r1#2"],
+          "kit": {
+            "n": 2,
+            "recall": null,
+            "recallMajor": null,
+            "costUsd": 0.149216,
+            "durationMs": 508403,
+            "findings": 3,
+            "findingsMajor": 0,
+            "falsePositives": 0
+          },
+          "baseline": {
+            "n": 2,
+            "recall": null,
+            "recallMajor": null,
+            "costUsd": 0.030783,
+            "durationMs": 105703,
+            "findings": 0,
+            "findingsMajor": 0,
+            "falsePositives": 0
+          },
+          "delta": {
+            "n": 2,
+            "recall": null,
+            "recallMajor": null,
+            "costUsd": 0.118433,
+            "durationMs": 402700,
+            "findings": 3,
+            "findingsMajor": 0,
+            "falsePositives": 0
+          },
+          "invalid": []
+        },
+        {
+          "model": "deepseek/deepseek-v4-pro",
+          "modelLabel": "v4-pro",
+          "case": "csv-split-line",
+          "clean": false,
+          "files": [
+            "C:\\Users\\OniVe\\.local\\share\\opencode\\worktree\\6d2f9a\\tidy-engine\\eval\\results\\w9b-20261211-193752-w9b-confirm2-v4pro-csv-split-line-s1\\comparison.json",
+            "C:\\Users\\OniVe\\.local\\share\\opencode\\worktree\\6d2f9a\\tidy-engine\\eval\\results\\w9b-20261211-194515-w9b-confirm2-v4pro-csv-split-line-s2\\comparison.json"
+          ],
+          "cells": 2,
+          "sampleLabels": ["r1#1", "r1#2"],
+          "kit": {
+            "n": 2,
+            "recall": 0.875,
+            "recallMajor": 1,
+            "costUsd": 0.096229,
+            "durationMs": 315360.5,
+            "findings": 9,
+            "findingsMajor": 5,
+            "falsePositives": null
+          },
+          "baseline": {
+            "n": 2,
+            "recall": 0.625,
+            "recallMajor": 0.75,
+            "costUsd": 0.022019,
+            "durationMs": 80531.5,
+            "findings": 4,
+            "findingsMajor": 2.5,
+            "falsePositives": null
+          },
+          "delta": {
+            "n": 2,
+            "recall": 0.25,
+            "recallMajor": 0.25,
+            "costUsd": 0.07421,
+            "durationMs": 234829,
+            "findings": 5,
+            "findingsMajor": 2.5,
+            "falsePositives": null
+          },
+          "invalid": []
+        },
+        {
+          "model": "deepseek/deepseek-v4-pro",
+          "modelLabel": "v4-pro",
+          "case": "event-journal-clean",
+          "clean": true,
+          "files": [
+            "C:\\Users\\OniVe\\.local\\share\\opencode\\worktree\\6d2f9a\\tidy-engine\\eval\\results\\w9b-20261212-222217-w9b-confirm5-v4pro-event-journal-clean\\comparison.json"
+          ],
+          "cells": 2,
+          "sampleLabels": ["r1#1", "r2#2"],
+          "kit": {
+            "n": 2,
+            "recall": null,
+            "recallMajor": null,
+            "costUsd": 0.177917,
+            "durationMs": 586474,
+            "findings": 2,
+            "findingsMajor": 0,
+            "falsePositives": 0
+          },
+          "baseline": {
+            "n": 2,
+            "recall": null,
+            "recallMajor": null,
+            "costUsd": 0.051827,
+            "durationMs": 185320.5,
+            "findings": 0,
+            "findingsMajor": 0,
+            "falsePositives": 0
+          },
+          "delta": {
+            "n": 2,
+            "recall": null,
+            "recallMajor": null,
+            "costUsd": 0.12609,
+            "durationMs": 401153.5,
+            "findings": 2,
+            "findingsMajor": 0,
+            "falsePositives": 0
+          },
+          "invalid": []
+        },
+        {
+          "model": "deepseek/deepseek-v4-pro",
+          "modelLabel": "v4-pro",
+          "case": "merge-intervals-clean",
+          "clean": true,
+          "files": [
+            "C:\\Users\\OniVe\\.local\\share\\opencode\\worktree\\6d2f9a\\tidy-engine\\eval\\results\\w9b-20261211-155759-w9b-confirm-v4pro-merge-intervals-clean\\comparison.json"
+          ],
+          "cells": 2,
+          "sampleLabels": ["r1#1", "r2#2"],
+          "kit": {
+            "n": 2,
+            "recall": null,
+            "recallMajor": null,
+            "costUsd": 0.117607,
+            "durationMs": 580236.5,
+            "findings": 3.5,
+            "findingsMajor": 0,
+            "falsePositives": 0
+          },
+          "baseline": {
+            "n": 2,
+            "recall": null,
+            "recallMajor": null,
+            "costUsd": 0.023295,
+            "durationMs": 128019,
+            "findings": 0,
+            "findingsMajor": 0,
+            "falsePositives": 0
+          },
+          "delta": {
+            "n": 2,
+            "recall": null,
+            "recallMajor": null,
+            "costUsd": 0.094312,
+            "durationMs": 452217.5,
+            "findings": 3.5,
+            "findingsMajor": 0,
+            "falsePositives": 0
+          },
+          "invalid": []
+        },
+        {
+          "model": "deepseek/deepseek-v4-pro",
+          "modelLabel": "v4-pro",
+          "case": "normalize-tags-clean",
+          "clean": true,
+          "files": [
+            "C:\\Users\\OniVe\\.local\\share\\opencode\\worktree\\6d2f9a\\tidy-engine\\eval\\results\\w9b-20261211-195106-w9b-confirm2-v4pro-normalize-tags-clean\\comparison.json",
+            "C:\\Users\\OniVe\\.local\\share\\opencode\\worktree\\6d2f9a\\tidy-engine\\eval\\results\\w9b-20261211-211154-w9b-confirm2-v4pro-normalize-tags-clean\\comparison.json"
+          ],
+          "cells": 2,
+          "sampleLabels": ["r1#1", "r1#2"],
+          "kit": {
+            "n": 2,
+            "recall": null,
+            "recallMajor": null,
+            "costUsd": 0.127364,
+            "durationMs": 429436,
+            "findings": 4,
+            "findingsMajor": 0,
+            "falsePositives": 0
+          },
+          "baseline": {
+            "n": 2,
+            "recall": null,
+            "recallMajor": null,
+            "costUsd": 0.012707,
+            "durationMs": 40598,
+            "findings": 0,
+            "findingsMajor": 0,
+            "falsePositives": 0
+          },
+          "delta": {
+            "n": 2,
+            "recall": null,
+            "recallMajor": null,
+            "costUsd": 0.114657,
+            "durationMs": 388838,
+            "findings": 4,
+            "findingsMajor": 0,
+            "falsePositives": 0
+          },
+          "invalid": []
+        },
+        {
+          "model": "deepseek/deepseek-v4-pro",
+          "modelLabel": "v4-pro",
+          "case": "parse-duration",
+          "clean": false,
+          "files": [
+            "C:\\Users\\OniVe\\.local\\share\\opencode\\worktree\\6d2f9a\\tidy-engine\\eval\\results\\w9b-20261211-192923-w9b-confirm2-v4pro-parse-duration-s2\\comparison.json"
+          ],
+          "cells": 1,
+          "sampleLabels": ["r1#1"],
+          "kit": {
+            "n": 1,
+            "recall": 1,
+            "recallMajor": 1,
+            "costUsd": 0.15659,
+            "durationMs": 705423,
+            "findings": 10,
+            "findingsMajor": 7,
+            "falsePositives": null
+          },
+          "baseline": {
+            "n": 1,
+            "recall": 0.5,
+            "recallMajor": 0.67,
+            "costUsd": 0.044797,
+            "durationMs": 276687,
+            "findings": 9,
+            "findingsMajor": 6,
+            "falsePositives": null
+          },
+          "delta": {
+            "n": 1,
+            "recall": 0.5,
+            "recallMajor": 0.33,
+            "costUsd": 0.111793,
+            "durationMs": 428736,
+            "findings": 1,
+            "findingsMajor": 1,
+            "falsePositives": null
+          },
+          "invalid": []
+        },
+        {
+          "model": "deepseek/deepseek-v4-pro",
+          "modelLabel": "v4-pro",
+          "case": "retry-budget",
+          "clean": false,
+          "files": [
+            "C:\\Users\\OniVe\\.local\\share\\opencode\\worktree\\6d2f9a\\tidy-engine\\eval\\results\\w9b-20261211-194546-w9b-confirm2-v4pro-retry-budget-s1\\comparison.json"
+          ],
+          "cells": 1,
+          "sampleLabels": ["r1#1"],
+          "kit": {
+            "n": 1,
+            "recall": 1,
+            "recallMajor": 1,
+            "costUsd": 0.116706,
+            "durationMs": 512935,
+            "findings": 8,
+            "findingsMajor": 6,
+            "falsePositives": null
+          },
+          "baseline": {
+            "n": 1,
+            "recall": 1,
+            "recallMajor": 1,
+            "costUsd": 0.026902,
+            "durationMs": 214787,
+            "findings": 4,
+            "findingsMajor": 3,
+            "falsePositives": null
+          },
+          "delta": {
+            "n": 1,
+            "recall": 0,
+            "recallMajor": 0,
+            "costUsd": 0.089804,
+            "durationMs": 298148,
+            "findings": 4,
+            "findingsMajor": 3,
+            "falsePositives": null
+          },
+          "invalid": []
+        },
+        {
+          "model": "deepseek/deepseek-v4-pro",
+          "modelLabel": "v4-pro",
+          "case": "safe-join",
+          "clean": false,
+          "files": [
+            "C:\\Users\\OniVe\\.local\\share\\opencode\\worktree\\6d2f9a\\tidy-engine\\eval\\results\\w9b-20261211-153302-w9b-confirm-v4pro-safe-join\\comparison.json"
+          ],
+          "cells": 2,
+          "sampleLabels": ["r1#1", "r2#2"],
+          "kit": {
+            "n": 2,
+            "recall": 1,
+            "recallMajor": 1,
+            "costUsd": 0.108303,
+            "durationMs": 478492,
+            "findings": 8.5,
+            "findingsMajor": 6,
+            "falsePositives": null
+          },
+          "baseline": {
+            "n": 2,
+            "recall": 1,
+            "recallMajor": 1,
+            "costUsd": 0.022856,
+            "durationMs": 124000.5,
+            "findings": 4,
+            "findingsMajor": 3,
+            "falsePositives": null
+          },
+          "delta": {
+            "n": 2,
+            "recall": 0,
+            "recallMajor": 0,
+            "costUsd": 0.085447,
+            "durationMs": 354491.5,
+            "findings": 4.5,
+            "findingsMajor": 3,
+            "falsePositives": null
+          },
+          "invalid": []
+        }
+      ],
+      "samples": {
+        "cells": 14,
+        "kit": 14,
+        "baseline": 14
+      },
+      "h0": {
+        "status": "pass",
+        "files": 11,
+        "failures": [],
+        "reason": "изоляция подтверждена"
+      },
+      "h1": {
+        "id": "H1",
+        "status": "fail",
+        "n": 4,
+        "threshold": 0.1,
+        "meanDelta": 0.1875,
+        "ci": {
+          "mean": 0.1875,
+          "low": 0,
+          "high": 0.375,
+          "resamples": 10000,
+          "seed": 20261211
+        },
+        "wilcoxon": {
+          "n": 2,
+          "wPlus": 3,
+          "wMinus": 0,
+          "p": 0.5,
+          "method": "exact"
+        },
+        "effectSize": 0.7833494518006403,
+        "reason": "Δ recall 0.188 (нужно ≥ 0.1) или CI включает 0"
+      },
+      "h2": {
+        "id": "H2",
+        "status": "pass",
+        "n": 8,
+        "threshold": 10,
+        "kitMeanCost": 0.13124149999999998,
+        "baselineMeanCost": 0.02939825,
+        "overhead": 4.464262328539964,
+        "reason": "overhead 4.46× (порог ≤ 10×)"
+      },
+      "h3": {
+        "id": "H3",
+        "status": "pass",
+        "n": 4,
+        "threshold": 0.5,
+        "kitMeanFp": 0,
+        "baselineMeanFp": 0,
+        "allowedMax": 0.5,
+        "meanDelta": 0,
+        "ci": {
+          "mean": 0,
+          "low": 0,
+          "high": 0,
+          "resamples": 10000,
+          "seed": 20261211
+        },
+        "wilcoxon": {
+          "n": 0,
+          "wPlus": 0,
+          "wMinus": 0,
+          "p": 1,
+          "method": "exact"
+        },
+        "effectSize": null,
+        "reason": "FP kit 0.00 vs allowed 0.50 (base 0.00 + 0.5)"
+      },
+      "h4": {
+        "defect": {
+          "n": 6,
+          "min": 0,
+          "q1": 0,
+          "median": 0,
+          "q3": 0.375,
+          "max": 0.5,
+          "iqr": 0.375
+        },
+        "clean": {
+          "n": 8,
+          "min": 0,
+          "q1": 0,
+          "median": 0,
+          "q3": 0,
+          "max": 0,
+          "iqr": 0
+        }
+      }
+    }
+  ],
+  "invalid": []
+}

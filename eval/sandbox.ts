@@ -28,11 +28,27 @@ export const SANDBOX_LOCALE_VALUES: Record<SandboxLocale, string> = {
 }
 
 /**
+ * Ambient config keys that make OpenCode read a config other than the sandbox
+ * `opencode.json`: a file (`OPENCODE_CONFIG`), an inline body
+ * (`OPENCODE_CONFIG_CONTENT`/`OPENCODE_CLI_CONFIG_CONTENT`) or a project-config
+ * opt-out. They are removed from the inherited environment so the sandbox
+ * config stays the only source; `OPENCODE_CONFIG_DIR` is then pinned below.
+ */
+export const SANDBOX_AMBIENT_CONFIG_KEYS = [
+  "OPENCODE_CONFIG",
+  "OPENCODE_CONFIG_CONTENT",
+  "OPENCODE_CLI_CONFIG_CONTENT",
+  "OPENCODE_CONFIG_PROJECT_DISABLE",
+  "DISABLE_PROJECT_CONFIG",
+] as const
+
+/**
  * Environment of one `opencode run` sandbox: `cwd` sets the process directory,
  * `PWD` pins the session location, `OPENCODE_CONFIG_DIR` makes the sandbox
  * `opencode.json` the only config source, and `LANG`/`LC_ALL`/`LC_MESSAGES`
- * select the prompt locale. Extracted so the exact keys stay testable without
- * spawning a model.
+ * select the prompt locale. Ambient config overrides are dropped, and the
+ * caller's `process.env` is never mutated. Extracted so the exact keys stay
+ * testable without spawning a model.
  */
 export function sandboxEnvironment(
   directory: string,
@@ -40,14 +56,14 @@ export function sandboxEnvironment(
   base: NodeJS.ProcessEnv = process.env,
 ): NodeJS.ProcessEnv {
   const value = SANDBOX_LOCALE_VALUES[locale]
-  return {
-    ...base,
-    PWD: directory,
-    OPENCODE_CONFIG_DIR: directory,
-    LANG: value,
-    LC_ALL: value,
-    LC_MESSAGES: value,
-  }
+  const env: NodeJS.ProcessEnv = { ...base }
+  for (const key of SANDBOX_AMBIENT_CONFIG_KEYS) delete env[key]
+  env.PWD = directory
+  env.OPENCODE_CONFIG_DIR = directory
+  env.LANG = value
+  env.LC_ALL = value
+  env.LC_MESSAGES = value
+  return env
 }
 
 export interface SandboxConfig {

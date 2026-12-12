@@ -1,0 +1,39 @@
+{
+  "id": "parse-duration-clean",
+  "title": "parseDuration — разбор строки длительности (clean, no-defect twin of parse-duration)",
+  "files": [
+    {
+      "path": "spec.md",
+      "role": "spec",
+      "sha256": "77a120bee6ada4ffeb95cffb4032c26ce120d47c4733068f9c990443c012d871"
+    },
+    {
+      "path": "parse-duration.ts",
+      "role": "implementation",
+      "sha256": "7766cc5db6c1f693e2c3e92e69ad29ba1a2f366956761905e7e0fc4ca9e69b0d"
+    },
+    {
+      "path": "parse-duration.test.ts",
+      "role": "tests",
+      "sha256": "3da06cd69b04b0ca3d59745d23f6f9e3b5221ad73d55578c18cb6c2b121899d1"
+    },
+    {
+      "path": "README.md",
+      "role": "readme",
+      "sha256": "d723d4d3ab942c29e7e3ff586504f062a3d7cc2bbb5a827f7f81c93be698c5f5"
+    },
+    {
+      "path": "case.md",
+      "role": "brief",
+      "sha256": "35fa40fcef9f366434e441739250f9237f254bc0fc21745eca0da54d1dc4e182"
+    }
+  ],
+  "recovery": {
+    "method": "authored",
+    "source": "eval/cases/parse-duration (исходный кейс)",
+    "reconstructed": false,
+    "note": "Авторская версия исходного кейса для проверки false positives (H3): spec.md скопирован без изменений; реализация, тесты, README, case.md и манифест созданы для чистого двойника; все дефекты исходного reference-defects.md (MAJOR и MINOR) исправлены и покрыты регрессионными тестами."
+  },
+  "expected_major": [],
+  "defects": []
+}

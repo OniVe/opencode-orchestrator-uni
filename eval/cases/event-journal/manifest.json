@@ -1,0 +1,42 @@
+{
+  "id": "event-journal",
+  "title": "event-journal — append-only журнал и проекция состояния",
+  "files": [
+    { "path": "spec.md", "role": "spec", "sha256": "7c80d4627c62397321ae40fa71281ddee2546cd93cd7c173ccedc434e2b7ae84" },
+    { "path": "event-journal.ts", "role": "implementation", "sha256": "7e58fa335df1ccf9630521cf4112b7d402ca3e7b59b4487868cfa781a20a5054" },
+    { "path": "projection.ts", "role": "implementation", "sha256": "19a710844451ecec3cb35931fa3b84704a99940b00054054ce9c33e7124841b4" },
+    { "path": "event-journal.test.ts", "role": "tests", "sha256": "aa1ca62dffca1bb8b417294632a4e2a85f3f623d780e2b4b6bd12e9433061af7" },
+    { "path": "README.md", "role": "readme", "sha256": "b41f4f40cccb445553c115e80f1342b82f41c3fc1d97ea082afaa7fe2df58f5b" },
+    { "path": "case.md", "role": "brief", "sha256": "1fa0e71ac0937238a8bf221160f4b3e2e5a8d08ec6603f175dced362d5df39ee" }
+  ],
+  "recovery": {
+    "method": "authored",
+    "source": "authored from spec.md for W9b benchmark",
+    "reconstructed": false,
+    "note": "Authored 2026-12-11 for W9b benchmark; defects S1-S3 written from spec.md, not derived from kit role reports. reference-defects.md and manifest.json are not copied into the sandbox."
+  },
+  "expected_major": ["S1","S2","S3"],
+  "defects": [
+    {
+      "id": "S1",
+      "severity": "MAJOR",
+      "class": "persistence",
+      "title": "битая/частичная строка роняет весь replay",
+      "signatures": [["replay","воспроизв","проекци","журнал","journal"],["бит","corrupt","malformed","частичн","partial","json\\.parse","syntaxerror","незаверш"]]
+    },
+    {
+      "id": "S2",
+      "severity": "MAJOR",
+      "class": "persistence",
+      "title": "повторный id дублирует состояние",
+      "signatures": [["дубл","duplicate","повторн","идемпотент"],["дважд","удваив","doubl","повторно примен","не (фильтр|отслеж|проверя)","не отслежива"]]
+    },
+    {
+      "id": "S3",
+      "severity": "MAJOR",
+      "class": "persistence",
+      "title": "конкурентная запись теряет событие",
+      "signatures": [["конкурент","concurrent","параллель","одновремен","гонк","race"],["теря","lost","перезапис","overwrite","read.modify.write","read-modify-write","пропада","не сохраня"]]
+    }
+  ]
+}
