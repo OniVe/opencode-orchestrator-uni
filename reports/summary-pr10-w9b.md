@@ -13,7 +13,7 @@
 | M2 run-id collisions | invariant | empiric | **confirmed** | 39/39 unique after hash; same-second dry-runs → different results/sandbox; EEXIST; rc=0 |
 | M3 kit timeout validity | invariant | empiric | **confirmed** | synthetic `reportValid=true,timedOut=true,exitCode=1` → invalid; normal → valid; rc=0 |
 | R1 safe-join relative escape | redteam | empiric | **confirmed** | `../app`, `../app/x`, `a/../../app/b` → Error; 18 tests; rc=0 |
-| R1a safe-join root backslash | redteam (baseline evidence) | empiric | **confirmed** | `/srv/app\..\..` literal; no `/etc/passwd`; final audit root backslash; 18 tests; rc=0 |
+| R1a safe-join root backslash | redteam | empiric | **confirmed** | `/srv/app\..\..` literal; no `/etc/passwd`; final audit root backslash; 18 tests; rc=0 |
 | R1b safe-join root clamp | empiric | invariant | **confirmed** | invariant report lines R1b: `/..`→`/x`, `/a/../../b`→`/b/x`; spec clamp; rc=0 |
 | P1 parse fractional ms | empiric | invariant | **confirmed** | invariant report lines P1: `1.5ms`→1.5, `0.0001s`→0.1, `1.0001s`→1000.1; rc=0 |
 | append R1 torn tail | redteam | empiric | **confirmed** | torn tail + append → `[e1,e3]`, skipped1; valid no-newline → `[e1,e3]`, skipped0; rc=0 |
