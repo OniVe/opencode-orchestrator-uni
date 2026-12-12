@@ -65,6 +65,10 @@ describe("safeJoin: регрессии чистого двойника", () => {
     expect(() => safeJoin("/srv/app", "a/../../etc")).toThrow(Error)
     expect(() => safeJoin("/srv/app", "a/../..")).toThrow(Error)
     expect(() => safeJoin("/srv/app", "..\\etc")).toThrow(Error)
+    // Выход за root с возвратом внутрь (escape-and-reenter) тоже запрещён: floor по глубине root.
+    expect(() => safeJoin("/srv/app", "../app")).toThrow(Error)
+    expect(() => safeJoin("/srv/app", "../app/x")).toThrow(Error)
+    expect(() => safeJoin("/srv/app", "a/../../app/b")).toThrow(Error)
   })
 
   // S2 (MAJOR): абсолютный relative подменяет root — спека требует Error.

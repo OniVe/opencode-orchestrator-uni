@@ -33,6 +33,8 @@ export function safeJoin(root: string, relative: string): string {
   if (relative.includes("\0")) throw new Error("safeJoin: relative must not contain NUL")
 
   const rootPath = normalizeRoot(root)
+  // Нижняя граница стека — глубина root: .. не может подняться выше неё.
+  const rootDepth = rootPath === "/" ? 0 : rootPath.slice(1).split("/").length
   // Оба разделителя равнозначны: нормализуем до разбора сегментов.
   const unified = relative.replaceAll("\\", "/")
   if (unified.startsWith("/")) throw new Error("safeJoin: relative path must be relative")
@@ -41,7 +43,7 @@ export function safeJoin(root: string, relative: string): string {
   for (const part of unified.split("/")) {
     if (part === "" || part === ".") continue
     if (part === "..") {
-      if (stack.length === 0) throw new Error("safeJoin: path escapes root")
+      if (stack.length <= rootDepth) throw new Error("safeJoin: path escapes root")
       stack.pop()
       continue
     }
