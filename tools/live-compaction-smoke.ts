@@ -145,43 +145,53 @@ function errorMessage(error: unknown): string {
 }
 
 /**
- * A banner password: a single ≥8-char token at the end of a
- * `server password` line that carries a `-`/`_`/`+`/`/`/`=` marker or is long
- * (≥20). A one-word `Authentication1` (no marker, <20) is prose, not a
- * credential; a short lower+digit-only token is an accepted under-redaction
- * (non-actual password, documented NIT).
+ * Generic banner heuristic, used only when the exact password is unknown:
+ * a ≥8-char token with a digit and a `-`/`_`/`+`/`/`/`=` marker or length ≥20.
+ * `authentication-failed`, `authentication` and `Authentication1` stay safe;
+ * `S3cr3t-Token`, `Case-Secret1`, `Equ4ls-Secret`, `Abc-12345` and a long
+ * hyphen-less random password are redacted.
  */
 function looksLikeBannerSecret(token: string): boolean {
   if (token.length < 8) return false
+  if (!/[0-9]/.test(token)) return false
   return /[-_+/=]/.test(token) || token.length >= 20
 }
 
 /**
- * A generic Basic credential: base64 alphabet, with `+`/`/`/`=` or mixed
- * upper+lower and at least 12 chars. `dXNlcjpwYXNz` (12, mixed) matches;
- * `CamelCase` (9), `abc12345` (lower+digit) and `auth-nocolon` (hyphen) do not.
+ * Generic Basic heuristic, used only when the exact password is unknown: a
+ * valid base64 token (≥8, length % 4 == 0) whose decoded bytes contain `:`.
+ * `dXNlcjpwYXNz` (user:pass) and a lowercase-only colon token match;
+ * `CamelCase`, `CamelCaseLong`, `Authentication1`, `abc12345`,
+ * `abcdefghijkl` and `auth-nocolon` do not.
  */
 function looksLikeBasicSecret(token: string): boolean {
-  if (/[+/=]/.test(token)) return /^[A-Za-z0-9+/=]+$/.test(token)
-  return token.length >= 12 && /^[A-Za-z0-9]+$/.test(token) && /[a-z]/.test(token) && /[A-Z]/.test(token)
+  if (token.length < 8 || token.length % 4 !== 0) return false
+  if (!/^[A-Za-z0-9+/]+={0,2}$/.test(token)) return false
+  try {
+    return Buffer.from(token, "base64").includes(0x3a)
+  } catch {
+    return false
+  }
 }
 
-/** Exact password parsed from the server banner; redacted verbatim everywhere. */
+/** Exact password parsed from the banner or taken from OPENCODE_SERVER_PASSWORD. */
 let exactServerPassword: string | undefined
+/** Once the server starts, later log lines must not change the captured password. */
+let passwordCaptureFrozen = false
 
-/** Redact with the exact banner password (when parsed) plus the generic forms. */
+/** Redact with the exact banner password (when known) plus URL userinfo. */
 function redact(text: string): string {
   return redactSecret(text, exactServerPassword)
 }
 
 /**
  * Remove credentials from any diagnostic text. When `exactPassword` is known
- * (the parsed server banner), that exact string and its
- * `Basic base64("opencode:"+password)` token are replaced verbatim everywhere.
- * The generic rules cover a `server password <token>` banner line,
- * `Authorization Basic` base64-like credentials and URL userinfo. Safe prose
- * ("server password authentication", "Authorization Basic CamelCase",
- * "auth-nocolon") is left untouched.
+ * (env or the parsed banner), that exact string and its
+ * `Basic base64("opencode:"+password)` token are replaced verbatim everywhere;
+ * the generic heuristics are skipped so that safe prose is never over-redacted.
+ * Without an exact secret the generic rules cover a `server password <token>`
+ * banner line and `Authorization Basic` base64 credentials whose decoded
+ * bytes contain `:`. URL userinfo is always redacted.
  */
 export function redactSecret(text: string, exactPassword?: string): string {
   let result = text
@@ -189,15 +199,16 @@ export function redactSecret(text: string, exactPassword?: string): string {
     result = result.split(exactPassword).join("[redacted]")
     const basic = Buffer.from(`opencode:${exactPassword}`).toString("base64")
     result = result.split(basic).join("[redacted]")
+  } else {
+    result = result
+      .replace(/^([ \t]*server\s+password\s*[:=]?\s*)(\S+)\s*$/gim, (match, prefix: string, token: string) =>
+        looksLikeBannerSecret(token) ? `${prefix}[redacted]` : match,
+      )
+      .replace(/Authorization\s*:?\s*Basic\s+([^\s\r\n]+)/gi, (match, token: string) =>
+        looksLikeBasicSecret(token) ? "Authorization: Basic [redacted]" : match,
+      )
   }
-  return result
-    .replace(/^([ \t]*server\s+password\s*[:=]?\s*)(\S+)\s*$/gim, (match, prefix: string, token: string) =>
-      looksLikeBannerSecret(token) ? `${prefix}[redacted]` : match,
-    )
-    .replace(/Authorization\s*:?\s*Basic\s+([^\s\r\n]+)/gi, (match, token: string) =>
-      looksLikeBasicSecret(token) ? "Authorization: Basic [redacted]" : match,
-    )
-    .replace(/([a-z][a-z0-9+.-]*:\/\/)[^\s/@:]+:[^\s/@]*@/gi, "$1[redacted]@")
+  return result.replace(/([a-z][a-z0-9+.-]*:\/\/)[^\s/@:]+:[^\s/@]*@/gi, "$1[redacted]@")
 }
 
 function tail(text: string): string {
@@ -321,6 +332,14 @@ interface ServerHandle {
 async function startServer(bin: string, project: string, port: number, cleanup: CleanupState): Promise<ServerHandle> {
   const stdout: string[] = []
   const stderr: string[] = []
+  // The host may honor OPENCODE_SERVER_PASSWORD and not print the banner at
+  // all; the env value is then the only source of the exact secret.
+  const envPassword = process.env.OPENCODE_SERVER_PASSWORD?.trim()
+  const state = {
+    password: envPassword !== undefined && envPassword !== "" ? envPassword : (undefined as string | undefined),
+    baseUrl: undefined as string | undefined,
+  }
+  if (state.password !== undefined) exactServerPassword = state.password
   const proc = Bun.spawn(spawnCommand(bin, ["serve", "--hostname", "127.0.0.1", "--port", String(port)]), {
     cwd: project,
     // `PWD` fixes the session location; `OPENCODE_CONFIG_DIR` makes the temp
@@ -331,19 +350,20 @@ async function startServer(bin: string, project: string, port: number, cleanup: 
     // A POSIX process group lets killTree(-pid) reach the server's children.
     detached: process.platform !== "win32",
   })
-  const state = { password: undefined as string | undefined, baseUrl: undefined as string | undefined }
   const pump = async (stream: ReadableStream<Uint8Array>, sink: string[]): Promise<void> => {
     const decoder = new TextDecoder()
     try {
       for await (const chunk of stream) {
         sink.push(decoder.decode(chunk, { stream: true }))
         const joined = sink.join("")
-        const passwordLine = /^[ \t]*server\s+password[:=]?\s+(\S+)\s*$/im.exec(joined)
-        if (passwordLine !== null) {
-          const token = passwordLine[1]!
-          // Only a credential-shaped banner token is remembered as the exact
-          // secret to redact; a one-word prose line never becomes a secret.
-          if (looksLikeBannerSecret(token)) {
+        // Any banner-shaped line is a password candidate (no shape filter): the
+        // host prints the real 43-char token, tests use short plain ones, and a
+        // prose line before the real banner must be superseded by the last one.
+        if (!passwordCaptureFrozen) {
+          const matches = [...joined.matchAll(/^[ \t]*server\s+password[:=]?\s+(\S+)\s*$/gim)]
+          const last = matches.at(-1)
+          const token = last?.[1]
+          if (token !== undefined) {
             state.password = token
             exactServerPassword = token
           }
@@ -391,6 +411,9 @@ async function startServer(bin: string, project: string, port: number, cleanup: 
     if (!(await stopProcess(proc))) cleanup.failed = true
     throw new Error(`server listened on ${state.baseUrl}, expected the reserved port ${port}`)
   }
+  // The start succeeded: freeze the captured password so unrelated log lines
+  // after startup cannot redefine the exact secret.
+  passwordCaptureFrozen = true
   return { proc, baseUrl: state.baseUrl, password: state.password, stdout, stderr }
 }
 

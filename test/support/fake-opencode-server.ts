@@ -19,6 +19,12 @@ const seedReply = process.env.FAKE_SEED_REPLY ?? "SEED-OK"
 const continueReply = process.env.FAKE_CONT_REPLY ?? "CONT-OK"
 const deleteStatus = Number(process.env.FAKE_DELETE_STATUS ?? "204")
 const exitAfterDelete = process.env.FAKE_EXIT_AFTER_DELETE === "1"
+const bannerPassword = process.env.FAKE_BANNER_PASSWORD ?? "Abc-12345"
+const noBanner = process.env.FAKE_NO_BANNER === "1"
+const requireAuth = process.env.FAKE_REQUIRE_AUTH === "1"
+const authPassword = process.env.FAKE_AUTH_PASSWORD ?? bannerPassword
+const proseBefore = process.env.FAKE_PROSE_BEFORE === "1"
+const expectedAuth = `Basic ${Buffer.from(`opencode:${authPassword}`).toString("base64")}`
 const sessionID = "ses_fake"
 const prompts: string[] = []
 
@@ -35,6 +41,13 @@ const server = Bun.serve({
   port,
   async fetch(request) {
     const url = new URL(request.url)
+    const protectedPath =
+      url.pathname === "/api/info" ||
+      url.pathname.startsWith("/api/session") ||
+      url.pathname.startsWith("/api/experimental/session")
+    if (requireAuth && protectedPath && request.headers.get("authorization") !== expectedAuth) {
+      return text("unauthorized", 401)
+    }
     if (url.pathname === "/api/info") return json({ version: "fake-2.5.1" })
     if (url.pathname === "/api/session" && request.method === "POST") {
       return json({ data: { id: sessionID } })
@@ -98,4 +111,5 @@ const server = Bun.serve({
 
 if (process.env.FAKE_PID_FILE) await Bun.write(process.env.FAKE_PID_FILE, String(process.pid))
 console.log(`server listening on http://127.0.0.1:${server.port}`)
-console.log("server password Abc-12345")
+if (proseBefore) console.log("server password authentication-failed")
+if (!noBanner) console.log(`server password ${bannerPassword}`)

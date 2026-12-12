@@ -88,11 +88,12 @@ describe("live-compaction-smoke", () => {
       "SERVER PASSWORD=Equ4ls-Secret",
       "Authorization: Basic dXNlcjpwYXNz",
       "Authorization Basic dXNlcjpwYXNz",
+      "Authorization Basic ajopajop",
       "https://user:url-secret2@example.com/x",
       "no credentials here",
     ].join("\n")
     const redacted = redactSecret(text)
-    for (const secret of ["S3cr3t-Token", "Case-Secret1", "Equ4ls-Secret", "dXNlcjpwYXNz", "url-secret2"]) {
+    for (const secret of ["S3cr3t-Token", "Case-Secret1", "Equ4ls-Secret", "dXNlcjpwYXNz", "ajopajop", "url-secret2"]) {
       expect(redacted).not.toContain(secret)
     }
     expect(redacted).toContain("https://[redacted]@example.com/x")
@@ -108,18 +109,22 @@ describe("live-compaction-smoke", () => {
     expect(exactRedacted).not.toContain(exactBasic)
     expect(exactRedacted).toContain("[redacted]")
 
-    // Safe prose is not a credential: lowercase words, one-word safe tokens,
-    // CamelCase (<12) and hyphenated/non-base64 prose stay readable.
+    // Safe prose is not a credential: lowercase/hyphenated words, one-word
+    // tokens with a digit but no marker, short CamelCase and non-colon base64
+    // stay readable.
     const safe = [
       "The server password is not stored.",
-      "server password authentication failed",
+      "server password authentication-failed",
       "server password authentication",
       "server password Authentication1",
       "server password is not stored",
       "Authorization Basic is required.",
       "Authorization Basic mandatory",
+      "Authorization Basic Authentication1",
       "Authorization Basic CamelCase",
+      "Authorization Basic CamelCaseLong",
       "Authorization Basic abc12345",
+      "Authorization Basic abcdefghijkl",
       "Authorization Basic auth-nocolon",
     ].join("\n")
     expect(redactSecret(safe)).toBe(safe)
@@ -135,9 +140,8 @@ describe("live-compaction-smoke", () => {
         'import { writeFileSync } from "node:fs"',
         "writeFileSync(process.env.FAKE_PID_FILE, String(process.pid))",
         'console.log("server password Abc-12345")',
-        'console.log("Server Password: Case-Secret1")',
-        'console.log("SERVER PASSWORD=Equ4ls-Secret")',
-        'console.error("Authorization Basic dXNlcjpwYXNz")',
+        'console.error("Authorization: Basic " + Buffer.from("opencode:Abc-12345").toString("base64"))',
+        'console.error("tail repeats Abc-12345")',
         'console.error("https://user:URL-SECRET@example.com/x")',
         "await Bun.sleep(30_000)",
         "",
@@ -163,11 +167,12 @@ describe("live-compaction-smoke", () => {
         FAKE_PID_FILE: pidFile,
       })
       const output = `${result.stdout}\n${result.stderr}`
+      const exactBasic = Buffer.from("opencode:Abc-12345").toString("base64")
 
       expect(result.exitCode).toBe(1)
       expect(Date.now() - started).toBeLessThan(15_000)
       expect(output).toContain("timeout waiting for server banner and listening URL")
-      for (const secret of ["Abc-12345", "Case-Secret1", "Equ4ls-Secret", "dXNlcjpwYXNz", "URL-SECRET"]) {
+      for (const secret of ["Abc-12345", exactBasic, "URL-SECRET"]) {
         expect(output).not.toContain(secret)
       }
       expect(output).toContain("[redacted]")
@@ -220,10 +225,36 @@ describe("live-compaction-smoke", () => {
     const directory = await mkdtemp(path.join(tmpdir(), "fake-opencode-"))
     const bin = await fakeBinary(directory)
     try {
-      const result = await runScript({ OPENCODE_BIN: bin })
-      expect(result.exitCode).toBe(0)
-      expect(result.stdout).toContain("OK (handoff summary + metadata confirmed)")
-      expect(result.stderr).not.toContain("cleanup failed")
+      const cases: ReadonlyArray<{ readonly name: string; readonly env: Record<string, string> }> = [
+        {
+          name: "short plain banner",
+          env: { FAKE_BANNER_PASSWORD: "Abc12345", FAKE_REQUIRE_AUTH: "1" },
+        },
+        {
+          name: "prose before the real banner",
+          env: { FAKE_PROSE_BEFORE: "1", FAKE_REQUIRE_AUTH: "1" },
+        },
+        {
+          name: "env password without a banner",
+          env: {
+            OPENCODE_SERVER_PASSWORD: "Env-Secret1",
+            FAKE_NO_BANNER: "1",
+            FAKE_REQUIRE_AUTH: "1",
+            FAKE_AUTH_PASSWORD: "Env-Secret1",
+          },
+        },
+        {
+          name: "legacy hyphen banner",
+          env: { FAKE_REQUIRE_AUTH: "1" },
+        },
+      ]
+      for (const testCase of cases) {
+        const result = await runScript({ OPENCODE_BIN: bin, ...testCase.env })
+        expect(result.exitCode, testCase.name).toBe(0)
+        expect(result.stdout, testCase.name).toContain("OK (handoff summary + metadata confirmed)")
+        expect(result.stderr, testCase.name).not.toContain("cleanup failed")
+        expect(result.stderr, testCase.name).not.toContain("401")
+      }
     } finally {
       await rm(directory, { recursive: true, force: true }).catch(() => undefined)
     }
