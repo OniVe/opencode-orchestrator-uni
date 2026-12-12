@@ -6,11 +6,11 @@
 | R2 | Задачи авторские (16), n=16; ceiling effect (4/8 baseline=1.0) | открыт | Ограничение записано в отчёте; не блокер, если принято владельцем |
 | R3 | Часть ячеек имеет 1–2 сэмпла вместо 3/2 (invariant-роль падала) | открыт | H4 для них неполный; отчёт фиксирует |
 | R4 | H1 flash pass по CI-правилу, но Wilcoxon p=0.125; v4-pro H1 fail | открыт | Интерпретация «условное преимущество» уже в отчёте |
-| R5 | Мерж PR запускает 0.13.0 (minor), хотя `eval/` не в npm | принят? | Решение владельца: мерж после приёмки; релиз ожидаем |
+| R5 | Мерж PR запускает 0.13.0 (minor), хотя `eval/` не в npm | **pending owner** | Мерж после meta + принятия coverage gaps; релиз ожидаем |
 | R6 | Baseline получает markdown-контракт, kit — SGR; это часть treatment | открыт | Проверить, не даёт ли контракт несправедливого преимущества |
 | R7 | Стоимость/токены из `session_v2`; возможны неточности провайдера | открыт | Проверить формулу и лимиты |
-| R8 | Merge-коммит `fa206d9`; тесты 963/31 после main 0.12.0 | open | Обновлено: head `3c1531f`, main 0.12.1, 1000/32 |
-| R9 | 3 MAJOR инварианта: ambient config isolation (M1), run-id collisions (M2), kit timeout validity (M3) | **confirmed** | Все подтверждены empiric; fix-runner в работе; re-audit обязателен |
+| R8 | Merge-коммит `fa206d9`; тесты 963/31 | **fixed** | Финальный head `512abcc`, main 0.12.1, 1010/32; docs/reports закоммичены |
+| R9 | 3 MAJOR harness: ambient config isolation (M1), run-id collisions (M2), kit timeout validity (M3) | **fixed** | Все confirmed empiric, closed `9cf892f`; re-audit ready |
 | R10 | H1 pass только с `--allow-duplicate-repeats`; default dedup → Δ 0.0833 fail; leave-one-out csv/normalize → 0.0869 fail | open | Документировано как sensitivity; H1 pass условен |
 | R11 | 9/36 comparison.json сняты до split-roles (`75028c0`), 23 после (`ba6242f`), 4 на clean-фиксах (`0a9d00e`) | open | Ни одна задача не смешана; process-isolation evidence неоднороден |
 | R12 | Raw 36 comparison.json gitignored; fresh clone не воспроизводит анализ | **accepted risk** | Manifest 36/36 sha256; raw локально. Coverage gap для владельца |
@@ -26,3 +26,4 @@
 | R22 | Short mixed tags (`a.b`/`a-b`) дают один safe-tag; EEXIST abort | **accepted** | Fail-closed; данные не смешиваются |
 | R23 | EVAL_PLUGIN_PATH/OPENCODE_DB не пиннятся/не пишутся | **accepted (latent)** | В 36 pluginRef HEAD/costs known |
 | R24 | Clean-set defects: safe-join R1/R1a/R1b, parse P1, event E1 + append R1 | **fixed** | `2584812`/`9808054`/`0a9d00e`/`71929d5`; финальный spec-аудит clean; H3 0.00/0.00 |
+| R25 | Meta gate/report artifacts: SGR JSON, per-MAJOR verifier_role, fix-runner proof | **fixed** | Финальные SGR-отчёты и свод закоммичены; повторная meta pending |
