@@ -18,3 +18,10 @@
 | R14 | FP clean: sum MAJOR по ролям vs union recall; H3 консервативен | open | Документировано; MINOR |
 | R15 | Per-invocation лимиты confirm2 0.2/0.3 vs prereg 0.35/0.55 | open | budgetExceeded=0; операционное отклонение |
 | R16 | Merge PR запускает 0.13.0 (minor), eval/ вне npm | **pending owner** | Мерж после ready; релиз ожидаем |
+| R17 | Baseline agent-error + валидный текст остаётся valid (kit — invalid) | **accepted (latent)** | В 39 данных baseline errors=0; follow-up тест/фикс |
+| R18 | run.ts totals.costUsd=0 при недоступной session_v2; top-level spend/budget может быть 0 | **accepted (latent)** | В 39 nullCost=0; follow-up |
+| R19 | Analyzer H2 может использовать частичную mean при null+known cost sample | **accepted (latent)** | В 39 nullCost=0; follow-up |
+| R20 | H0 не проверяет model/commit/prompt/limits per-condition | **accepted** | Counts/rows/planned проверяются; identity — follow-up |
+| R21 | Тесты не покрывают baseline error, partial cost, EEXIST, H0 identity | **accepted** | Follow-up; 1010/32 зелёные |
+| R22 | Short mixed tags (`a.b`/`a-b`) дают один safe-tag; EEXIST abort | **accepted** | Fail-closed; данные не смешиваются |
+| R23 | EVAL_PLUGIN_PATH/OPENCODE_DB не пиннятся/не пишутся | **accepted (latent)** | В 39 pluginRef HEAD/costs known |

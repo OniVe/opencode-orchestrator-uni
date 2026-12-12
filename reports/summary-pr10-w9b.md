@@ -1,38 +1,38 @@
-# Свод — аудит PR #10 (W9b), круг 2
+# Свод — аудит PR #10 (W9b)
 
-- Ревизия: head `3c1531f5d1022f53634efbf23c5e50021b7e666b` (merge main 0.12.1), snapshot `4096086d3872a8252ed9b797780fc1cc7164b0c94f29e8a9c5e9a3e597598b51` (318 файлов; текущий aggregate отличается из-за untracked audit-файлов).
-- PR #10: OPEN, MERGEABLE, CI check/commitlint pass, windows (на момент брифа) pending; не смержен.
-- Вердикты: `empiric` — **ready** (6 MINOR, 2 NIT); `invariant` — **not_ready** (3 MAJOR, 8 MINOR/NIT). Конфликтов между ролями по одним и тем же пунктам нет.
+- Ревизия кода: `9cf892f702547d272ce95083de4fb22ae593f3fa` (fix), head `0eae4b1` (docs), base `01f21fd` (main 0.12.1).
+- PR #10: OPEN, MERGEABLE, CI SUCCESS; не смержен.
+- Круг 2: `empiric` not_ready/ready? → **ready**; `invariant` **not_ready** → после fix `9cf892f` re-audit **ready**.
+- MAJOR: M1 ambient config isolation, M2 run-id collisions, M3 kit timeout validity — все **confirmed** (empiric), закрыты `9cf892f`, re-audit подтвердил closure.
+- Новых MAJOR нет. Резидуальные MINOR/NIT — приняты как латентные/ограничения (см. `risks-pr10-w9b.md`).
 
-## MAJOR — верификация (fail-closed)
+## Re-audit (круг 3)
 
-| ID | Автор | Verifier | Verdict | Evidence |
-|---|---|---|---|---|
-| M1 ambient config ломает изоляцию baseline | invariant | empiric | **confirmed** | `OPENCODE_CONFIG`/`OPENCODE_CONFIG_CONTENT` сохраняются в `sandboxEnvironment`; `debug agents --standalone` с env грузит plugin-агентов, без env — только built-in; `baselineConfigIsolated` читает только sandbox-файл → true |
-| M2 run-id коллизии после slice(0,40) | invariant | empiric | **confirmed** | `sanitizeRunTag('...-empiric') === sanitizeRunTag('...-invariant')`; 11 коллизий на 39 тегах; два dry-run в одну секунду дали одинаковые results/sandbox |
-| M3 kit validity игнорирует timeout/exit | invariant | empiric | **confirmed** | synthetic run.json (`reportValid=true,timedOut=true,exitCode=1`) → `kitCellMetrics valid:true`; `timedOut/exitCode` теряются; baseline строгий |
+| Роль | Вердикт | Evidence |
+|---|---|---|
+| empiric | **ready** | M1/M2/M3 закрыты: env keys удалены, `debug agents` только built-in; 39/39 run-id unique, dry same-second разные пути; synthetic timedOut/exit → invalid; 1010/32, kit-verify 6/6, analyzer 39/H1 pass, benchmark numbers unchanged |
+| invariant | **ready** | I1/I2/I3/I5/I6/I8/I9/I11 held; I4/I7/I10 violated только латентными MINOR; M1–M3 closure подтверждён; 1010/32, kit-verify 6/6; lib/package не менялись |
 
-Refuted: нет.
+## Резидуальные (accepted)
 
-## Disposition
+- **Baseline agent-error validity** (MINOR): error-event + валидный текст остаётся valid у baseline, kit — invalid; в 39 данных baseline errors=0. Латентно.
+- **run.ts totals cost=0 при недоступной session_v2** (MINOR): cell/union null, но top-level spend/budget может быть 0; в 39 nullCost=0. Латентно.
+- **Analyzer partial cost в H2** (MINOR): при смеси null+known sample H2 может считаться по частичной mean; в 39 nullCost=0. Латентно.
+- **H0 identity fields** (MINOR): model/commit/prompt/limits не пишутся per-condition; counts/rows/planned проверяются. Документировано.
+- **Tests gaps** (MINOR): baseline error, partial cost, EEXIST, H0 identity — follow-up.
+- **Short mixed tags** (NIT): `a.b` vs `a-b` → одинаковый safe-tag; EEXIST abort, данные не смешиваются. Fail-closed.
+- **EVAL_PLUGIN_PATH / OPENCODE_DB** (NIT): ambient не пиннится; в 39 pluginRef HEAD/costs known. Латентно.
+- **Raw gitignored** (coverage gap): manifest 39/39 sha256; fresh clone не воспроизводит анализ. Принято владельцем?
+- **Mixed harness** 11/39 pre-split: ни одна задача не смешана; документировано.
+- **FP sum vs union**, **per-invocation limits**: документировано, H3 консервативен.
 
-**Fix (MAJOR):** M1 env sanitization + test; M2 run-id hash + mkdir collision; M3 kit validity + propagate fields.
+## N1/N2
 
-**Fix (MINOR, code/tests):** outer timeout `--cases all`; per-role budget remaining; null cost preserved; invalid cells excluded from totals; H0 baseline runs>0/planned; unknown severity → null; recompute latest filter; boundary tests for H1 0.10/CI low 0/H2 10×/H3 0.5.
-
-**Fix (docs):** arithmetic (kit mean 0.9929; baseline 1.0 у 4 задач; нулевых Δ 4); time median 5.88×/p90 10.46×/max 13.83×; H1 sensitivity (default dedup Δ 0.0833 fail); 11/39 файлов до split-roles; H4 = sample-level, не repeat spread; фактические лимиты confirm2 0.2/0.3.
-
-**Accepted risks / coverage gaps (owner):**
-- Raw 39 comparison.json gitignored; fresh clone не воспроизводит анализ. Компенсация: manifest с sha256/тегами и команда; raw остаётся локально.
-- H1 pass хрупкий: default dedup fail; leave-one-out удаление csv/normalize → 0.0869 fail; n=8, Wilcoxon p=0.125.
-- 11/39 файлов сняты до split-roles; ни одна задача не смешана между ревизиями, но process-isolation evidence неоднороден.
-- H4 semantics: sample-level spread, не repeat stability.
-- FP clean: sum MAJOR по ролям vs union recall; H3 консервативен.
-- Per-invocation лимиты confirm2 отличаются от prereg; budgetExceeded=0.
+- N1 (docs line 26): исправлено — «prereg-пороги не менялись; H1 sensitivity в Ограничениях».
+- N2 (short tags): принято как fail-closed; EEXIST.
 
 ## Next
 
-1. `fix-runner` — правки MAJOR + выбранные MINOR (код/тесты), commit на `w9b-benchmark`.
-2. Root — правки benchmark-док + raw manifest + risks.
-3. Re-audit — resume `empiric`/`invariant` на новом head: закрытие M1–M3, регрессии.
-4. Если оба ready → `redteam` → `meta` → merge PR (release 0.13.0).
+1. Docs commit (N1 + risks/summary), push PR #10.
+2. Ворота: `redteam` (мандат фальсификации) → `meta` (SHIP-условие).
+3. Owner: принять coverage gaps; merge PR (semantic-release 0.13.0).
