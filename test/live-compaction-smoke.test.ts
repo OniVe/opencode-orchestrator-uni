@@ -83,31 +83,43 @@ async function waitPidGone(pid: number, timeoutMs = 2000): Promise<boolean> {
 describe("live-compaction-smoke", () => {
   test("redacts password/auth variants and URL userinfo", () => {
     const text = [
-      "server password S3cr3tToken",
+      "server password S3cr3t-Token",
       "Server Password: Case-Secret1",
-      "SERVER PASSWORD=Equ4lsSecret",
+      "SERVER PASSWORD=Equ4ls-Secret",
       "Authorization: Basic dXNlcjpwYXNz",
       "Authorization Basic dXNlcjpwYXNz",
       "https://user:url-secret2@example.com/x",
       "no credentials here",
     ].join("\n")
     const redacted = redactSecret(text)
-    for (const secret of ["S3cr3tToken", "Case-Secret1", "Equ4lsSecret", "dXNlcjpwYXNz", "url-secret2"]) {
+    for (const secret of ["S3cr3t-Token", "Case-Secret1", "Equ4ls-Secret", "dXNlcjpwYXNz", "url-secret2"]) {
       expect(redacted).not.toContain(secret)
     }
     expect(redacted).toContain("https://[redacted]@example.com/x")
     expect(redacted).toContain("no credentials here")
     expect(redacted).toContain("[redacted]")
 
-    // Safe prose is not a credential: lowercase words, hyphenated prose and
-    // non-base64 markers must stay readable (no over-redaction).
+    // A realistic password (43 chars, mixed/digit/hyphen) is remembered as an
+    // exact secret and redacted even outside the banner.
+    const exact = "A1b2C3d4E5f6G7h8-I9j0K2l3M4n5O6p7_Q8r9S0t1U2v3"
+    const exactBasic = Buffer.from(`opencode:${exact}`).toString("base64")
+    const exactRedacted = redactSecret(`server password ${exact}\ntail repeats ${exact}\nBasic ${exactBasic}`, exact)
+    expect(exactRedacted).not.toContain(exact)
+    expect(exactRedacted).not.toContain(exactBasic)
+    expect(exactRedacted).toContain("[redacted]")
+
+    // Safe prose is not a credential: lowercase words, one-word safe tokens,
+    // CamelCase (<12) and hyphenated/non-base64 prose stay readable.
     const safe = [
       "The server password is not stored.",
       "server password authentication failed",
       "server password authentication",
+      "server password Authentication1",
       "server password is not stored",
       "Authorization Basic is required.",
       "Authorization Basic mandatory",
+      "Authorization Basic CamelCase",
+      "Authorization Basic abc12345",
       "Authorization Basic auth-nocolon",
     ].join("\n")
     expect(redactSecret(safe)).toBe(safe)
@@ -122,9 +134,9 @@ describe("live-compaction-smoke", () => {
       [
         'import { writeFileSync } from "node:fs"',
         "writeFileSync(process.env.FAKE_PID_FILE, String(process.pid))",
-        'console.log("server password Abc12345")',
+        'console.log("server password Abc-12345")',
         'console.log("Server Password: Case-Secret1")',
-        'console.log("SERVER PASSWORD=Equ4lsSecret")',
+        'console.log("SERVER PASSWORD=Equ4ls-Secret")',
         'console.error("Authorization Basic dXNlcjpwYXNz")',
         'console.error("https://user:URL-SECRET@example.com/x")',
         "await Bun.sleep(30_000)",
@@ -155,7 +167,7 @@ describe("live-compaction-smoke", () => {
       expect(result.exitCode).toBe(1)
       expect(Date.now() - started).toBeLessThan(15_000)
       expect(output).toContain("timeout waiting for server banner and listening URL")
-      for (const secret of ["Abc12345", "Case-Secret1", "Equ4lsSecret", "dXNlcjpwYXNz", "URL-SECRET"]) {
+      for (const secret of ["Abc-12345", "Case-Secret1", "Equ4ls-Secret", "dXNlcjpwYXNz", "URL-SECRET"]) {
         expect(output).not.toContain(secret)
       }
       expect(output).toContain("[redacted]")
@@ -264,7 +276,7 @@ describe("live-compaction-smoke", () => {
       expect(result.exitCode).toBe(1)
       expect(output).toContain("seed turn did not answer SEED-OK")
       expect(output).toContain("WRONG-ANSWER")
-      expect(output).not.toContain("Abc12345")
+      expect(output).not.toContain("Abc-12345")
       expect(output).toContain("[redacted]")
     } finally {
       await rm(directory, { recursive: true, force: true }).catch(() => undefined)

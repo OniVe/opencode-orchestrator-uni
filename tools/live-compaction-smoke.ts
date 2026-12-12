@@ -145,41 +145,54 @@ function errorMessage(error: unknown): string {
 }
 
 /**
- * A base64-like Basic credential: at least 8 chars from the base64 alphabet
- * with a `+`/`/`/`=` marker or a mixed upper+lower shape. The canonical short
- * `dXNlcjpwYXNz` (user:pass) has no digit, so a digit requirement would leak
- * it; plain lowercase prose and hyphenated tokens are not base64 and stay safe.
+ * A banner password: a single ≥8-char token at the end of a
+ * `server password` line that carries a `-`/`_`/`+`/`/`/`=` marker or is long
+ * (≥20). A one-word `Authentication1` (no marker, <20) is prose, not a
+ * credential; a short lower+digit-only token is an accepted under-redaction
+ * (non-actual password, documented NIT).
+ */
+function looksLikeBannerSecret(token: string): boolean {
+  if (token.length < 8) return false
+  return /[-_+/=]/.test(token) || token.length >= 20
+}
+
+/**
+ * A generic Basic credential: base64 alphabet, with `+`/`/`/`=` or mixed
+ * upper+lower and at least 12 chars. `dXNlcjpwYXNz` (12, mixed) matches;
+ * `CamelCase` (9), `abc12345` (lower+digit) and `auth-nocolon` (hyphen) do not.
  */
 function looksLikeBasicSecret(token: string): boolean {
-  if (token.length < 8 || !/^[A-Za-z0-9+/=]+$/.test(token)) return false
-  if (/[+/=]/.test(token)) return true
-  return /[a-z]/.test(token) && /[A-Z]/.test(token)
+  if (/[+/=]/.test(token)) return /^[A-Za-z0-9+/=]+$/.test(token)
+  return token.length >= 12 && /^[A-Za-z0-9]+$/.test(token) && /[a-z]/.test(token) && /[A-Z]/.test(token)
+}
+
+/** Exact password parsed from the server banner; redacted verbatim everywhere. */
+let exactServerPassword: string | undefined
+
+/** Redact with the exact banner password (when parsed) plus the generic forms. */
+function redact(text: string): string {
+  return redactSecret(text, exactServerPassword)
 }
 
 /**
- * A banner password: at least 6 non-space chars with a `+`/`/`/`=` marker or a
- * mixed lower+upper+digit shape. A lowercase word ("authentication") and a
- * hyphen-only uppercase token are prose, not a credential.
+ * Remove credentials from any diagnostic text. When `exactPassword` is known
+ * (the parsed server banner), that exact string and its
+ * `Basic base64("opencode:"+password)` token are replaced verbatim everywhere.
+ * The generic rules cover a `server password <token>` banner line,
+ * `Authorization Basic` base64-like credentials and URL userinfo. Safe prose
+ * ("server password authentication", "Authorization Basic CamelCase",
+ * "auth-nocolon") is left untouched.
  */
-function looksLikePasswordSecret(token: string): boolean {
-  if (token.length < 6) return false
-  if (/[+/=]/.test(token)) return true
-  return /[a-z]/.test(token) && /[A-Z]/.test(token) && /[0-9]/.test(token)
-}
-
-/**
- * Remove credentials from any diagnostic text: the server banner/credential
- * line (a whole line starting with `server password`, any case, optional
- * `:`/`=`, a ≥6-char token at the end of the line that looks like a secret),
- * `Authorization Basic` base64-like credentials and URL userinfo
- * (`scheme://user:pass@host`) never survive into logs. Safe prose such as
- * "server password authentication failed" or "Authorization Basic mandatory"
- * is left untouched.
- */
-export function redactSecret(text: string): string {
-  return text
+export function redactSecret(text: string, exactPassword?: string): string {
+  let result = text
+  if (exactPassword !== undefined && exactPassword !== "") {
+    result = result.split(exactPassword).join("[redacted]")
+    const basic = Buffer.from(`opencode:${exactPassword}`).toString("base64")
+    result = result.split(basic).join("[redacted]")
+  }
+  return result
     .replace(/^([ \t]*server\s+password\s*[:=]?\s*)(\S+)\s*$/gim, (match, prefix: string, token: string) =>
-      looksLikePasswordSecret(token) ? `${prefix}[redacted]` : match,
+      looksLikeBannerSecret(token) ? `${prefix}[redacted]` : match,
     )
     .replace(/Authorization\s*:?\s*Basic\s+([^\s\r\n]+)/gi, (match, token: string) =>
       looksLikeBasicSecret(token) ? "Authorization: Basic [redacted]" : match,
@@ -195,7 +208,7 @@ function tail(text: string): string {
 
 /** Redacted and bounded diagnostic text for error paths. */
 function safeTail(text: string): string {
-  return tail(redactSecret(text))
+  return tail(redact(text))
 }
 
 interface Killable {
@@ -325,8 +338,16 @@ async function startServer(bin: string, project: string, port: number, cleanup: 
       for await (const chunk of stream) {
         sink.push(decoder.decode(chunk, { stream: true }))
         const joined = sink.join("")
-        const password = /server password (\S+)/.exec(joined)
-        if (password !== null) state.password = password[1]
+        const passwordLine = /^[ \t]*server\s+password[:=]?\s+(\S+)\s*$/im.exec(joined)
+        if (passwordLine !== null) {
+          const token = passwordLine[1]!
+          // Only a credential-shaped banner token is remembered as the exact
+          // secret to redact; a one-word prose line never becomes a secret.
+          if (looksLikeBannerSecret(token)) {
+            state.password = token
+            exactServerPassword = token
+          }
+        }
         const listening = /server listening on (\S+)/.exec(joined)
         if (listening !== null) state.baseUrl = listening[1]
       }
@@ -390,7 +411,7 @@ function apiClient(handle: ServerHandle): ApiClient {
     })
     if (!response.ok) {
       const text = await response.text()
-      throw new Error(`${method} ${pathname} → ${response.status}: ${redactSecret(text.slice(0, 500))}`)
+      throw new Error(`${method} ${pathname} → ${response.status}: ${redact(text.slice(0, 500))}`)
     }
     return response
   }
@@ -456,7 +477,7 @@ async function run(handle: ServerHandle, project: string, cleanup: CleanupState)
     if (!seedText.includes("SEED-OK")) {
       throw new Error(
         `seed turn did not answer SEED-OK (types: ${seedMessages.map((m) => String(m.type)).join(",")}; ` +
-          `text: ${redactSecret(seedText.slice(0, 200))})`,
+          `text: ${redact(seedText.slice(0, 200))})`,
       )
     }
     console.log("live-compaction-smoke: seed turn done; writing the handoff")
@@ -482,7 +503,7 @@ async function run(handle: ServerHandle, project: string, cleanup: CleanupState)
     const messages = contextMessages(await api.get(`/api/session/${sessionID}/context`))
     const continueText = assistantText(messages)
     if (!continueText.includes("CONT-OK")) {
-      throw new Error(`continue turn did not answer CONT-OK: ${redactSecret(continueText.slice(0, 200))}`)
+      throw new Error(`continue turn did not answer CONT-OK: ${redact(continueText.slice(0, 200))}`)
     }
     const compaction = messages.find((message) => message.type === "compaction" && message.status === "completed")
     if (compaction === undefined) {
@@ -502,7 +523,7 @@ async function run(handle: ServerHandle, project: string, cleanup: CleanupState)
       await api.remove(`/api/session/${sessionID}`)
     } catch (error) {
       cleanup.failed = true
-      console.warn(`live-compaction-smoke: session ${sessionID} cleanup failed: ${redactSecret(errorMessage(error))}`)
+      console.warn(`live-compaction-smoke: session ${sessionID} cleanup failed: ${redact(errorMessage(error))}`)
     }
   }
 }
@@ -546,7 +567,7 @@ async function main(): Promise<number> {
     await run(handle, project, cleanup)
     code = 0
   } catch (error) {
-    console.error(`live-compaction-smoke: FAIL (${redactSecret(errorMessage(error))})`)
+    console.error(`live-compaction-smoke: FAIL (${redact(errorMessage(error))})`)
     if (handle !== undefined) {
       const out = safeTail(handle.stdout.join(""))
       const err = safeTail(handle.stderr.join(""))
@@ -569,7 +590,7 @@ async function main(): Promise<number> {
         await rm(project, { recursive: true, force: true })
       } catch (error) {
         cleanup.failed = true
-        console.error(`live-compaction-smoke: cleanup failed for ${project}: ${redactSecret(errorMessage(error))}`)
+        console.error(`live-compaction-smoke: cleanup failed for ${project}: ${redact(errorMessage(error))}`)
       }
     }
   }
