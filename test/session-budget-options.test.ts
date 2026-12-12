@@ -36,6 +36,20 @@ describe("session-budget-options", () => {
     expect(parse(undefined).config).toEqual(DEFAULT_CONFIG)
   })
 
+  test("compactionTransfer: valid values pass, an invalid one warns and falls back to handoff", () => {
+    expect(DEFAULT_SESSION_GUARD.compactionTransfer).toBe("handoff")
+    for (const value of ["handoff", "native"] as const) {
+      const { config, warnings } = parse({ sessionGuard: { compactionTransfer: value } })
+      expect(config.session.compactionTransfer).toBe(value)
+      expect(warnings).toEqual([])
+    }
+    const invalid = parse({ sessionGuard: { compactionTransfer: "lossy" } })
+    expect(invalid.config.session.compactionTransfer).toBe("handoff")
+    expect(invalid.warnings).toHaveLength(1)
+    expect(invalid.warnings[0]).toContain("options.sessionGuard.compactionTransfer: expected handoff|native")
+    expect(invalid.warnings[0]).toContain('got "lossy", using handoff')
+  })
+
   test("scope: a valid value passes and the default stays slice", () => {
     const { config, warnings } = parse({ sessionGuard: { scope: "session", hardPromptTokens: 0 } })
     expect(config.session.scope).toBe("session")

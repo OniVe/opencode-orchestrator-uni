@@ -1761,6 +1761,7 @@ export async function registerAuditTools(
         promptTokensSoft: sessionConfig.promptTokensSoft,
         hardPromptTokens: sessionConfig.hardPromptTokens,
         maxCompactions: sessionConfig.maxCompactions,
+        compactionTransfer: sessionConfig.compactionTransfer,
         hardStopMode: hardStop.mode,
         hardStopEnforced: hardStop.enforced,
         scope: sessionConfig.scope,
@@ -1871,7 +1872,8 @@ export async function registerAuditTools(
         description:
           'Canonical call: tools.orch_uni.session_stats({ sessionID: "ses_..." }). ' +
           "Session protocol counters of a session: requests, estimated prompt tokens (last/max/median), budget band, " +
-          "confirmed compactions and compaction attempts, failed compactions, the live compaction source, reminders " +
+          "confirmed compactions (lossy), handoff-backed compactions (`handoffCompactions`, instance-scoped), " +
+          "compaction attempts, failed compactions, the live compaction source, reminders " +
           "injected, tool calls and capped tool outputs (totals and per normalized tool name), chars kept out of " +
           "context (`outputCharsSaved` and the alias `outputCharsSavedEstimate`), whole-output accounting " +
           "(`toolOutputChars`, `toolOutputCharsByTool`, `toolInputCharsByTool`), advisory notes for protected tools " +
@@ -1886,7 +1888,8 @@ export async function registerAuditTools(
           "`persisted`/`instanceCount`/`partial` (stored counters merged across plugin instances), " +
           "`evicted`/`evictedMessages`/`messagesTracked` (bounded in-memory maps; eviction makes the report partial), " +
           "`costPolicyWarnings`, and the configured limits (including `limits.hardPromptTokens`, " +
-          "`limits.scope` (slice|session), `limits.maxCharsPerSession`, `limits.sessionMode`, `limits.advisoryChars`, " +
+          "`limits.scope` (slice|session), `limits.compactionTransfer` (handoff|native), `limits.maxCharsPerSession`, " +
+          "`limits.sessionMode`, `limits.advisoryChars`, " +
           "`limits.costGuard`, `limits.auditBudget`, `limits.autoCompact`, `limits.persistence`, " +
           "`limits.memory` {maxSessions, trackedSessions, evictedSessions, maxMessagesPerSession, maxDeletedSessions, " +
           "deletedSessions}) and toolsPerTurn. `sessionIndex` reports the bounded child index " +

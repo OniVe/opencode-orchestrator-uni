@@ -202,7 +202,11 @@ All options are optional and live on the plugin entry:
 - `model` / `agents` — default and per-agent models in
   `"provider/model[#variant]"` or `{ providerID, model, variant }` form.
 - `sessionGuard` — prompt-budget reminders, the 200k hard-stop note, and the
-  compaction limit. `hardStopMode: "note" | "block" | "handoff"` (default
+  compaction policy. `compactionTransfer: "handoff" | "native"` (default
+  `"handoff"`) writes a fresh handoff/state checkpoint into the compaction
+  summary and continues the same session; without a fresh checkpoint the host
+  compaction stays lossy and `maxCompactions` applies. `hardStopMode: "note" |
+  "block" | "handoff"` (default
   `"note"`) opts into refusing expensive tools after the stop; `autoCompact`
   (default `false`) requests one host compaction at the soft threshold when the
   host exposes `ctx.session.compact`. `scope: "slice" | "session"` (default
@@ -298,7 +302,7 @@ npm run eval -- --cases merge-intervals --gate --allow-stale-provenance --baseli
 npm run eval -- --cases merge-intervals --model empiric=deepseek/deepseek-v4-pro --model invariant=deepseek/deepseek-v4-pro --gate --allow-stale-provenance --baseline eval/baselines/merge-v4pro-2026-12-10.json
 ```
 
-- `npm test` scans only `./test/` and runs **945 tests in 30 files** — 943 pass
+- `npm test` scans only `./test/` and runs **963 tests in 31 files** — 961 pass
   and 2 skip. A bare `bun test` from the root is red by design: it also picks up
   intentionally failing fixtures under `eval/cases/` and drafts under `lab/`;
   use `npm test`.

@@ -204,8 +204,12 @@ hooks, tools и подписки один раз.
 - `locale` — `"ru"` или `"en"`; полные теги вроде `"ru-RU"` принимаются.
 - `model` / `agents` — модель по умолчанию и переопределения по агентам в форме
   `"provider/model[#variant]"` или `{ providerID, model, variant }`.
-- `sessionGuard` — напоминания о бюджете промпта, жёсткий стоп 200k и лимит
-  компакций. `hardStopMode: "note" | "block" | "handoff"` (по умолчанию
+- `sessionGuard` — напоминания о бюджете промпта, жёсткий стоп 200k и политика
+  компакций. `compactionTransfer: "handoff" | "native"` (по умолчанию
+  `"handoff"`) записывает свежий handoff/state в summary компакции и продолжает
+  ту же сессию; без свежего checkpoint host-компакция остаётся lossy и
+  действует `maxCompactions`. `hardStopMode: "note" | "block" | "handoff"`
+  (по умолчанию
   `"note"`) включает отказ дорогим инструментам после стопа; `autoCompact`
   (по умолчанию `false`) просит у хоста одну компакцию на мягком пороге, если
   есть `ctx.session.compact`. `scope: "slice" | "session"` (по умолчанию
@@ -304,7 +308,7 @@ npm run eval -- --cases merge-intervals --gate --allow-stale-provenance --baseli
 npm run eval -- --cases merge-intervals --model empiric=deepseek/deepseek-v4-pro --model invariant=deepseek/deepseek-v4-pro --gate --allow-stale-provenance --baseline eval/baselines/merge-v4pro-2026-12-10.json
 ```
 
-- `npm test` сканирует только `./test/` и насчитывает **945 тестов в 30 файлах** — 943 проходит, 2 пропущены. Голый `bun test` из корня красный по
+- `npm test` сканирует только `./test/` и насчитывает **963 теста в 31 файлах** — 961 проходит, 2 пропущены. Голый `bun test` из корня красный по
   замыслу: он подхватывает и специально падающие фикстуры в `eval/cases/`, и
   черновики в `lab/`; используйте `npm test`.
 - `npm run verify:kit` прогоняет locale parity, release truth, тесты и их

@@ -58,7 +58,7 @@ GENERAL CYCLE:
 7. Outcome: what was done, what confirms it, what remains/was accepted as a risk.
 
 SESSION HYGIENE (the `session-discipline.md` protocol):
-- One slice = one session: prompt ≤150k tokens, ≤1 compaction; at the limit — `/handoff` + commit, a new session. The handoff is `docs/planning/handoff-<YYYY-MM-DD>.md`.
+- One slice = one session: prompt ≤150k tokens, ≤1 **lossy** compaction; the handoff compaction (default) transfers a fresh handoff/state into the summary and does not spend the limit — continue in this same session; a new chat means a new slice or a fallback without a fresh handoff. The handoff is `docs/planning/handoff-<YYYY-MM-DD>.md`.
 - Verification goes to subagents (clean context, 1–2k returned), implementation to one writer; the cheap model by default, the expensive one — decisions and reviews.
 - Batching: ≥3 commands per turn or one script; reads — `read` with `limit`/`offset`, not `cat`; output over 20k chars — to a file; screenshots — as a file, not base64. Metrics — `tools.orch_uni.session_stats`.
 

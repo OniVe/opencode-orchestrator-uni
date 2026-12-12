@@ -1,3 +1,10 @@
+# [0.12.0](https://github.com/OniVe/opencode-orchestrator-uni/compare/v0.11.1...v0.12.0) (2026-12-11)
+
+
+### Features
+
+* **session:** carry a fresh handoff into compaction ([f0fba00](https://github.com/OniVe/opencode-orchestrator-uni/commit/f0fba00dbd98a96458f3990a0b75032f9c16a7de))
+
 ## [0.11.1](https://github.com/OniVe/opencode-orchestrator-uni/compare/v0.11.0...v0.11.1) (2026-12-10)
 
 
