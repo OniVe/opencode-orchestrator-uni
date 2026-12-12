@@ -101,13 +101,28 @@ describe("live-compaction-smoke", () => {
     expect(redacted).toContain("[redacted]")
 
     // A realistic password (43 chars, mixed/digit/hyphen) is remembered as an
-    // exact secret and redacted even outside the banner.
+    // exact secret and redacted even outside the banner; the generic rules run
+    // alongside it, so a second banner/Basic credential is still redacted while
+    // safe prose stays intact.
     const exact = "A1b2C3d4E5f6G7h8-I9j0K2l3M4n5O6p7_Q8r9S0t1U2v3"
     const exactBasic = Buffer.from(`opencode:${exact}`).toString("base64")
-    const exactRedacted = redactSecret(`server password ${exact}\ntail repeats ${exact}\nBasic ${exactBasic}`, exact)
+    const exactText = [
+      `server password ${exact}`,
+      `Basic ${exactBasic}`,
+      "server password Abc-12345",
+      "Authorization Basic dXNlcjpwYXNz",
+      "https://user:url-secret3@example.com/x",
+      "server password authentication-failed",
+      "Authorization Basic CamelCaseLong",
+    ].join("\n")
+    const exactRedacted = redactSecret(exactText, exact)
     expect(exactRedacted).not.toContain(exact)
     expect(exactRedacted).not.toContain(exactBasic)
-    expect(exactRedacted).toContain("[redacted]")
+    expect(exactRedacted).not.toContain("Abc-12345")
+    expect(exactRedacted).not.toContain("dXNlcjpwYXNz")
+    expect(exactRedacted).not.toContain("url-secret3")
+    expect(exactRedacted).toContain("server password authentication-failed")
+    expect(exactRedacted).toContain("Authorization Basic CamelCaseLong")
 
     // Safe prose is not a credential: lowercase/hyphenated words, one-word
     // tokens with a digit but no marker, short CamelCase and non-colon base64
@@ -239,6 +254,20 @@ describe("live-compaction-smoke", () => {
           env: {
             OPENCODE_SERVER_PASSWORD: "Env-Secret1",
             FAKE_NO_BANNER: "1",
+            FAKE_REQUIRE_AUTH: "1",
+            FAKE_AUTH_PASSWORD: "Env-Secret1",
+          },
+        },
+        {
+          name: "prose after the real banner",
+          env: { FAKE_PROSE_AFTER: "1", FAKE_REQUIRE_AUTH: "1" },
+        },
+        {
+          name: "env password wins over prose-only",
+          env: {
+            OPENCODE_SERVER_PASSWORD: "Env-Secret1",
+            FAKE_NO_BANNER: "1",
+            FAKE_PROSE_ONLY: "1",
             FAKE_REQUIRE_AUTH: "1",
             FAKE_AUTH_PASSWORD: "Env-Secret1",
           },

@@ -187,11 +187,10 @@ function redact(text: string): string {
 /**
  * Remove credentials from any diagnostic text. When `exactPassword` is known
  * (env or the parsed banner), that exact string and its
- * `Basic base64("opencode:"+password)` token are replaced verbatim everywhere;
- * the generic heuristics are skipped so that safe prose is never over-redacted.
- * Without an exact secret the generic rules cover a `server password <token>`
- * banner line and `Authorization Basic` base64 credentials whose decoded
- * bytes contain `:`. URL userinfo is always redacted.
+ * `Basic base64("opencode:"+password)` token are replaced verbatim everywhere.
+ * The generic heuristics then run **always**, so a second banner/Basic
+ * credential in the same log is still redacted; they are narrow enough to keep
+ * safe prose intact. URL userinfo is always redacted.
  */
 export function redactSecret(text: string, exactPassword?: string): string {
   let result = text
@@ -199,16 +198,15 @@ export function redactSecret(text: string, exactPassword?: string): string {
     result = result.split(exactPassword).join("[redacted]")
     const basic = Buffer.from(`opencode:${exactPassword}`).toString("base64")
     result = result.split(basic).join("[redacted]")
-  } else {
-    result = result
-      .replace(/^([ \t]*server\s+password\s*[:=]?\s*)(\S+)\s*$/gim, (match, prefix: string, token: string) =>
-        looksLikeBannerSecret(token) ? `${prefix}[redacted]` : match,
-      )
-      .replace(/Authorization\s*:?\s*Basic\s+([^\s\r\n]+)/gi, (match, token: string) =>
-        looksLikeBasicSecret(token) ? "Authorization: Basic [redacted]" : match,
-      )
   }
-  return result.replace(/([a-z][a-z0-9+.-]*:\/\/)[^\s/@:]+:[^\s/@]*@/gi, "$1[redacted]@")
+  return result
+    .replace(/^([ \t]*server\s+password\s*[:=]?\s*)(\S+)\s*$/gim, (match, prefix: string, token: string) =>
+      looksLikeBannerSecret(token) ? `${prefix}[redacted]` : match,
+    )
+    .replace(/Authorization\s*:?\s*Basic\s+([^\s\r\n]+)/gi, (match, token: string) =>
+      looksLikeBasicSecret(token) ? "Authorization: Basic [redacted]" : match,
+    )
+    .replace(/([a-z][a-z0-9+.-]*:\/\/)[^\s/@:]+:[^\s/@]*@/gi, "$1[redacted]@")
 }
 
 function tail(text: string): string {
@@ -333,8 +331,17 @@ async function startServer(bin: string, project: string, port: number, cleanup: 
   const stdout: string[] = []
   const stderr: string[] = []
   // The host may honor OPENCODE_SERVER_PASSWORD and not print the banner at
-  // all; the env value is then the only source of the exact secret.
+  // all; the env value is then the fallback exact secret.
   const envPassword = process.env.OPENCODE_SERVER_PASSWORD?.trim()
+  const bannerCandidates: string[] = []
+  // Deterministic choice: the last banner candidate carrying a digit wins;
+  // with no digit candidate the env password (if set) wins; otherwise the last
+  // candidate is used. This keeps a prose-only line from overriding the real
+  // banner, while a host with no banner still authenticates via env.
+  const choosePassword = (): string | undefined => {
+    const withDigit = bannerCandidates.filter((candidate) => /[0-9]/.test(candidate))
+    return withDigit.at(-1) ?? (envPassword !== undefined && envPassword !== "" ? envPassword : bannerCandidates.at(-1))
+  }
   const state = {
     password: envPassword !== undefined && envPassword !== "" ? envPassword : (undefined as string | undefined),
     baseUrl: undefined as string | undefined,
@@ -352,20 +359,24 @@ async function startServer(bin: string, project: string, port: number, cleanup: 
   })
   const pump = async (stream: ReadableStream<Uint8Array>, sink: string[]): Promise<void> => {
     const decoder = new TextDecoder()
+    let seen = 0
     try {
       for await (const chunk of stream) {
         sink.push(decoder.decode(chunk, { stream: true }))
         const joined = sink.join("")
-        // Any banner-shaped line is a password candidate (no shape filter): the
-        // host prints the real 43-char token, tests use short plain ones, and a
-        // prose line before the real banner must be superseded by the last one.
         if (!passwordCaptureFrozen) {
+          // Collect every banner-shaped line (token any length); the effective
+          // password is chosen deterministically by `choosePassword`.
           const matches = [...joined.matchAll(/^[ \t]*server\s+password[:=]?\s+(\S+)\s*$/gim)]
-          const last = matches.at(-1)
-          const token = last?.[1]
-          if (token !== undefined) {
-            state.password = token
-            exactServerPassword = token
+          for (let index = seen; index < matches.length; index += 1) {
+            const token = matches[index]?.[1]
+            if (token !== undefined) bannerCandidates.push(token)
+          }
+          seen = matches.length
+          const effective = choosePassword()
+          if (effective !== undefined) {
+            state.password = effective
+            exactServerPassword = effective
           }
         }
         const listening = /server listening on (\S+)/.exec(joined)
@@ -411,8 +422,13 @@ async function startServer(bin: string, project: string, port: number, cleanup: 
     if (!(await stopProcess(proc))) cleanup.failed = true
     throw new Error(`server listened on ${state.baseUrl}, expected the reserved port ${port}`)
   }
-  // The start succeeded: freeze the captured password so unrelated log lines
-  // after startup cannot redefine the exact secret.
+  // The start succeeded: freeze the deterministic choice so unrelated log
+  // lines after startup cannot redefine the exact secret.
+  const finalPassword = choosePassword()
+  if (finalPassword !== undefined) {
+    state.password = finalPassword
+    exactServerPassword = finalPassword
+  }
   passwordCaptureFrozen = true
   return { proc, baseUrl: state.baseUrl, password: state.password, stdout, stderr }
 }

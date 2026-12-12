@@ -24,6 +24,9 @@ const noBanner = process.env.FAKE_NO_BANNER === "1"
 const requireAuth = process.env.FAKE_REQUIRE_AUTH === "1"
 const authPassword = process.env.FAKE_AUTH_PASSWORD ?? bannerPassword
 const proseBefore = process.env.FAKE_PROSE_BEFORE === "1"
+const proseAfter = process.env.FAKE_PROSE_AFTER === "1"
+const proseOnly = process.env.FAKE_PROSE_ONLY === "1"
+const prose = "server password authentication-failed"
 const expectedAuth = `Basic ${Buffer.from(`opencode:${authPassword}`).toString("base64")}`
 const sessionID = "ses_fake"
 const prompts: string[] = []
@@ -111,5 +114,6 @@ const server = Bun.serve({
 
 if (process.env.FAKE_PID_FILE) await Bun.write(process.env.FAKE_PID_FILE, String(process.pid))
 console.log(`server listening on http://127.0.0.1:${server.port}`)
-if (proseBefore) console.log("server password authentication-failed")
-if (!noBanner) console.log(`server password ${bannerPassword}`)
+if (proseBefore) console.log(prose)
+if (!noBanner && !proseOnly) console.log(`server password ${bannerPassword}`)
+if (proseOnly || proseAfter) console.log(prose)
