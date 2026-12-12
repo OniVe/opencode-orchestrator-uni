@@ -223,7 +223,14 @@ function safeTail(text: string): string {
 interface Killable {
   readonly pid?: number
   readonly exitCode: number | null
+  /** Set instead of `exitCode` when the process was terminated by a signal (Linux/Windows Bun). */
+  readonly signalCode?: string | number | null
   kill: (signal?: NodeJS.Signals) => void
+}
+
+/** A process is gone when either the exit code or the terminating signal is set. */
+function hasExited(proc: Killable): boolean {
+  return proc.exitCode !== null || (proc.signalCode ?? null) !== null
 }
 
 /** Absolute taskkill path: a PATH shim must never decide whether the tree dies. */
@@ -284,21 +291,25 @@ function killTree(proc: Killable, hard = false): boolean {
 export async function stopProcess(proc: Killable): Promise<boolean> {
   // A process that already exited needs no kill: taskkill on a reaped PID would
   // fail and turn a clean shutdown into a false cleanup failure (exit 3).
-  if (proc.exitCode !== null) return true
+  // A signal-terminated process has `signalCode` set and `exitCode === null`
+  // (Linux), so both markers must count as "already gone".
+  if (hasExited(proc)) return true
   let treeKilled = killTree(proc, false)
   const waitExit = async (timeoutMs: number): Promise<boolean> => {
     const deadline = Date.now() + timeoutMs
-    while (proc.exitCode === null && Date.now() < deadline) {
+    while (!hasExited(proc) && Date.now() < deadline) {
       await new Promise((resolve) => setTimeout(resolve, 25))
     }
-    return proc.exitCode !== null
+    return hasExited(proc)
   }
   const timeout = stopTimeoutMs()
-  if (await waitExit(timeout)) return true
+  // A confirmed tree kill (taskkill/group) or a natural exit (`exitCode`) is
+  // success. A signal-only termination after a failed tree kill is not proof
+  // of the tree: the direct `proc.kill()` may leave children behind, so it
+  // stays an honest cleanup failure (exit 3).
+  if (await waitExit(timeout)) return treeKilled || proc.exitCode !== null
   treeKilled = killTree(proc, true) || treeKilled
-  // The root exiting during the kill (or a taskkill that succeeded) is enough:
-  // a tricky taskkill rc must not turn a gone root into a cleanup failure.
-  if (await waitExit(timeout)) return true
+  if (await waitExit(timeout)) return treeKilled || proc.exitCode !== null
   return treeKilled
 }
 
@@ -393,7 +404,7 @@ async function startServer(bin: string, project: string, port: number, cleanup: 
     // Fail fast when the server exits (port race, broken binary) instead of
     // waiting for the full start timeout.
     await waitFor(
-      () => (state.password !== undefined && state.baseUrl !== undefined) || proc.exitCode !== null,
+      () => (state.password !== undefined && state.baseUrl !== undefined) || hasExited(proc),
       startTimeoutMs(),
       "server banner and listening URL",
     )
@@ -402,14 +413,18 @@ async function startServer(bin: string, project: string, port: number, cleanup: 
       cleanup.failed = true
       console.error("live-compaction-smoke: server process cleanup failed after a start error")
     }
-    throw new Error(`${errorMessage(error)}; exit=${proc.exitCode ?? "?"}\n${safeTail(stderr.join(""))}`)
+    throw new Error(
+      `${errorMessage(error)}; exit=${proc.exitCode ?? proc.signalCode ?? "?"}\n${safeTail(stderr.join(""))}`,
+    )
   }
   if (state.password === undefined || state.baseUrl === undefined) {
     if (!(await stopProcess(proc))) {
       cleanup.failed = true
       console.error("live-compaction-smoke: server process cleanup failed before listening")
     }
-    throw new Error(`server exited before listening (exit=${proc.exitCode ?? "?"})\n${safeTail(stderr.join(""))}`)
+    throw new Error(
+      `server exited before listening (exit=${proc.exitCode ?? proc.signalCode ?? "?"})\n${safeTail(stderr.join(""))}`,
+    )
   }
   let parsed: URL
   try {
