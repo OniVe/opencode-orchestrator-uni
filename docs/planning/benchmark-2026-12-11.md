@@ -1,6 +1,6 @@
 # W9b benchmark — kit vs single agent (2026-12-11)
 
-**Итог:** на 16 задачах (8 defect + 8 clean) с `deepseek/deepseek-flash` kit даёт **+11.8 п.п. recall** (95% CI 2.8–21.5) при **6.11× стоимости** и ~4× времени; FP в пределах порога. На `deepseek/deepseek-v4-pro` точечная оценка +18.8 п.п., но 95% CI включает 0 (n=4) — **не подтверждено**. Вывод: **условное преимущество в recall на этом наборе**, не общее превосходство; рекомендация D1 — личный/нишевый kit.
+**Итог:** на 16 задачах (8 defect + 8 clean) с `deepseek/deepseek-flash` kit даёт **+11.8 п.п. recall** (95% CI 2.8–21.5) при **6.11× стоимости** и median **5.9×** времени (p90 10.5×, max 13.8×); FP в пределах порога. На `deepseek/deepseek-v4-pro` точечная оценка +18.8 п.п., но 95% CI включает 0 (n=4) — **не подтверждено**. Вывод: **условное преимущество в recall на этом наборе**, не общее превосходство; рекомендация D1 — личный/нишевый kit.
 
 - Prereg: `docs/planning/w9b-prereg-2026-12-11.md`, FROZEN, SHA256 `b20a80493b0145405ed34edc9cd5265ed2c6ac320c2628145b58326a4ed6459c` (commit `22a8c8f`).
 - Harness: `eval/w9b.ts` v2 + FP (`cdc8ff5`), analyzer (`def2553`, `0490ab0`), run-id isolation (`6fe76a0`, `e1076c2`), split roles (`076144c`).
@@ -22,6 +22,7 @@
 - v4-pro: 6 задач ×2, `parse-duration` 1, `retry-budget` 1.
 - Отклонённые данные: `Temp/opencode/w9b-rejected-20261211` (коллизия каталогов), `w9b-rejected-partial-20261211` (частичные/упавшие) — в анализ не входят.
 - Наблюдаемый расход по comparison-файлам: **$4.92**; упавшие попытки не учтены полностью, оценочно ~$6.
+- Raw-manifest: `docs/planning/benchmark-2026-12-11-raw-manifest.json` (39 файлов, sha256/теги/commit; raw остаётся локально/gitignored).
 - Операционные отклонения (не меняют метрики/пороги):
   - 4-воркерная конкурентность давала коллизии/сбои `opencode`; финальный прогон — 2 воркера.
   - 3 повтора для части задач выполнены как 3 независимых 1-repeat вызова (`--allow-duplicate-repeats`); 1-repeat вызов = 3 запуска и стабилен.
@@ -59,7 +60,7 @@ H0 (изоляция): pass для обеих моделей.
 | safe-join | нет | 3 | 1.00 | 1.00 | 0.00 | — | — | 0.0415 | 0.0075 |
 | safe-join-clean | да | 3 | — | — | — | **2** | **1** | 0.0512 | 0.0103 |
 
-Kit recall по defect-задачам: mean **0.9925**; baseline **0.875**; на 5 из 8 задач baseline уже 1.00 (потолок).
+Kit recall по defect-задачам: mean **0.9929**; baseline **0.875**; на 4 из 8 задач baseline уже 1.00 (`bounded-cache`, `merge-intervals`, `retry-budget`, `safe-join`), нулевых Δ — 4 (потолок).
 
 ## v4-pro — per-task
 
@@ -76,13 +77,13 @@ Kit recall по defect-задачам: mean **0.9925**; baseline **0.875**; на
 
 ## Интерпретация
 
-1. **H1 (flash) — pass по prereg-правилу, но доказательство ограниченное.** Δ recall +11.8 п.п., CI [2.8; 21.5] не включает 0; effect size +0.80. Однако Wilcoxon p=0.125: при n=8 и 5 задачах с Δ=0 (потолок) ранговый тест слаб. Правило prereg было CI-based, поэтому формально pass; интерпретировать как **указание**, не как доказательство.
-2. **H2 — pass.** Overhead 6.11× (порог 10×). Kit дорог: ~$0.05 против ~$0.008 на задачу; время ~4×.
+1. **H1 (flash) — pass по prereg-правилу, но доказательство ограниченное.** Δ recall +11.8 п.п., CI [2.8; 21.5] не включает 0; effect size +0.80. Однако Wilcoxon p=0.125: при n=8 и 4 задачах с Δ=0 (потолок) ранговый тест слаб. Правило prereg было CI-based, поэтому формально pass; интерпретировать как **указание**, не как доказательство.
+2. **H2 — pass.** Overhead 6.11× (порог 10×). Kit дорог: ~$0.05 против ~$0.008 на задачу; время median **5.88×**, p90 **10.46×**, max **13.83×**.
 3. **H3 — pass.** FP kit 0.25 MAJOR на clean-задачу против 0.13 у baseline (allowed 0.63). Единственный случай — `safe-join-clean` (2 против 1); остальные clean — 0/0. Шум низкий.
-4. **H4 — стабильность умеренная.** Flash Δ recall IQR 0.25, range 0–0.50; часть разброса — разные задачи, не повторы. Задачи с 1 сэмплом не дают оценки разброса.
+4. **H4 — sample-level spread, не repeat stability.** Flash Δ recall IQR 0.25, range 0–0.50 по сэмплам разных задач; это не разброс между повторами одной задачи. Задачи с 1 сэмплом не дают оценки разброса. Формулировка prereg «разброс между повторами» реализована лишь частично — зафиксировано как ограничение.
 5. **v4-pro — H1 fail.** Точечная оценка +18.8 п.п. больше, чем у flash, но n=4, CI [0; 37.5] включает 0; Wilcoxon p=0.5. Это не подтверждение, а сигнал в ту же сторону.
 6. **Где kit выигрывает:** `csv-split-line` (+0.33), `normalize-tags` (+0.33), `parse-duration` (+0.11), `event-journal` (+0.17). На `bounded-cache`, `merge-intervals`, `retry-budget`, `safe-join` baseline уже 1.00 — ceiling effect; kit не может показать преимущество.
-7. **Цена vs польза:** kit покупает ~12 п.п. recall за ~6× стоимости и ~4× времени. Для high-stakes аудита, где пропущенный дефект дороже токенов, это может быть оправдано; для рутинного кода — вряд ли.
+7. **Цена vs польза:** kit покупает ~12 п.п. recall за ~6× стоимости и median ~5.9× времени (p90 10.5×). Для high-stakes аудита, где пропущенный дефект дороже токенов, это может быть оправдано; для рутинного кода — вряд ли.
 
 ## Ограничения
 
@@ -93,6 +94,16 @@ Kit recall по defect-задачам: mean **0.9925**; baseline **0.875**; на
 - 2-воркерная конкурентность и 1-repeat fallback; latency под нагрузкой, cost/recall не затронуты.
 - Модели/провайдер могли дрейфовать между прогонами; temperature/seed не зафиксированы контрактом.
 - Baseline силён (mean recall 0.875); ceiling effect сжимает измеримую дельту. На более трудных задачах дельта может быть больше — или исчезнуть.
+- **H1 sensitivity:** canonical `--allow-duplicate-repeats` даёт Δ 0.1177, H1 pass; default dedup даёт Δ 0.0833, CI [0; 0.1667], H1 fail. Leave-one-out: удаление `csv-split-line` или `normalize-tags` даёт Δ 0.0869 → fail. H1 pass условен и хрупок.
+- **Mixed harness:** 11 из 39 comparison.json сняты до split-roles (`75028c0`), 28 — после (`ba6242f`); ни одна задача не смешана между ревизиями, но process-isolation evidence неоднороден.
+- **Raw:** 39 comparison.json gitignored; committed manifest фиксирует sha256/теги, но fresh clone не воспроизводит анализ без локальных raw. Это принятый coverage gap.
+- **Per-invocation лимиты:** confirm2 шёл с $0.2/$0.3 вместо prereg $0.35/$0.55; `budgetExceeded=0`, на метрики не повлияло.
+
+## Аудит PR #10
+
+- Приёмка нашла 3 MAJOR, подтверждённых противоположной ролью: ambient `OPENCODE_CONFIG*` ломал изоляцию baseline; run-id коллизии после 40-char slice; kit validity игнорировал timeout/exit. Подробности: `reports/summary-pr10-w9b.md`.
+- Числа этого отчёта пересчитаны независимо и совпали; MAJOR относятся к harness, не к метрикам.
+- Фиксы и re-audit — в PR #10; мерж только после ready обеих ролей и ворот.
 
 ## Решение D1 (рекомендация)
 
@@ -110,7 +121,10 @@ sha256sum docs/planning/w9b-prereg-2026-12-11.md   # b20a8049…6459c
 # анализ всех confirmatory comparison.json
 bun eval/w9b-analyze.ts --tag-prefix w9b-confirm --allow-duplicate-repeats
 # raw: eval/results/w9b-*w9b-confirm*/comparison.json (gitignored)
+# набор и sha256: docs/planning/benchmark-2026-12-11-raw-manifest.json
 ```
+
+Fresh clone не воспроизводит анализ без локальных raw; manifest фиксирует набор и хэши, но не сами данные. Это известное ограничение (coverage gap), принятое для PR.
 
 - `analysis.json` / `analysis.md`: `eval/results/w9b-analysis-<ts>/` (копия JSON — `docs/planning/benchmark-2026-12-11-analysis.json`).
 - Rejected: `Temp/opencode/w9b-rejected-*` (не входят в анализ).
