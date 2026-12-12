@@ -1,6 +1,6 @@
 {
   "schema": "w9b-raw-manifest/v1",
-  "generatedAt": "2026-12-12T10:36:30.035Z",
+  "generatedAt": "2026-12-12T13:44:02.700Z",
   "analyzerCommand": "bun eval/w9b-analyze.ts --tag-prefix w9b-confirm --allow-duplicate-repeats",
   "files": [
     {
@@ -69,19 +69,6 @@
       "budgetExceeded": false
     },
     {
-      "path": "eval/results/w9b-20261211-144425-w9b-confirm-flash-safe-join-clean/comparison.json",
-      "sha256": "bc8ea3722ba8c4777ea4c2a4e5612db0b6104cee3d6f3e9fc9a494561166f800",
-      "bytes": 21585,
-      "tag": "w9b-confirm-flash-safe-join-clean",
-      "model": "deepseek/deepseek-flash",
-      "cases": ["safe-join-clean"],
-      "repeats": 3,
-      "commit": "75028c0f9877e52a599a5aa6eac26bfc89b3ad56",
-      "spentUsd": 0.1845,
-      "rows": 3,
-      "budgetExceeded": false
-    },
-    {
       "path": "eval/results/w9b-20261211-144917-w9b-confirm-flash-csv-split-line-clean/comparison.json",
       "sha256": "ee332bfcd9a9d177b6c1bb6a4db2810927e90190cd142ac78bd9f79a7cdaba7a",
       "bytes": 12696,
@@ -104,19 +91,6 @@
       "repeats": 3,
       "commit": "75028c0f9877e52a599a5aa6eac26bfc89b3ad56",
       "spentUsd": 0.2381,
-      "rows": 3,
-      "budgetExceeded": false
-    },
-    {
-      "path": "eval/results/w9b-20261211-151618-w9b-confirm-flash-parse-duration-clean/comparison.json",
-      "sha256": "7154d915e4a03ccc7c8edf50f3927901fc7b6fabfe725837395b058f0a625f1b",
-      "bytes": 13433,
-      "tag": "w9b-confirm-flash-parse-duration-clean",
-      "model": "deepseek/deepseek-flash",
-      "cases": ["parse-duration-clean"],
-      "repeats": 3,
-      "commit": "75028c0f9877e52a599a5aa6eac26bfc89b3ad56",
-      "spentUsd": 0.2068,
       "rows": 3,
       "budgetExceeded": false
     },
@@ -260,19 +234,6 @@
       "repeats": 1,
       "commit": "ba6242f4cb07c711aecec899cd6f0c5bc6a13487",
       "spentUsd": 0.0517,
-      "rows": 1,
-      "budgetExceeded": false
-    },
-    {
-      "path": "eval/results/w9b-20261211-185236-w9b-confirm2-flash-event-journal-clean-s/comparison.json",
-      "sha256": "e43c0ca142fe306dc695a8b0ea9c1b2b91dea0947bea5e47a9ed1d4444ac43c5",
-      "bytes": 7230,
-      "tag": "w9b-confirm2-flash-event-journal-clean-s3",
-      "model": "deepseek/deepseek-flash",
-      "cases": ["event-journal-clean"],
-      "repeats": 1,
-      "commit": "ba6242f4cb07c711aecec899cd6f0c5bc6a13487",
-      "spentUsd": 0.0772,
       "rows": 1,
       "budgetExceeded": false
     },
@@ -433,32 +394,6 @@
       "budgetExceeded": false
     },
     {
-      "path": "eval/results/w9b-20261211-200503-w9b-confirm2-v4pro-event-journal-clean-s/comparison.json",
-      "sha256": "f272f3344634d3627e350bc0316b4ebb375cbefd96ce87bdd1235ff2503c34bf",
-      "bytes": 8442,
-      "tag": "w9b-confirm2-v4pro-event-journal-clean-s1",
-      "model": "deepseek/deepseek-v4-pro",
-      "cases": ["event-journal-clean"],
-      "repeats": 1,
-      "commit": "ba6242f4cb07c711aecec899cd6f0c5bc6a13487",
-      "spentUsd": 0.2091,
-      "rows": 1,
-      "budgetExceeded": false
-    },
-    {
-      "path": "eval/results/w9b-20261211-201656-w9b-confirm2-v4pro-event-journal-clean-s/comparison.json",
-      "sha256": "f244f3a9cf150f1f267213d22dbdf2249ef093f5eca84321c2689bd1ce7c711f",
-      "bytes": 7965,
-      "tag": "w9b-confirm2-v4pro-event-journal-clean-s2",
-      "model": "deepseek/deepseek-v4-pro",
-      "cases": ["event-journal-clean"],
-      "repeats": 1,
-      "commit": "ba6242f4cb07c711aecec899cd6f0c5bc6a13487",
-      "spentUsd": 0.2012,
-      "rows": 1,
-      "budgetExceeded": false
-    },
-    {
       "path": "eval/results/w9b-20261211-203118-w9b-confirm2-flash-merge-intervals-retry/comparison.json",
       "sha256": "bd046f90f4af1abe84eb0cec6f3a1d69578ab45a76a5d6111f6fd086abf0c602",
       "bytes": 11733,
@@ -468,32 +403,6 @@
       "repeats": 1,
       "commit": "ba6242f4cb07c711aecec899cd6f0c5bc6a13487",
       "spentUsd": 0.0634,
-      "rows": 1,
-      "budgetExceeded": false
-    },
-    {
-      "path": "eval/results/w9b-20261211-204101-w9b-confirm2-flash-event-journal-clean-r/comparison.json",
-      "sha256": "d2c57c325d5f69e61791e9114ddc0d19a1b9f8ff75858057966d32ecd6e603f1",
-      "bytes": 7218,
-      "tag": "w9b-confirm2-flash-event-journal-clean-retry1",
-      "model": "deepseek/deepseek-flash",
-      "cases": ["event-journal-clean"],
-      "repeats": 1,
-      "commit": "ba6242f4cb07c711aecec899cd6f0c5bc6a13487",
-      "spentUsd": 0.0644,
-      "rows": 1,
-      "budgetExceeded": false
-    },
-    {
-      "path": "eval/results/w9b-20261211-204748-w9b-confirm2-flash-event-journal-clean-r/comparison.json",
-      "sha256": "1dbd051d6670c74fac692c688eb10ad343bd5dd5c5f1e53354fbfe8d506eb9fc",
-      "bytes": 7197,
-      "tag": "w9b-confirm2-flash-event-journal-clean-retry2",
-      "model": "deepseek/deepseek-flash",
-      "cases": ["event-journal-clean"],
-      "repeats": 1,
-      "commit": "ba6242f4cb07c711aecec899cd6f0c5bc6a13487",
-      "spentUsd": 0.0878,
       "rows": 1,
       "budgetExceeded": false
     },
@@ -508,6 +417,58 @@
       "commit": "ba6242f4cb07c711aecec899cd6f0c5bc6a13487",
       "spentUsd": 0.1449,
       "rows": 1,
+      "budgetExceeded": false
+    },
+    {
+      "path": "eval/results/w9b-20261212-202943-w9b-confirm4-flash-safe-join-clean/comparison.json",
+      "sha256": "d72a6fd743c6987d208070fd9eb7cee802bb63c700d807e2d95cee1be9159845",
+      "bytes": 15221,
+      "tag": "w9b-confirm4-flash-safe-join-clean",
+      "model": "deepseek/deepseek-flash",
+      "cases": ["safe-join-clean"],
+      "repeats": 3,
+      "commit": "0a9d00e06eea67032a1139cb44d218be3f02da73",
+      "spentUsd": 0.212,
+      "rows": 3,
+      "budgetExceeded": false
+    },
+    {
+      "path": "eval/results/w9b-20261212-202943-w9b-confirm4-v4pro-event-journal-clean/comparison.json",
+      "sha256": "b7bf56bb21c68711ef08beb4c96057781af623d8adc19a1101695be2d3d734a6",
+      "bytes": 12657,
+      "tag": "w9b-confirm4-v4pro-event-journal-clean",
+      "model": "deepseek/deepseek-v4-pro",
+      "cases": ["event-journal-clean"],
+      "repeats": 2,
+      "commit": "0a9d00e06eea67032a1139cb44d218be3f02da73",
+      "spentUsd": 0.4231,
+      "rows": 2,
+      "budgetExceeded": false
+    },
+    {
+      "path": "eval/results/w9b-20261212-205239-w9b-confirm4-flash-parse-duration-clean/comparison.json",
+      "sha256": "a96650db8572da5c3a08c3158f8a30992b52193922a8e4935819773d2db82535",
+      "bytes": 15416,
+      "tag": "w9b-confirm4-flash-parse-duration-clean",
+      "model": "deepseek/deepseek-flash",
+      "cases": ["parse-duration-clean"],
+      "repeats": 3,
+      "commit": "0a9d00e06eea67032a1139cb44d218be3f02da73",
+      "spentUsd": 0.2274,
+      "rows": 3,
+      "budgetExceeded": false
+    },
+    {
+      "path": "eval/results/w9b-20261212-212108-w9b-confirm4-flash-event-journal-clean/comparison.json",
+      "sha256": "76f295490a98d3fcb4d57ea535f14ec686c074c809b42ea92e1caa8a8448e499",
+      "bytes": 15387,
+      "tag": "w9b-confirm4-flash-event-journal-clean",
+      "model": "deepseek/deepseek-flash",
+      "cases": ["event-journal-clean"],
+      "repeats": 3,
+      "commit": "0a9d00e06eea67032a1139cb44d218be3f02da73",
+      "spentUsd": 0.2487,
+      "rows": 3,
       "budgetExceeded": false
     }
   ]
