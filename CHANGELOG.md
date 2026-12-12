@@ -1,3 +1,31 @@
+# [0.13.0](https://github.com/OniVe/opencode-orchestrator-uni/compare/v0.12.1...v0.13.0) (2026-12-12)
+
+
+### Bug Fixes
+
+* **eval:** align parse-duration and event-journal clean twins with specs ([9808054](https://github.com/OniVe/opencode-orchestrator-uni/commit/9808054da0b8e9325016c513715cececa200e60d))
+* **eval:** clamp root parent segments in safe-join-clean ([0a9d00e](https://github.com/OniVe/opencode-orchestrator-uni/commit/0a9d00e06eea67032a1139cb44d218be3f02da73))
+* **eval:** drop defect-key references from new clean case READMEs ([2cea4e2](https://github.com/OniVe/opencode-orchestrator-uni/commit/2cea4e20ab65490d449884133b529fc9d59ee418))
+* **eval:** harden W9b isolation, run identity and validity ([9cf892f](https://github.com/OniVe/opencode-orchestrator-uni/commit/9cf892f702547d272ce95083de4fb22ae593f3fa))
+* **eval:** isolate run directories per tag ([6fe76a0](https://github.com/OniVe/opencode-orchestrator-uni/commit/6fe76a09fbdf746e9329ee510016ac637154d8cc))
+* **eval:** isolate W9b wrapper directories per tag ([e1076c2](https://github.com/OniVe/opencode-orchestrator-uni/commit/e1076c22c8755ff46aafdd8aa934c2307b8d2c03))
+* **eval:** keep backslashes in safe-join-clean root literal ([2584812](https://github.com/OniVe/opencode-orchestrator-uni/commit/2584812f5852f1575287c45afe8a372489af426e))
+* **eval:** keep event-journal append line-safe after torn tails ([71929d5](https://github.com/OniVe/opencode-orchestrator-uni/commit/71929d5d8eb038cc33f6b068681ff87a8fa6e5cd))
+* **eval:** make safe-join-clean reject leading parent traversal ([b7c488c](https://github.com/OniVe/opencode-orchestrator-uni/commit/b7c488c4b34cdc534e41f062423464c4a8024185))
+* **eval:** match analyzer tag prefix inside run directories ([bb4c6f5](https://github.com/OniVe/opencode-orchestrator-uni/commit/bb4c6f5d171b2df04c289a3c52435104f3dae879))
+* **eval:** measure false positives on clean W9b cases ([cdc8ff5](https://github.com/OniVe/opencode-orchestrator-uni/commit/cdc8ff5f8a606cb0d7c376c9876a203010a95eae))
+* **eval:** remove defect-key references from clean case READMEs ([f3a1210](https://github.com/OniVe/opencode-orchestrator-uni/commit/f3a1210d1f08689a25faa0ebb1313f9be339ec3c))
+* **eval:** run W9b kit roles in separate processes ([076144c](https://github.com/OniVe/opencode-orchestrator-uni/commit/076144c488050bd1809fb2b5e5f31f910f6c56d2))
+
+
+### Features
+
+* **eval:** add clean twins for W9b false-positive checks ([55ac353](https://github.com/OniVe/opencode-orchestrator-uni/commit/55ac353c1dc564bd1cfab588d2e4dd3059c40851))
+* **eval:** add W9b baseline benchmark runner ([e8a03ea](https://github.com/OniVe/opencode-orchestrator-uni/commit/e8a03eac88b9081251fdc59d7a865506fb8008cb))
+* **eval:** add W9b paired analysis ([def2553](https://github.com/OniVe/opencode-orchestrator-uni/commit/def25532dadb982f6cfd984e475d5f48dcf7329d))
+* **eval:** add W9b path/state/concurrency/journal cases ([161ea65](https://github.com/OniVe/opencode-orchestrator-uni/commit/161ea650edc55833a188e826d77cfdb3ec98be45))
+* **eval:** allow duplicate repeat samples in W9b analysis ([0490ab0](https://github.com/OniVe/opencode-orchestrator-uni/commit/0490ab0c6f8404ffc6f4fe2f72d037cf45f9bfba))
+
 ## [0.12.1](https://github.com/OniVe/opencode-orchestrator-uni/compare/v0.12.0...v0.12.1) (2026-12-12)
 
 
