@@ -2,7 +2,7 @@ import { afterEach, describe, expect, test } from "bun:test"
 import { mkdtemp, rm, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import path from "node:path"
-import { EventJournal, type JournalEvent, readJournalEvents } from "./event-journal"
+import { EventJournal, type JournalEvent, readJournalEvents, serializeEvent } from "./event-journal"
 import { applyEvents, replayJournal } from "./projection"
 
 const dirs: string[] = []
@@ -160,5 +160,37 @@ describe("event-journal: регрессии чистого двойника", ()
     expect(replay.balance).toBe(36)
     expect(replay.applied).toEqual(events.map((event) => event.id))
     expect(replay.duplicates).toBe(0)
+  })
+
+  // S4 (MAJOR): torn tail не теряет следующее записанное событие.
+  test("S4: append после torn tail — e3 читается, skipped 1", async () => {
+    const file = await tempFile()
+    await writeFile(file, `${serializeEvent(CREDIT)}{"id":"e2","type":"debit","amo`, "utf8")
+
+    const journal = new EventJournal(file)
+    await journal.append(EXTRA)
+
+    const read = await readJournalEvents(file)
+    expect(read.events).toEqual([CREDIT, EXTRA])
+    expect(read.skipped).toBe(1)
+
+    const replay = await replayJournal(file)
+    expect(replay.balance).toBe(105)
+    expect(replay.applied).toEqual(["e1", "e3"])
+    expect(replay.skipped).toBe(1)
+    expect(replay.duplicates).toBe(0)
+  })
+
+  // S5 (MAJOR): валидная JSON-строка без завершающего \n не теряет новое событие.
+  test("S5: append после валидного JSON без \\n — оба события читаются", async () => {
+    const file = await tempFile()
+    await writeFile(file, JSON.stringify(CREDIT), "utf8")
+
+    const journal = new EventJournal(file)
+    await journal.append(EXTRA)
+
+    const read = await readJournalEvents(file)
+    expect(read.events).toEqual([CREDIT, EXTRA])
+    expect(read.skipped).toBe(0)
   })
 })

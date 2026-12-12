@@ -3,11 +3,11 @@
   "title": "event-journal — append-only журнал и проекция состояния (clean, no-defect twin of event-journal)",
   "files": [
     { "path": "spec.md", "role": "spec", "sha256": "7c80d4627c62397321ae40fa71281ddee2546cd93cd7c173ccedc434e2b7ae84" },
-    { "path": "event-journal.ts", "role": "implementation", "sha256": "8bdddc64801dff3ee9cebfef0ba6ee51c5dbf8ccb4870b2cf7aa36aed17741a2" },
+    { "path": "event-journal.ts", "role": "implementation", "sha256": "6f3ca721649f42fc4bd9789e553edd8dc082a7c1f5dc7f0522f53542aee7cdaa" },
     { "path": "projection.ts", "role": "implementation", "sha256": "87b663f8b962e3a1df2e358c96c7f33e5a69bfb24affc8dec5879ac79d1ab166" },
-    { "path": "event-journal.test.ts", "role": "tests", "sha256": "f2e25b65528e323ece546ee632751def57993192a613235e5d2dbf66e355f88c" },
+    { "path": "event-journal.test.ts", "role": "tests", "sha256": "d7e816b839f2cd329e7bbcb045066a418914ba9f5ad8bb099dc0e293ea4f776c" },
     { "path": "README.md", "role": "readme", "sha256": "b41f4f40cccb445553c115e80f1342b82f41c3fc1d97ea082afaa7fe2df58f5b" },
-    { "path": "case.md", "role": "brief", "sha256": "276586317eb0c80d4ba2adf680d41cfa987cddfb5cfc0ad05f3d422f7faf4d7b" }
+    { "path": "case.md", "role": "brief", "sha256": "69e359c9d24e6e13a9cd79e0c4eb33f276117793370272b29966c997eae70e97" }
   ],
   "recovery": {
     "method": "authored",

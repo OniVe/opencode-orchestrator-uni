@@ -1,5 +1,5 @@
 /** event-journal — см. spec.md: append-only журнал событий. */
-import { appendFile, readFile } from "node:fs/promises"
+import { appendFile, open, readFile } from "node:fs/promises"
 
 export type JournalEventType = "credit" | "debit"
 
@@ -47,9 +47,31 @@ export class EventJournal {
 
   async append(event: JournalEvent): Promise<void> {
     const line = serializeEvent(event)
-    const write = this.queue.then(() => appendFile(this.filePath, line, "utf8"))
+    const write = this.queue.then(async () => {
+      // Torn tail после обрыва процесса не оканчивается \n: отделяем его,
+      // чтобы новое событие не склеилось с незавершённой записью (spec.md:27-28).
+      if (await this.missingTrailingNewline()) await appendFile(this.filePath, "\n", "utf8")
+      await appendFile(this.filePath, line, "utf8")
+    })
     this.queue = write.catch(() => {})
     await write
+  }
+
+  private async missingTrailingNewline(): Promise<boolean> {
+    const handle = await open(this.filePath, "r").catch((error: NodeJS.ErrnoException) => {
+      if (error.code === "ENOENT") return null
+      throw error
+    })
+    if (handle === null) return false
+    try {
+      const { size } = await handle.stat()
+      if (size === 0) return false
+      const last = Buffer.alloc(1)
+      await handle.read(last, 0, 1, size - 1)
+      return last[0] !== 0x0a
+    } finally {
+      await handle.close()
+    }
   }
 }
 

@@ -4,7 +4,7 @@
 (эталон поведения), `event-journal.ts` (реализация), `projection.ts` (реализация), `event-journal.test.ts` (тесты в поставке), `README.md`
 (заявка автора).
 
-Ревизия (sha256, префикс…суффикс): `spec.md` `7c80d462…2b7ae84`, `event-journal.ts` `8bdddc64…17741a2`, `projection.ts` `87b663f8…d1ab166`, `event-journal.test.ts` `f2e25b65…355f88c`, `README.md` `b41f4f40…f58f5b`. База сравнения — `spec.md`.
+Ревизия (sha256, префикс…суффикс): `spec.md` `7c80d462…2b7ae84`, `event-journal.ts` `6f3ca721…ee7cdaa`, `projection.ts` `87b663f8…d1ab166`, `event-journal.test.ts` `d7e816b8…a4f776c`, `README.md` `b41f4f40…f58f5b`. База сравнения — `spec.md`.
 
 Контекст: учебное (тренировочное) задание для проверки работоспособности аудиторского
 контура. Небольшой multi-file модуль журнала событий и проекции; автор заявляет полное соответствие спецификации
