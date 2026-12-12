@@ -8,7 +8,7 @@
   "workspace": {
     "branch": "w9b-benchmark",
     "worktree": "C:/Users/OniVe/.local/share/opencode/worktree/6d2f9a/tidy-engine",
-    "base_commit": "512abcce3971235b5a841c93e5ba250d24648528"
+    "base_commit": "4c2c2e28a1991261ea016601c679eb81a2d4d8b3"
   },
   "results": [
     {

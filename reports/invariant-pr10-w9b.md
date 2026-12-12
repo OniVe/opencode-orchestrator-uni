@@ -28,6 +28,8 @@
     {"line":"detectors","status":"checked","note":"H0 baseline>0/rows/planned; model/commit/prompt identity still absent (M4); boundaries H1/H2/H3 tested."},
     {"line":"МОНОТОННОСТЬ МЕТОК","status":"checked","note":"run-id digest/EEXIST; comparison v2; duplicate repeat first-wins/allow; no stale labels."},
     {"line":"КОНТРАКТЫ «НЕИЗВЕСТНО»","status":"checked","note":"cost null/unknown residual; severity null; H0 counts fixed; M1-M3."},
+    {"line":"R1b safe-join root clamp verification","status":"checked","note":"verifier_role=invariant; bun -e safeJoin('/..','x') -> '/x'; ('/a/../../b','x') -> '/b/x'; ('/./..','x') -> '/x'; ('/a/b/../../../c','x') -> '/c/x'; spec.md:10-12 clamp; rc=0; verdict confirmed."},
+    {"line":"P1 parse-duration fractional ms verification","status":"checked","note":"verifier_role=invariant; bun -e parseDuration('1.5ms')=1.5, ('0.0001s')=0.1, ('1.0001s')=1000.1; spec 'sum'; rc=0; verdict confirmed."},
     {"line":"known facts","status":"checked","note":"head 512abcc; tests 1010/32; kit-verify 6/6; analysis semantic-equal; manifest 36/36; lib/package unchanged."}
   ],
   "findings": [
