@@ -12,6 +12,7 @@ import { pathToFileURL } from "node:url"
 import {
   resolvePluginRef,
   resolvePluginSource,
+  SANDBOX_AMBIENT_CONFIG_KEYS,
   SANDBOX_CONFIG_FILE,
   SANDBOX_CONFIG_SCHEMA,
   SANDBOX_LOCALE_VALUES,
@@ -88,6 +89,35 @@ describe("eval sandbox config: environment", () => {
     }
     expect(SANDBOX_LOCALE_VALUES.ru).toBe("ru_RU.UTF-8")
     expect(SANDBOX_LOCALE_VALUES.en).toBe("en_US.UTF-8")
+  })
+
+  test("drops ambient config overrides without mutating the base env", () => {
+    const dir = path.resolve("tmp", "sandbox")
+    const base: NodeJS.ProcessEnv = {
+      PATH: "keep-me",
+      OPENCODE_CONFIG: "C:/ambient.jsonc",
+      OPENCODE_CONFIG_CONTENT: '{"plugins":["opencode-orchestrator-uni"]}',
+      OPENCODE_CLI_CONFIG_CONTENT: '{"plugins":["published"]}',
+      OPENCODE_CONFIG_PROJECT_DISABLE: "1",
+      DISABLE_PROJECT_CONFIG: "1",
+    }
+    const env = sandboxEnvironment(dir, "ru", base)
+    for (const key of SANDBOX_AMBIENT_CONFIG_KEYS) expect(env[key]).toBeUndefined()
+    expect(env.OPENCODE_CONFIG_DIR).toBe(dir)
+    expect(env.PATH).toBe("keep-me")
+    // base не мутируется: process.env вызывающего не должен терять ключи.
+    expect(base.OPENCODE_CONFIG).toBe("C:/ambient.jsonc")
+    expect(base.OPENCODE_CONFIG_CONTENT).toContain("orchestrator")
+
+    const clean = sandboxEnvironment(dir, "en", { PATH: "keep-me" })
+    expect(clean).toEqual({
+      PATH: "keep-me",
+      PWD: dir,
+      OPENCODE_CONFIG_DIR: dir,
+      LANG: "en_US.UTF-8",
+      LC_ALL: "en_US.UTF-8",
+      LC_MESSAGES: "en_US.UTF-8",
+    })
   })
 })
 

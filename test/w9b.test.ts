@@ -12,19 +12,25 @@ import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import path from "node:path"
 import type { DefectKey } from "../eval/matcher"
-import { makeRunId, sanitizeRunTag } from "../eval/run"
+import { latestResultsDir } from "../eval/recompute"
+import { makeRunId, runTagDigest, sanitizeRunTag } from "../eval/run"
 import {
+  baselineMajorFindings,
   baselinePrompt,
   type ComparisonRow,
   type ConditionMetrics,
   compareMetrics,
   countMajorFindings,
   extractFindings,
+  extractKitRuns,
+  kitCellMetrics,
+  kitRoleTimeoutMs,
   kitRunOk,
   majorFindingsFromReport,
   mergeKitRunJson,
   parseKitResultsDir,
   parseW9bStream,
+  remainingBudget,
   shouldStopForBudget,
   summarizeRows,
   unionKitRuns,
@@ -85,7 +91,14 @@ async function writeComparison(
   root: string,
   name: string,
   rows: ComparisonRow[],
-  options: { model?: string; cases?: string[]; cleanCases?: string[]; repeats?: number; isolation?: unknown } = {},
+  options: {
+    model?: string
+    cases?: string[]
+    cleanCases?: string[]
+    repeats?: number
+    isolation?: unknown
+    kit?: unknown
+  } = {},
 ): Promise<string> {
   const dir = path.join(root, name)
   await mkdir(dir, { recursive: true })
@@ -102,6 +115,7 @@ async function writeComparison(
       kit: { pluginRef: "file:///kit", pluginPath: "C:\\kit" },
       baseline: { runs: rows.length, isolatedRuns: rows.length },
     },
+    ...(options.kit === undefined ? {} : { kit: options.kit }),
     budgetExceeded: false,
     comparison: { rows },
   }
@@ -291,6 +305,83 @@ describe("w9b comparison", () => {
       findingsMajor: null,
       valid: false,
     })
+  })
+
+  test("kit cell validity requires exit 0, no timeout and no error", () => {
+    const run = (role: string, overrides: Record<string, unknown> = {}) => ({
+      case: "c",
+      role,
+      repeat: 1,
+      reportValid: true,
+      exitCode: 0,
+      costUsd: 0.01,
+      durationMs: 1,
+      findings: 1,
+      matched: [],
+      missed: [],
+      ...overrides,
+    })
+    const timedOut = extractKitRuns({ runs: [run("empiric", { timedOut: true, exitCode: 1 }), run("invariant")] })
+    expect(timedOut[0]).toMatchObject({ timedOut: true, exitCode: 1 })
+    expect(kitCellMetrics(timedOut, "c", 1, { defects: [] }, true)?.valid).toBe(false)
+
+    const failed = extractKitRuns({ runs: [run("empiric", { exitCode: 1 }), run("invariant")] })
+    expect(kitCellMetrics(failed, "c", 1, { defects: [] }, true)?.valid).toBe(false)
+
+    const errored = extractKitRuns({ runs: [run("empiric", { error: "agent error: boom" }), run("invariant")] })
+    expect(kitCellMetrics(errored, "c", 1, { defects: [] }, true)?.valid).toBe(false)
+
+    const ok = extractKitRuns({ runs: [run("empiric"), run("invariant")] })
+    expect(kitCellMetrics(ok, "c", 1, { defects: [] }, true)?.valid).toBe(true)
+  })
+
+  test("unknown cost stays null instead of zero in unions and totals", () => {
+    const union = unionKitRuns(
+      [
+        { reportValid: true, costUsd: 0.01, durationMs: 1, findings: 1, matched: [] },
+        { reportValid: true, costUsd: null, durationMs: 1, findings: 1, matched: [] },
+      ],
+      defects,
+    )
+    expect(union.costUsd).toBeNull()
+    expect(union.costKnown).toBe(false)
+
+    const rows = [
+      row("d", 1, false, metrics({ recall: 0.5, costUsd: null }), metrics({ recall: 0.2 })),
+      row("d", 2, false, metrics({ recall: 1, costUsd: 0.2 }), metrics({ recall: 0.4 })),
+    ]
+    const totals = summarizeRows(rows, "kit")
+    expect(totals.costUsd).toBeNull()
+    expect(totals.costKnown).toBe(false)
+    expect(totals.cells).toBe(2)
+  })
+
+  test("invalid cells are excluded from comparison totals", () => {
+    const rows = [
+      row(
+        "d",
+        1,
+        false,
+        metrics({ valid: false, recall: 1, findings: 9, findingsMajor: 9, costUsd: 0.5 }),
+        metrics({}),
+      ),
+      row("d", 2, false, metrics({ recall: 0.5, findings: 2, findingsMajor: 1, costUsd: 0.1 }), metrics({})),
+    ]
+    const totals = summarizeRows(rows, "kit")
+    expect(totals).toMatchObject({ cells: 1, rawCells: 2, invalidCells: 1, findings: 2, recall: 0.5 })
+    expect(totals.costUsd).toBeCloseTo(0.1, 10)
+    expect(totals.validCells).toBe(1)
+  })
+
+  test("unknown baseline severity invalidates FP instead of counting as zero", () => {
+    const unknown = baselineMajorFindings(extractFindings('```json\n[{"severity":"HIGH"}]\n```'))
+    expect(unknown).toEqual({ findingsMajor: null, findingsMajorValid: false })
+    const missing = baselineMajorFindings(extractFindings('```json\n[{"severity":null}]\n```'))
+    expect(missing).toEqual({ findingsMajor: null, findingsMajorValid: false })
+    const known = baselineMajorFindings(
+      extractFindings('```json\n[{"severity":"MAJOR"},{"severity":"MINOR"},{"severity":"BLOCKER"}]\n```'),
+    )
+    expect(known).toEqual({ findingsMajor: 2, findingsMajorValid: true })
   })
 
   test("deltas are numeric for defect cases and null for clean recall", () => {
@@ -557,6 +648,72 @@ describe("w9b analyze", () => {
     expect(h3Verdict([], []).status).toBe("insufficient")
   })
 
+  test("H1/H2/H3 thresholds sit exactly on their frozen boundaries", () => {
+    const h1Edge = h1Verdict([0.1, 0.1])
+    expect(h1Edge.meanDelta).toBeCloseTo(0.1, 10)
+    expect(h1Edge.status).toBe("pass")
+
+    // mean > 0.10, но CI low = 0: pass требует строго ci.low > 0.
+    const h1CiZero = h1Verdict([0, 0.3, 0.3])
+    expect(h1CiZero.meanDelta).toBeCloseTo(0.2, 10)
+    expect(h1CiZero.ci?.low).toBe(0)
+    expect(h1CiZero.status).toBe("fail")
+
+    expect(h2Verdict([9], [1]).status).toBe("pass")
+    expect(h2Verdict([10], [1]).status).toBe("pass")
+    expect(h2Verdict([10.01], [1]).status).toBe("fail")
+
+    expect(h3Verdict([1.5], [1]).status).toBe("pass")
+    expect(h3Verdict([1.51], [1]).status).toBe("fail")
+  })
+
+  test("H0 fails on zero baseline runs and an incomplete kit plan", async () => {
+    const root = await tempRoot()
+    const zero = await writeComparison(root, "w9b-confirm-h0-zero", [row("h0", 1, false, metrics(), metrics())], {
+      cases: ["h0"],
+      repeats: 1,
+      isolation: { kit: { pluginRef: "file:///kit" }, baseline: { runs: 0, isolatedRuns: 0 } },
+    })
+    const partial = await writeComparison(root, "w9b-confirm-h0-partial", [row("h0", 1, false, metrics(), metrics())], {
+      cases: ["h0"],
+      repeats: 1,
+      kit: { plannedRuns: 2, executedRuns: 1 },
+    })
+    const ok = await writeComparison(root, "w9b-confirm-h0-ok", [row("h0", 1, false, metrics(), metrics())], {
+      cases: ["h0"],
+      repeats: 1,
+      kit: { plannedRuns: 2, executedRuns: 2 },
+    })
+
+    const zeroAnalysis = analyzeComparisons((await loadComparisonDocs([path.join(zero, "comparison.json")])).docs)
+    expect(zeroAnalysis.models[0]!.h0.status).toBe("fail")
+    expect(zeroAnalysis.models[0]!.h0.failures.some((failure) => failure.includes("baseline"))).toBe(true)
+
+    const partialAnalysis = analyzeComparisons((await loadComparisonDocs([path.join(partial, "comparison.json")])).docs)
+    expect(partialAnalysis.models[0]!.h0.status).toBe("fail")
+    expect(partialAnalysis.models[0]!.h0.failures.some((failure) => failure.includes("kit runs 1/2"))).toBe(true)
+
+    const okAnalysis = analyzeComparisons((await loadComparisonDocs([path.join(ok, "comparison.json")])).docs)
+    expect(okAnalysis.models[0]!.h0).toMatchObject({ status: "pass", failures: [] })
+  })
+
+  test("latest run dir skips W9b artifacts and dirs without run.json", async () => {
+    const root = await tempRoot()
+    const run = path.join(root, "20260101-000000")
+    await mkdir(run, { recursive: true })
+    await writeFile(path.join(run, "run.json"), "{}", "utf8")
+    const w9b = path.join(root, "20260102-000000-w9b-confirm")
+    await mkdir(w9b, { recursive: true })
+    await writeFile(path.join(w9b, "comparison.json"), "{}", "utf8")
+    const analysis = path.join(root, "w9b-analysis")
+    await mkdir(analysis, { recursive: true })
+    await writeFile(path.join(analysis, "analysis.json"), "{}", "utf8")
+
+    expect(await latestResultsDir(root)).toBe(run)
+    const empty = await tempRoot()
+    await expect(latestResultsDir(empty)).rejects.toThrow()
+  })
+
   test("duplicate repeats are ignored by default and become samples with the flag", async () => {
     const root = await tempRoot()
     const dirs: string[] = []
@@ -660,7 +817,7 @@ describe("w9b run id", () => {
     expect(sanitizeRunTag(" W9b Confirm 2026/12/11!!! ")).toBe("w9b-confirm-2026-12-11")
     expect(sanitizeRunTag("A__B  C")).toBe("a-b-c")
     expect(sanitizeRunTag("---")).toBe("")
-    expect(sanitizeRunTag("a".repeat(60))).toHaveLength(40)
+    expect(sanitizeRunTag("a".repeat(60))).toMatch(/^a{40}-[0-9a-f]{8}$/)
 
     expect(makeRunId("20261211-111005", "same-tag")).toBe("20261211-111005-same-tag")
     expect(makeRunId("20261211-111005", "")).toBe("20261211-111005")
@@ -670,6 +827,26 @@ describe("w9b run id", () => {
     expect(wrapperRunId("20261211-111005", "same-a")).toBe("w9b-20261211-111005-same-a")
     expect(wrapperRunId("20261211-111005", "same-b")).toBe("w9b-20261211-111005-same-b")
     expect(wrapperRunId("20261211-111005", "")).toBe("w9b-20261211-111005")
+  })
+
+  test("long and non-ASCII tags stay distinct after the 40-char prefix", () => {
+    const ts = "20261212-101010"
+    const empiric = "w9b-kit-w9b-confirm2-flash-normalize-tags-empiric"
+    const invariant = "w9b-kit-w9b-confirm2-flash-normalize-tags-invariant"
+    expect(sanitizeRunTag(empiric)).toMatch(/^w9b-kit-w9b-confirm2-flash-normalize-tag-[0-9a-f]{8}$/)
+    expect(sanitizeRunTag(empiric)).not.toBe(sanitizeRunTag(invariant))
+    expect(makeRunId(ts, empiric)).not.toBe(makeRunId(ts, invariant))
+    expect(wrapperRunId(ts, empiric)).not.toBe(wrapperRunId(ts, invariant))
+
+    const s1 = "w9b-confirm2-flash-normalize-tags-clean-s1"
+    const s2 = "w9b-confirm2-flash-normalize-tags-clean-s2"
+    expect(makeRunId(ts, s1)).not.toBe(makeRunId(ts, s2))
+
+    const ru1 = "подтверждение-флеш-нормализация-тегов-чистый-образец-один"
+    const ru2 = "подтверждение-флеш-нормализация-тегов-чистый-образец-два"
+    expect(makeRunId(ts, ru1)).toBe(`${ts}-${runTagDigest(ru1)}`)
+    expect(makeRunId(ts, ru1)).not.toBe(makeRunId(ts, ru2))
+    expect(wrapperRunId(ts, ru1)).not.toBe(wrapperRunId(ts, ru2))
   })
 })
 
@@ -770,5 +947,19 @@ describe("w9b budget and kit results", () => {
       "C:\\Temp\\eval\\20261211-101010",
     )
     expect(parseKitResultsDir("no results line")).toBeNull()
+  })
+
+  test("role timeout covers every case and each role gets the remaining budget", () => {
+    expect(kitRoleTimeoutMs(2, 3)).toBe(12 * 60 * 1000 * 2 * 3 + 120_000)
+    expect(kitRoleTimeoutMs(1, 1)).toBe(12 * 60 * 1000 + 120_000)
+
+    const limit = 0.3
+    const role1 = remainingBudget(limit, 0)
+    const role2 = remainingBudget(limit, 0.1)
+    expect(role1).toBe(0.3)
+    expect(role2).toBeCloseTo(0.2, 10)
+    expect(remainingBudget(limit, 0.25)).toBeCloseTo(0.05, 10)
+    expect(remainingBudget(limit, 0.3)).toBe(0)
+    expect(remainingBudget(limit, 0.4)).toBe(0)
   })
 })

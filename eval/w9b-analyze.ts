@@ -149,6 +149,9 @@ export interface ComparisonDoc {
   rows: ComparisonRow[]
   isolation: Record<string, unknown> | null
   budgetExceeded: boolean
+  /** `kit.plannedRuns`/`kit.executedRuns` из comparison.json, если записаны. */
+  plannedRuns: number | null
+  executedRuns: number | null
 }
 
 export interface LoadedDocs {
@@ -170,7 +173,8 @@ function isConditionMetrics(value: unknown): value is ConditionMetrics {
   return (
     isNumberOrNull(metric.recall) &&
     isNumberOrNull(metric.recallMajor) &&
-    isFiniteNumber(metric.costUsd) &&
+    isNumberOrNull(metric.costUsd) &&
+    (metric.costKnown === undefined || typeof metric.costKnown === "boolean") &&
     isFiniteNumber(metric.durationMs) &&
     typeof metric.valid === "boolean" &&
     isFiniteNumber(metric.findings) &&
@@ -234,6 +238,10 @@ function parseComparisonDoc(text: string, file: string): { doc: ComparisonDoc } 
   }
   if (rows.length === 0) return { issue: { path: file, side: "file", reason: "empty comparison rows" } }
   const cleanCases = stringArray(doc.cleanCases) ?? rows.filter((row) => row.clean).map((row) => row.case)
+  const kit =
+    doc.kit !== null && typeof doc.kit === "object" && !Array.isArray(doc.kit)
+      ? (doc.kit as Record<string, unknown>)
+      : null
   return {
     doc: {
       path: file,
@@ -249,6 +257,8 @@ function parseComparisonDoc(text: string, file: string): { doc: ComparisonDoc } 
           ? (doc.isolation as Record<string, unknown>)
           : null,
       budgetExceeded: doc.budgetExceeded === true,
+      plannedRuns: isFiniteNumber(kit?.plannedRuns) ? kit.plannedRuns : null,
+      executedRuns: isFiniteNumber(kit?.executedRuns) ? kit.executedRuns : null,
     },
   }
 }
@@ -718,7 +728,9 @@ function metricInvalid(metric: ConditionMetrics, clean: boolean): string | null 
   if (!metric.valid) return "reportValid=false"
   if (clean && metric.findingsMajor === null) return "clean без findingsMajor (FP неизвестен)"
   if (!clean && metric.recall === null) return "defect без recall"
-  if (!Number.isFinite(metric.costUsd)) return "costUsd не число"
+  // Неизвестная стоимость не делает recall/FP-клетку невалидной: из H2 и
+  // средних cost она исключается отдельно (costUsd === null).
+  if (metric.costUsd !== null && !Number.isFinite(metric.costUsd)) return "costUsd не число"
   return null
 }
 
@@ -871,15 +883,34 @@ function h0Audit(docs: readonly ComparisonDoc[]): H0Result {
     if (!doc.conditions.includes("kit") || !doc.conditions.includes("baseline")) {
       failures.push(`${prefix}conditions=${doc.conditions.join(",") || "?"}`)
     }
+    // Полнота плана: строки comparison.rows — по одной на (кейс, повтор).
+    const expectedCells = doc.repeats * doc.cases.length
+    if (doc.rows.length !== expectedCells) {
+      failures.push(`${prefix}rows=${doc.rows.length} != planned cells=${expectedCells}`)
+    }
     const isolation = doc.isolation
     const baseline = isolation?.baseline as Record<string, unknown> | undefined
     if (
       baseline === undefined ||
       !isFiniteNumber(baseline.runs) ||
+      baseline.runs <= 0 ||
       !isFiniteNumber(baseline.isolatedRuns) ||
       baseline.runs !== baseline.isolatedRuns
     ) {
       failures.push(`${prefix}baseline isolation incomplete`)
+    } else if (baseline.runs !== expectedCells) {
+      failures.push(`${prefix}baseline.runs=${baseline.runs} != planned cells=${expectedCells}`)
+    }
+    // kit.plannedRuns/executedRuns — role-level; при наличии требуем полного
+    // выполнения: executed < planned означало бы пропущенные ячейки/роли.
+    if (doc.plannedRuns !== null && doc.executedRuns !== null) {
+      if (doc.executedRuns !== doc.plannedRuns) {
+        failures.push(`${prefix}kit runs ${doc.executedRuns}/${doc.plannedRuns}`)
+      }
+      const rolesPerCell = expectedCells > 0 ? doc.plannedRuns / expectedCells : 0
+      if (!Number.isInteger(rolesPerCell) || rolesPerCell < 1) {
+        failures.push(`${prefix}kit plannedRuns=${doc.plannedRuns} inconsistent with cells=${expectedCells}`)
+      }
     }
     const kit = isolation?.kit as Record<string, unknown> | undefined
     if (kit === undefined || typeof kit.pluginRef !== "string" || kit.pluginRef === "") {

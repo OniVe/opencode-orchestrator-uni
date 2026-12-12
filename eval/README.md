@@ -102,11 +102,14 @@ bun eval/recompute.ts eval/results/20261015-122730
 `--allow-subset`, `--allow-stale-provenance`, `--dry`.
 
 Run-id каталога — `<ts>-<safeTag>`: `safeTag` это `--tag` в lowercase, очищенный до
-`[a-z0-9-]` (серии разделителей схлопываются, краевые дефисы убираются, максимум 40
-символов); без тега — `<ts>`. Один и тот же run-id используется для
-`eval/results/<run-id>/` и `$TEMP/opencode/eval-runs/<run-id>/`, поэтому параллельные
-воркеры с разными тегами не делят каталоги. В `run.json`/`provenance` поле `tag`
-сохраняет исходное значение `--tag`.
+`[a-z0-9-]` (серии разделителей схлопываются, краевые дефисы убираются); если тег
+длиннее 40 символов, к 40-символьному префиксу добавляется `-<8 hex sha256 полного
+тега>`, а тег из одних не-ASCII/пунктуации заменяется этим хэшем. Так `...-empiric`
+и `...-invariant`, `s1`/`s2` не сталкиваются в одну секунду; без тега — `<ts>`.
+Один и тот же run-id используется для `eval/results/<run-id>/` и
+`$TEMP/opencode/eval-runs/<run-id>/`; каталоги создаются без `recursive`-перезаписи,
+и существующий run-id останавливает прогон (коллизия не смешивает сэмплы). В
+`run.json`/`provenance` поле `tag` сохраняет исходное значение `--tag`.
 
 `--gate` требует `--baseline` с **существующим** файлом (проверяется до живого
 прогона) и несовместим с `--dry`: после прогона он печатает `gate: PASS` или
@@ -206,7 +209,11 @@ baseline, когда обе стороны их записали: расхожд
 0.10.0 из `~/.config/opencode`). Поэтому `opencode run` спавнится с
 `--standalone` (приватный сервер) и `OPENCODE_CONFIG_DIR` = песочница: её
 `opencode.json` — единственный источник конфига, глобальный плагин не
-участвует. Побочное следствие: глобальные `provider`/`mcp`-настройки в прогон
+участвует. Ambient-переопределения конфига (`OPENCODE_CONFIG`,
+`OPENCODE_CONFIG_CONTENT`, `OPENCODE_CLI_CONFIG_CONTENT`,
+`OPENCODE_CONFIG_PROJECT_DISABLE`, `DISABLE_PROJECT_CONFIG`) удаляются из
+окружения песочницы — иначе `opencode debug agents` подхватывает плагин из
+shell-переменной и baseline перестаёт быть «без плагина». Побочное следствие: глобальные `provider`/`mcp`-настройки в прогон
 не попадают — доступ к моделям должен работать через auth-стор/окружение
 (проверено живым прогоном `deepseek/deepseek-flash`).
 
@@ -333,8 +340,9 @@ C1 **kit** — `eval/run.ts` (роли `empiric` + `invariant`) в subprocess; C
 тот же `case.md`, но финальный абзац контракта отчёта заменён на markdown +
 JSON-блок находок. Recall считается общим `matchDefects` по полному тексту,
 стоимость/токены — readonly-запросом к `session_v2`. Wrapper run-id —
-`w9b-<ts>-<safeTag>` (`safeTag` — тот же sanitize, что у `eval/run.ts`; без тега
-— `w9b-<ts>`), он же используется для `$TEMP/opencode/eval-runs/<run-id>/`.
+`w9b-<ts>-<safeTag>` (`safeTag` — тот же sanitize + хэш длинного тега, что у
+`eval/run.ts`; без тега — `w9b-<ts>`), он же используется для
+`$TEMP/opencode/eval-runs/<run-id>/`.
 Итог: `eval/results/<run-id>/comparison.json` (версия 2) и `report.md` (таблица
 по кейсам с дельтами kit − baseline); исходный `--tag` в JSON/отчёте не
 меняется.
@@ -368,11 +376,15 @@ bun eval/w9b.ts --cases merge-intervals --repeats 2 --tag pilot
 bun eval/w9b.ts --cases all --model deepseek/deepseek-flash --limit-usd 2.00
 ```
 
-`--limit-usd` — общий: перед каждым baseline-запуском проверяется накопленная
-стоимость kit + baseline; при достижении лимита прогон останавливается и
-`budgetExceeded = true`. Baseline-песочницы лежат в
-`$TEMP/opencode/eval-runs/<run-id>/`, а `filesModified` фиксирует изменение
-файлов кейса (сигнал нарушения read-only).
+`--limit-usd` — общий: каждая следующая роль kit получает остаток
+`limit − spentSoFar` (а не полный лимит), перед каждым baseline-запуском
+проверяется накопленная стоимость; `budgetExceeded = true` только когда
+ячейки/роль реально пропущены из-за лимита. Неизвестная стоимость остаётся
+`null` (`costKnown = false`), не превращается в 0, исключается из H2/средних,
+а `spentUsd = null` помечает неполный итог. Невалидные клетки не входят в
+`comparison.totals` (в отчёте видны как `invalidCells`). Baseline-песочницы
+лежат в `$TEMP/opencode/eval-runs/<run-id>/`, а `filesModified` фиксирует
+изменение файлов кейса (сигнал нарушения read-only).
 
 ### Анализ confirmatory (`eval/w9b-analyze.ts`)
 

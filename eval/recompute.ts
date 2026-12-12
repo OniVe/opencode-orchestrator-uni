@@ -33,14 +33,19 @@ const EVAL_DIR = import.meta.dir
 const CASES_DIR = path.join(EVAL_DIR, "cases")
 const RESULTS_DIR = path.join(EVAL_DIR, "results")
 
-async function latestResultsDir(): Promise<string> {
-  const entries = (await readdir(RESULTS_DIR, { withFileTypes: true }))
-    .filter((entry) => entry.isDirectory())
+/**
+ * Последний каталог прогона `eval/run.ts` (в нём есть `run.json`). Каталоги
+ * W9b (`w9b-analysis`, `w9b-<ts>-*` без run.json) и прочие артефакты
+ * пропускаются, иначе `latest` укажет на comparison.json и упадёт на чтении.
+ */
+export async function latestResultsDir(resultsDir: string = RESULTS_DIR): Promise<string> {
+  const entries = (await readdir(resultsDir, { withFileTypes: true }))
+    .filter((entry) => entry.isDirectory() && existsSync(path.join(resultsDir, entry.name, "run.json")))
     .map((entry) => entry.name)
     .sort()
   const last = entries[entries.length - 1]
-  if (!last) throw new Error(`в ${RESULTS_DIR} нет ни одного прогона`)
-  return path.join(RESULTS_DIR, last)
+  if (!last) throw new Error(`в ${resultsDir} нет ни одного прогона с run.json`)
+  return path.join(resultsDir, last)
 }
 
 async function loadManifests(): Promise<Map<string, CaseManifest>> {
@@ -179,4 +184,4 @@ async function main(): Promise<void> {
   )
 }
 
-await main()
+if (import.meta.main) await main()

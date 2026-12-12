@@ -224,15 +224,27 @@ function timestamp(): string {
 }
 
 const RUN_ID_TAG_MAX = 40
+const RUN_ID_HASH_LEN = 8
+
+/**
+ * Короткий детерминированный хэш полного raw-тега (8 hex sha256). Нужен там,
+ * где путь теряет часть тега: после 40-символьного префикса или когда тег
+ * целиком состоит из не-ASCII/пунктуации. Одинаковые префиксы длинных тегов
+ * (`...-empiric`/`...-invariant`, `s1`/`s2`) остаются различимыми.
+ */
+export function runTagDigest(tag: string): string {
+  return createHash("sha256").update(tag, "utf8").digest("hex").slice(0, RUN_ID_HASH_LEN)
+}
 
 /** `--tag` → безопасный сегмент пути: lowercase, `[a-z0-9-]`, без краевых дефисов. */
 export function sanitizeRunTag(tag: string): string {
-  return tag
+  const full = tag
     .toLowerCase()
     .replace(/[^a-z0-9]+/g, "-")
     .replace(/^-+|-+$/g, "")
-    .slice(0, RUN_ID_TAG_MAX)
-    .replace(/-+$/g, "")
+  if (full.length <= RUN_ID_TAG_MAX) return full
+  const prefix = full.slice(0, RUN_ID_TAG_MAX).replace(/-+$/g, "")
+  return `${prefix}-${runTagDigest(tag)}`
 }
 
 /**
@@ -241,7 +253,25 @@ export function sanitizeRunTag(tag: string): string {
  */
 export function makeRunId(ts: string, tag: string): string {
   const safeTag = sanitizeRunTag(tag)
-  return safeTag === "" ? ts : `${ts}-${safeTag}`
+  if (safeTag !== "") return `${ts}-${safeTag}`
+  return tag === "" ? ts : `${ts}-${runTagDigest(tag)}`
+}
+
+/**
+ * Создать каталог прогона, не перезаписывая существующий: `mkdir` без
+ * `recursive` падает на `EEXIST`. Коллизия run-id (та же секунда + тот же
+ * префикс тега) обязана остановить прогон, а не смешать чужие сэмплы.
+ */
+async function createRunDir(dir: string, what: string): Promise<void> {
+  try {
+    await mkdir(dir)
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "EEXIST") {
+      console.error(`run-id collision: ${what} уже существует: ${dir}; используйте другой --tag или секунду`)
+      process.exit(1)
+    }
+    throw error
+  }
 }
 
 async function loadManifests(): Promise<Map<string, CaseManifest>> {
@@ -677,12 +707,18 @@ async function main(): Promise<void> {
     return
   }
 
+  if (existsSync(runRoot)) {
+    console.error(`run-id collision: каталог песочниц уже существует: ${runRoot}; используйте другой --tag или секунду`)
+    process.exit(1)
+  }
+
   // Provenance собирается один раз до прогона: `run.json` и baseline несут одну
   // и ту же пометку происхождения (ревизия кода, хост, модели, хэши промптов).
   const provenance = await buildProvenance(options, caseIds, tag, runId, plugin)
 
   const resultsDir = path.join(RESULTS_DIR, runId)
-  await mkdir(resultsDir, { recursive: true })
+  await mkdir(RESULTS_DIR, { recursive: true })
+  await createRunDir(resultsDir, "каталог результатов")
 
   const schemas: Map<string, JsonSchemaNode> = await loadSchemas()
   let db: Database | null = null
@@ -816,6 +852,9 @@ async function main(): Promise<void> {
 
       const derived = deriveMetrics(manifest, role, parsed.text, schemas)
       Object.assign(record, derived)
+      // Схема отчёта не делает прогон валидным: убитый по таймауту или
+      // упавший процесс не должен попасть в метрики как успешный.
+      if (record.timedOut || record.exitCode !== 0) record.reportValid = false
 
       if (db && parsed.sessionID) {
         const stats = readSessionStats(db, parsed.sessionID)

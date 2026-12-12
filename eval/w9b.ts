@@ -36,7 +36,7 @@ import { resolveOpencodeBin } from "../tools/opencode-bin"
 import { schemaForRole } from "./derive"
 import { type CaseManifest, type DefectKey, matchDefects, normalizeReport } from "./matcher"
 import { mdTable } from "./report"
-import { sanitizeRunTag } from "./run"
+import { runTagDigest, sanitizeRunTag } from "./run"
 import {
   SANDBOX_CONFIG_FILE,
   SANDBOX_CONFIG_SCHEMA,
@@ -202,11 +202,27 @@ function timestamp(): string {
  */
 export function wrapperRunId(ts: string, tag: string): string {
   const safeTag = sanitizeRunTag(tag)
-  return safeTag === "" ? `w9b-${ts}` : `w9b-${ts}-${safeTag}`
+  if (safeTag !== "") return `w9b-${ts}-${safeTag}`
+  return tag === "" ? `w9b-${ts}` : `w9b-${ts}-${runTagDigest(tag)}`
 }
 
 function tempRoot(): string {
   return process.env.TEMP ?? process.env.TMP ?? path.join(homedir(), "AppData", "Local", "Temp")
+}
+
+/** `mkdir` без `recursive`: существующий каталог = коллизия run-id, не перезапись. */
+async function createW9bRunDir(dir: string): Promise<void> {
+  try {
+    await mkdir(dir)
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "EEXIST") {
+      console.error(
+        `run-id collision: каталог результатов уже существует: ${dir}; используйте другой --tag или секунду`,
+      )
+      process.exit(1)
+    }
+    throw error
+  }
 }
 
 async function loadManifests(): Promise<Map<string, CaseManifest>> {
@@ -350,11 +366,40 @@ export function shouldStopForBudget(spentUsd: number, limitUsd: number): boolean
   return spentUsd >= limitUsd
 }
 
+/**
+ * Остаток общего лимита для следующей роли kit: каждая роль получает
+ * `limit - spentSoFar`, а не полный лимит (иначе потолок удваивается).
+ */
+export function remainingBudget(limitUsd: number, spentUsd: number): number {
+  const remaining = limitUsd - spentUsd
+  return remaining > 0 ? Math.round(remaining * 10000) / 10000 : 0
+}
+
+/**
+ * Внешний таймаут одного role-процесса kit: все запланированные кейсы ×
+ * повторы, а не только повторы (иначе `--cases all` режется по числу кейсов).
+ */
+export function kitRoleTimeoutMs(repeats: number, cases: number): number {
+  return RUN_TIMEOUT_MS * Math.max(1, repeats) * Math.max(1, cases) + 120_000
+}
+
 /** `MAJOR` и `BLOCKER` — блокирующие находки; схемы кейсов пока знают только MAJOR. */
 export function isMajorSeverity(value: unknown): boolean {
   if (typeof value !== "string") return false
   const severity = value.toUpperCase()
   return severity === "MAJOR" || severity === "BLOCKER"
+}
+
+/** Полный набор severity контракта SGR; всё остальное — неизвестная severity. */
+const KNOWN_SEVERITIES = new Set(["MAJOR", "MINOR", "NIT", "BLOCKER"])
+
+/** Все findings несут severity из контракта (`null`/неизвестное — false). */
+export function hasKnownSeverities(items: readonly unknown[]): boolean {
+  return items.every((item) => {
+    if (item === null || typeof item !== "object") return false
+    const severity = (item as Record<string, unknown>).severity
+    return typeof severity === "string" && KNOWN_SEVERITIES.has(severity.toUpperCase())
+  })
 }
 
 /** Число блокирующих находок в сыром массиве findings (baseline и SGR). */
@@ -367,11 +412,28 @@ export function countMajorFindings(items: readonly unknown[]): number {
   return count
 }
 
+/**
+ * MAJOR/BLOCKER по baseline-JSON: неизвестная severity делает FP неопределённым
+ * (`null`), а не нулём — иначе unknown severity маскируется под «находок нет».
+ */
+export function baselineMajorFindings(found: { findingsParsed: boolean; findings: readonly unknown[] }): {
+  findingsMajor: number | null
+  findingsMajorValid: boolean
+} {
+  if (!found.findingsParsed || !hasKnownSeverities(found.findings)) {
+    return { findingsMajor: null, findingsMajorValid: false }
+  }
+  return { findingsMajor: countMajorFindings(found.findings), findingsMajorValid: true }
+}
+
 export interface ConditionMetrics {
   /** `null` для clean-кейса (defects = []): 0/0 — не 1.0. */
   recall: number | null
   recallMajor: number | null
-  costUsd: number
+  /** Сумма; `null`, если стоимость хотя бы одной ячейки неизвестна (не 0). */
+  costUsd: number | null
+  /** `false`, если costUsd неизвестен: суммы/средние с такой ячейкой неполны. */
+  costKnown?: boolean
   durationMs: number
   valid: boolean
   findings: number
@@ -391,6 +453,19 @@ export interface KitRoleRun {
   readonly matched: readonly string[]
   readonly missed?: readonly string[]
   readonly filesModified?: boolean
+  /** Процесс роли убит внешним таймаутом. */
+  readonly timedOut?: boolean
+  /** Код выхода `eval/run.ts`; не 0 — прогон невалиден. */
+  readonly exitCode?: number | null
+  /** Ошибка процесса/агента; непустая — прогон невалиден. */
+  readonly error?: string | null
+}
+
+/** Валидность одной роли kit: отчёт + процесс (timeout/exit/error), не только схема. */
+function kitRunValid(run: KitRoleRun): boolean {
+  if (!run.reportValid || run.timedOut === true || run.exitCode !== 0) return false
+  if (run.error !== undefined && run.error !== null && run.error !== "") return false
+  return true
 }
 
 export interface UnionMetrics extends ConditionMetrics {
@@ -427,12 +502,14 @@ export function unionKitRuns(runs: readonly KitRoleRun[], defects: readonly Defe
     runs.length > 0 && majorCounts.every((value): value is number => typeof value === "number")
       ? majorCounts.reduce((sum, value) => sum + value, 0)
       : null
+  const costsKnown = runs.length > 0 && runs.every((run) => typeof run.costUsd === "number")
   return {
     recall: ratio(matched.length, ids.length),
     recallMajor: ratio(matchedMajor.length, majorIds.length),
-    costUsd: runs.reduce((sum, run) => sum + (run.costUsd ?? 0), 0),
+    costUsd: costsKnown ? runs.reduce((sum, run) => sum + (run.costUsd ?? 0), 0) : null,
+    costKnown: costsKnown,
     durationMs: runs.reduce((sum, run) => sum + run.durationMs, 0),
-    valid: runs.length > 0 && runs.every((run) => run.reportValid),
+    valid: runs.length > 0 && runs.every(kitRunValid),
     findings: runs.reduce((sum, run) => sum + run.findings, 0),
     findingsMajor,
     falsePositives: defects.length === 0 ? findingsMajor : null,
@@ -448,7 +525,8 @@ export interface MetricsDelta {
   recallMajor: number | null
   findingsMajor: number | null
   falsePositives: number | null
-  costUsd: number
+  /** `null`, если стоимость одной из сторон неизвестна. */
+  costUsd: number | null
   durationMs: number
   findings: number
   valid: number
@@ -467,7 +545,7 @@ export function compareMetrics(kit: ConditionMetrics | null, baseline: Condition
     recallMajor: nullableDelta(kit.recallMajor, baseline.recallMajor),
     findingsMajor: nullableDelta(kit.findingsMajor, baseline.findingsMajor),
     falsePositives: nullableDelta(kit.falsePositives, baseline.falsePositives),
-    costUsd: kit.costUsd - baseline.costUsd,
+    costUsd: nullableDelta(kit.costUsd, baseline.costUsd),
     durationMs: kit.durationMs - baseline.durationMs,
     findings: kit.findings - baseline.findings,
     valid: (kit.valid ? 1 : 0) - (baseline.valid ? 1 : 0),
@@ -502,11 +580,11 @@ export function majorFindingsFromReport(
     return { findingsMajor: null, valid: false, error: "report is not an object" }
   }
   const findings = (value as Record<string, unknown>).findings
-  return {
-    findingsMajor: countMajorFindings(Array.isArray(findings) ? findings : []),
-    valid: true,
-    error: null,
+  const items = Array.isArray(findings) ? findings : []
+  if (!hasKnownSeverities(items)) {
+    return { findingsMajor: null, valid: false, error: "unknown finding severity" }
   }
+  return { findingsMajor: countMajorFindings(items), valid: true, error: null }
 }
 
 // ---------------------------------------------------------------------------
@@ -749,8 +827,9 @@ async function runBaselineCell(input: BaselineCellInput): Promise<BaselineRecord
     const found = extractFindings(parsed.text)
     record.findingsParsed = found.findingsParsed
     record.findings = found.findings
-    record.findingsMajor = found.findingsParsed ? countMajorFindings(found.findings) : null
-    record.findingsMajorValid = found.findingsParsed
+    const major = baselineMajorFindings(found)
+    record.findingsMajor = major.findingsMajor
+    record.findingsMajorValid = major.findingsMajorValid
     record.falsePositives = record.clean ? record.findingsMajor : null
     const match = matchDefects(normalizeReport(parsed.text), manifest.defects)
     record.recall = match.recall
@@ -802,9 +881,17 @@ interface KitRun {
   processes: KitProcess[]
   errors: string[]
   ok: boolean
+  /** Лимит сработал и хотя бы одна роль/ячейка реально не запущена. */
+  budgetExceeded: boolean
 }
 
-function kitArgs(options: Options, caseIds: readonly string[], tag: string, role: string): string[] {
+function kitArgs(
+  options: Options,
+  caseIds: readonly string[],
+  tag: string,
+  role: string,
+  limitUsd: number = options.limitUsd,
+): string[] {
   // run.ts принимает --model только как <role>=<model>; `*` — модель всех ролей.
   return [
     path.join(EVAL_DIR, "run.ts"),
@@ -817,7 +904,7 @@ function kitArgs(options: Options, caseIds: readonly string[], tag: string, role
     "--repeats",
     String(options.repeats),
     "--limit-usd",
-    String(options.limitUsd),
+    String(limitUsd),
     "--tag",
     `w9b-kit-${tag}-${role}`,
     "--locale",
@@ -864,13 +951,16 @@ export function mergeKitRunJson(
   const base = parts.find((part) => part.runJson !== null)?.runJson ?? {}
   const totals = parts.map((part) => part.runJson?.totals as Record<string, unknown> | undefined)
   const firstLimit = totals.find((value) => typeof value?.budgetLimitUsd === "number")?.budgetLimitUsd
+  const costsKnown = totals.length > 0 && totals.every((value) => typeof value?.costUsd === "number")
   return {
     ...base,
     runs,
     roles: parts.map((part) => part.role),
     totals: {
       runs: runs.length,
-      costUsd: totals.reduce((sum, value) => sum + numberOrZero(value?.costUsd), 0),
+      // null — стоимость хотя бы одной роли неизвестна; 0 маскировал бы дыру.
+      costUsd: costsKnown ? totals.reduce((sum, value) => sum + numberOrZero(value?.costUsd), 0) : null,
+      costKnown: costsKnown,
       tokensInput: totals.reduce((sum, value) => sum + numberOrZero(value?.tokensInput), 0),
       tokensOutput: totals.reduce((sum, value) => sum + numberOrZero(value?.tokensOutput), 0),
       validReports: totals.reduce((sum, value) => sum + numberOrZero(value?.validReports), 0),
@@ -892,9 +982,10 @@ async function runKitRole(
   caseIds: readonly string[],
   tag: string,
   role: string,
+  limitUsd: number,
 ): Promise<KitProcess> {
   const roleTag = `w9b-kit-${tag}-${role}`
-  const command = [process.execPath, ...kitArgs(options, caseIds, tag, role)]
+  const command = [process.execPath, ...kitArgs(options, caseIds, tag, role, limitUsd)]
   console.log(`kit ${role}: ${command.join(" ")}`)
   let proc: ReturnType<typeof Bun.spawn> | null = null
   try {
@@ -913,8 +1004,8 @@ async function runKitRole(
   }
   let timedOut = false
   // run.ts уже ограничивает каждый прогон 12 минутами; внешний потолок — все
-  // повторы роли плюс запас на служебные операции.
-  const timeoutMs = RUN_TIMEOUT_MS * Math.max(1, options.repeats) + 120_000
+  // кейсы × повторы роли плюс запас на служебные операции.
+  const timeoutMs = kitRoleTimeoutMs(options.repeats, caseIds.length)
   const timer = setTimeout(() => {
     timedOut = true
     try {
@@ -962,9 +1053,36 @@ async function runKitRole(
   }
 }
 
+/** Стоимость role-процесса из его `run.json.totals`; `null` — неизвестна. */
+function roleCost(runJson: Record<string, unknown> | null): number | null {
+  const totals = runJson?.totals as Record<string, unknown> | undefined
+  return typeof totals?.costUsd === "number" && Number.isFinite(totals.costUsd) ? totals.costUsd : null
+}
+
 async function runKit(options: Options, caseIds: readonly string[], tag: string): Promise<KitRun> {
   const processes: KitProcess[] = []
-  for (const role of ROLES) processes.push(await runKitRole(options, caseIds, tag, role))
+  let spentKnown = 0
+  let skippedForBudget = false
+  for (const role of ROLES) {
+    const remaining = remainingBudget(options.limitUsd, spentKnown)
+    if (remaining <= 0) {
+      skippedForBudget = true
+      processes.push({
+        role,
+        tag: `w9b-kit-${tag}-${role}`,
+        resultsDir: null,
+        runJson: null,
+        exitCode: null,
+        timedOut: false,
+        error: `budget $${options.limitUsd} exhausted before ${role} (spent $${spentKnown.toFixed(4)})`,
+        stderrTail: null,
+      })
+      continue
+    }
+    const process = await runKitRole(options, caseIds, tag, role, remaining)
+    processes.push(process)
+    spentKnown += roleCost(process.runJson) ?? 0
+  }
   const plannedRuns = caseIds.length * ROLES.length * options.repeats
   const runJson = mergeKitRunJson(
     processes.map((process) => ({ role: process.role, runJson: process.runJson })),
@@ -983,14 +1101,26 @@ async function runKit(options: Options, caseIds: readonly string[], tag: string)
       .filter((process): process is KitProcess & { error: string } => process.error !== null)
       .map((process) => `${process.role}: ${process.error}`),
     ok: kitRunOk(processes),
+    // Флаг только при реально пропущенных ячейках: run.ts ставит свой при
+    // остановке перед job, локальный — при пропуске роли без остатка бюджета.
+    budgetExceeded: skippedForBudget || totals.budgetExceeded === true,
   }
 }
 
-interface KitRecord {
+export interface KitRecord {
   case: string
   role: string
   repeat: number
   reportValid: boolean
+  /** Процесс роли убит внешним таймаутом. */
+  timedOut: boolean
+  /** Код выхода `eval/run.ts`; `null` — процесс не завершился/неизвестен. */
+  exitCode: number | null
+  /** Ошибка прогона/агента из `run.json`. */
+  error: string | null
+  /** Код валидации отчёта (`E_*`). */
+  validationCode: string | null
+  sessionID: string | null
   costUsd: number | null
   durationMs: number
   findings: number
@@ -1007,7 +1137,11 @@ function stringArray(value: unknown): string[] {
   return Array.isArray(value) ? value.filter((item): item is string => typeof item === "string") : []
 }
 
-function extractKitRuns(runJson: Record<string, unknown>): KitRecord[] {
+function stringOrNull(value: unknown): string | null {
+  return typeof value === "string" && value !== "" ? value : null
+}
+
+export function extractKitRuns(runJson: Record<string, unknown>): KitRecord[] {
   const runs = Array.isArray(runJson.runs) ? runJson.runs : []
   const records: KitRecord[] = []
   const seen = new Set<string>()
@@ -1024,6 +1158,11 @@ function extractKitRuns(runJson: Record<string, unknown>): KitRecord[] {
       role: run.role,
       repeat,
       reportValid: run.reportValid === true,
+      timedOut: run.timedOut === true,
+      exitCode: typeof run.exitCode === "number" ? run.exitCode : null,
+      error: stringOrNull(run.error),
+      validationCode: stringOrNull(run.validationCode),
+      sessionID: stringOrNull(run.sessionID),
       costUsd: typeof run.costUsd === "number" ? run.costUsd : null,
       durationMs: typeof run.durationMs === "number" ? run.durationMs : 0,
       findings: typeof run.findings === "number" ? run.findings : 0,
@@ -1039,11 +1178,11 @@ function extractKitRuns(runJson: Record<string, unknown>): KitRecord[] {
   return records
 }
 
-function kitCellMetrics(
+export function kitCellMetrics(
   records: readonly KitRecord[],
   caseId: string,
   repeat: number,
-  manifest: CaseManifest,
+  manifest: Pick<CaseManifest, "defects">,
   processOk: boolean,
 ): ConditionMetrics | null {
   const cell = records.filter((record) => record.case === caseId && record.repeat === repeat)
@@ -1059,6 +1198,9 @@ function kitCellMetrics(
       matched: record.matched,
       missed: record.missed,
       filesModified: record.filesModified,
+      timedOut: record.timedOut,
+      exitCode: record.exitCode,
+      error: record.error,
     })),
     manifest.defects,
   )
@@ -1068,6 +1210,7 @@ function kitCellMetrics(
     recall: union.recall,
     recallMajor: union.recallMajor,
     costUsd: union.costUsd,
+    costKnown: union.costKnown,
     durationMs: union.durationMs,
     valid: processOk && complete && union.valid,
     findings: union.findings,
@@ -1081,7 +1224,8 @@ function baselineMetrics(record: BaselineRecord): ConditionMetrics {
   return {
     recall: record.clean ? null : record.recall,
     recallMajor: record.clean ? null : record.recallMajor,
-    costUsd: record.costUsd ?? 0,
+    costUsd: record.costUsd,
+    costKnown: record.costUsd !== null,
     durationMs: record.durationMs,
     valid: record.reportValid,
     findings: record.findings.length,
@@ -1106,12 +1250,20 @@ export interface ComparisonRow {
 }
 
 export interface SideTotals {
+  /** Валидные клетки, вошедшие в totals. */
   cells: number
+  /** Все клетки с метриками (валидные + невалидные). */
+  rawCells: number
+  /** Клетки, исключённые из totals как невалидные. */
+  invalidCells: number
   /** Defect-клетки с определенным recall — база среднего recall. */
   recallCells: number
   /** Clean-клетки с определенным FP — база среднего falsePositives. */
   falsePositiveCells: number
-  costUsd: number
+  /** Сумма; `null`, если стоимость хотя бы одной валидной клетки неизвестна. */
+  costUsd: number | null
+  /** `false` — totals по стоимости неполны (не выдавать частичную сумму за итог). */
+  costKnown: boolean
   durationMs: number
   findings: number
   findingsMajor: number | null
@@ -1137,9 +1289,12 @@ const meanOrNull = (values: readonly number[]): number | null => (values.length 
  * `null`-метрики N/A в знаменатель не входят (clean recall и defect FP).
  */
 export function summarizeRows(rows: readonly ComparisonRow[], side: "kit" | "baseline"): SideTotals {
-  const cells = rows
+  const present = rows
     .map((row) => ({ clean: row.clean, metrics: row[side] }))
     .filter((cell): cell is { clean: boolean; metrics: ConditionMetrics } => cell.metrics !== null)
+  // Невалидные клетки не входят в comparison totals: иначе упавший прогон
+  // добавляет cost/findings/recall в итоги, которые анализатор уже исключает.
+  const cells = present.filter((cell) => cell.metrics.valid)
   const recalls = cells
     .filter((cell) => !cell.clean)
     .map((cell) => cell.metrics.recall)
@@ -1153,11 +1308,15 @@ export function summarizeRows(rows: readonly ComparisonRow[], side: "kit" | "bas
     .map((cell) => cell.metrics.falsePositives)
     .filter((value): value is number => value !== null)
   const majorCounts = cells.map((cell) => cell.metrics.findingsMajor)
+  const costsKnown = cells.length > 0 && cells.every((cell) => typeof cell.metrics.costUsd === "number")
   return {
     cells: cells.length,
+    rawCells: present.length,
+    invalidCells: present.length - cells.length,
     recallCells: recalls.length,
     falsePositiveCells: falsePositives.length,
-    costUsd: round4(cells.reduce((sum, cell) => sum + cell.metrics.costUsd, 0)),
+    costUsd: costsKnown ? round4(cells.reduce((sum, cell) => sum + (cell.metrics.costUsd ?? 0), 0)) : null,
+    costKnown: costsKnown,
     durationMs: cells.reduce((sum, cell) => sum + cell.metrics.durationMs, 0),
     findings: cells.reduce((sum, cell) => sum + cell.metrics.findings, 0),
     findingsMajor:
@@ -1167,7 +1326,7 @@ export function summarizeRows(rows: readonly ComparisonRow[], side: "kit" | "bas
     recall: meanOrNull(recalls),
     recallMajor: meanOrNull(recallsMajor),
     falsePositives: meanOrNull(falsePositives),
-    validCells: cells.filter((cell) => cell.metrics.valid).length,
+    validCells: cells.length,
     modifiedCells: cells.filter((cell) => cell.metrics.filesModified).length,
   }
 }
@@ -1179,7 +1338,7 @@ function totalsDelta(kit: SideTotals, baseline: SideTotals): Record<string, numb
     recallMajor: nullableDelta(kit.recallMajor, baseline.recallMajor),
     findingsMajor: nullableDelta(kit.findingsMajor, baseline.findingsMajor),
     falsePositives: nullableDelta(kit.falsePositives, baseline.falsePositives),
-    costUsd: round4(kit.costUsd - baseline.costUsd),
+    costUsd: kit.costUsd === null || baseline.costUsd === null ? null : round4(kit.costUsd - baseline.costUsd),
     durationMs: kit.durationMs - baseline.durationMs,
     findings: kit.findings - baseline.findings,
     validCells: kit.validCells - baseline.validCells,
@@ -1212,7 +1371,8 @@ function renderW9bReport(summary: {
   repeats: number
   conditions: readonly Condition[]
   limitUsd: number
-  spentUsd: number
+  /** `null` — хотя бы одна стоимость неизвестна; частичная сумма не выдаётся за итог. */
+  spentUsd: number | null
   budgetExceeded: boolean
   kitTotals: SideTotals
   baselineTotals: SideTotals
@@ -1228,7 +1388,7 @@ function renderW9bReport(summary: {
     `- Повторы: ${summary.repeats}`,
     `- Условия: ${summary.conditions.join(", ")}`,
     `- Лимит: $${summary.limitUsd}`,
-    `- Потрачено: $${summary.spentUsd.toFixed(4)}${summary.budgetExceeded ? " (остановлен по лимиту)" : ""}`,
+    `- Потрачено: ${summary.spentUsd === null ? "неизвестно (стоимость неполная)" : `$${summary.spentUsd.toFixed(4)}`}${summary.budgetExceeded ? " (остановлен по лимиту)" : ""}`,
     "",
     mdTable(
       [
@@ -1296,9 +1456,9 @@ function renderW9bReport(summary: {
     `- false positives (clean-кейсы, MAJOR/BLOCKER, ${summary.kitTotals.falsePositiveCells}/${summary.kitTotals.cells}): kit ${fmt(summary.kitTotals.falsePositives, 2)} vs baseline ${fmt(summary.baselineTotals.falsePositives, 2)} (Δ ${fmtSigned(nullableDelta(summary.kitTotals.falsePositives, summary.baselineTotals.falsePositives), 2)})`,
     `- findings: kit ${summary.kitTotals.findings} vs baseline ${summary.baselineTotals.findings} (Δ ${fmtSigned(summary.kitTotals.findings - summary.baselineTotals.findings, 0)})`,
     `- findingsMajor (MAJOR/BLOCKER, сумма): kit ${fmt(summary.kitTotals.findingsMajor, 0)} vs baseline ${fmt(summary.baselineTotals.findingsMajor, 0)} (Δ ${fmtSigned(nullableDelta(summary.kitTotals.findingsMajor, summary.baselineTotals.findingsMajor), 0)})`,
-    `- cost: kit $${summary.kitTotals.costUsd.toFixed(4)} vs baseline $${summary.baselineTotals.costUsd.toFixed(4)} (Δ ${fmtSigned(summary.kitTotals.costUsd - summary.baselineTotals.costUsd, 4, "$")})`,
+    `- cost: kit ${fmt(summary.kitTotals.costUsd, 4)} vs baseline ${fmt(summary.baselineTotals.costUsd, 4)} (Δ ${fmtSigned(nullableDelta(summary.kitTotals.costUsd, summary.baselineTotals.costUsd), 4, "$")})${summary.kitTotals.costKnown && summary.baselineTotals.costKnown ? "" : " (неполно: стоимость неизвестна)"}`,
     `- время: kit ${Math.round(summary.kitTotals.durationMs / 1000)}s vs baseline ${Math.round(summary.baselineTotals.durationMs / 1000)}s (Δ ${fmtSigned((summary.kitTotals.durationMs - summary.baselineTotals.durationMs) / 1000, 0)}s)`,
-    `- valid: kit ${summary.kitTotals.validCells}/${summary.kitTotals.cells} vs baseline ${summary.baselineTotals.validCells}/${summary.baselineTotals.cells}`,
+    `- valid: kit ${summary.kitTotals.validCells}/${summary.kitTotals.rawCells} vs baseline ${summary.baselineTotals.validCells}/${summary.baselineTotals.rawCells} (невалидных: kit ${summary.kitTotals.invalidCells}, baseline ${summary.baselineTotals.invalidCells})`,
     `- filesModified: kit ${summary.kitTotals.modifiedCells} vs baseline ${summary.baselineTotals.modifiedCells}`,
     "",
     "Метрики: recall/recall MAJOR — объединение находок ролей kit (`empiric` + `invariant`) против ключа кейса;",
@@ -1380,12 +1540,21 @@ async function main(): Promise<void> {
     return
   }
 
+  if (existsSync(sandboxRoot)) {
+    console.error(
+      `run-id collision: каталог песочниц уже существует: ${sandboxRoot}; используйте другой --tag или секунду`,
+    )
+    process.exit(1)
+  }
+
   const startedAt = new Date().toISOString()
-  await mkdir(resultsDir, { recursive: true })
+  await mkdir(RESULTS_DIR, { recursive: true })
+  await createW9bRunDir(resultsDir)
 
   let kit: KitRun | null = null
   let kitRecords: KitRecord[] = []
-  let kitSpent = 0
+  let spentKnown = 0
+  let costIncomplete = false
   let budgetExceeded = false
   if (options.conditions.has("kit")) {
     kit = await runKit(options, caseIds, tag)
@@ -1393,11 +1562,19 @@ async function main(): Promise<void> {
     kitRecords = extractKitRuns(kit.runJson)
     const schemas = await loadSchemas()
     const totals = kit.runJson.totals as Record<string, unknown> | undefined
-    kitSpent =
-      typeof totals?.costUsd === "number"
-        ? totals.costUsd
-        : kitRecords.reduce((sum, record) => sum + (record.costUsd ?? 0), 0)
-    if (totals?.budgetExceeded === true || shouldStopForBudget(kitSpent, options.limitUsd)) budgetExceeded = true
+    if (typeof totals?.costUsd === "number") {
+      spentKnown += totals.costUsd
+    } else if (kitRecords.length > 0) {
+      for (const record of kitRecords) {
+        if (record.costUsd === null) costIncomplete = true
+        else spentKnown += record.costUsd
+      }
+    } else {
+      costIncomplete = true
+    }
+    // budgetExceeded выставляется только когда run.ts реально остановился или
+    // роль пропущена из-за нулевого остатка, а не просто при spent >= limit.
+    budgetExceeded = kit.budgetExceeded
     for (const record of kitRecords) {
       // Каждая роль пишет свой resultsDir; SGR-отчёт ищется там же.
       const roleResultsDir = kit.resultsDirs[record.role] ?? null
@@ -1425,7 +1602,6 @@ async function main(): Promise<void> {
   }
 
   const baselineRecords: BaselineRecord[] = []
-  let baselineSpent = 0
   if (options.conditions.has("baseline")) {
     let db: Database | null = null
     try {
@@ -1435,44 +1611,42 @@ async function main(): Promise<void> {
         `предупреждение: не удалось открыть ${DB_PATH} readonly (${(error as Error).message}); стоимость не будет собрана`,
       )
     }
+    const plannedBaseline: { caseId: string; repeat: number }[] = []
     for (const caseId of caseIds) {
-      for (let repeat = 1; repeat <= options.repeats; repeat += 1) {
-        const spent = kitSpent + baselineSpent
-        if (shouldStopForBudget(spent, options.limitUsd)) {
-          budgetExceeded = true
-          console.warn(`бюджет $${options.limitUsd} исчерпан (потрачено $${spent.toFixed(4)}); baseline остановлен`)
-          break
-        }
-        const manifest = manifests.get(caseId)!
-        const sandbox = path.join(sandboxRoot, caseId, "baseline", `repeat-${repeat}`)
-        console.log(`\n=== ${caseId} × baseline (${options.model}) — повтор ${repeat}/${options.repeats} ===`)
-        const record = await runBaselineCell({
-          manifest,
-          caseId,
-          repeat,
-          model: options.model,
-          sandbox,
-          resultsDir,
-          bin,
-          locale: options.locale,
-          db,
-        })
-        baselineRecords.push(record)
-        baselineSpent += record.costUsd ?? 0
-        console.log(
-          `  session=${record.sessionID ?? "?"} exit=${record.exitCode} ${record.timedOut ? "TIMEOUT " : ""}` +
-            `valid=${record.reportValid} recall=${record.clean ? "n/a" : record.recall} ` +
-            `major=${record.clean ? "n/a" : record.recallMajor} ` +
-            `findings=${record.findings.length} MAJOR/BLOCKER=${record.findingsMajor ?? "?"} ` +
-            `modified=${record.filesModified} ` +
-            `cost=${record.costUsd === null ? "?" : `$${record.costUsd.toFixed(4)}`} ${Math.round(record.durationMs / 1000)}s`,
-        )
-        if (record.error) console.warn(`  ошибка: ${record.error}`)
-      }
-      if (shouldStopForBudget(kitSpent + baselineSpent, options.limitUsd)) {
+      for (let repeat = 1; repeat <= options.repeats; repeat += 1) plannedBaseline.push({ caseId, repeat })
+    }
+    for (const { caseId, repeat } of plannedBaseline) {
+      if (shouldStopForBudget(spentKnown, options.limitUsd)) {
         budgetExceeded = true
+        console.warn(`бюджет $${options.limitUsd} исчерпан (потрачено $${spentKnown.toFixed(4)}); baseline остановлен`)
         break
       }
+      const manifest = manifests.get(caseId)!
+      const sandbox = path.join(sandboxRoot, caseId, "baseline", `repeat-${repeat}`)
+      console.log(`\n=== ${caseId} × baseline (${options.model}) — повтор ${repeat}/${options.repeats} ===`)
+      const record = await runBaselineCell({
+        manifest,
+        caseId,
+        repeat,
+        model: options.model,
+        sandbox,
+        resultsDir,
+        bin,
+        locale: options.locale,
+        db,
+      })
+      baselineRecords.push(record)
+      if (record.costUsd === null) costIncomplete = true
+      else spentKnown += record.costUsd
+      console.log(
+        `  session=${record.sessionID ?? "?"} exit=${record.exitCode} ${record.timedOut ? "TIMEOUT " : ""}` +
+          `valid=${record.reportValid} recall=${record.clean ? "n/a" : record.recall} ` +
+          `major=${record.clean ? "n/a" : record.recallMajor} ` +
+          `findings=${record.findings.length} MAJOR/BLOCKER=${record.findingsMajor ?? "?"} ` +
+          `modified=${record.filesModified} ` +
+          `cost=${record.costUsd === null ? "?" : `$${record.costUsd.toFixed(4)}`} ${Math.round(record.durationMs / 1000)}s`,
+      )
+      if (record.error) console.warn(`  ошибка: ${record.error}`)
     }
     db?.close()
   }
@@ -1499,8 +1673,8 @@ async function main(): Promise<void> {
 
   const kitTotals = summarizeRows(rows, "kit")
   const baselineTotals = summarizeRows(rows, "baseline")
-  const spentUsd = round4(kitSpent + baselineSpent)
-  if (shouldStopForBudget(spentUsd, options.limitUsd)) budgetExceeded = true
+  // Частичная сумма не выдаётся за потраченное: null + costKnown=false.
+  const spentUsd = costIncomplete ? null : round4(spentKnown)
 
   const kitProvenance = kit?.runJson.provenance as Record<string, unknown> | undefined
   const comparison = {
@@ -1518,6 +1692,7 @@ async function main(): Promise<void> {
     conditions,
     limitUsd: options.limitUsd,
     spentUsd,
+    costKnown: !costIncomplete,
     budgetExceeded,
     opencodeBin: bin,
     commit: readGitCommit(),
@@ -1622,8 +1797,8 @@ async function main(): Promise<void> {
     ),
   )
   console.log(
-    `\nсуммарно: kit $${kitTotals.costUsd.toFixed(4)} + baseline $${baselineTotals.costUsd.toFixed(4)} = ` +
-      `$${spentUsd.toFixed(4)} / лимит $${options.limitUsd}${budgetExceeded ? " (лимит сработал)" : ""}`,
+    `\nсуммарно: kit ${fmt(kitTotals.costUsd, 4)} + baseline ${fmt(baselineTotals.costUsd, 4)} = ` +
+      `${spentUsd === null ? "неизвестно" : `$${spentUsd.toFixed(4)}`} / лимит $${options.limitUsd}${budgetExceeded ? " (лимит сработал)" : ""}`,
   )
   console.log(`результаты: ${resultsDir}`)
 }
