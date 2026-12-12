@@ -1,3 +1,21 @@
+## [0.12.1](https://github.com/OniVe/opencode-orchestrator-uni/compare/v0.12.0...v0.12.1) (2026-12-12)
+
+
+### Bug Fixes
+
+* **round-10:** parse banner password last-wins, exact env auth ([64edbcc](https://github.com/OniVe/opencode-orchestrator-uni/commit/64edbcc2e467000b6f6164071e229056d9d26ec6))
+* **round-11:** keep generic redaction with exact and prefer digit banner ([e2f0254](https://github.com/OniVe/opencode-orchestrator-uni/commit/e2f025467d925f9e2fa0c09777aa600a310fe8dc))
+* **round-12:** treat signal-terminated processes as exited ([8dacb12](https://github.com/OniVe/opencode-orchestrator-uni/commit/8dacb12191164b878adcbfe73385695ee512a208))
+* **round-1:** reset hard stop on confirmed handoff compaction; classify ended events ([f733d83](https://github.com/OniVe/opencode-orchestrator-uni/commit/f733d83519f7f06362697d3b8595de20a3ec3563))
+* **round-2:** trust only a self-armed handoff pending; bound notes, document limits ([7868564](https://github.com/OniVe/opencode-orchestrator-uni/commit/7868564f7ef3028b2f37e8b5311cb4bea35bbb18))
+* **round-3:** cold-stop note wording, docs cross-refs, live compaction smoke ([cc6085a](https://github.com/OniVe/opencode-orchestrator-uni/commit/cc6085a27f0e7caab1cc54cf53fdef8b2bf896f3))
+* **round-4:** scope handoff note to real blocking; harden live smoke ([1390fc2](https://github.com/OniVe/opencode-orchestrator-uni/commit/1390fc2c0200cb259a47417e54479c9786c2d7f2))
+* **round-5:** neutral blocked-note clause, redaction/cleanup hardening, RU count regex ([dee130c](https://github.com/OniVe/opencode-orchestrator-uni/commit/dee130cf8f81f957057dd356bb71c3e6afdd4658))
+* **round-6:** skip kill for exited processes, narrow secret redaction ([ebbe3e7](https://github.com/OniVe/opencode-orchestrator-uni/commit/ebbe3e7b15e245793f72fb6a1bb079580dccfd26))
+* **round-7:** treat an exited root as stopped, tighten redaction and PID polling ([3a2bc53](https://github.com/OniVe/opencode-orchestrator-uni/commit/3a2bc53e2ca47d88795de87d0346a89ce0963113))
+* **round-8:** redact short base64 and preserve safe prose ([507db14](https://github.com/OniVe/opencode-orchestrator-uni/commit/507db145a6fc338c5c45493f8383aa526ccf2da0))
+* **round-9:** exact banner password and targeted base64 redaction ([04306b0](https://github.com/OniVe/opencode-orchestrator-uni/commit/04306b09f625bdc3737a9cf0642148d37b96a71a))
+
 # [0.12.0](https://github.com/OniVe/opencode-orchestrator-uni/compare/v0.11.1...v0.12.0) (2026-12-11)
 
 
