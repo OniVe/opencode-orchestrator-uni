@@ -1,6 +1,6 @@
 {
   "schema": "w9b-raw-manifest/v1",
-  "generatedAt": "2026-12-12T13:44:02.700Z",
+  "generatedAt": "2026-12-12T14:48:08.344Z",
   "analyzerCommand": "bun eval/w9b-analyze.ts --tag-prefix w9b-confirm --allow-duplicate-repeats",
   "files": [
     {
@@ -433,19 +433,6 @@
       "budgetExceeded": false
     },
     {
-      "path": "eval/results/w9b-20261212-202943-w9b-confirm4-v4pro-event-journal-clean/comparison.json",
-      "sha256": "b7bf56bb21c68711ef08beb4c96057781af623d8adc19a1101695be2d3d734a6",
-      "bytes": 12657,
-      "tag": "w9b-confirm4-v4pro-event-journal-clean",
-      "model": "deepseek/deepseek-v4-pro",
-      "cases": ["event-journal-clean"],
-      "repeats": 2,
-      "commit": "0a9d00e06eea67032a1139cb44d218be3f02da73",
-      "spentUsd": 0.4231,
-      "rows": 2,
-      "budgetExceeded": false
-    },
-    {
       "path": "eval/results/w9b-20261212-205239-w9b-confirm4-flash-parse-duration-clean/comparison.json",
       "sha256": "a96650db8572da5c3a08c3158f8a30992b52193922a8e4935819773d2db82535",
       "bytes": 15416,
@@ -459,16 +446,29 @@
       "budgetExceeded": false
     },
     {
-      "path": "eval/results/w9b-20261212-212108-w9b-confirm4-flash-event-journal-clean/comparison.json",
-      "sha256": "76f295490a98d3fcb4d57ea535f14ec686c074c809b42ea92e1caa8a8448e499",
-      "bytes": 15387,
-      "tag": "w9b-confirm4-flash-event-journal-clean",
+      "path": "eval/results/w9b-20261212-215409-w9b-confirm5-flash-event-journal-clean/comparison.json",
+      "sha256": "5810489d7c6bf9c2de35663a45279f47c93dc4ac4d54b5205c881c11920a2a00",
+      "bytes": 15396,
+      "tag": "w9b-confirm5-flash-event-journal-clean",
       "model": "deepseek/deepseek-flash",
       "cases": ["event-journal-clean"],
       "repeats": 3,
-      "commit": "0a9d00e06eea67032a1139cb44d218be3f02da73",
-      "spentUsd": 0.2487,
+      "commit": "71929d5d8eb038cc33f6b068681ff87a8fa6e5cd",
+      "spentUsd": 0.2788,
       "rows": 3,
+      "budgetExceeded": false
+    },
+    {
+      "path": "eval/results/w9b-20261212-222217-w9b-confirm5-v4pro-event-journal-clean/comparison.json",
+      "sha256": "66b3a354b238e28f058c80273ee319b925187a34ddf5fe55209d8cbf45c0bc76",
+      "bytes": 11611,
+      "tag": "w9b-confirm5-v4pro-event-journal-clean",
+      "model": "deepseek/deepseek-v4-pro",
+      "cases": ["event-journal-clean"],
+      "repeats": 2,
+      "commit": "71929d5d8eb038cc33f6b068681ff87a8fa6e5cd",
+      "spentUsd": 0.4595,
+      "rows": 2,
       "budgetExceeded": false
     }
   ]

@@ -1,6 +1,6 @@
 {
   "schema": "w9b-analysis/v1",
-  "generatedAt": "2026-12-12T13:44:03.373Z",
+  "generatedAt": "2026-12-12T14:48:08.993Z",
   "tagPrefix": "w9b-confirm",
   "seed": 20261211,
   "resamples": 10000,
@@ -276,14 +276,6 @@
       "repeats": 3
     },
     {
-      "path": "C:\\Users\\OniVe\\.local\\share\\opencode\\worktree\\6d2f9a\\tidy-engine\\eval\\results\\w9b-20261212-202943-w9b-confirm4-v4pro-event-journal-clean\\comparison.json",
-      "tag": "w9b-confirm4-v4pro-event-journal-clean",
-      "model": "deepseek/deepseek-v4-pro",
-      "label": "v4-pro",
-      "cases": ["event-journal-clean"],
-      "repeats": 2
-    },
-    {
       "path": "C:\\Users\\OniVe\\.local\\share\\opencode\\worktree\\6d2f9a\\tidy-engine\\eval\\results\\w9b-20261212-205239-w9b-confirm4-flash-parse-duration-clean\\comparison.json",
       "tag": "w9b-confirm4-flash-parse-duration-clean",
       "model": "deepseek/deepseek-flash",
@@ -292,12 +284,20 @@
       "repeats": 3
     },
     {
-      "path": "C:\\Users\\OniVe\\.local\\share\\opencode\\worktree\\6d2f9a\\tidy-engine\\eval\\results\\w9b-20261212-212108-w9b-confirm4-flash-event-journal-clean\\comparison.json",
-      "tag": "w9b-confirm4-flash-event-journal-clean",
+      "path": "C:\\Users\\OniVe\\.local\\share\\opencode\\worktree\\6d2f9a\\tidy-engine\\eval\\results\\w9b-20261212-215409-w9b-confirm5-flash-event-journal-clean\\comparison.json",
+      "tag": "w9b-confirm5-flash-event-journal-clean",
       "model": "deepseek/deepseek-flash",
       "label": "flash",
       "cases": ["event-journal-clean"],
       "repeats": 3
+    },
+    {
+      "path": "C:\\Users\\OniVe\\.local\\share\\opencode\\worktree\\6d2f9a\\tidy-engine\\eval\\results\\w9b-20261212-222217-w9b-confirm5-v4pro-event-journal-clean\\comparison.json",
+      "tag": "w9b-confirm5-v4pro-event-journal-clean",
+      "model": "deepseek/deepseek-v4-pro",
+      "label": "v4-pro",
+      "cases": ["event-journal-clean"],
+      "repeats": 2
     }
   ],
   "models": [
@@ -330,7 +330,7 @@
         "C:\\Users\\OniVe\\.local\\share\\opencode\\worktree\\6d2f9a\\tidy-engine\\eval\\results\\w9b-20261211-203118-w9b-confirm2-flash-merge-intervals-retry\\comparison.json",
         "C:\\Users\\OniVe\\.local\\share\\opencode\\worktree\\6d2f9a\\tidy-engine\\eval\\results\\w9b-20261212-202943-w9b-confirm4-flash-safe-join-clean\\comparison.json",
         "C:\\Users\\OniVe\\.local\\share\\opencode\\worktree\\6d2f9a\\tidy-engine\\eval\\results\\w9b-20261212-205239-w9b-confirm4-flash-parse-duration-clean\\comparison.json",
-        "C:\\Users\\OniVe\\.local\\share\\opencode\\worktree\\6d2f9a\\tidy-engine\\eval\\results\\w9b-20261212-212108-w9b-confirm4-flash-event-journal-clean\\comparison.json"
+        "C:\\Users\\OniVe\\.local\\share\\opencode\\worktree\\6d2f9a\\tidy-engine\\eval\\results\\w9b-20261212-215409-w9b-confirm5-flash-event-journal-clean\\comparison.json"
       ],
       "cases": [
         {
@@ -550,7 +550,7 @@
           "case": "event-journal-clean",
           "clean": true,
           "files": [
-            "C:\\Users\\OniVe\\.local\\share\\opencode\\worktree\\6d2f9a\\tidy-engine\\eval\\results\\w9b-20261212-212108-w9b-confirm4-flash-event-journal-clean\\comparison.json"
+            "C:\\Users\\OniVe\\.local\\share\\opencode\\worktree\\6d2f9a\\tidy-engine\\eval\\results\\w9b-20261212-215409-w9b-confirm5-flash-event-journal-clean\\comparison.json"
           ],
           "cells": 3,
           "sampleLabels": ["r1#1", "r2#2", "r3#3"],
@@ -558,18 +558,18 @@
             "n": 3,
             "recall": null,
             "recallMajor": null,
-            "costUsd": 0.072197,
-            "durationMs": 392587.666667,
-            "findings": 11.333333,
-            "findingsMajor": 0.333333,
-            "falsePositives": 0.333333
+            "costUsd": 0.079162,
+            "durationMs": 446828.333333,
+            "findings": 7.666667,
+            "findingsMajor": 0,
+            "falsePositives": 0
           },
           "baseline": {
             "n": 3,
             "recall": null,
             "recallMajor": null,
-            "costUsd": 0.010701,
-            "durationMs": 62332.333333,
+            "costUsd": 0.01378,
+            "durationMs": 115127.666667,
             "findings": 0,
             "findingsMajor": 0,
             "falsePositives": 0
@@ -578,11 +578,11 @@
             "n": 3,
             "recall": null,
             "recallMajor": null,
-            "costUsd": 0.061496,
-            "durationMs": 330255.333334,
-            "findings": 11.333333,
-            "findingsMajor": 0.333333,
-            "falsePositives": 0.333333
+            "costUsd": 0.065382,
+            "durationMs": 331700.666666,
+            "findings": 7.666667,
+            "findingsMajor": 0,
+            "falsePositives": 0
           },
           "invalid": []
         },
@@ -1054,36 +1054,36 @@
         "status": "pass",
         "n": 16,
         "threshold": 10,
-        "kitMeanCost": 0.053831375,
-        "baselineMeanCost": 0.008502562500000001,
-        "overhead": 6.331194272314963,
-        "reason": "overhead 6.33× (порог ≤ 10×)"
+        "kitMeanCost": 0.0542666875,
+        "baselineMeanCost": 0.008695000000000001,
+        "overhead": 6.241137147786083,
+        "reason": "overhead 6.24× (порог ≤ 10×)"
       },
       "h3": {
         "id": "H3",
         "status": "pass",
         "n": 8,
         "threshold": 0.5,
-        "kitMeanFp": 0.041666625,
+        "kitMeanFp": 0,
         "baselineMeanFp": 0,
         "allowedMax": 0.5,
-        "meanDelta": 0.041666625,
+        "meanDelta": 0,
         "ci": {
-          "mean": 0.041666625,
+          "mean": 0,
           "low": 0,
-          "high": 0.124999875,
+          "high": 0,
           "resamples": 10000,
           "seed": 20261211
         },
         "wilcoxon": {
-          "n": 1,
-          "wPlus": 1,
+          "n": 0,
+          "wPlus": 0,
           "wMinus": 0,
           "p": 1,
           "method": "exact"
         },
-        "effectSize": 0.3535533905932738,
-        "reason": "FP kit 0.04 vs allowed 0.50 (base 0.00 + 0.5)"
+        "effectSize": null,
+        "reason": "FP kit 0.00 vs allowed 0.50 (base 0.00 + 0.5)"
       },
       "h4": {
         "defect": {
@@ -1101,7 +1101,7 @@
           "q1": 0,
           "median": 0,
           "q3": 0,
-          "max": 1,
+          "max": 0,
           "iqr": 0
         }
       }
@@ -1121,7 +1121,7 @@
         "C:\\Users\\OniVe\\.local\\share\\opencode\\worktree\\6d2f9a\\tidy-engine\\eval\\results\\w9b-20261211-194546-w9b-confirm2-v4pro-retry-budget-s1\\comparison.json",
         "C:\\Users\\OniVe\\.local\\share\\opencode\\worktree\\6d2f9a\\tidy-engine\\eval\\results\\w9b-20261211-195106-w9b-confirm2-v4pro-normalize-tags-clean\\comparison.json",
         "C:\\Users\\OniVe\\.local\\share\\opencode\\worktree\\6d2f9a\\tidy-engine\\eval\\results\\w9b-20261211-211154-w9b-confirm2-v4pro-normalize-tags-clean\\comparison.json",
-        "C:\\Users\\OniVe\\.local\\share\\opencode\\worktree\\6d2f9a\\tidy-engine\\eval\\results\\w9b-20261212-202943-w9b-confirm4-v4pro-event-journal-clean\\comparison.json"
+        "C:\\Users\\OniVe\\.local\\share\\opencode\\worktree\\6d2f9a\\tidy-engine\\eval\\results\\w9b-20261212-222217-w9b-confirm5-v4pro-event-journal-clean\\comparison.json"
       ],
       "cases": [
         {
@@ -1216,7 +1216,7 @@
           "case": "event-journal-clean",
           "clean": true,
           "files": [
-            "C:\\Users\\OniVe\\.local\\share\\opencode\\worktree\\6d2f9a\\tidy-engine\\eval\\results\\w9b-20261212-202943-w9b-confirm4-v4pro-event-journal-clean\\comparison.json"
+            "C:\\Users\\OniVe\\.local\\share\\opencode\\worktree\\6d2f9a\\tidy-engine\\eval\\results\\w9b-20261212-222217-w9b-confirm5-v4pro-event-journal-clean\\comparison.json"
           ],
           "cells": 2,
           "sampleLabels": ["r1#1", "r2#2"],
@@ -1224,9 +1224,9 @@
             "n": 2,
             "recall": null,
             "recallMajor": null,
-            "costUsd": 0.172624,
-            "durationMs": 561791.5,
-            "findings": 1.5,
+            "costUsd": 0.177917,
+            "durationMs": 586474,
+            "findings": 2,
             "findingsMajor": 0,
             "falsePositives": 0
           },
@@ -1234,9 +1234,9 @@
             "n": 2,
             "recall": null,
             "recallMajor": null,
-            "costUsd": 0.038904,
-            "durationMs": 153250,
-            "findings": 1,
+            "costUsd": 0.051827,
+            "durationMs": 185320.5,
+            "findings": 0,
             "findingsMajor": 0,
             "falsePositives": 0
           },
@@ -1244,9 +1244,9 @@
             "n": 2,
             "recall": null,
             "recallMajor": null,
-            "costUsd": 0.13372,
-            "durationMs": 408541.5,
-            "findings": 0.5,
+            "costUsd": 0.12609,
+            "durationMs": 401153.5,
+            "findings": 2,
             "findingsMajor": 0,
             "falsePositives": 0
           },
@@ -1503,10 +1503,10 @@
         "status": "pass",
         "n": 8,
         "threshold": 10,
-        "kitMeanCost": 0.13057987499999998,
-        "baselineMeanCost": 0.027782875000000005,
-        "overhead": 4.700013047605763,
-        "reason": "overhead 4.70× (порог ≤ 10×)"
+        "kitMeanCost": 0.13124149999999998,
+        "baselineMeanCost": 0.02939825,
+        "overhead": 4.464262328539964,
+        "reason": "overhead 4.46× (порог ≤ 10×)"
       },
       "h3": {
         "id": "H3",
