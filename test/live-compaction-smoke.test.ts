@@ -91,6 +91,14 @@ describe("live-compaction-smoke", () => {
     expect(redacted).toContain("https://[redacted]@example.com/x")
     expect(redacted).toContain("no credentials here")
     expect(redacted).toContain("[redacted]")
+
+    // Safe prose is not a credential: it must stay readable.
+    const safe = [
+      "The server password is not stored.",
+      "Authorization Basic is required.",
+      "server password is not stored",
+    ].join("\n")
+    expect(redactSecret(safe)).toBe(safe)
   })
 
   test("a binary that never listens is killed, its project removed and rc=1", async () => {
@@ -127,6 +135,7 @@ describe("live-compaction-smoke", () => {
       const result = await runScript({
         OPENCODE_BIN: bin,
         OPENCODE_SMOKE_START_TIMEOUT_MS: "400",
+        OPENCODE_SMOKE_STOP_TIMEOUT_MS: "500",
         FAKE_PID_FILE: pidFile,
       })
       const output = `${result.stdout}\n${result.stderr}`
@@ -154,6 +163,29 @@ describe("live-compaction-smoke", () => {
         alive = false
       }
       expect(alive).toBe(false)
+    } finally {
+      await rm(directory, { recursive: true, force: true }).catch(() => undefined)
+    }
+  })
+
+  test("stopProcess on an already-exited process returns true without killing", async () => {
+    const child = Bun.spawn([process.execPath, "-e", "process.exit(0)"], {
+      stdout: "ignore",
+      stderr: "ignore",
+    })
+    await child.exited
+    expect(child.exitCode).not.toBeNull()
+    expect(await stopProcess(child)).toBe(true)
+  })
+
+  test("a successful fake smoke exits 0 and leaves no cleanup warning", async () => {
+    const directory = await mkdtemp(path.join(tmpdir(), "fake-opencode-"))
+    const bin = await fakeBinary(directory)
+    try {
+      const result = await runScript({ OPENCODE_BIN: bin })
+      expect(result.exitCode).toBe(0)
+      expect(result.stdout).toContain("OK (handoff summary + metadata confirmed)")
+      expect(result.stderr).not.toContain("cleanup failed")
     } finally {
       await rm(directory, { recursive: true, force: true }).catch(() => undefined)
     }

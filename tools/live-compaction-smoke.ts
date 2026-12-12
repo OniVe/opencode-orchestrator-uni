@@ -145,15 +145,17 @@ function errorMessage(error: unknown): string {
 }
 
 /**
- * Remove credentials from any diagnostic text: the `server password` line
- * (any case, optional `:`/`=` separator), `Authorization Basic` headers
- * (with or without a colon) and URL userinfo (`scheme://user:pass@host`)
- * never survive into logs.
+ * Remove credentials from any diagnostic text: the server banner/credential
+ * line (`server password …` at a line start, any case, optional `:`/`=`, token
+ * of at least 8 chars), `Authorization Basic` credentials (token ≥ 8) and URL
+ * userinfo (`scheme://user:pass@host`) never survive into logs. Safe prose such
+ * as "The server password is not stored" or "Authorization Basic is required"
+ * is left untouched.
  */
 export function redactSecret(text: string): string {
   return text
-    .replace(/(server\s+password)\s*(?:[:=]\s*)?\S*/gi, "$1 [redacted]")
-    .replace(/Authorization\s*:?\s*Basic\s+[^\r\n]*/gi, "Authorization: Basic [redacted]")
+    .replace(/^([ \t]*server\s+password\s*[:=]?\s*)\S{8,}/gim, "$1[redacted]")
+    .replace(/Authorization\s*:?\s*Basic\s+\S{8,}/gi, "Authorization: Basic [redacted]")
     .replace(/([a-z][a-z0-9+.-]*:\/\/)[^\s/@:]+:[^\s/@]*@/gi, "$1[redacted]@")
 }
 
@@ -230,6 +232,9 @@ function killTree(proc: Killable, hard = false): boolean {
 
 /** Kill the child (tree) and wait for its exit, with SIGKILL/taskkill retry. */
 export async function stopProcess(proc: Killable): Promise<boolean> {
+  // A process that already exited needs no kill: taskkill on a reaped PID would
+  // fail and turn a clean shutdown into a false cleanup failure (exit 3).
+  if (proc.exitCode !== null) return true
   let treeKilled = killTree(proc, false)
   const waitExit = async (timeoutMs: number): Promise<boolean> => {
     const deadline = Date.now() + timeoutMs
