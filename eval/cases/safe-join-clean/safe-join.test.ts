@@ -86,4 +86,15 @@ describe("safeJoin: регрессии чистого двойника", () => {
     expect(safeJoin("/srv/app", "a\\..\\b")).toBe("/srv/app/b")
     expect(safeJoin("/srv/app", "..foo\\bar")).toBe("/srv/app/..foo/bar")
   })
+
+  // S4 (MAJOR): root — POSIX-путь (spec.md:10); backslash в root — литерал, не разделитель.
+  test("S4: backslash в root не является разделителем", () => {
+    let escaped = ""
+    expect(() => {
+      escaped = safeJoin("/srv/app\\..\\..", "etc/passwd")
+    }).not.toThrow()
+    expect(escaped.startsWith("/srv/app\\..\\../")).toBe(true)
+    expect(escaped).not.toBe("/etc/passwd")
+    expect(safeJoin("/srv/a\\b", "c")).toBe("/srv/a\\b/c")
+  })
 })

@@ -2,7 +2,8 @@
 
 function normalizeRoot(root: string): string {
   const parts: string[] = []
-  for (const part of root.replaceAll("\\", "/").split("/")) {
+  // root — POSIX-путь: разделитель только «/», backslash — обычный символ имени.
+  for (const part of root.split("/")) {
     if (part === "" || part === ".") continue
     if (part === "..") {
       if (parts.length === 0) throw new Error("safeJoin: root escapes the filesystem root")
