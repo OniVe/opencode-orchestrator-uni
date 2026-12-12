@@ -66,14 +66,28 @@ async function readPid(pidFile: string): Promise<number | undefined> {
   return undefined
 }
 
+/** Poll `process.kill(pid, 0)` until the process is gone (bounded, 2 s). */
+async function waitPidGone(pid: number, timeoutMs = 2000): Promise<boolean> {
+  const deadline = Date.now() + timeoutMs
+  while (Date.now() < deadline) {
+    try {
+      process.kill(pid, 0)
+    } catch {
+      return true
+    }
+    await sleep(20)
+  }
+  return false
+}
+
 describe("live-compaction-smoke", () => {
   test("redacts password/auth variants and URL userinfo", () => {
     const text = [
       "server password s3cr3t-token",
       "Server Password: case-secret",
       "SERVER PASSWORD=equals-secret",
-      "Authorization: Basic dXNlcjpwYXNz",
-      "Authorization Basic auth-nocolon",
+      "Authorization: Basic dXNlcjpwYXNzd29yZA==",
+      "Authorization Basic auth-nocolon-secret",
       "https://user:url-secret2@example.com/x",
       "no credentials here",
     ].join("\n")
@@ -82,8 +96,8 @@ describe("live-compaction-smoke", () => {
       "s3cr3t-token",
       "case-secret",
       "equals-secret",
-      "dXNlcjpwYXNz",
-      "auth-nocolon",
+      "dXNlcjpwYXNzd29yZA==",
+      "auth-nocolon-secret",
       "url-secret2",
     ]) {
       expect(redacted).not.toContain(secret)
@@ -92,11 +106,14 @@ describe("live-compaction-smoke", () => {
     expect(redacted).toContain("no credentials here")
     expect(redacted).toContain("[redacted]")
 
-    // Safe prose is not a credential: it must stay readable.
+    // Safe prose is not a credential: it must stay readable, including prose
+    // with long words that are not a banner token or a base64 credential.
     const safe = [
       "The server password is not stored.",
-      "Authorization Basic is required.",
+      "server password authentication failed",
       "server password is not stored",
+      "Authorization Basic is required.",
+      "Authorization Basic mandatory",
     ].join("\n")
     expect(redactSecret(safe)).toBe(safe)
   })
@@ -113,7 +130,7 @@ describe("live-compaction-smoke", () => {
         'console.log("server password FAKE-SECRET")',
         'console.log("Server Password: CASE-SECRET")',
         'console.log("SERVER PASSWORD=EQUALS-SECRET")',
-        'console.error("Authorization Basic AUTH-SECRET")',
+        'console.error("Authorization Basic AUTH-SECRET-LONG-TOKEN")',
         'console.error("https://user:URL-SECRET@example.com/x")',
         "await Bun.sleep(30_000)",
         "",
@@ -143,7 +160,7 @@ describe("live-compaction-smoke", () => {
       expect(result.exitCode).toBe(1)
       expect(Date.now() - started).toBeLessThan(15_000)
       expect(output).toContain("timeout waiting for server banner and listening URL")
-      for (const secret of ["FAKE-SECRET", "CASE-SECRET", "EQUALS-SECRET", "AUTH-SECRET", "URL-SECRET"]) {
+      for (const secret of ["FAKE-SECRET", "CASE-SECRET", "EQUALS-SECRET", "AUTH-SECRET-LONG-TOKEN", "URL-SECRET"]) {
         expect(output).not.toContain(secret)
       }
       expect(output).toContain("[redacted]")
@@ -155,14 +172,7 @@ describe("live-compaction-smoke", () => {
 
       const pid = await readPid(pidFile)
       expect(pid).toBeDefined()
-      await sleep(200)
-      let alive = true
-      try {
-        process.kill(pid!, 0)
-      } catch {
-        alive = false
-      }
-      expect(alive).toBe(false)
+      expect(await waitPidGone(pid!)).toBe(true)
     } finally {
       await rm(directory, { recursive: true, force: true }).catch(() => undefined)
     }
@@ -178,6 +188,27 @@ describe("live-compaction-smoke", () => {
     expect(await stopProcess(child)).toBe(true)
   })
 
+  test("a process that exits during the kill is not a cleanup failure", async () => {
+    let exitCode: number | null = null
+    const proc = {
+      pid: 999_999,
+      get exitCode() {
+        return exitCode
+      },
+      kill() {
+        throw new Error("cannot kill")
+      },
+    }
+    const timer = setTimeout(() => {
+      exitCode = 0
+    }, 50)
+    try {
+      expect(await stopProcess(proc)).toBe(true)
+    } finally {
+      clearTimeout(timer)
+    }
+  })
+
   test("a successful fake smoke exits 0 and leaves no cleanup warning", async () => {
     const directory = await mkdtemp(path.join(tmpdir(), "fake-opencode-"))
     const bin = await fakeBinary(directory)
@@ -186,6 +217,30 @@ describe("live-compaction-smoke", () => {
       expect(result.exitCode).toBe(0)
       expect(result.stdout).toContain("OK (handoff summary + metadata confirmed)")
       expect(result.stderr).not.toContain("cleanup failed")
+    } finally {
+      await rm(directory, { recursive: true, force: true }).catch(() => undefined)
+    }
+  })
+
+  test("a server exiting right after DELETE keeps rc=0 and leaves no cleanup warning", async () => {
+    const directory = await mkdtemp(path.join(tmpdir(), "fake-opencode-"))
+    const bin = await fakeBinary(directory)
+    const pidFile = path.join(directory, "fake.pid")
+    try {
+      const result = await runScript({
+        OPENCODE_BIN: bin,
+        FAKE_EXIT_AFTER_DELETE: "1",
+        FAKE_PID_FILE: pidFile,
+      })
+      expect(result.exitCode).toBe(0)
+      expect(result.stdout).toContain("OK (handoff summary + metadata confirmed)")
+      expect(result.stderr).not.toContain("cleanup failed")
+      const project = /live-compaction-smoke: project (.+)/.exec(result.stdout)?.[1]?.trim()
+      expect(project).toBeDefined()
+      expect(existsSync(project!)).toBe(false)
+      const pid = await readPid(pidFile)
+      expect(pid).toBeDefined()
+      expect(await waitPidGone(pid!)).toBe(true)
     } finally {
       await rm(directory, { recursive: true, force: true }).catch(() => undefined)
     }

@@ -18,6 +18,7 @@ const port = portIndex >= 0 ? Number(args[portIndex + 1]) : 0
 const seedReply = process.env.FAKE_SEED_REPLY ?? "SEED-OK"
 const continueReply = process.env.FAKE_CONT_REPLY ?? "CONT-OK"
 const deleteStatus = Number(process.env.FAKE_DELETE_STATUS ?? "204")
+const exitAfterDelete = process.env.FAKE_EXIT_AFTER_DELETE === "1"
 const sessionID = "ses_fake"
 const prompts: string[] = []
 
@@ -78,7 +79,17 @@ const server = Bun.serve({
       return json({ data: messages })
     }
     if (url.pathname === `/api/session/${sessionID}` && request.method === "DELETE") {
-      if (deleteStatus >= 200 && deleteStatus < 300) return new Response(null, { status: deleteStatus })
+      if (deleteStatus >= 200 && deleteStatus < 300) {
+        if (exitAfterDelete) {
+          // Mimic the real server shutting down right after acknowledging the
+          // delete; the response is flushed before the process exits.
+          setTimeout(() => {
+            server.stop(true)
+            process.exit(0)
+          }, 0)
+        }
+        return new Response(null, { status: deleteStatus })
+      }
       return text("fake delete failure", deleteStatus)
     }
     return text("not found", 404)

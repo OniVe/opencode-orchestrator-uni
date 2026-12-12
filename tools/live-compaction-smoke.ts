@@ -146,16 +146,20 @@ function errorMessage(error: unknown): string {
 
 /**
  * Remove credentials from any diagnostic text: the server banner/credential
- * line (`server password …` at a line start, any case, optional `:`/`=`, token
- * of at least 8 chars), `Authorization Basic` credentials (token ≥ 8) and URL
- * userinfo (`scheme://user:pass@host`) never survive into logs. Safe prose such
- * as "The server password is not stored" or "Authorization Basic is required"
+ * line (a whole line starting with `server password`, any case, optional
+ * `:`/`=`, a token of at least 8 chars at the end of the line),
+ * `Authorization Basic` credentials (a base64-like token of at least 16 chars
+ * or one containing `=`) and URL userinfo (`scheme://user:pass@host`) never
+ * survive into logs. Safe prose such as "The server password is not stored",
+ * "server password authentication failed" or "Authorization Basic is required"
  * is left untouched.
  */
 export function redactSecret(text: string): string {
   return text
-    .replace(/^([ \t]*server\s+password\s*[:=]?\s*)\S{8,}/gim, "$1[redacted]")
-    .replace(/Authorization\s*:?\s*Basic\s+\S{8,}/gi, "Authorization: Basic [redacted]")
+    .replace(/^([ \t]*server\s+password\s*[:=]?\s*)\S{8,}\s*$/gim, "$1[redacted]")
+    .replace(/Authorization\s*:?\s*Basic\s+([^\s\r\n]+)/gi, (match, token: string) =>
+      token.length >= 16 || token.includes("=") ? "Authorization: Basic [redacted]" : match,
+    )
     .replace(/([a-z][a-z0-9+.-]*:\/\/)[^\s/@:]+:[^\s/@]*@/gi, "$1[redacted]@")
 }
 
@@ -244,10 +248,12 @@ export async function stopProcess(proc: Killable): Promise<boolean> {
     return proc.exitCode !== null
   }
   const timeout = stopTimeoutMs()
-  if (await waitExit(timeout)) return treeKilled
+  if (await waitExit(timeout)) return true
   treeKilled = killTree(proc, true) || treeKilled
-  const exited = await waitExit(timeout)
-  return exited && treeKilled
+  // The root exiting during the kill (or a taskkill that succeeded) is enough:
+  // a tricky taskkill rc must not turn a gone root into a cleanup failure.
+  if (await waitExit(timeout)) return true
+  return treeKilled
 }
 
 /** Poll `predicate` until it is true or the deadline passes. */
