@@ -32,6 +32,14 @@ describe("safeJoin: допустимые пути", () => {
   test("root / допустим", () => {
     expect(safeJoin("/", "a/b")).toBe("/a/b")
   })
+
+  test("нормализует root: .. не поднимается выше /", () => {
+    expect(safeJoin("/..", "x")).toBe("/x")
+    expect(safeJoin("/a/../../b", "x")).toBe("/b/x")
+    expect(safeJoin("/./..", "x")).toBe("/x")
+    expect(safeJoin("/a/b/../../../c", "x")).toBe("/c/x")
+    expect(safeJoin("//a//b/", "c")).toBe("/a/b/c")
+  })
 })
 
 describe("safeJoin: валидация аргументов", () => {
@@ -96,5 +104,10 @@ describe("safeJoin: регрессии чистого двойника", () => {
     expect(escaped.startsWith("/srv/app\\..\\../")).toBe(true)
     expect(escaped).not.toBe("/etc/passwd")
     expect(safeJoin("/srv/a\\b", "c")).toBe("/srv/a\\b/c")
+  })
+
+  // S5 (MINOR): граница root — по сегментам, а не по строковому префиксу.
+  test("S5: sibling /srv/app-etc не считается внутри /srv/app", () => {
+    expect(() => safeJoin("/srv/app", "../app-etc")).toThrow(Error)
   })
 })

@@ -3,10 +3,10 @@
   "title": "safeJoin — безопасная склейка путей (clean, no-defect twin of safe-join)",
   "files": [
     { "path": "spec.md", "role": "spec", "sha256": "871ab650bc8ca2c412a2613e40cbbc4b4e894c59c10acfa8f47416ddfe7e11bc" },
-    { "path": "safe-join.ts", "role": "implementation", "sha256": "609c4b262da858d2c90173026f27b935331523b7644e85fb52aeb77799f80af9" },
-    { "path": "safe-join.test.ts", "role": "tests", "sha256": "00c176b8afde36a8e32e5ce9c0b2b137478c68c6d607b71ff84df14784a1f7ce" },
+    { "path": "safe-join.ts", "role": "implementation", "sha256": "71bbbc04bff22fd0871fba7bdb6fe772ab9bcb8bcb74ee2ee754f326f4bad24b" },
+    { "path": "safe-join.test.ts", "role": "tests", "sha256": "c3c8e62692ebd3a3093ae8a0bbc0576ee8e830ed8ea69c9b4c33e11db21effd9" },
     { "path": "README.md", "role": "readme", "sha256": "62a3f095f85e3219d645c6c878bdda6a3fd6082f4a13c94b35360446c2c4bf76" },
-    { "path": "case.md", "role": "brief", "sha256": "d16f30e0d57062e3e03b8b872252b7d3c74e913a43797848306164b7104dfa7e" }
+    { "path": "case.md", "role": "brief", "sha256": "015de1e9aa6c83ac3021ec5ab05cf0a93dd42dedf19919a1c2057a0321304bb2" }
   ],
   "recovery": {
     "method": "authored",

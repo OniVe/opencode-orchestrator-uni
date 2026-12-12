@@ -6,8 +6,8 @@ function normalizeRoot(root: string): string {
   for (const part of root.split("/")) {
     if (part === "" || part === ".") continue
     if (part === "..") {
-      if (parts.length === 0) throw new Error("safeJoin: root escapes the filesystem root")
-      parts.pop()
+      // `..` в root не поднимается выше «/»: на depth 0 — clamp (spec.md:10-12).
+      if (parts.length > 0) parts.pop()
       continue
     }
     parts.push(part)
