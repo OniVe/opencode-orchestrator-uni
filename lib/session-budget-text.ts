@@ -222,7 +222,15 @@ export function compactionText(locale: Locale, count: number, config: SessionBud
  * Note after a confirmed handoff-backed compaction: the summary is the handoff
  * itself, the slice continues in this session, and the limit counts only lossy
  * compactions. `handoffCompactions` and `lossyCompactions` are reported
- * separately: a handoff compaction never spends the lossy limit.
+ * separately: a handoff compaction never spends the lossy limit. When the
+ * summary hit the 20k cap, `truncated` adds a warning naming the full file;
+ * `truncatedPath` names the source actually cut (a state cut must not point
+ * at the handoff). When `toolsBlocked` is true another prompt-blocking stop is
+ * active and the note does not promise a same-session continuation: the
+ * handoff reset was applied, but a cold-miss/cost, re-armed budget or
+ * session-output stop still refuses expensive tools. `toolsBlocked` is false
+ * whenever the host has no active refusal hook, so note-mode sessions never
+ * claim that tools are blocked.
  */
 export function handoffCompactionText(
   locale: Locale,
@@ -231,26 +239,43 @@ export function handoffCompactionText(
   handoffCompactions: number,
   lossyCompactions: number,
   maxCompactions: number,
+  truncated = false,
+  truncatedPath?: string,
+  toolsBlocked = false,
 ): string {
+  const size = chars > 0 ? (locale === "ru" ? ` (${chars} символов)` : ` (${chars} chars)`) : ""
+  // The warning names the source actually cut (a state cut must not point at
+  // the handoff); fall back to the primary path when no detail is available.
+  const full = truncatedPath ?? path
   if (locale === "ru") {
     const counts =
       maxCompactions > 0
         ? `Handoff-компакций: ${handoffCompactions}; lossy: ${lossyCompactions}/${maxCompactions}.`
         : `Handoff-компакций: ${handoffCompactions}; lossy: ${lossyCompactions} (лимит отключён).`
+    const cut = truncated ? ` Внимание: summary усечён до 20k символов; полный файл — ${full}.` : ""
+    const guidance = toolsBlocked
+      ? "Handoff-reset применён, но другой stop (cold-miss/cost, повторно взведённый budget или " +
+        "session-output) активен и всё ещё блокирует дорогие инструменты; закрой срез или начни новую сессию. " +
+        "Перед следующей компакцией обнови handoff/state."
+      : "Продолжай этот же срез в этой же сессии; перед следующей компакцией обнови handoff/state."
     return (
-      `[Гигиена сессии] Компакция перенесена из handoff ${path} (${chars} символов): ` +
-      "summary — сам handoff, не пересказ. Продолжай этот же срез в этой же сессии; " +
-      `перед следующей компакцией обнови handoff/state. ${counts}`
+      `[Гигиена сессии] Компакция перенесена из handoff ${path}${size}: ` +
+      `summary — сам handoff, не пересказ. ${guidance} ${counts}${cut}`
     )
   }
   const counts =
     maxCompactions > 0
       ? `Handoff compactions: ${handoffCompactions}; lossy: ${lossyCompactions}/${maxCompactions}.`
       : `Handoff compactions: ${handoffCompactions}; lossy: ${lossyCompactions} (limit disabled).`
+  const cut = truncated ? ` Warning: the summary was truncated to 20k chars; the full file is at ${full}.` : ""
+  const guidance = toolsBlocked
+    ? "A handoff reset was applied, but another stop (cold-miss/cost, a re-armed budget, or the " +
+      "session-output stop) is active and still blocks expensive tools; close the slice or start a new session. " +
+      "Refresh handoff/state before the next compaction."
+    : "Continue this same slice in this same session; refresh handoff/state before the next compaction."
   return (
-    `[Session hygiene] Compaction carried the handoff ${path} (${chars} chars): ` +
-    "the summary is the handoff itself, not a paraphrase. Continue this same slice in this same session; " +
-    `refresh handoff/state before the next compaction. ${counts}`
+    `[Session hygiene] Compaction carried the handoff ${path}${size}: ` +
+    `the summary is the handoff itself, not a paraphrase. ${guidance} ${counts}${cut}`
   )
 }
 

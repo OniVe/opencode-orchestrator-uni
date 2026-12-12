@@ -107,6 +107,11 @@ export type JournalEventInput =
       readonly failed?: boolean
       /** The summary was a handoff checkpoint, not a lossy model paraphrase. */
       readonly handoff?: boolean
+      /**
+       * A pending/metadata-tagged handoff compaction still ran the model
+       * (`tokens`/`cost` present): counted as lossy, journaled as an anomaly.
+       */
+      readonly handoffMismatch?: boolean
     }
   | {
       readonly kind: "command"
@@ -216,6 +221,7 @@ export function sanitizeEvent(input: unknown, at: number = Date.now()): JournalE
       const limitReached = record?.limitReached
       const failed = record?.failed
       const handoff = record?.handoff
+      const handoffMismatch = record?.handoffMismatch
       return {
         kind: "compaction",
         at: timestamp,
@@ -223,6 +229,7 @@ export function sanitizeEvent(input: unknown, at: number = Date.now()): JournalE
         ...(typeof limitReached === "boolean" ? { limitReached } : {}),
         ...(typeof failed === "boolean" ? { failed } : {}),
         ...(typeof handoff === "boolean" ? { handoff } : {}),
+        ...(typeof handoffMismatch === "boolean" ? { handoffMismatch } : {}),
       }
     }
     case "command": {

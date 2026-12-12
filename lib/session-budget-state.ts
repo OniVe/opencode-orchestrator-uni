@@ -209,6 +209,8 @@ export interface HandoffCompactionNote {
   readonly path: string
   readonly chars: number
   readonly truncated: boolean
+  /** The source actually cut at a limit; the note names it as the full file. */
+  readonly truncatedPath?: string
 }
 
 export interface MutableCounters {
@@ -218,6 +220,12 @@ export interface MutableCounters {
   promptTokensMax: number
   samples: number[]
   band: number
+  /**
+   * Reset generation of the hard-stop flags. A confirmed handoff compaction
+   * increments it and clears the sticky flags; a persisted document with an
+   * older epoch may not resurrect them on reload (equal epochs still OR).
+   */
+  budgetEpoch: number
   /** The hard prompt budget was reached; stays true even if the note is not delivered. */
   budgetStop: boolean
   /** The hard-stop note already fired for this session (once per session). */

@@ -43,7 +43,11 @@
   сессию, иначе — lossy/новая сессия» и
   выставляет `budgetStop`. При дефолтном `hardStopMode: "note"` инструменты не
   блокируются и история не режется; opt-in `"block"`/`"handoff"` отклоняют
-  дорогие инструменты до закрытия среза (запись артефактов разрешена).
+  дорогие инструменты до закрытия среза или confirmed handoff reset (запись
+  артефактов разрешена).
+  Подтверждённая handoff-компакция снимает prompt-budget stop; cold-miss/cost
+  stop — отдельный кумулятивный сигнал и остаётся. Note one-shot на каждый
+  stop; после reset новый рост контекста снова arms note.
 - Lossy-компакция — стоп-сигнал: после неё срез закрывается в любом случае,
   суммаризация уже потеряла детали. Handoff-компакция (дефолт,
   `compactionTransfer: "handoff"`) переносит свежий handoff/state в summary
@@ -172,17 +176,39 @@ Guard — это хуки плагина и подписка на события
   ложного «лимит исчерпан» не бывает. Источник, liveness и сбои потока видны в
   `guard`.
 - handoff-компакция (`sessionGuard.compactionTransfer`, дефолт `"handoff"`) —
-  `session.compaction` ищет свежий `handoff-*.md`/`state.md` в `docs/planning`,
-  корне и `audit-*` (не более 32 каталогов; mtime ≥ baseline − 5 с, baseline —
-  `lastCompactionAt` или `firstSeenAt`), читает bounded (≤200 KB на файл,
-  summary ≤20k символов) и записывает `result.summary` с относительным путём и
-  пометкой «дословно». Локация — bounded `session.get`; неизвестна — native без
-  угадывания. Подтверждённый `session.compaction.ended` растит
-  `handoffCompactions` и ставит один note на следующий контекст;
-  `compactions` и лимит lossy-компакций не меняются. Нет свежего файла, lookup
-  упал или `"native"` — host-компакция lossy и действует текущий лимит.
-  `handoffCompactions` не персистится: reload сбрасывает baseline, поэтому
-  старый handoff может стать несвежим и уйти в native (fail-closed).
+  `session.compaction` ищет свежие `handoff-*.md`/`state.md` в `docs/planning`,
+  корне и `audit-*` (не более 32 каталогов; `state.md` принимается и в
+  `audit-*`; mtime ≥ baseline − 5 с, baseline — `lastCompactionAt` или
+  `firstSeenAt`) и выбирает **глобально самый свежий** файл — приоритета
+  локаций нет. Скан bounded: ≤512 `lstat` на скан плюс до 128 `lstat` при
+  чтении кандидатов (64 на слот), иначе native fallback. `docs/planning`
+  читается как есть: junction/symlink ведёт
+  чтение наружу, read-side containment не гарантируется (workspace доверенный).
+  Читает bounded (≤200 KB на файл, summary ≤20k символов) и записывает
+  `result.summary` с относительным путём и пометкой «дословно»; note о truncation
+  называет реально обрезанный source. Локация —
+  bounded `session.get`; неизвестна — native без угадывания. Подтверждённый
+  `session.compaction.ended` засчитывается только при собственном pending result
+  и отсутствии `data.tokens`/`data.cost`; top-level `metadata.source` без pending
+  не доверяется (native/lossy, fail-closed). При подтверждении растёт
+  `handoffCompactions`, снимается sticky **prompt-budget** stop
+  (`budgetStop`/`hardStopWarned`/`pendingHardStop` — свежий контекст в этой же
+  сессии, включая `block`/`handoff`), а cold-miss/cost stop остаётся отдельным
+  кумулятивным сигналом и может продолжать блокировать. То же для повторно
+  взведённого prompt-budget stop и session-output stop; если хотя бы один из
+  них реально блокирует, note не обещает same-session, а советует закрыть срез
+  или начать новую сессию (в `note`-режиме note не заявляет блокировку). Pending +
+  `tokens`/`cost` → lossy, журнал `handoffMismatch: true`, note не ставится.
+  Note — один in-memory на stop; после reset новый рост контекста снова arms;
+  reload теряет note, а `compactions` и лимит lossy-компакций не
+  меняются. Несколько инстансов на одной локации: кредитует только инстанс со
+  своим pending, остальные видят ended без собственного pending (top-level tag
+  не доверяется) и считают его lossy
+  (persisted lossy может быть завышен; поддерживаемый режим — один инстанс на
+  локацию). Нет свежего файла, lookup упал или `"native"` — host-компакция
+  lossy и действует текущий лимит. `handoffCompactions` не персистится: reload
+  сбрасывает baseline, поэтому старый handoff может стать несвежим и уйти в
+  native (fail-closed).
   Применение `result` хостом подтверждено типами 2.0.28, docs и live smoke на
   OpenCode 2.5.1 (summary применён дословно); другие 2.x хосты не проверялись;
   mtime на Windows имеет допуск 5 с.

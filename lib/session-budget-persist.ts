@@ -81,6 +81,13 @@ export interface PersistedOutput {
 export interface PersistedSessionState {
   readonly v: 2
   readonly instances: readonly string[]
+  /**
+   * Reset generation of the hard-stop flags. A newer document wins the flags
+   * (a confirmed handoff compaction can clear them), equal epochs OR, and an
+   * older document cannot resurrect flags a reset already cleared. Missing in
+   * legacy documents → `0`, so the version stays `2`.
+   */
+  readonly budgetEpoch: number
   readonly budgetStop: boolean
   readonly hardStopWarned: boolean
   readonly pendingHardStop: boolean
@@ -173,6 +180,7 @@ export function parsePersistedState(raw: unknown): PersistedSessionState | undef
   return {
     v: PERSISTED_STATE_VERSION,
     instances: instances.slice(-MAX_INSTANCE_IDS),
+    budgetEpoch: nonNegative(record.budgetEpoch) ?? 0,
     budgetStop: persistedBoolean(record.budgetStop),
     hardStopWarned: persistedBoolean(record.hardStopWarned),
     pendingHardStop: persistedBoolean(record.pendingHardStop),
@@ -194,11 +202,62 @@ export function parsePersistedState(raw: unknown): PersistedSessionState | undef
   }
 }
 
+/**
+ * Merge the hard-stop flag triple under `budgetEpoch`. A document with a newer
+ * epoch wins outright (a confirmed handoff compaction writes epoch+1 with the
+ * flags cleared), equal epochs keep the historical max/OR, and an older
+ * document cannot resurrect a flag a reset already cleared. The result is
+ * `{ epoch, flags }` in the same order in every caller.
+ */
+function mergeStopFlags(
+  epoch: number,
+  stop: boolean,
+  warned: boolean,
+  pending: boolean,
+  docEpoch: number,
+  docStop: boolean,
+  docWarned: boolean,
+  docPending: boolean,
+): {
+  readonly budgetEpoch: number
+  readonly budgetStop: boolean
+  readonly hardStopWarned: boolean
+  readonly pendingHardStop: boolean
+} {
+  if (docEpoch > epoch) {
+    return {
+      budgetEpoch: docEpoch,
+      budgetStop: docStop,
+      hardStopWarned: docWarned,
+      pendingHardStop: docPending,
+    }
+  }
+  if (docEpoch < epoch)
+    return { budgetEpoch: epoch, budgetStop: stop, hardStopWarned: warned, pendingHardStop: pending }
+  return {
+    budgetEpoch: epoch,
+    budgetStop: stop || docStop,
+    hardStopWarned: warned || docWarned,
+    pendingHardStop: pending || docPending,
+  }
+}
+
 /** Merge a loaded document into live counters; max/OR only, so no counter can move backwards. */
 export function mergePersistedIntoState(state: MutableCounters, doc: PersistedSessionState, maxMessages: number): void {
-  state.budgetStop = state.budgetStop || doc.budgetStop
-  state.hardStopWarned = state.hardStopWarned || doc.hardStopWarned
-  state.pendingHardStop = state.pendingHardStop || doc.pendingHardStop
+  const stop = mergeStopFlags(
+    state.budgetEpoch,
+    state.budgetStop,
+    state.hardStopWarned,
+    state.pendingHardStop,
+    doc.budgetEpoch,
+    doc.budgetStop,
+    doc.hardStopWarned,
+    doc.pendingHardStop,
+  )
+  state.budgetEpoch = stop.budgetEpoch
+  state.budgetStop = stop.budgetStop
+  state.hardStopWarned = stop.hardStopWarned
+  state.pendingHardStop = stop.pendingHardStop
   state.compactions = Math.max(state.compactions, doc.compactions)
   state.compactionAttempts = Math.max(state.compactionAttempts, doc.compactionAttempts)
   state.compactionRequests = Math.max(state.compactionRequests, doc.compactionRequests)
@@ -286,6 +345,7 @@ export function persistedFromState(state: MutableCounters, instanceID: string): 
   return {
     v: PERSISTED_STATE_VERSION,
     instances: instances.slice(-MAX_INSTANCE_IDS),
+    budgetEpoch: state.budgetEpoch,
     budgetStop: state.budgetStop,
     hardStopWarned: state.hardStopWarned,
     pendingHardStop: state.pendingHardStop,
@@ -383,12 +443,23 @@ export function mergePersistedDocuments(
   if (base === undefined) return next
   const instances = [...base.instances]
   for (const id of next.instances) if (!instances.includes(id)) instances.push(id)
+  const stop = mergeStopFlags(
+    base.budgetEpoch,
+    base.budgetStop,
+    base.hardStopWarned,
+    base.pendingHardStop,
+    next.budgetEpoch,
+    next.budgetStop,
+    next.hardStopWarned,
+    next.pendingHardStop,
+  )
   return {
     v: PERSISTED_STATE_VERSION,
     instances: instances.slice(-MAX_INSTANCE_IDS),
-    budgetStop: base.budgetStop || next.budgetStop,
-    hardStopWarned: base.hardStopWarned || next.hardStopWarned,
-    pendingHardStop: base.pendingHardStop || next.pendingHardStop,
+    budgetEpoch: stop.budgetEpoch,
+    budgetStop: stop.budgetStop,
+    hardStopWarned: stop.hardStopWarned,
+    pendingHardStop: stop.pendingHardStop,
     compactions: Math.max(base.compactions, next.compactions),
     compactionAttempts: Math.max(base.compactionAttempts, next.compactionAttempts),
     compactionRequests: Math.max(base.compactionRequests, next.compactionRequests),

@@ -581,7 +581,9 @@ API хранилища нет compare-and-swap), поэтому многопро
 загружена сохранённая запись); событие `session.deleted` её забывает. `band` —
 максимум достигнутого уровня бюджета (`0` ниже мягкого порога); `budgetStop` —
 жёсткий бюджет (`hardPromptTokens`, по умолчанию 200k) достигнут; он остаётся
-`true` и после спада оценки, а note доставляется один раз.
+`true` и после спада оценки, пока подтверждённая handoff-компакция не сбросит
+`budgetStop`/`hardStopWarned`/`pendingHardStop`; note one-shot на каждый stop и
+снова arms при новом росте контекста после сброса.
 `estimatePartial` равен `true`, когда `session.context.tools` пришёл в
 неизвестной форме и не вошёл в оценку. `hardStopMode` и `blockedTools` — политика
 жёсткого стопа и число отклонённых вызовов; `hardStopUnknown` считает
@@ -725,7 +727,8 @@ Runtime-часть — четыре хука (`session.context`, `session.compac
   ставится `budgetStop=true` и один раз добавляется жёсткое напоминание:
   остановить сбор, записать handoff/state; при `compactionTransfer: "handoff"`
   следующая компакция перенесёт его в эту же сессию, иначе — lossy/новая
-  сессия.
+  сессия. `budgetStop` sticky до подтверждённой handoff-компакции: она снимает
+  prompt-budget stop, и новый рост контекста после сброса снова arms note.
   `sessionGuard.hardStopMode` решает, остаются ли инструменты доступны (см.
   ниже). На первом переходе мягкого порога guard также просит у хоста одну
   компакцию, если включён `autoCompact` (по умолчанию выключен) и есть
@@ -802,7 +805,9 @@ Runtime-часть — четыре хука (`session.context`, `session.compac
   блокируются, история не режется, компакция не запускается.
 - `"block"` — тот же note плюс зарегистрированный `tool.execute.before`: пока
   `budgetStop` истинен (или достигнут лимит холодных промахов), дорогие вызовы
-  отклоняются: `shell`, `bash`, `read`, `execute`, `subagent`, любой другой
+  отклоняются. Подтверждённая handoff-компакция снимает только prompt-budget
+  stop; cold-miss/cost stop — отдельный кумулятивный сигнал и остаётся, поэтому
+  `block`/`handoff` может продолжать блокировать: `shell`, `bash`, `read`, `execute`, `subagent`, любой другой
   инструмент с path-like входом (считается write-like: путь обязан быть
   artifact-путём) и MCP/browse (`mcp*`, `browse*`, а также имена с префиксом
   настроенного MCP-сервера, например `context7_`). Разрешены `orch_uni.*`
@@ -839,8 +844,12 @@ Runtime-часть — четыре хука (`session.context`, `session.compac
   зафиксируй решения и риски; не начинай новые циклы»). Текст отказа называет
   режим.
 
-Note не повторяется; если push в `system` не удался, pending сохраняется и
-повторяется на следующем контексте, а `budgetStop` уже `true`. `blockedTools`
+Note one-shot на каждый stop: без reset не повторяется; после подтверждённой
+handoff-компакции (prompt-budget reset) новый рост контекста снова ставит note.
+Если push в `system` не удался, pending сохраняется и повторяется на следующем
+контексте, а `budgetStop` уже `true`. «До закрытия среза» для `block`/`handoff`
+означает prompt-budget stop до подтверждённого handoff reset; cold-miss stop
+этим reset не снимается. `blockedTools`
 считает отклонённые вызовы. При `sessionGuard.enabled: false` жёсткий note и
 `budgetStop` не срабатывают, before-hook не регистрируется.
 `hardPromptTokens < promptTokensSoft` допустим: жёсткий note может прийти раньше
@@ -903,25 +912,57 @@ v0.9: напоминание — единственное действие. `tru
 контекста от этого не падает.
 
 **Handoff-компакция.** `sessionGuard.compactionTransfer` (по умолчанию
-`"handoff"`) — хук `session.compaction` ищет свежий checkpoint в каталоге
-сессии: `docs/planning/handoff-*.md`/`state.md`, затем корень, затем
-`audit-*/handoff-*.md` (не более 32 каталогов). Свежесть:
+`"handoff"`) — хук `session.compaction` ищет свежие `handoff-*.md`/`state.md`
+в `docs/planning`, корне сессии и не более 32 каталогах `audit-*` (правило
+поиска одно для всех трёх мест, `state.md` принимается и в `audit-*`).
+Выбирается **глобально самый свежий** файл по `mtime` среди всех локаций:
+приоритета локаций нет. Свежесть:
 `mtime >= baseline - 5 с`, baseline — время последней подтверждённой
 компакции (`lastCompactionAt`), иначе первого касания (`firstSeenAt`).
-Handoff и state выбираются раздельно; handoff приоритетнее. Файлы читаются
+Handoff и state выбираются раздельно; handoff приоритетнее. Скан bounded:
+не более 512 `lstat` на скан плюс до 128 `lstat` при чтении кандидатов
+(64 на слот); при исчерпании — native fallback без угадывания. Файлы читаются
 bounded (не более 200 KB на файл), summary ограничен 20k символов и усекается
-с явным маркером. При находке хук записывает
+с явным маркером; note называет полный файл, который реально обрезан
+(source-level или `state.md`, а не всегда handoff). `docs/planning` читается
+как есть: junction/symlink ведёт чтение наружу, read-side containment не
+гарантируется — workspace считается доверенным. При находке хук записывает
 `event.result = { summary, metadata: { source: "orch_uni.handoff", handoff, state? } }`;
 хост применяет summary и пропускает вызов модели. `session.compaction.ended`
-подтверждает такую компакцию: растут `handoffCompactions` и
-`lastCompactionAt`, `compactions` и лимит lossy-компакций не меняются, а
-следующий `session.context` получает один note с относительным путём и
-размером. Локация берётся bounded `session.get`; неизвестна или lookup упал —
-native fallback без угадывания. Нет свежего файла — native-компакция и
-текущий `maxCompactions`; `maxCompactions: 0` отключает только lossy-лимит.
-`"native"` возвращает поведение 0.11.1. `handoffCompactions` и baseline —
-instance-scoped: reload сбрасывает их, поэтому старый handoff может стать
-несвежим и уйти в native (fail-closed); на Windows mtime имеет допуск 5 с.
+подтверждает handoff **только при собственном pending result** (этот инстанс
+сам записал summary) и отсутствии `data.tokens`/`data.cost` (gate «модель не
+запускалась»). Top-level `metadata.source = "orch_uni.handoff"` без локального
+pending доказательством не является и в note не попадает: такое событие
+считается native/lossy (fail-closed, поведение 0.12.0). При подтверждении
+растут `handoffCompactions` и `lastCompactionAt`, `compactions` и лимит
+lossy-компакций не меняются, а sticky **prompt-budget** stop (`budgetStop`,
+`hardStopWarned`, `pendingHardStop`) снимается — свежий контекст продолжает
+тот же срез в той же сессии (включая `hardStopMode: "block"|"handoff"`).
+Cold-miss/cost stop — отдельный кумулятивный сигнал: handoff-сброс его не
+снимает, `block`/`handoff` может продолжать отклонять инструменты. То же для
+повторно взведённого prompt-budget stop и session-output stop: если хотя бы
+один из них реально блокирует (`tool.execute.before` активен), handoff-note не
+обещает same-session, а советует закрыть срез или начать новую сессию. В
+`note`-режиме (before-hook не зарегистрирован) note не утверждает, что
+инструменты заблокированы. Если
+pending есть, а `data.tokens`/`data.cost` присутствуют, модель всё-таки
+запускалась: компакция считается lossy (`compactions++`, лимит расходуется),
+pending очищается, note не ставится, а факт пишется в журнал как
+`handoffMismatch: true`. Следующий `session.context` получает один in-memory
+note на stop с относительным путём и размером; после сброса новый рост
+контекста снова arms note; reload теряет one-shot (сама компакция уже
+применена хостом). Локация берётся bounded `session.get`; неизвестна или
+lookup упал — native fallback без угадывания. Нет свежего файла —
+native-компакция и текущий `maxCompactions`; `maxCompactions: 0` отключает
+только lossy-лимит. `"native"` возвращает поведение 0.11.1.
+`handoffCompactions` и baseline — instance-scoped: reload сбрасывает их,
+поэтому старый handoff может стать несвежим и уйти в native (fail-closed);
+на Windows mtime имеет допуск 5 с. Несколько инстансов плагина на одной
+локации: handoff кредитует только инстанс со своим pending; остальные видят
+ended без собственного pending (top-level tag не доверяется) и считают его
+lossy (fail-closed), поэтому
+persisted lossy-счётчик может быть завышен. Поддерживаемый режим — один
+инстанс на локацию; cross-process счётчики lossy — best-effort.
 Если окно модели меньше 150k токенов, поставь `promptTokensSoft` ниже порога
 авто-компакции хоста: иначе первая компакция может пройти до появления свежего
 handoff и уйти в native.
@@ -938,7 +979,11 @@ handoff и уйти в native.
 ещё загружается, но помечает output-подмножество `partial`). Повторный setup или следующий
 процесс сливает документ по max/OR — reload не сбрасывает `budgetStop` или
 `sessionOutputStop` и не
-удваивает повторное сообщение. Окно снимков ограничено: повторная доставка
+удваивает повторное сообщение. Исключение — тройка hard-stop флагов: вместе с
+ней хранится `budgetEpoch`; документ с **большим** epoch выигрывает (сброс
+после подтверждённой handoff-компакции переживает reload), равные epoch
+сливаются через OR, документ со старым epoch не воскрешает снятый флаг.
+Окно снимков ограничено: повторная доставка
 старше последних 64 сообщений может пересчитаться после reload (fail-open в
 сторону счёта). `session.deleted` удаляет документ; ошибка хранилища выключает
 персист с одним warning и помечает отчёты `partial`. Это отдельно от журнала
