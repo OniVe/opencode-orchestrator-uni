@@ -1,3 +1,18 @@
+# [0.14.0](https://github.com/OniVe/opencode-orchestrator-uni/compare/v0.13.0...v0.14.0) (2026-12-13)
+
+
+### Bug Fixes
+
+* **context:** mark hunks as partial post-image ([4784df2](https://github.com/OniVe/opencode-orchestrator-uni/commit/4784df2f1bcf937ee2b4700489a35153ec514fdb))
+
+
+### Features
+
+* **context:** build diff-scoped audit context for PR ranges ([02dd3f8](https://github.com/OniVe/opencode-orchestrator-uni/commit/02dd3f8cffb891649df62553917765b5ebf428d5))
+* **eval:** add diff-scope A/B cases and results ([9e226a1](https://github.com/OniVe/opencode-orchestrator-uni/commit/9e226a1b673e90002873c963f70b51f7f83f2ec4))
+* **eval:** strengthen diff-scope A/B and record results ([10b530f](https://github.com/OniVe/opencode-orchestrator-uni/commit/10b530f7765900632a9861301f30aae627604176))
+* **prompts:** diet auditor context and make prompt prefixes cache-friendly ([43e721d](https://github.com/OniVe/opencode-orchestrator-uni/commit/43e721d21834862869567a0623ee7f702ccbe752))
+
 # [0.13.0](https://github.com/OniVe/opencode-orchestrator-uni/compare/v0.12.1...v0.13.0) (2026-12-12)
 
 
