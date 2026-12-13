@@ -136,6 +136,7 @@
 - Риск: средний; coverage-гарды.
 - **W2a status (2026-12-13):** `02dd3f8` — `tools/diff-context.ts` (changed files/hunks/callers/tests/map, SHA/range guards, caps, deterministic), root/auditor integration, tests. 1021/33, kit-verify 6/6. Отчёт `reports/w2a-diff-context-2026-12-13.md`.
 - **W2b status (2026-12-13):** `9e226a1` кейсы + `2b8131f` отчёт. Live A/B (empiric, 2 повтора): recall 1.0/1.0, MAJOR 1.0, boundary-потерь нет; input −13.7%, cache −26.3%, duration −22.5%; raw cost +4.9% (output-вариация; n=2; full не прочитал весь шум), cost/finding −9.1%. Cost-цель не доказана; нужен больший/принудительный full-контекст.
+- **W2b-v2 status (2026-12-13):** `10b530f` cases + `cca7432` report; 20 noise files / 242 KB; 4 cases (defect/clean × full/scoped), 2 roles × 3 repeats. Defect cost $0.0801→$0.0544 (**−32.0%**), clean $0.1305→$0.0652 (**−50.1%**); input −80.9%/−90.8%, cache −57.7%/−62.5%; recall/MAJOR 1.0/1.0, все S1–S5; FP clean 0→0.333 (в пороге 0.5). Baseline 1/12 (cap $1); defect cost CI включает 0 при n=3; full-read мягкий. **W2a принят условно**; исправить header `context.md` (hunks — частичный post-image), чтобы убрать один clean-FP.
 - **W2c:** model routing + targeted re-audit — pending.
 
 ### W3 — Role selection and triage (M/L)
