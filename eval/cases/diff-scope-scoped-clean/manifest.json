@@ -1,0 +1,44 @@
+{
+  "id": "diff-scope-scoped-clean",
+  "title": "mergeIntervals: diff-scoped clean A/B case",
+  "files": [
+    {
+      "path": "README.md",
+      "role": "readme",
+      "sha256": "2ff37baa47c3335f2a4a6e53c356a3db0dee27175f9f58f08fabec3d59076467"
+    },
+    {
+      "path": "case.md",
+      "role": "brief",
+      "sha256": "2e839b9d0c89d5653ef2c95c4446de2ebbb3170abb3b31d2339ad8e5ba5a51b8"
+    },
+    {
+      "path": "context.md",
+      "role": "context",
+      "sha256": "66b1cf65984722bea0517b93e0c7c2e12c789416aa827627fd21be3f2aa486d6"
+    },
+    {
+      "path": "spec.md",
+      "role": "spec",
+      "sha256": "769a7bb37985cdd8ed4c671921f284cb4b90d4666e9b71bf99216755588db4e3"
+    },
+    {
+      "path": "src/merge-intervals.test.ts",
+      "role": "tests",
+      "sha256": "5c72dbd1a808af7ccf83196f58fd57f353cd1cac6c4e5826d0ee85727705cdb1"
+    },
+    {
+      "path": "src/merge-intervals.ts",
+      "role": "implementation",
+      "sha256": "047b2aa5f9da862ea61fc6be00791a6a7f947efcfd9af19f7277c8125e6f2c15"
+    }
+  ],
+  "recovery": {
+    "method": "authored",
+    "source": "eval/cases/merge-intervals + W2b-v2 generated base/head/noise fixture",
+    "reconstructed": false,
+    "note": "Clean W2b-v2 case: context.md + changed/spec/tests/README, no noise; shared 20-file noise set."
+  },
+  "expected_major": [],
+  "defects": []
+}

@@ -31,6 +31,21 @@ Selection rule: if a line is not testable, is inferable from code/linters, or is
 11. Stable content on top, dates/branches/tasks at the bottom (prefix cache).
 12. Review the file as code; update it when tooling/CI changes.
 
+## Prompt order (prefix cache)
+
+The block order is fixed; dynamic content goes last:
+1. Role and mandate — `agents/<locale>/<role>.md` (the stable system prompt).
+2. Immutable rules, boundaries and stop rules.
+3. The SGR schema and the report contract.
+4. The dynamic case: brief, revision, diff, evidence, FACT-CHECK.
+5. Dates, IDs, branches and paths — at the end or in the artifact, not in the first lines.
+
+Process documents are read in a fixed order `call-mechanics.md` → `process-ready-loop.md`; on-demand — only on a trigger (`root-runbook.md`: brief, handoff, parallel `fix-runner`, workspace; `instruction-other-session.md`: another project). Do not put a timestamp/random ID at the start of a prompt and do not change the block order between calls: it breaks the prefix cache.
+
+## Diff-scoped context (PR/range)
+
+Do not feed the whole repository: `tools/diff-context.ts` builds a deterministic `context-*.md` (changed files, `unified=3` hunks, callers, related tests, a map of top-level directories and scripts) with `--max-files`/`--max-bytes` limits. The brief carries the path; auditors read the context first and fetch files only for `not_verified`/`truncated` gaps. There is no timestamp/random ID in the prefix, so the file is cache-friendly and repeatable.
+
 ## AGENTS.md template
 
 ```md

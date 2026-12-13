@@ -302,7 +302,7 @@ npm run eval -- --cases merge-intervals --gate --allow-stale-provenance --baseli
 npm run eval -- --cases merge-intervals --model empiric=deepseek/deepseek-v4-pro --model invariant=deepseek/deepseek-v4-pro --gate --allow-stale-provenance --baseline eval/baselines/merge-v4pro-2026-12-10.json
 ```
 
-- `npm test` scans only `./test/` and runs **1010 tests in 32 files** — 1008 pass
+- `npm test` scans only `./test/` and runs **1021 tests in 33 files** — 1019 pass
   and 2 skip. A bare `bun test` from the root is red by design: it also picks up
   intentionally failing fixtures under `eval/cases/` and drafts under `lab/`;
   use `npm test`.
@@ -310,6 +310,13 @@ npm run eval -- --cases merge-intervals --model empiric=deepseek/deepseek-v4-pro
   its shipped-count guard, Biome, and `tsc --noEmit` (6/6 on this checkout). It
   needs a git checkout with fetched tags; the npm package ships no `tools/`
   (`stand: unavailable`).
+- `bun tools/diff-context.ts --base <sha> [--head <sha>]` builds the diff-scoped
+  context for a PR/range audit: `reports/context-<base>-<head>.md` with changed
+  files, `unified=3` hunks, callers, related tests and a repo map.
+  `--max-files`/`--max-bytes` bound it; the output is deterministic (no
+  timestamp/random prefix, no model or network). The audit mode puts the file
+  in the brief, and auditors fetch files only for `not_verified`/`truncated`
+  gaps.
 - `npm run smoke:live` boots the real OpenCode CLI against this checkout as a
   `file://` plugin. It needs an authenticated CLI; rc=2 means the binary was not
   found and the smoke was skipped, not passed. `--keep` keeps the temp project.
@@ -409,10 +416,12 @@ acceptance; they are still LLM agents, not a formal verifier.
   reports the mismatch; the default HEAD check verifies the working tree, and
   every later release is checked against its own tag.
 - **Prompt budget is a tested contract, not a runtime cap.** The test suite
-  enforces orchestrator ≤ 2450 estimated tokens, call-mechanics ≤ 4250,
-  process-ready-loop ≤ 1127, root-runbook ≤ 3200, instruction-other-session
-  ≤ 2250, and the mandatory process docs (orchestrator + call-mechanics +
-  process-ready-loop) ≤ 7900 combined; on-demand docs have separate ceilings.
+  enforces orchestrator ≤ 2350 estimated tokens, call-mechanics ≤ 3350,
+  process-ready-loop ≤ 1000, root-runbook ≤ 3200, instruction-other-session
+  ≤ 2250, every role prompt (factcheck, empiric, invariant, arbiter, meta,
+  redteam, fix-runner, context-lint) within its own ceiling, and the mandatory
+  process docs (orchestrator + call-mechanics + process-ready-loop) ≤ 6650
+  combined; on-demand docs have separate ceilings.
 - **Platforms:** CI covers Windows and Linux. macOS is not claimed or tested.
 - **Single maintainer:** reviews and fixes may take time; there is no support
   contract.

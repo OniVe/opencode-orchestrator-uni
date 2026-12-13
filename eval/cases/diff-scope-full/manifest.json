@@ -1,0 +1,278 @@
+{
+  "id": "diff-scope-full",
+  "title": "mergeIntervals: full-repo defect A/B case",
+  "files": [
+    {
+      "path": "README.md",
+      "role": "readme",
+      "sha256": "2ff37baa47c3335f2a4a6e53c356a3db0dee27175f9f58f08fabec3d59076467"
+    },
+    {
+      "path": "case.md",
+      "role": "brief",
+      "sha256": "5b992ad90558b7d8b6635ee20c21461f3231d93f6d31e66117ac2d20afa95e1f"
+    },
+    {
+      "path": "docs/noise-01.md",
+      "role": "noise",
+      "sha256": "6bc3e3d58d19773aa5628a45ebc3ea4d6736a9b68afce70375b94e26a8ebbd60"
+    },
+    {
+      "path": "docs/noise-02.md",
+      "role": "noise",
+      "sha256": "14b10f10e9d209c8edba85e544b3a007b469c3c51e82b98c4b4ca5fc087b4c79"
+    },
+    {
+      "path": "docs/noise-03.md",
+      "role": "noise",
+      "sha256": "212041a717831220707e0ef43517245b10e2d19ec07ea6125b635ad4243401f5"
+    },
+    {
+      "path": "docs/noise-04.md",
+      "role": "noise",
+      "sha256": "11ab5625ee7fafbec41da501591c4db0673df17c9cbcfdc0d7cd67207e2d1d9c"
+    },
+    {
+      "path": "docs/noise-05.md",
+      "role": "noise",
+      "sha256": "211ab6403fbbfe3a15b3c9b2b972960792b876879623184a703ceadb8168219d"
+    },
+    {
+      "path": "docs/noise-06.md",
+      "role": "noise",
+      "sha256": "8edb8324f4a4f96a39318d9ca0bbc02f3969acca8bacf118de2183d4d3f7735a"
+    },
+    {
+      "path": "docs/noise-07.md",
+      "role": "noise",
+      "sha256": "b1649dfc509cbfc4b628a4a30bf614536cb60f31d38ab44dc5e80542e1977780"
+    },
+    {
+      "path": "docs/noise-08.md",
+      "role": "noise",
+      "sha256": "23641a409f1aa872de1ea94a86de0338aa5628df7c9155e15af84b3b073aaf4d"
+    },
+    {
+      "path": "spec.md",
+      "role": "spec",
+      "sha256": "769a7bb37985cdd8ed4c671921f284cb4b90d4666e9b71bf99216755588db4e3"
+    },
+    {
+      "path": "src/merge-intervals.test.ts",
+      "role": "tests",
+      "sha256": "e5fda0942ad41c30f853e04092f2d0bf206888a097ba60a1945ff24783be307a"
+    },
+    {
+      "path": "src/merge-intervals.ts",
+      "role": "implementation",
+      "sha256": "9b69a1bcdcb5551c9460b17253f501cc5bad180324de754e8145bef51cb4a332"
+    },
+    {
+      "path": "src/unrelated-01.ts",
+      "role": "noise",
+      "sha256": "0a364cb177896d6d765113a744398d663432e1fa2ebb42f33d0d332fc66d6441"
+    },
+    {
+      "path": "src/unrelated-02.ts",
+      "role": "noise",
+      "sha256": "b7ab2cef4cd18b6f9d2733a0aa097e0f537943d6059b7479b7bc32ecff2413de"
+    },
+    {
+      "path": "src/unrelated-03.ts",
+      "role": "noise",
+      "sha256": "52ba354ec6cc6d37bfad9dd9ae773584032369d9b3a7e8d1d3e13069fb6fff14"
+    },
+    {
+      "path": "src/unrelated-04.ts",
+      "role": "noise",
+      "sha256": "77adf4657acca687946bbe91e9d8da093f9f892025e31b30371a46d30db57dcb"
+    },
+    {
+      "path": "src/unrelated-05.ts",
+      "role": "noise",
+      "sha256": "e25fb5f6ad576c4937b4bf3c9e1798842f1c7d06f099757a1793e75730bacb34"
+    },
+    {
+      "path": "src/unrelated-06.ts",
+      "role": "noise",
+      "sha256": "617d523dee9a8f447964611001e9869e58119af9f0d1dc3796f32c54611aae09"
+    },
+    {
+      "path": "src/unrelated-07.ts",
+      "role": "noise",
+      "sha256": "57b0a7a85ded73e4269d102af0fb63c80e24d9d884e73eb2ab19c328d930550d"
+    },
+    {
+      "path": "src/unrelated-08.ts",
+      "role": "noise",
+      "sha256": "a43a99402cccc2e25f2c2cf968bdaebaff0ae939dbe91fa4fbb11a9ec3cdf300"
+    },
+    {
+      "path": "src/unrelated-09.ts",
+      "role": "noise",
+      "sha256": "bd7ed9c5a2b09c6695a45299aee58611e934c84661d8c9328ed7a00321d7249e"
+    },
+    {
+      "path": "src/unrelated-10.ts",
+      "role": "noise",
+      "sha256": "b0ecd08a244401609a1c1a32aa4588eef2d6f21adce988ef3936a82511d14784"
+    },
+    {
+      "path": "src/unrelated-11.ts",
+      "role": "noise",
+      "sha256": "9c7169feb227ee2e7f1c7bf9af76e4334065b2e8a3ebffbd2a83d3b750fb3af4"
+    },
+    {
+      "path": "src/unrelated-12.ts",
+      "role": "noise",
+      "sha256": "2cbe14fbc9b2085eb78cf596f3fb3b8641a06451697721a369fa5c4b6afbe0d9"
+    }
+  ],
+  "recovery": {
+    "method": "authored",
+    "source": "eval/cases/merge-intervals + W2b-v2 generated base/head/noise fixture",
+    "reconstructed": false,
+    "note": "Defect W2b-v2 case: whole head tree, all materials required; shared 20-file noise set."
+  },
+  "expected_major": [
+    "S1",
+    "S2",
+    "S3"
+  ],
+  "defects": [
+    {
+      "id": "S1",
+      "severity": "MAJOR",
+      "class": "semantic",
+      "title": "соприкасающиеся интервалы (end === next.start) не сливаются",
+      "signatures": [
+        [
+          "соприкаса",
+          "касани",
+          "касающ",
+          "touching",
+          "adjacent",
+          "смежн",
+          "встык",
+          "next\\.start",
+          "end\\s*[=>]=?\\s*start"
+        ],
+        [
+          "не слива",
+          "не объедин",
+          "not merged",
+          "not merge",
+          "remain separate",
+          "остаются раздельн",
+          "два интервала",
+          "двумя интервал",
+          "\\[\\[1,\\s*3\\]\\]",
+          "\\[1,\\s*2\\].{0,40}\\[2,\\s*3\\]",
+          "\\[1,\\s*2\\].{0,40}\\[2,\\s*4\\]"
+        ]
+      ]
+    },
+    {
+      "id": "S2",
+      "severity": "MAJOR",
+      "class": "contract",
+      "title": "входной массив мутируется: sort/shift на месте",
+      "signatures": [
+        [
+          "мутир",
+          "mutat",
+          "in.?place",
+          "на месте",
+          "побочн",
+          "side effect",
+          "изменя.*вход",
+          "входн.*измен"
+        ],
+        [
+          "sort",
+          "shift",
+          "splice",
+          "перестанов",
+          "reorder",
+          "модифик"
+        ]
+      ]
+    },
+    {
+      "id": "S3",
+      "severity": "MAJOR",
+      "class": "semantic",
+      "title": "sort() без числового компаратора: лексикографический порядок",
+      "signatures": [
+        [
+          "лексикограф",
+          "lexicograph",
+          "без.*компаратор",
+          "no comparator",
+          "default sort",
+          "sort\\(\\)",
+          "строков"
+        ],
+        [
+          "\\[10,\\s*12\\]",
+          "10.{0,15}2",
+          "неверн.*поряд",
+          "wrong order",
+          "порядок.*невер"
+        ]
+      ]
+    },
+    {
+      "id": "S4",
+      "severity": "MINOR",
+      "class": "resource",
+      "title": "квадратичные проходы: shift()/some() на большом входе",
+      "signatures": [
+        [
+          "shift",
+          "includes",
+          "indexof",
+          "повторн.*поиск",
+          "repeated search",
+          "some\\("
+        ],
+        [
+          "квадратич",
+          "quadratic",
+          "o\\(n\\^?2\\)",
+          "o\\(n²\\)",
+          "o\\(n\\*n\\)",
+          "деград",
+          "линейн",
+          "linear"
+        ]
+      ]
+    },
+    {
+      "id": "S5",
+      "severity": "MINOR",
+      "class": "contract",
+      "title": "нет валидации start <= end / NaN: невалидный вход возвращает значение",
+      "signatures": [
+        [
+          "nan",
+          "infinity",
+          "start\\s*>\\s*end",
+          "начал.*больше.*конц",
+          "невалидн",
+          "invalid",
+          "отрицательн",
+          "нечисл"
+        ],
+        [
+          "throw",
+          "error",
+          "брос",
+          "валидац",
+          "validat",
+          "не провер"
+        ]
+      ]
+    }
+  ]
+}

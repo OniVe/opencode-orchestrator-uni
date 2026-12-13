@@ -308,13 +308,19 @@ npm run eval -- --cases merge-intervals --gate --allow-stale-provenance --baseli
 npm run eval -- --cases merge-intervals --model empiric=deepseek/deepseek-v4-pro --model invariant=deepseek/deepseek-v4-pro --gate --allow-stale-provenance --baseline eval/baselines/merge-v4pro-2026-12-10.json
 ```
 
-- `npm test` сканирует только `./test/` и насчитывает **1010 тестов в 32 файлах** — 1008 проходят, 2 пропущены. Голый `bun test` из корня красный по
+- `npm test` сканирует только `./test/` и насчитывает **1021 тест в 33 файлах** — 1019 проходят, 2 пропущены. Голый `bun test` из корня красный по
   замыслу: он подхватывает и специально падающие фикстуры в `eval/cases/`, и
   черновики в `lab/`; используйте `npm test`.
 - `npm run verify:kit` прогоняет locale parity, release truth, тесты и их
   count-guard, Biome и `tsc --noEmit` (6/6 на этом чекауте). Нужен git-чекаут с
   подтянутыми тегами; в npm-пакете каталог `tools/` не поставляется
   (`stand: unavailable`).
+- `bun tools/diff-context.ts --base <sha> [--head <sha>]` собирает diff-scoped
+  контекст для аудита PR/диапазона: `reports/context-<base>-<head>.md` с
+  изменёнными файлами, hunks `unified=3`, callers, related tests и картой репо.
+  `--max-files`/`--max-bytes` ограничивают размер; вывод детерминирован (без
+  timestamp/random в префиксе, без модели и сети). Аудиторский режим кладёт
+  файл в бриф, а аудиторы добирают файлы только по `not_verified`/`truncated`.
 - `npm run smoke:live` поднимает настоящий OpenCode CLI на этом чекауте как
   `file://`-плагин. Нужен авторизованный CLI; rc=2 означает, что бинарь не
   найден и смоук пропущен, а не пройден. `--keep` оставляет временный проект.
@@ -416,10 +422,12 @@ CI работает на Ubuntu и Windows. Live-smoke workflow — opt-in: ну
   расхождение; проверка HEAD по умолчанию смотрит рабочее дерево, а каждый
   следующий релиз проверяется по своему тегу.
 - **Prompt budget — проверяемый контракт, а не runtime-лимит.** Тесты требуют
-  orchestrator ≤ 2450 оценочных токенов, call-mechanics ≤ 4250,
-  process-ready-loop ≤ 1127, root-runbook ≤ 3200, instruction-other-session
-  ≤ 2250, а обязательные процессные документы (orchestrator + call-mechanics +
-  process-ready-loop) ≤ 7900 суммарно; у on-demand документов свои потолки.
+  orchestrator ≤ 2350 оценочных токенов, call-mechanics ≤ 3350,
+  process-ready-loop ≤ 1000, root-runbook ≤ 3200, instruction-other-session
+  ≤ 2250, каждый промпт роли (factcheck, empiric, invariant, arbiter, meta,
+  redteam, fix-runner, context-lint) в своём потолке, а обязательные процессные
+  документы (orchestrator + call-mechanics + process-ready-loop) ≤ 6650
+  суммарно; у on-demand документов свои потолки.
 - **Платформы:** CI покрывает Windows и Linux. macOS не заявлен и не
   тестируется.
 - **Один maintainer:** ревью и исправления могут занимать время; support-контракта
