@@ -134,6 +134,9 @@
 - Diff-scoped, model routing, targeted re-audit/IDs.
 - Приёмка: cost −15–30%; recall/FB non-inferior; boundary-тесты.
 - Риск: средний; coverage-гарды.
+- **W2a status (2026-12-13):** `02dd3f8` — `tools/diff-context.ts` (changed files/hunks/callers/tests/map, SHA/range guards, caps, deterministic), root/auditor integration, tests. 1021/33, kit-verify 6/6. Отчёт `reports/w2a-diff-context-2026-12-13.md`.
+- **W2b status (2026-12-13):** `9e226a1` кейсы + `2b8131f` отчёт. Live A/B (empiric, 2 повтора): recall 1.0/1.0, MAJOR 1.0, boundary-потерь нет; input −13.7%, cache −26.3%, duration −22.5%; raw cost +4.9% (output-вариация; n=2; full не прочитал весь шум), cost/finding −9.1%. Cost-цель не доказана; нужен больший/принудительный full-контекст.
+- **W2c:** model routing + targeted re-audit — pending.
 
 ### W3 — Role selection and triage (M/L)
 - Risk-based roles, shared evidence, two-stage triage, per-role budgets.
