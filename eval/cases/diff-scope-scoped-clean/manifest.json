@@ -10,12 +10,12 @@
     {
       "path": "case.md",
       "role": "brief",
-      "sha256": "e120cae87f947bb267bbfeff4c5059ba772c8803038736e9b057ad31837cbdf7"
+      "sha256": "2e839b9d0c89d5653ef2c95c4446de2ebbb3170abb3b31d2339ad8e5ba5a51b8"
     },
     {
       "path": "context.md",
       "role": "context",
-      "sha256": "7966e356459b9185ac4a97531fb517b2462d2232a0389326c551e5e31b0c1ed9"
+      "sha256": "66b1cf65984722bea0517b93e0c7c2e12c789416aa827627fd21be3f2aa486d6"
     },
     {
       "path": "spec.md",

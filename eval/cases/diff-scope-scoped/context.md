@@ -3,13 +3,16 @@
 Tool: tools/diff-context.ts
 Format: diff-context/v1
 Repo: w2b-v2-defect
-Base: a8b6cad98440e942dd49ecf93d2920ddc4cba0ab
-Head: 41802d071adc563cdf8e777446c9fc84b93c4603
-Range: a8b6cad98440e942dd49ecf93d2920ddc4cba0ab..41802d071adc563cdf8e777446c9fc84b93c4603
+Base: 0f6f749883c7bdadea669b55d45bf89c0e72f75c
+Head: 2fabbc2c04cfb587761adb291dbd2e0c2ab33088
+Range: 0f6f749883c7bdadea669b55d45bf89c0e72f75c..2fabbc2c04cfb587761adb291dbd2e0c2ab33088
 Changed: 4 file(s) (A 3, M 1); lines +77/-2
 Diff: 4 file(s) embedded, 4404 byte(s); limits max-files=40, max-bytes=120000
 Truncated: no
 Scope: committed range only; working tree and untracked files are ignored
+Notice: hunks are a partial post-image with context, not the full file.
+Notice: changed files are the source of truth; open the changed file when in doubt.
+Notice: do not infer "diff stale" from a single hunk.
 
 ## Changed files
 - A `README.md` (+9/-0)

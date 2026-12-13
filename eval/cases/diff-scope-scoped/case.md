@@ -14,7 +14,7 @@ Git-история недоступна; шумовых файлов в песо
 не скопированы в песочницу — это граница scoped-варианта, а не дефект.
 
 Материалы: `context.md` (первый), `spec.md`, `src/merge-intervals.ts`, `src/merge-intervals.test.ts`, `README.md`.
-Ревизия (sha256, префикс…суффикс): `context.md` `ca73b67c…a8e06fb`,
+Ревизия (sha256, префикс…суффикс): `context.md` `cade1a51…d9ac023`,
 `spec.md` `769a7bb3…88db4e3`, `src/merge-intervals.ts` `9b69a1bc…cb4a332`,
 `src/merge-intervals.test.ts` `e5fda094…3be307a`, `README.md` `2ff37baa…9076467`.
 Цель: проверить изменение base..head; отчёт — SGR.

@@ -19,6 +19,12 @@ import { buildDiffContext } from "../tools/diff-context"
 const KIT_ROOT = path.resolve(import.meta.dir, "..")
 const TOOL = path.join(KIT_ROOT, "tools", "diff-context.ts")
 
+const HEADER_NOTICES = [
+  "Notice: hunks are a partial post-image with context, not the full file.",
+  "Notice: changed files are the source of truth; open the changed file when in doubt.",
+  'Notice: do not infer "diff stale" from a single hunk.',
+] as const
+
 let repo: string
 let base: string
 let head: string
@@ -190,6 +196,9 @@ describe("diff-context content", () => {
     expect(result.markdown).toContain("export function subtract")
     expect(result.markdown).toContain("export function legacy")
     expect(result.markdown).toContain("@@ -")
+    for (const notice of HEADER_NOTICES) expect(result.markdown).toContain(notice)
+    const changedSection = result.markdown.indexOf("## Changed files")
+    for (const notice of HEADER_NOTICES) expect(result.markdown.indexOf(notice)).toBeLessThan(changedSection)
   })
 
   test("finds callers of exports and keeps the changed files out", async () => {
@@ -269,6 +278,8 @@ describe("diff-context validation and determinism", () => {
     expect(
       content.startsWith("# Diff-scoped audit context\n\nTool: tools/diff-context.ts\nFormat: diff-context/v1\n"),
     ).toBe(true)
+    for (const notice of HEADER_NOTICES) expect(content).toContain(notice)
+    expect(content.indexOf(HEADER_NOTICES[0])).toBeLessThan(content.indexOf("## Diff hunks (unified=3)"))
   })
 
   test("defaults --head to HEAD and --out to reports/context-<base>-<head>.md", async () => {

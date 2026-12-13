@@ -11,7 +11,9 @@
  *
  * The output has no timestamp, random id or absolute path: the same repo and
  * range produce byte-identical markdown, so it is safe for prefix caching and
- * diffing between runs.
+ * diffing between runs. The stable header states that a hunk is a partial
+ * post-image, that changed files are the source of truth, and that one hunk is
+ * not evidence that the diff is stale.
  *
  * Usage:
  *   bun tools/diff-context.ts --base <sha> [--head <sha>] [options]
@@ -896,6 +898,9 @@ export async function buildDiffContext(options: BuildOptions): Promise<DiffConte
   )
   lines.push(`Truncated: ${truncated ? "yes (see not_verified)" : "no"}`)
   lines.push("Scope: committed range only; working tree and untracked files are ignored")
+  lines.push("Notice: hunks are a partial post-image with context, not the full file.")
+  lines.push("Notice: changed files are the source of truth; open the changed file when in doubt.")
+  lines.push('Notice: do not infer "diff stale" from a single hunk.')
 
   lines.push("", "## Changed files")
   if (changed.length === 0) {
