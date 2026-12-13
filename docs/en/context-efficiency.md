@@ -42,6 +42,10 @@ The block order is fixed; dynamic content goes last:
 
 Process documents are read in a fixed order `call-mechanics.md` → `process-ready-loop.md`; on-demand — only on a trigger (`root-runbook.md`: brief, handoff, parallel `fix-runner`, workspace; `instruction-other-session.md`: another project). Do not put a timestamp/random ID at the start of a prompt and do not change the block order between calls: it breaks the prefix cache.
 
+## Diff-scoped context (PR/range)
+
+Do not feed the whole repository: `tools/diff-context.ts` builds a deterministic `context-*.md` (changed files, `unified=3` hunks, callers, related tests, a map of top-level directories and scripts) with `--max-files`/`--max-bytes` limits. The brief carries the path; auditors read the context first and fetch files only for `not_verified`/`truncated` gaps. There is no timestamp/random ID in the prefix, so the file is cache-friendly and repeatable.
+
 ## AGENTS.md template
 
 ```md

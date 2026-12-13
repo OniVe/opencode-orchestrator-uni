@@ -17,7 +17,7 @@
 Numbering: "Phase N" — the phases of this document; "[N]" — the steps of `process-ready-loop.md`.
 
 ### Phase 0. Preparation (root, no calls)
-Creates state X0 (a blind sandbox; with the delta — for a repeat audit), writes `case-<id>.md`, opens `risks-<id>.md`. Brief fields: state (path, commit/range, baseline), context, materials and what is absent, data/budget, constraints, the SGR contract; the full template — in `root-runbook.md` (on-demand).
+Creates state X0 (a blind sandbox; with the delta — for a repeat audit), writes `case-<id>.md`, opens `risks-<id>.md`. Brief fields: state (path, commit/range, baseline), context, materials and what is absent (for a PR/range — `context-*.md` from `bun tools/diff-context.ts`), data/budget, constraints, the SGR contract; the full template — in `root-runbook.md` (on-demand).
 
 ### Phase 1. Fact-check (foreground)
 `factcheck` receives the brief and checks the theses/premises against live reality (git, upstream issues/PRs, the code): what is stale/done, where promises have diverged. Returns the SGR + the "FACT-CHECK" block (≤15 lines). `stale`/`already_done` → STOP, revise the task.

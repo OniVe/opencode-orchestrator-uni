@@ -42,6 +42,10 @@
 
 Процессные документы читаются в фиксированном порядке `call-mechanics.md` → `process-ready-loop.md`; on-demand — только по триггеру (`root-runbook.md`: бриф, handoff, параллельные `fix-runner`, workspace; `instruction-other-session.md`: другой проект). Не вставляйте timestamp/random ID в начало промпта и не меняйте порядок блоков между вызовами: это ломает prefix cache.
 
+## Diff-scoped контекст (PR/диапазон)
+
+Не подавай весь репозиторий: `tools/diff-context.ts` собирает детерминированный `context-*.md` (изменённые файлы, hunks `unified=3`, callers, related tests, карта верхних каталогов и скриптов) с лимитами `--max-files`/`--max-bytes`. Путь кладётся в бриф; аудиторы читают контекст и добирают файлы только по `not_verified`/`truncated`. Timestamp/random ID в начале нет — файл пригоден для prefix cache и повторных прогонов.
+
 ## Шаблон AGENTS.md
 
 ```md
