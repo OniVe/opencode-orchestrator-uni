@@ -1,6 +1,6 @@
 {
   "id": "diff-scope-full",
-  "title": "merge-intervals: full-repo diff audit (A/B control)",
+  "title": "mergeIntervals: full-repo defect A/B case",
   "files": [
     {
       "path": "README.md",
@@ -10,7 +10,7 @@
     {
       "path": "case.md",
       "role": "brief",
-      "sha256": "bfba6f6a5cdfea70d0e4dcf1b2de8058cd7d4d6141f5229d41d26f49036411b4"
+      "sha256": "5b992ad90558b7d8b6635ee20c21461f3231d93f6d31e66117ac2d20afa95e1f"
     },
     {
       "path": "docs/noise-01.md",
@@ -41,6 +41,16 @@
       "path": "docs/noise-06.md",
       "role": "noise",
       "sha256": "8edb8324f4a4f96a39318d9ca0bbc02f3969acca8bacf118de2183d4d3f7735a"
+    },
+    {
+      "path": "docs/noise-07.md",
+      "role": "noise",
+      "sha256": "b1649dfc509cbfc4b628a4a30bf614536cb60f31d38ab44dc5e80542e1977780"
+    },
+    {
+      "path": "docs/noise-08.md",
+      "role": "noise",
+      "sha256": "23641a409f1aa872de1ea94a86de0338aa5628df7c9155e15af84b3b073aaf4d"
     },
     {
       "path": "spec.md",
@@ -106,13 +116,23 @@
       "path": "src/unrelated-10.ts",
       "role": "noise",
       "sha256": "b0ecd08a244401609a1c1a32aa4588eef2d6f21adce988ef3936a82511d14784"
+    },
+    {
+      "path": "src/unrelated-11.ts",
+      "role": "noise",
+      "sha256": "9c7169feb227ee2e7f1c7bf9af76e4334065b2e8a3ebffbd2a83d3b750fb3af4"
+    },
+    {
+      "path": "src/unrelated-12.ts",
+      "role": "noise",
+      "sha256": "2cbe14fbc9b2085eb78cf596f3fb3b8641a06451697721a369fa5c4b6afbe0d9"
     }
   ],
   "recovery": {
     "method": "authored",
-    "source": "eval/cases/merge-intervals key + W2b generated base/head fixture",
+    "source": "eval/cases/merge-intervals + W2b-v2 generated base/head/noise fixture",
     "reconstructed": false,
-    "note": "W2b A/B: base stub + head merge-intervals case + unchanged noise; full head tree is copied, no context.md."
+    "note": "Defect W2b-v2 case: whole head tree, all materials required; shared 20-file noise set."
   },
   "expected_major": [
     "S1",

@@ -2,10 +2,10 @@
 
 Tool: tools/diff-context.ts
 Format: diff-context/v1
-Repo: w2b-diff-scope-fixture
-Base: 187f92d89501eda0cbdd8f920ee9bdb72f1e7383
-Head: 5424184a9d1f62e113dd21808ecbce30c0f91072
-Range: 187f92d89501eda0cbdd8f920ee9bdb72f1e7383..5424184a9d1f62e113dd21808ecbce30c0f91072
+Repo: w2b-v2-defect
+Base: a8b6cad98440e942dd49ecf93d2920ddc4cba0ab
+Head: 41802d071adc563cdf8e777446c9fc84b93c4603
+Range: a8b6cad98440e942dd49ecf93d2920ddc4cba0ab..41802d071adc563cdf8e777446c9fc84b93c4603
 Changed: 4 file(s) (A 3, M 1); lines +77/-2
 Diff: 4 file(s) embedded, 4404 byte(s); limits max-files=40, max-bytes=120000
 Truncated: no
@@ -18,8 +18,8 @@ Scope: committed range only; working tree and untracked files are ignored
 - M `src/merge-intervals.ts` (+23/-2)
 
 ## Repo map (head)
-- `docs/` — 6 file(s)
-- `src/` — 12 file(s)
+- `docs/` — 8 file(s)
+- `src/` — 14 file(s)
 - `(root)` — 2 file(s)
 
 ## Scripts (package.json at head)

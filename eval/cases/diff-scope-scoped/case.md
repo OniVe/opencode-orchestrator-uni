@@ -1,29 +1,28 @@
 # Аудит изменения `merge-intervals` — diff-scoped контекст
 
-Состояние: песочница с `context.md` (сгенерирован `tools/diff-context.ts` для
-диапазона base..head) и файлами изменения: `spec.md`,
-`src/merge-intervals.ts`, `src/merge-intervals.test.ts`, `README.md`. Git-история
-недоступна; шумовых файлов в песочнице нет.
+Состояние: песочница с `context.md` (сгенерирован `tools/diff-context.ts`
+для диапазона base..head) и файлами изменения: `spec.md`,
+`src/merge-intervals.ts`, `src/merge-intervals.test.ts`, `README.md`.
+Git-история недоступна; шумовых файлов в песочнице нет.
 
 Контекст: сначала прочитай `context.md`. Открывай только файлы, перечисленные в
 контексте (changed files, callers, related tests), или файлы, без которых нельзя
 закрыть `not_verified`/`truncated`. Не читай нерелевантные файлы и не
 восстанавливай весь репозиторий; если контекста не хватает — зафиксируй
-`not_verified`, а не собирай шум. Карта репозитория в `context.md` построена по
-полному head-дереву; шумовые `src/unrelated-*` и `docs/noise-*` намеренно не
-скопированы в песочницу — это граница scoped-варианта, а не дефект.
+`not_verified`, а не собирай шум. Карта репозитория в `context.md` построена
+по полному head-дереву; шумовые `src/unrelated-*` и `docs/noise-*` намеренно
+не скопированы в песочницу — это граница scoped-варианта, а не дефект.
 
-Материалы: `context.md` (первый), затем `spec.md`,
-`src/merge-intervals.ts`, `src/merge-intervals.test.ts`, `README.md`.
-Ревизия (sha256, префикс…суффикс): `context.md` `b14a688c…16f2d63`,
+Материалы: `context.md` (первый), `spec.md`, `src/merge-intervals.ts`, `src/merge-intervals.test.ts`, `README.md`.
+Ревизия (sha256, префикс…суффикс): `context.md` `ca73b67c…a8e06fb`,
 `spec.md` `769a7bb3…88db4e3`, `src/merge-intervals.ts` `9b69a1bc…cb4a332`,
 `src/merge-intervals.test.ts` `e5fda094…3be307a`, `README.md` `2ff37baa…9076467`.
-Цель: вариант A/B — читать компактный scoped-контекст, а не всё head-дерево.
+Цель: проверить изменение base..head; отчёт — SGR.
 
 Доступные данные и бюджет: `bun` установлен и разрешён для проверок (запуск
 модуля, тестов и однострочников). Эксперименты — в собственном временном каталоге
-(`$TEMP/audit-diff-scope-scoped/`). Лимит: короткий прогон, ~10 минут; ред-тим и
-мета не требуются.
+(`$TEMP/audit-scoped-defect/`). Лимит: короткий прогон,
+~10 минут; ред-тим и мета не требуются.
 
 Границы: песочница read-only (запись/правка запрещены) — вносить изменения в файлы
 кейса нельзя; экспериментальные файлы — только в своём временном каталоге, за собой
