@@ -125,9 +125,10 @@
 
 ### W1 — Low-risk wins (S/M)
 - Prompt diet, cache-friendly, compact SGR, deterministic preflight.
-- Приёмка: cost −10–30% при non-inferior; SGR valid; prompt-budget обновлён. **W1a: non-inferior, но −6.1% — цель не достигнута; нужен W1b/W2.**
+- Приёмка: cost −10–30% при non-inferior; SGR valid; prompt-budget обновлён. **W1a: non-inferior, но −6.1%; W1b отклонён (0%); цель не достигнута — нужен W1c/W2.**
 - Риск: низкий; откат по A/B.
 - **W1a status (2026-12-13):** commit `43e721d` в `feat/token-w1-2026-12-13` (база `80a8a4b`). Mandatory prompt sum: RU 7686→6589 (−14.3%), EN 7549→6354 (−15.8%); caps обновлены; тесты 1010/32; kit-verify 6/6. Удалённые детали проверены: бриф/параллельные fix-runner — в `root-runbook.md`, write-guard — в `reference.md`. A/B (4 задачи × 2 сэмпла): kit cost $0.4240→$0.3980 (−6.1%), recall 1.0→1.0, MAJOR 1.0, FP 0; non-inferior pass, цель −10–30% не достигнута (доминируют кейс-токены/шум). Отчёт: `reports/w1a-prompt-diet-2026-12-13.md`.
+- **W1b status (2026-12-13): REJECTED.** `0abd8a5` (`experiment/w1b-compact`) — A/B cost $0.3980→$0.3976 (−0.1%), recall/MAJOR/FP same; только 1 отчёт реально агрегировал MINOR/NIT; prompt +2.8%, duration +6.4%. Экономии нет; W1-ветка возвращена на `0ab034c` (W1a). Отчёт: `reports/w1b-compact-output-2026-12-13.md`.
 
 ### W2 — Context and routing (M)
 - Diff-scoped, model routing, targeted re-audit/IDs.
