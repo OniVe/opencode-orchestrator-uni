@@ -84,13 +84,14 @@ a documented bypass — see [Security Model](#security-model).
 
 ## Status And Maturity
 
-- **Current release: 0.14.1 (pre-1.0, experimental).** While the version is
-  below 1.0, a breaking change bumps the minor version. Pin the exact version
+- **Current release: latest 0.14.x (pre-1.0, experimental).** While the version
+  is below 1.0, a breaking change bumps the minor version. Pin the exact version
   you tested; published versions and release notes live on [npm][npm-url] and
-  [GitHub Releases][releases-url]. 0.14.1 is packaging-only:
-  `tools/diff-context.ts` now ships in the npm tarball (`pack-smoke` checks it);
-  prompts and agents are unchanged from 0.14.0. CI covers Ubuntu, Windows and
-  macOS; live smoke stays manual-first.
+  [GitHub Releases][releases-url]. 0.14.1 was packaging-only (shipped
+  `tools/diff-context.ts`, which `pack-smoke` checks); 0.14.2 closed small
+  residuals (hardlink guard, eval temperature/seed, RU/EN sync). Prompts and
+  agents are unchanged from 0.14.0. CI covers Ubuntu, Windows and macOS; live
+  smoke stays manual-first.
 - **Single maintainer.** The bus factor is 1; there is no support SLA and no
   guaranteed response time.
 - **"Ready" is a process verdict, not a product guarantee.** In this kit,
@@ -553,8 +554,9 @@ baseline, versus **6.11×** on 0.13.0 — no cost improvement. W1a prompt diet w
 safe but did not reduce full-set cost (the −6.1% seen on a 4-task A/B did not
 reproduce); W1b (compact output) and W3 (router) were rejected. W2a diff-scope
 is a separate win for PR/range audits: −32% (defect) / −50% (clean) cost on
-the diff fixture, and it does not apply to the whole-case W9b run. 0.14.1 is
-packaging-only, so these results carry over. Details:
+the diff fixture, and it does not apply to the whole-case W9b run. 0.14.1 was
+packaging-only and 0.14.2 closed small residuals; prompts/agents are unchanged,
+so these results carry over. Details:
 [benchmark](https://github.com/OniVe/opencode-orchestrator-uni/blob/main/docs/planning/benchmark-0.14.0-2026-12-14.md),
 [analysis](https://github.com/OniVe/opencode-orchestrator-uni/blob/main/docs/planning/benchmark-0.14.0-analysis.md),
 [handoff](https://github.com/OniVe/opencode-orchestrator-uni/blob/main/docs/planning/handoff-2026-12-14.md).
