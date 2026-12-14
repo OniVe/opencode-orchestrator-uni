@@ -36,6 +36,7 @@
     "agents",
     "docs/en",
     "docs/ru",
+    "tools/diff-context.ts",
     "README.md",
     "README.ru.md",
     "LICENSE"

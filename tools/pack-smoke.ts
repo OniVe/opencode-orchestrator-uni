@@ -7,6 +7,9 @@
  * The installed tree is the artifact users get, so the smoke also asserts its
  * docs payload: `docs/planning` (root artifacts) must be absent and
  * `docs/<locale>/reference.md` must be present for every shipped locale.
+ * It also runs the installed `tools/diff-context.ts` with `--help`: the shipped
+ * agents and docs tell the reader to invoke it, so a tarball without a working
+ * copy breaks every PR/range audit.
  * Temporary files live under the OS temp directory and are removed in `finally`;
  * nothing is written to the repository.
  */
@@ -21,6 +24,8 @@ export const EXPECTED_PLUGIN_ID = "orchestrator.uni"
 
 /** Locales whose docs must ship (`package.json` files: `docs/en`, `docs/ru`). */
 const SHIPPED_LOCALES = ["en", "ru"] as const
+/** Dev-only tools stay out of the tarball except this one (referenced by agents/docs). */
+const DIFF_CONTEXT_TOOL = "tools/diff-context.ts"
 const PACKAGE_NAME = "opencode-orchestrator-uni"
 
 const NPM = process.platform === "win32" ? "npm.cmd" : "npm"
@@ -40,6 +45,17 @@ function spawnArgs(command: readonly string[]): string[] {
 function run(command: readonly string[], cwd: string): CommandResult {
   const result = Bun.spawnSync(spawnArgs(command), { cwd, stdout: "pipe", stderr: "pipe" })
   return { rc: result.exitCode, output: `${result.stdout.toString()}${result.stderr.toString()}`.trim() }
+}
+
+/** Run `bun <args>` (the current runtime) in `cwd`; collects both streams. */
+async function runBun(args: readonly string[], cwd: string): Promise<CommandResult> {
+  const proc = Bun.spawn([process.execPath, ...args], { cwd, stdout: "pipe", stderr: "pipe" })
+  const [stdout, stderr, rc] = await Promise.all([
+    new Response(proc.stdout).text(),
+    new Response(proc.stderr).text(),
+    proc.exited,
+  ])
+  return { rc, output: `${stdout}${stderr}`.trim() }
 }
 
 function fail(step: string, result: CommandResult): never {
@@ -93,6 +109,25 @@ function checkDocsPayload(consumer: string): void {
   console.log(`pack-smoke: docs payload OK (no docs/planning, docs/{${SHIPPED_LOCALES.join(",")}}/reference.md)`)
 }
 
+/**
+ * `agents/{en,ru}/orchestrator.md` and `docs/{en,ru}/call-mechanics.md` instruct
+ * the reader to run `bun tools/diff-context.ts`; a tarball without the file
+ * breaks every PR/range audit. The installed copy must answer `--help` with
+ * rc=0 (the help path touches no repository, so it works in the consumer dir).
+ */
+async function checkDiffContextPayload(consumer: string): Promise<void> {
+  const installed = path.join(consumer, "node_modules", PACKAGE_NAME)
+  if (!existsSync(path.join(installed, DIFF_CONTEXT_TOOL))) {
+    throw new Error(`tarball is missing ${DIFF_CONTEXT_TOOL} (agents/ and docs/ reference it)`)
+  }
+  const help = await runBun([DIFF_CONTEXT_TOOL, "--help"], installed)
+  if (help.rc !== 0) throw new Error(`bun ${DIFF_CONTEXT_TOOL} --help failed (rc=${help.rc}):\n${help.output}`)
+  if (!help.output.includes("usage:")) {
+    throw new Error(`bun ${DIFF_CONTEXT_TOOL} --help printed no usage:\n${help.output}`)
+  }
+  console.log(`pack-smoke: ${DIFF_CONTEXT_TOOL} --help OK (rc=0)`)
+}
+
 async function main(): Promise<number> {
   const temp = await mkdtemp(path.join(os.tmpdir(), "orch-pack-smoke-"))
   try {
@@ -103,6 +138,7 @@ async function main(): Promise<number> {
     const tarball = await pack(destination)
     await installAndImport(tarball, consumer)
     checkDocsPayload(consumer)
+    await checkDiffContextPayload(consumer)
     console.log(`pack-smoke: OK (${path.basename(tarball)})`)
     return 0
   } finally {
