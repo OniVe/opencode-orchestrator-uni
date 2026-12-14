@@ -435,6 +435,34 @@ paired Δ kit−baseline по case, bootstrap 95% CI
 `analysis.md` в `eval/results/w9b-analysis-<ts>/` (или `--out`, или рядом с
 `--results`).
 
+## pr-world — real-world fix-commit benchmark
+
+`eval/pr-world.ts` — внутренний real-world benchmark на замороженных снимках
+реальных open-source fix-коммитов (`eval/pr-world/cases.json`,
+`eval/pr-world/repros/*.mjs`). Для каждого кейса харнесс скачивает base-снимок
+через codeload (без `.git` и `node_modules`), проверяет, что базовый repro
+отличается от upstream-исправленного вывода (оракул — точный вывод repro после
+фикса), запускает живые условия (`kit` — `orchestrator` + плагин, `baseline` —
+`build` без плагина) в свежих песочницах, сверяет вывод оракула и diff дерева;
+стоимость/токены и аудит сетевых инструментов (`webfetch`/`websearch`,
+`networkTools`) читаются из `session_v2`. Кейс, у которого базовый repro не
+отрабатывает чисто, помечается невалидным и исключается из метрик (так
+`sj_set_order` невалиден: в снимке нет runtime-зависимости `copy-anything`).
+
+```bash
+bun eval/pr-world.ts --dry --cases v_isbytelength,d_uneval_partial --tag dry
+bun eval/pr-world.ts --cases all --conditions kit,baseline \
+  --plugin . --limit-usd 5 --tag pilot
+bun eval/pr-world.ts --prepare-only --cases all
+```
+
+Флаги: `--cases <ids|all>`, `--conditions <kit,baseline|both>`, `--model`,
+`--plugin <path|spec>` (по умолчанию `opencode-orchestrator-uni@0.14.3`),
+`--timeout-min <n>` (по умолчанию 20), `--limit-usd <n>` (по умолчанию 5),
+`--tag <name>`, `--locale <en|ru>`, `--keep`, `--dry`, `--prepare-only`.
+Результаты пишутся в gitignored `eval/results/pr-world-<ts>-<tag>/`:
+`run.json`, `report.md`, `logs/<id>.<condition>.out.jsonl` и `.err.log`.
+
 ## Gate
 
 `--gate` — консервативная проверка регрессии относительно baseline. Каждая ячейка
