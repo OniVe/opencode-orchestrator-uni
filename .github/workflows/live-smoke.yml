@@ -1,19 +1,24 @@
 name: Live smoke
 
-# Opt-in live smoke: boots the real OpenCode CLI with this checkout as a
+# Manual-first live smoke: boots the real OpenCode CLI with this checkout as a
 # `file://` plugin. Kept out of PR CI so forks without credentials stay green.
 #
-# Repository setup:
-#   - variable OPENCODE_LIVE_SMOKE=true enables the job (default: disabled);
-#   - secret DEEPSEEK_API_KEY is required — the preflight fails when it is
-#     empty instead of silently skipping;
+# Spending model:
+#   - a manual workflow_dispatch run needs no variable and never runs on its own;
+#   - the nightly schedule runs only with variable OPENCODE_LIVE_SMOKE=true,
+#     so the default is no scheduled spend;
+#   - secret DEEPSEEK_API_KEY is required for every run — the preflight fails
+#     when it is empty instead of silently skipping;
+#   - DeepSeek has no per-key spend limit: use a dedicated account with a small
+#     prepaid balance or a budgeted gateway if a hard cap is required.
+# Other setup:
 #   - optional variable OPENCODE_SMOKE_MODEL (default deepseek/deepseek-flash);
 #   - optional variable LIVE_SMOKE_RUNNER points at a self-hosted runner with
 #     a prepared/authenticated OpenCode CLI (default: ubuntu-latest);
 #   - optional variable LIVE_SMOKE_SKIP_INSTALL=true keeps that preinstalled
 #     CLI instead of installing @opencode/cli@2.5.1.
 # Exit code 2 from either script means "CLI not found" and is a skip, not a
-# success. With the variable enabled and the secret missing, the job fails.
+# success.
 on:
   workflow_dispatch:
   schedule:
@@ -21,7 +26,7 @@ on:
 
 jobs:
   live-smoke:
-    if: vars.OPENCODE_LIVE_SMOKE == 'true'
+    if: vars.OPENCODE_LIVE_SMOKE == 'true' || github.event_name == 'workflow_dispatch'
     runs-on: ${{ vars.LIVE_SMOKE_RUNNER || 'ubuntu-latest' }}
     timeout-minutes: 20
     env:
@@ -43,7 +48,7 @@ jobs:
         shell: bash
         run: |
           if [ -z "${DEEPSEEK_API_KEY}" ]; then
-            echo "::error::DEEPSEEK_API_KEY is empty. Set the repository secret DEEPSEEK_API_KEY and repository variable OPENCODE_LIVE_SMOKE=true (optional: OPENCODE_SMOKE_MODEL, LIVE_SMOKE_RUNNER, LIVE_SMOKE_SKIP_INSTALL)."
+            echo "::error::DEEPSEEK_API_KEY is empty. Set the repository secret DEEPSEEK_API_KEY. Manual runs need no variable; the nightly schedule additionally requires OPENCODE_LIVE_SMOKE=true (optional: OPENCODE_SMOKE_MODEL, LIVE_SMOKE_RUNNER, LIVE_SMOKE_SKIP_INSTALL)."
             exit 1
           fi
       - name: Install plugin dependencies

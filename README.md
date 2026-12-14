@@ -163,7 +163,7 @@ and notes. It is loaded on demand, not on every request.
 - A **git checkout** for `npm run check:locales` and `npm run verify:kit`; the
   npm package ships no `tools/` directory.
 - An **authenticated OpenCode CLI** for the live smoke; without it the smoke
-  exits with rc=2 (skip), not pass. The opt-in workflow authenticates through
+  exits with rc=2 (skip), not pass. The live-smoke workflow authenticates through
   the `DEEPSEEK_API_KEY` secret (see [Verification](#verification)).
 
 <p align="right">(<a href="#readme-top">back to top</a>)</p>
@@ -350,10 +350,12 @@ lint plus `bun tools/kit-verify.ts` on a full-history checkout (tags are needed
 for `git describe`) and `bun tools/pack-smoke.ts`; release and commitlint stay in
 their own workflows.
 
-The live-smoke workflow is opt-in: `workflow_dispatch` or the nightly schedule
-runs only when the repository variable `OPENCODE_LIVE_SMOKE=true`. Set the
-repository secret `DEEPSEEK_API_KEY`; an enabled job with an empty key fails at
-the preflight step instead of skipping. Optional repository variables:
+The live-smoke workflow is manual-first. A `workflow_dispatch` run needs no
+variable and never starts on its own; only the nightly schedule is gated, by the
+repository variable `OPENCODE_LIVE_SMOKE=true`. The default is therefore no
+scheduled spend. Set the repository secret `DEEPSEEK_API_KEY`; any run with an
+empty key fails at the preflight step instead of skipping. Optional repository
+variables:
 
 - `OPENCODE_SMOKE_MODEL` — model for both smoke scripts (default
   `deepseek/deepseek-flash`);
@@ -362,8 +364,15 @@ the preflight step instead of skipping. Optional repository variables:
 - `LIVE_SMOKE_SKIP_INSTALL=true` — keep that CLI instead of installing
   `@opencode/cli@2.5.1`.
 
-Either script's rc=2 means the CLI was not found and the smoke was skipped, not
-passed. macOS gets the CI checks, not a support guarantee.
+**Hard spend cap.** DeepSeek does not provide a per-key spend limit; every key
+draws on the account balance. For a hard cap, use a dedicated DeepSeek account
+with a small prepaid balance, or a gateway that enforces a per-key budget, and
+put that key in `DEEPSEEK_API_KEY`.
+
+The smoke prompts are minimal: a run costs well under $0.01–0.02. A daily
+nightly run is roughly $0.1–0.6/month if enabled. Either script's rc=2 means the
+CLI was not found and the smoke was skipped, not passed. macOS gets the CI
+checks, not a support guarantee.
 
 <p align="right">(<a href="#readme-top">back to top</a>)</p>
 
@@ -424,10 +433,13 @@ acceptance; they are still LLM agents, not a formal verifier.
   eval runs but cannot make an LLM deterministic.
 - **No external benchmark.** There is no head-to-head measurement against
   `oh-my-opencode`, a single-agent workflow, or any other tool.
-- **Live CI needs auth.** The live-smoke workflow is opt-in: it runs only with
-  `OPENCODE_LIVE_SMOKE=true`, and its preflight fails when the
-  `DEEPSEEK_API_KEY` secret is empty. Without a reachable CLI either smoke script
-  exits rc=2 (skip), which is not a pass.
+- **Live CI needs auth and has no per-key cap.** The live-smoke workflow is
+  manual-first: `workflow_dispatch` runs without a variable, the nightly
+  schedule only with `OPENCODE_LIVE_SMOKE=true` (default: no scheduled spend),
+  and the preflight fails when the `DEEPSEEK_API_KEY` secret is empty. DeepSeek
+  has no per-key spend limit; a hard cap needs a dedicated prepaid account or a
+  budgeted gateway. Without a reachable CLI either smoke script exits rc=2
+  (skip), which is not a pass.
 - **The historical `v0.10.0` tag tree is stale.** The tag (and the npm tarball
   built from it) carries `package.json` 0.1.0 and a README that still names
   0.5.1; the working tree at HEAD is the corrected 0.10.0 tree. History is not

@@ -166,7 +166,7 @@ root-оркестратор с аудиторским циклом, read-only с
 - **Git-чекаут** для `npm run check:locales` и `npm run verify:kit`; в
   npm-пакете каталог `tools/` не поставляется.
 - **Авторизованный OpenCode CLI** для live smoke; без него смоук завершается
-  с rc=2 (skip), а не pass. Opt-in workflow авторизуется через секрет
+  с rc=2 (skip), а не pass. Live-smoke workflow авторизуется через секрет
   `DEEPSEEK_API_KEY` (см. [Проверки](#проверки)).
 
 <p align="right">(<a href="#readme-top">наверх</a>)</p>
@@ -354,10 +354,12 @@ lint, а также `bun tools/kit-verify.ts` на полной истории (
 `git describe`) и `bun tools/pack-smoke.ts`; release и commitlint остаются в
 своих workflow.
 
-Live-smoke workflow — opt-in: `workflow_dispatch` или ночной schedule запускает
-его только при repository variable `OPENCODE_LIVE_SMOKE=true`. Задайте
-repository secret `DEEPSEEK_API_KEY`; включённый job с пустым ключом падает на
-preflight, а не пропускается. Необязательные repository variables:
+Live-smoke workflow — manual-first. Ручной `workflow_dispatch` не требует
+переменной и никогда не запускается сам; гейтится только ночной schedule, через
+repository variable `OPENCODE_LIVE_SMOKE=true`. По умолчанию автоматического
+расхода нет. Задайте repository secret `DEEPSEEK_API_KEY`; любой запуск с пустым
+ключом падает на preflight, а не пропускается. Необязательные repository
+variables:
 
 - `OPENCODE_SMOKE_MODEL` — модель для обоих smoke-скриптов (по умолчанию
   `deepseek/deepseek-flash`);
@@ -366,8 +368,15 @@ preflight, а не пропускается. Необязательные reposi
 - `LIVE_SMOKE_SKIP_INSTALL=true` — оставить этот CLI вместо установки
   `@opencode/cli@2.5.1`.
 
-rc=2 любого скрипта означает, что CLI не найден и смоук пропущен, а не пройден.
-macOS получает CI-проверки, но не support-гарантию.
+**Жёсткий лимит расхода.** DeepSeek не предоставляет per-key spend limit:
+ключи делят баланс аккаунта. Для жёсткого лимита используйте отдельный
+DeepSeek-аккаунт с малым prepaid-балансом или gateway с бюджетом на ключ, и
+положите этот ключ в `DEEPSEEK_API_KEY`.
+
+Промпты смоука минимальны: запуск стоит заметно меньше $0.01–0.02. Ежедневный
+ночной запуск — примерно $0.1–0.6/мес, если его включить. rc=2 любого скрипта
+означает, что CLI не найден и смоук пропущен, а не пройден. macOS получает
+CI-проверки, но не support-гарантию.
 
 <p align="right">(<a href="#readme-top">наверх</a>)</p>
 
@@ -431,10 +440,13 @@ macOS получает CI-проверки, но не support-гарантию.
   eval-прогонов, но не делает LLM детерминированной.
 - **Внешнего benchmark нет.** Нет head-to-head замера против
   `oh-my-opencode`, one-agent workflow или другого инструмента.
-- **Live CI требует auth.** Live-smoke workflow — opt-in: запускается только с
-  `OPENCODE_LIVE_SMOKE=true`, а preflight падает, если секрет
-  `DEEPSEEK_API_KEY` пуст. Без доступного CLI оба smoke-скрипта завершаются
-  rc=2 (skip), и это не pass.
+- **Live CI требует auth и не имеет per-key лимита.** Live-smoke workflow —
+  manual-first: `workflow_dispatch` запускается без переменной, ночной schedule
+  — только с `OPENCODE_LIVE_SMOKE=true` (по умолчанию авторасхода нет), а
+  preflight падает, если секрет `DEEPSEEK_API_KEY` пуст. У DeepSeek нет
+  per-key spend limit; жёсткий лимит требует отдельного prepaid-аккаунта или
+  gateway с бюджетом. Без доступного CLI оба smoke-скрипта завершаются rc=2
+  (skip), и это не pass.
 - **Историческое дерево тега `v0.10.0` устарело.** Тег (и собранный из него
   npm-tarball) несёт `package.json` 0.1.0 и README, где всё ещё указан 0.5.1;
   рабочее дерево HEAD — исправленное дерево 0.10.0. История не переписывается.
