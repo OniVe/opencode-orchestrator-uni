@@ -1,10 +1,10 @@
 # План снижения расхода токенов без потери качества
 
-- Дата: 2026-12-12
-- Статус: **proposed** (не реализовано; эксперименты — только после baseline-замера)
-- Контекст: W9b показал условное преимущество kit: flash Δ recall +11.8 п.п. при **6.11× cost** и ~4× времени; v4-pro не подтвердил (CI включает 0). PR #10 **merged** 2026-12-12 (`69c3bc2`), release **0.13.0** (`b31cd27`); W1-ветка базируется на PR head `80a8a4b`.
-- Цель: снизить стоимость/токены kit на **≥25–30%** (target: 6.11× → ≤4×) при **non-inferior** recall MAJOR и FP.
-- Границы: PR #10 уже merged (0.13.0); W1 — отдельная ветка от `80a8a4b`; перед PR влить `origin/main` (`b31cd27`).
+- Дата: 2026-12-12; закрыт 2026-12-14.
+- Статус: **closed**. W1a/W2a shipped in 0.14.0; W1b/W3 rejected; full W9b 0.14.0 (6.40×) shows no cost improvement; token plan stopped. Docs/reports in main; D1 — личный/нишевый kit.
+- Контекст: W9b 0.13.0 — +11.8 п.п. при 6.11×; W9b 0.14.0 — +10.3 п.п. при **6.40×**; cost-цель не достигнута. PR #10/#13/#14/#15/#16 merged; 0.14.1; macOS/live smoke.
+- Цель: снизить стоимость/токены kit на **≥25–30%** — **не достигнуто**; non-inferior recall/FP — да.
+- Итог: W1a prompt diet (safe, full-set no cost), W2a diff-scope (PR/range −32/−50%), W1b/W3 rejected; W2c/W4 не pursued.
 
 ## 1. Принципы
 
@@ -137,17 +137,19 @@
 - **W2a status (2026-12-13):** `02dd3f8` — `tools/diff-context.ts` (changed files/hunks/callers/tests/map, SHA/range guards, caps, deterministic), root/auditor integration, tests. 1021/33, kit-verify 6/6. Отчёт `reports/w2a-diff-context-2026-12-13.md`.
 - **W2b status (2026-12-13):** `9e226a1` кейсы + `2b8131f` отчёт. Live A/B (empiric, 2 повтора): recall 1.0/1.0, MAJOR 1.0, boundary-потерь нет; input −13.7%, cache −26.3%, duration −22.5%; raw cost +4.9% (output-вариация; n=2; full не прочитал весь шум), cost/finding −9.1%. Cost-цель не доказана; нужен больший/принудительный full-контекст.
 - **W2b-v2 status (2026-12-13):** `10b530f` cases + `cca7432` report; 20 noise files / 242 KB; 4 cases (defect/clean × full/scoped), 2 roles × 3 repeats. Defect cost $0.0801→$0.0544 (**−32.0%**), clean $0.1305→$0.0652 (**−50.1%**); input −80.9%/−90.8%, cache −57.7%/−62.5%; recall/MAJOR 1.0/1.0, все S1–S5; FP clean 0→0.333 (в пороге 0.5). Baseline 1/12 (cap $1); defect cost CI включает 0 при n=3; full-read мягкий. **W2a принят условно**; исправить header `context.md` (hunks — частичный post-image), чтобы убрать один clean-FP.
-- **W2c:** model routing + targeted re-audit — pending.
+- **W2c:** model routing + targeted re-audit — **not pursued**; token plan closed.
 
 ### W3 — Role selection and triage (M/L)
 - Risk-based roles, shared evidence, two-stage triage, per-role budgets.
 - Decision router на decision model (или flash fallback): выбор ролей/triage; guardrails: high-risk → полный аудит.
 - Приёмка: cost −30–50%; отдельный контроль recall инвариантных дефектов; FP non-inferior.
 - Риск: средне-высокий; guardrails + периодический полный аудит.
+- **W3 status (2026-12-14): REJECTED as cost optimization.** W3a `548145c`; router live 14/16; пилот −23.5%, но потерян MINOR K3 (resource, invariant ловил); refine `9fe9930` → router 20/20 both, savings 0. Router остаётся advisory/risk-классификатором. Отчёты `reports/w3-router-ab-2026-12-13.md`, `reports/w3-router-guardrail-2026-12-14.md`.
 
 ### W4 — Adaptive depth (L)
 - Только после W1–W3; A/B на классах изменений.
 - Приёмка: cost −50%+ на low-risk без потери MAJOR; high-risk — без изменений.
+- **W4:** not pursued; token plan closed.
 - Риск: высокий; не включать по умолчанию без данных.
 
 ## 6. Что нельзя резать
