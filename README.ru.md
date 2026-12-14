@@ -454,9 +454,17 @@ CI-проверки, но не support-гарантию.
 - **Результат зависит от модели и хоста.** Промпты, варианты модели, версии
   хоста и формы событий меняют поведение; комплект фиксирует provenance для
   eval-прогонов, но не делает LLM детерминированной.
-- **Внешнего benchmark нет.** W9b — внутренний A/B против baseline на 16
-  authored-задачах с одной моделью (flash), а не сравнение с `oh-my-opencode`
-  или другим инструментом и не real-world PR benchmark.
+- **Независимого или стороннего benchmark нет.** W9b — внутренний A/B против
+  baseline на 16 authored-задачах с одной моделью (flash), а не сравнение с
+  `oh-my-opencode` или другим инструментом. pr-world (2026-12-15,
+  [отчёт](https://github.com/OniVe/opencode-orchestrator-uni/blob/main/docs/planning/benchmark-pr-world-2026-12-15.md))
+  — внутренний real-world benchmark на 15 валидных задачах из реальных
+  fix-коммитов: standalone `build`-агент прошёл 13/15, а комплект (с
+  исправленным в этой ветке триггером audit-slice в orchestrator) — 12/15 после
+  adjudication core-дефектов (11/15 strict) при примерно 9.7× total / 13.6×
+  median cost и 6.1× median wall time. Аудиторский цикл комплекта работает на
+  реальном коде (15/15 прогонов с отчётами), но на этом наборе не показано, что
+  он исправляет больше реальных багов.
 - **Live CI требует auth и не имеет per-key лимита.** Live-smoke workflow —
   manual-first: `workflow_dispatch` запускается без переменной, ночной schedule
   — только с `OPENCODE_LIVE_SMOKE=true` (по умолчанию авторасхода нет), а
@@ -581,10 +589,14 @@ Live smoke — один короткий промпт (примерно $0.002 �
 
 ## Сравнение
 
-**Внешнего benchmark пока нет** — против `oh-my-opencode` или другого
-инструмента, как и real-world PR benchmark. W9b — внутренний A/B против
-standalone baseline-агента на authored-задачах; он подтверждает преимущество
-по recall там, но не общее утверждение о лучшем коде или меньшей стоимости.
+**Независимого или стороннего benchmark пока нет** — против `oh-my-opencode`
+или другого инструмента. W9b — внутренний A/B против standalone
+baseline-агента на authored-задачах; он подтверждает преимущество по recall
+там, но не общее утверждение о лучшем коде или меньшей стоимости. pr-world —
+внутренний real-world benchmark на fix-задачах (2026-12-15,
+[отчёт](https://github.com/OniVe/opencode-orchestrator-uni/blob/main/docs/planning/benchmark-pr-world-2026-12-15.md))
+— был прогнан и не показал преимущества на fix-задачах (standalone baseline
+13/15 против kit 12/15 после adjudication).
 
 Концептуально комплект отличается тремя вещами:
 
@@ -599,8 +611,9 @@ standalone baseline-агента на authored-задачах; он подтве
 Плата за это — overhead: больше ролей и больше токенов, чем в one-agent сессии.
 W9b измерил его как около 6.4× стоимости при +10.3 п.п. recall на
 authored-задачах; это условный выигрыш для high-stakes аудита, а не общее
-снижение стоимости. Для более широкого product claim всё ещё нужен real-world
-PR benchmark.
+снижение стоимости. Более широкий product claim по-прежнему не подтверждён:
+pr-world не показал преимущества на fix-задачах на 15 валидных real
+fix-коммитах.
 
 <p align="right">(<a href="#readme-top">наверх</a>)</p>
 
@@ -618,9 +631,12 @@ handoff среза пишется в `docs/planning/handoff-<YYYY-MM-DD>.md`.
 - **W9 — benchmark и документация:** W9b выполнен (16 authored-задач, flash:
   +10.3 п.п. recall при 6.40× cost); D1 зафиксировал позиционирование как
   личный/нишевый kit. Token-план закрыт (W1b/W3 отклонены; W2a diff-scope
-  поставляется для PR/range). Real-world PR benchmark (10–20 fix-коммитов с
-  test-oracle) остаётся опциональным — только если pursue более широкий product
-  claim.
+  поставляется для PR/range). pr-world выполнен (15 валидных кейсов из реальных
+  fix-коммитов; baseline 13/15 против kit 12/15 после adjudication; исправление
+  триггера audit-slice в orchestrator — в этой ветке;
+  [отчёт](https://github.com/OniVe/opencode-orchestrator-uni/blob/main/docs/planning/benchmark-pr-world-2026-12-15.md)).
+  Опционально остаётся: независимый/сторонний benchmark и повторы на нескольких
+  моделях — только если pursue более широкий product claim.
 
 Опубликованные версии и заметки о релизах — в [npm][npm-url] и
 [GitHub Releases][releases-url]; фиксируйте протестированную версию. До 1.0
