@@ -1,3 +1,15 @@
+# [0.15.0](https://github.com/OniVe/opencode-orchestrator-uni/compare/v0.14.3...v0.15.0) (2026-12-14)
+
+
+### Bug Fixes
+
+* **orchestrator:** route code/module audits into the audit loop ([e423c1f](https://github.com/OniVe/opencode-orchestrator-uni/commit/e423c1f7dd0684d026fc8ff7a398174d6a1f234e))
+
+
+### Features
+
+* **eval:** add real-world pr-world benchmark harness ([aa23b18](https://github.com/OniVe/opencode-orchestrator-uni/commit/aa23b186733bec4abb8b6758d422400fb1d64882))
+
 ## [0.14.3](https://github.com/OniVe/opencode-orchestrator-uni/compare/v0.14.2...v0.14.3) (2026-12-14)
 
 
