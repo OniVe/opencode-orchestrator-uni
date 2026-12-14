@@ -375,10 +375,21 @@ describe("auditor efficiency markers", () => {
   })
 
   test("both locales' orchestrators pass the snapshot revision and the 150-call budget", async () => {
+    const auditSliceTriggers = {
+      en: ["code/module/slice audit", "Audit <scope>: find defects, fix, prove closure", "reduced to a plain fix"],
+      ru: ["аудит кода/среза", "Аудит <область>: найти дефекты, исправить, доказать закрытие", "простой правке"],
+    } as const
+    const reportArtifacts = ["reports/case-", "reports/summary-", "reports/risks-"] as const
     for (const locale of SUPPORTED_LOCALES) {
       const markdown = await readFile(path.join(AGENTS_DIRECTORY, locale, "orchestrator.md"), "utf8")
       expect(markdown, `${locale}/orchestrator.md names the snapshot tool`).toContain("tools.orch_uni.snapshot")
       expect(markdown, `${locale}/orchestrator.md names 150`).toContain("150")
+      for (const phrase of auditSliceTriggers[locale]) {
+        expect(markdown, `${locale}/orchestrator.md carries the audit-slice trigger "${phrase}"`).toContain(phrase)
+      }
+      for (const artifact of reportArtifacts) {
+        expect(markdown, `${locale}/orchestrator.md names audit-slice artifact ${artifact}`).toContain(artifact)
+      }
     }
   })
 })

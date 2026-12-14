@@ -449,9 +449,16 @@ acceptance; they are still LLM agents, not a formal verifier.
 - **Results depend on the model and host.** Prompts, model variants, host
   versions, and event shapes change behaviour; the kit records provenance for
   eval runs but cannot make an LLM deterministic.
-- **No external benchmark.** W9b is an internal baseline A/B on 16 authored
-  tasks with one model (flash), not a comparison against `oh-my-opencode` or
-  another tool, and not a real-world PR benchmark.
+- **No independent or third-party benchmark.** W9b is an internal baseline
+  A/B on 16 authored tasks with one model (flash), not a comparison against
+  `oh-my-opencode` or another tool. pr-world (2026-12-15,
+  [report](https://github.com/OniVe/opencode-orchestrator-uni/blob/main/docs/planning/benchmark-pr-world-2026-12-15.md))
+  is an internal real-world benchmark on 15 valid real fix-commit tasks: a
+  standalone `build` agent passed 13/15, while the kit (with the orchestrator
+  audit-slice trigger fixed in this branch) passed 12/15 after core-defect
+  adjudication (11/15 strict) at about 9.7× total / 13.6× median cost and 6.1×
+  median wall time. The kit's audit loop works on real code (15/15 runs wrote
+  reports), but it is not shown to fix more real bugs on this set.
 - **Live CI needs auth and has no per-key cap.** The live-smoke workflow is
   manual-first: `workflow_dispatch` runs without a variable, the nightly
   schedule only with `OPENCODE_LIVE_SMOKE=true` (default: no scheduled spend),
@@ -576,10 +583,14 @@ notice; the numbers above are not a guarantee.
 
 ## Comparison
 
-There is **no external benchmark** yet against `oh-my-opencode` or another
-tool, and no real-world PR benchmark. W9b is an internal A/B against a
-standalone baseline agent on authored tasks; it supports a recall advantage
-there, not a general claim of better code or lower cost.
+There is **no independent or third-party benchmark** yet against
+`oh-my-opencode` or another tool. W9b is an internal A/B against a standalone
+baseline agent on authored tasks; it supports a recall advantage there, not a
+general claim of better code or lower cost. pr-world, an internal real-world
+fix-task benchmark (2026-12-15,
+[report](https://github.com/OniVe/opencode-orchestrator-uni/blob/main/docs/planning/benchmark-pr-world-2026-12-15.md)),
+was run and did not show a fix-task advantage (standalone baseline 13/15 vs
+kit 12/15 adjudicated).
 
 Conceptually, the kit differs in three ways:
 
@@ -594,8 +605,8 @@ Conceptually, the kit differs in three ways:
 The trade-off is overhead: more roles and more tokens than a single-agent
 session. W9b measured it at about 6.4× cost for +10.3 pp recall on authored
 tasks; that is a conditional win on high-stakes audits, not a general cost
-saving. A real-world PR benchmark would still be needed before any broader
-product claim.
+saving. A broader product claim remains unsupported: pr-world did not show a
+fix-task advantage on its 15 valid real fix-commit tasks.
 
 <p align="right">(<a href="#readme-top">back to top</a>)</p>
 
@@ -613,8 +624,12 @@ slice handoffs are written to `docs/planning/handoff-<YYYY-MM-DD>.md`.
 - **W9 — benchmark and docs:** W9b is done (16 authored tasks, flash: +10.3 pp
   recall at 6.40× cost); D1 fixed the positioning as a personal/niche kit. The
   token plan is closed (W1b/W3 rejected; W2a diff-scope ships for PR/range).
-  A real-world PR benchmark (10–20 fix commits with a test oracle) remains
-  optional, only if pursuing a broader product claim.
+  pr-world is done (15 valid real fix-commit cases; baseline 13/15 vs kit
+  12/15 adjudicated; the orchestrator audit-slice trigger fix is in this
+  branch;
+  [report](https://github.com/OniVe/opencode-orchestrator-uni/blob/main/docs/planning/benchmark-pr-world-2026-12-15.md)).
+  Remaining optional: an independent/third-party benchmark and multi-model
+  repeats, only if pursuing a broader product claim.
 
 Published versions and release notes are on [npm][npm-url] and
 [GitHub Releases][releases-url]; pin the exact version you tested. Pre-1.0, a
