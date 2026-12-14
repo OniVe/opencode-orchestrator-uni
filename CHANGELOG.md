@@ -1,3 +1,10 @@
+## [0.14.3](https://github.com/OniVe/opencode-orchestrator-uni/compare/v0.14.2...v0.14.3) (2026-12-14)
+
+
+### Bug Fixes
+
+* **docs:** make README release pointer version-agnostic ([f8c0fc5](https://github.com/OniVe/opencode-orchestrator-uni/commit/f8c0fc5173f3cb7c6118d147bbc174be20e63396))
+
 ## [0.14.2](https://github.com/OniVe/opencode-orchestrator-uni/compare/v0.14.1...v0.14.2) (2026-12-14)
 
 
