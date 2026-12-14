@@ -714,6 +714,12 @@ coldMissPromptTokens` (150k). `coldMisses.inputTokens` — сумма `fresh`. �
 ≤1 lossy-компакция; handoff-компакция продолжает ту же сессию, вывод
 инструментов — в файл, в конце среза — handoff.
 
+Кодовая раскладка runtime — внутренняя: `lib/session-budget.ts` — единственная
+публичная точка входа (barrel), а `session-budget-contract.ts`,
+`session-budget-store.ts`, `session-budget-hooks.ts` и
+`session-budget-compaction.ts` — internal-модули; deep-import из них не входит
+в контракт.
+
 Runtime-часть — четыре хука (`session.context`, `session.compaction`,
 `tool.execute.after` и опциональный `tool.execute.before` для
 `block`/`handoff`) и подписка на события компакции:

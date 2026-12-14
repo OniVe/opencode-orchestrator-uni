@@ -3,7 +3,7 @@
 - Дата: 2026-12-09
 - База: `324de05` (= tag `v0.10.0`), npm latest `0.10.0`
 - Основание: критический разбор проекта (сессия 2026-12-09)
-- Статус (2026-12-14): W1–W9b, W8a–W8b-4, audit-loop, token-plan W1a/W2a, live CI auth + macOS CI выполнены. PR #6/#7/#10/#13/#14/#15/#16; релизы 0.11.0–0.14.1. W9b 0.14.0: flash Δ recall +10.3 п.п. (CI 2.1–20.5) при **6.40×** cost; cost-цель не достигнута; token-план закрыт (W1b/W3 rejected). D1 — личный/нишевый kit; README/бенчмарк опубликованы. Остаётся W8c и малые residuals (см. `docs/planning/handoff-2026-12-14.md`)
+- Статус (2026-12-14): W1–W9b, W8a–W8b-4, audit-loop, token-plan W1a/W2a, live CI auth + macOS CI выполнены. PR #6/#7/#10/#13/#14/#15/#16; релизы 0.11.0–0.14.1. W9b 0.14.0: flash Δ recall +10.3 п.п. (CI 2.1–20.5) при **6.40×** cost; cost-цель не достигнута; token-план закрыт (W1b/W3 rejected). D1 — личный/нишевый kit; README/бенчмарк опубликованы. **W8c done:** `session-budget.ts` 673 (<1500), audit ready/0 findings. Остаются малые residuals: hardlink/pending fs, RU/EN divergence, temperature/seed, optional real-world benchmark, npm README patch (см. `docs/planning/handoff-2026-12-14.md`)
 
 ## 1. Цель
 
