@@ -1,3 +1,10 @@
+## [0.14.1](https://github.com/OniVe/opencode-orchestrator-uni/compare/v0.14.0...v0.14.1) (2026-12-14)
+
+
+### Bug Fixes
+
+* **package:** ship diff-context with the npm tarball ([ae70a18](https://github.com/OniVe/opencode-orchestrator-uni/commit/ae70a185a1a3a7df4c13dc12c5e133917d567359))
+
 # [0.14.0](https://github.com/OniVe/opencode-orchestrator-uni/compare/v0.13.0...v0.14.0) (2026-12-13)
 
 
