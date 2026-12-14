@@ -16,9 +16,7 @@
       "tag": "w9b-014-csv-split-line",
       "model": "deepseek/deepseek-flash",
       "label": "flash",
-      "cases": [
-        "csv-split-line"
-      ],
+      "cases": ["csv-split-line"],
       "repeats": 2
     },
     {
@@ -26,9 +24,7 @@
       "tag": "w9b-014-normalize-tags",
       "model": "deepseek/deepseek-flash",
       "label": "flash",
-      "cases": [
-        "normalize-tags"
-      ],
+      "cases": ["normalize-tags"],
       "repeats": 2
     },
     {
@@ -36,9 +32,7 @@
       "tag": "w9b-014-merge-intervals",
       "model": "deepseek/deepseek-flash",
       "label": "flash",
-      "cases": [
-        "merge-intervals"
-      ],
+      "cases": ["merge-intervals"],
       "repeats": 2
     },
     {
@@ -46,9 +40,7 @@
       "tag": "w9b-014-safe-join",
       "model": "deepseek/deepseek-flash",
       "label": "flash",
-      "cases": [
-        "safe-join"
-      ],
+      "cases": ["safe-join"],
       "repeats": 2
     },
     {
@@ -56,9 +48,7 @@
       "tag": "w9b-014-bounded-cache",
       "model": "deepseek/deepseek-flash",
       "label": "flash",
-      "cases": [
-        "bounded-cache"
-      ],
+      "cases": ["bounded-cache"],
       "repeats": 2
     },
     {
@@ -66,9 +56,7 @@
       "tag": "w9b-014-event-journal",
       "model": "deepseek/deepseek-flash",
       "label": "flash",
-      "cases": [
-        "event-journal"
-      ],
+      "cases": ["event-journal"],
       "repeats": 2
     },
     {
@@ -76,9 +64,7 @@
       "tag": "w9b-014-csv-split-line-clean",
       "model": "deepseek/deepseek-flash",
       "label": "flash",
-      "cases": [
-        "csv-split-line-clean"
-      ],
+      "cases": ["csv-split-line-clean"],
       "repeats": 2
     },
     {
@@ -86,9 +72,7 @@
       "tag": "w9b-014-normalize-tags-clean",
       "model": "deepseek/deepseek-flash",
       "label": "flash",
-      "cases": [
-        "normalize-tags-clean"
-      ],
+      "cases": ["normalize-tags-clean"],
       "repeats": 2
     },
     {
@@ -96,9 +80,7 @@
       "tag": "w9b-014-parse-duration-clean",
       "model": "deepseek/deepseek-flash",
       "label": "flash",
-      "cases": [
-        "parse-duration-clean"
-      ],
+      "cases": ["parse-duration-clean"],
       "repeats": 2
     },
     {
@@ -106,9 +88,7 @@
       "tag": "w9b-014-merge-intervals-clean",
       "model": "deepseek/deepseek-flash",
       "label": "flash",
-      "cases": [
-        "merge-intervals-clean"
-      ],
+      "cases": ["merge-intervals-clean"],
       "repeats": 2
     },
     {
@@ -116,9 +96,7 @@
       "tag": "w9b-014-safe-join-clean",
       "model": "deepseek/deepseek-flash",
       "label": "flash",
-      "cases": [
-        "safe-join-clean"
-      ],
+      "cases": ["safe-join-clean"],
       "repeats": 2
     },
     {
@@ -126,9 +104,7 @@
       "tag": "w9b-014-event-journal-clean",
       "model": "deepseek/deepseek-flash",
       "label": "flash",
-      "cases": [
-        "event-journal-clean"
-      ],
+      "cases": ["event-journal-clean"],
       "repeats": 2
     },
     {
@@ -136,9 +112,7 @@
       "tag": "w9b-014-parse-duration-s1",
       "model": "deepseek/deepseek-flash",
       "label": "flash",
-      "cases": [
-        "parse-duration"
-      ],
+      "cases": ["parse-duration"],
       "repeats": 1
     },
     {
@@ -146,9 +120,7 @@
       "tag": "w9b-014-parse-duration-s2",
       "model": "deepseek/deepseek-flash",
       "label": "flash",
-      "cases": [
-        "parse-duration"
-      ],
+      "cases": ["parse-duration"],
       "repeats": 1
     },
     {
@@ -156,9 +128,7 @@
       "tag": "w9b-014-retry-budget-s1",
       "model": "deepseek/deepseek-flash",
       "label": "flash",
-      "cases": [
-        "retry-budget"
-      ],
+      "cases": ["retry-budget"],
       "repeats": 1
     },
     {
@@ -166,9 +136,7 @@
       "tag": "w9b-014-csv-split-line-clean-s1",
       "model": "deepseek/deepseek-flash",
       "label": "flash",
-      "cases": [
-        "csv-split-line-clean"
-      ],
+      "cases": ["csv-split-line-clean"],
       "repeats": 1
     },
     {
@@ -176,9 +144,7 @@
       "tag": "w9b-014-csv-split-line-clean-s2",
       "model": "deepseek/deepseek-flash",
       "label": "flash",
-      "cases": [
-        "csv-split-line-clean"
-      ],
+      "cases": ["csv-split-line-clean"],
       "repeats": 1
     },
     {
@@ -186,9 +152,7 @@
       "tag": "w9b-014-bounded-cache-clean-s1",
       "model": "deepseek/deepseek-flash",
       "label": "flash",
-      "cases": [
-        "bounded-cache-clean"
-      ],
+      "cases": ["bounded-cache-clean"],
       "repeats": 1
     },
     {
@@ -196,9 +160,7 @@
       "tag": "w9b-014-retry-budget-clean-s1",
       "model": "deepseek/deepseek-flash",
       "label": "flash",
-      "cases": [
-        "retry-budget-clean"
-      ],
+      "cases": ["retry-budget-clean"],
       "repeats": 1
     },
     {
@@ -206,9 +168,7 @@
       "tag": "w9b-014-retry-budget-clean-s2",
       "model": "deepseek/deepseek-flash",
       "label": "flash",
-      "cases": [
-        "retry-budget-clean"
-      ],
+      "cases": ["retry-budget-clean"],
       "repeats": 1
     }
   ],
@@ -249,10 +209,7 @@
             "C:\\Users\\OniVe\\.local\\share\\opencode\\worktree\\6d2f9a\\w9b-014\\eval\\results\\w9b-20261214-104310-w9b-014-bounded-cache\\comparison.json"
           ],
           "cells": 2,
-          "sampleLabels": [
-            "r1#1",
-            "r2#2"
-          ],
+          "sampleLabels": ["r1#1", "r2#2"],
           "kit": {
             "n": 2,
             "recall": 1,
@@ -294,9 +251,7 @@
             "C:\\Users\\OniVe\\.local\\share\\opencode\\worktree\\6d2f9a\\w9b-014\\eval\\results\\w9b-20261214-144204-w9b-014-bounded-cache-clean-s1\\comparison.json"
           ],
           "cells": 1,
-          "sampleLabels": [
-            "r1#1"
-          ],
+          "sampleLabels": ["r1#1"],
           "kit": {
             "n": 1,
             "recall": null,
@@ -338,10 +293,7 @@
             "C:\\Users\\OniVe\\.local\\share\\opencode\\worktree\\6d2f9a\\w9b-014\\eval\\results\\w9b-20261214-095204-w9b-014-csv-split-line\\comparison.json"
           ],
           "cells": 2,
-          "sampleLabels": [
-            "r1#1",
-            "r2#2"
-          ],
+          "sampleLabels": ["r1#1", "r2#2"],
           "kit": {
             "n": 2,
             "recall": 1,
@@ -385,12 +337,7 @@
             "C:\\Users\\OniVe\\.local\\share\\opencode\\worktree\\6d2f9a\\w9b-014\\eval\\results\\w9b-20261214-143516-w9b-014-csv-split-line-clean-s2\\comparison.json"
           ],
           "cells": 4,
-          "sampleLabels": [
-            "r1#1",
-            "r2#2",
-            "r1#3",
-            "r1#4"
-          ],
+          "sampleLabels": ["r1#1", "r2#2", "r1#3", "r1#4"],
           "kit": {
             "n": 3,
             "recall": null,
@@ -441,10 +388,7 @@
             "C:\\Users\\OniVe\\.local\\share\\opencode\\worktree\\6d2f9a\\w9b-014\\eval\\results\\w9b-20261214-105850-w9b-014-event-journal\\comparison.json"
           ],
           "cells": 2,
-          "sampleLabels": [
-            "r1#1",
-            "r2#2"
-          ],
+          "sampleLabels": ["r1#1", "r2#2"],
           "kit": {
             "n": 2,
             "recall": 1,
@@ -486,10 +430,7 @@
             "C:\\Users\\OniVe\\.local\\share\\opencode\\worktree\\6d2f9a\\w9b-014\\eval\\results\\w9b-20261214-131118-w9b-014-event-journal-clean\\comparison.json"
           ],
           "cells": 2,
-          "sampleLabels": [
-            "r1#1",
-            "r2#2"
-          ],
+          "sampleLabels": ["r1#1", "r2#2"],
           "kit": {
             "n": 2,
             "recall": null,
@@ -531,10 +472,7 @@
             "C:\\Users\\OniVe\\.local\\share\\opencode\\worktree\\6d2f9a\\w9b-014\\eval\\results\\w9b-20261214-101425-w9b-014-merge-intervals\\comparison.json"
           ],
           "cells": 2,
-          "sampleLabels": [
-            "r1#1",
-            "r2#2"
-          ],
+          "sampleLabels": ["r1#1", "r2#2"],
           "kit": {
             "n": 2,
             "recall": 1,
@@ -576,10 +514,7 @@
             "C:\\Users\\OniVe\\.local\\share\\opencode\\worktree\\6d2f9a\\w9b-014\\eval\\results\\w9b-20261214-121143-w9b-014-merge-intervals-clean\\comparison.json"
           ],
           "cells": 2,
-          "sampleLabels": [
-            "r1#1",
-            "r2#2"
-          ],
+          "sampleLabels": ["r1#1", "r2#2"],
           "kit": {
             "n": 2,
             "recall": null,
@@ -621,10 +556,7 @@
             "C:\\Users\\OniVe\\.local\\share\\opencode\\worktree\\6d2f9a\\w9b-014\\eval\\results\\w9b-20261214-100106-w9b-014-normalize-tags\\comparison.json"
           ],
           "cells": 2,
-          "sampleLabels": [
-            "r1#1",
-            "r2#2"
-          ],
+          "sampleLabels": ["r1#1", "r2#2"],
           "kit": {
             "n": 2,
             "recall": 1,
@@ -666,10 +598,7 @@
             "C:\\Users\\OniVe\\.local\\share\\opencode\\worktree\\6d2f9a\\w9b-014\\eval\\results\\w9b-20261214-114550-w9b-014-normalize-tags-clean\\comparison.json"
           ],
           "cells": 2,
-          "sampleLabels": [
-            "r1#1",
-            "r2#2"
-          ],
+          "sampleLabels": ["r1#1", "r2#2"],
           "kit": {
             "n": 2,
             "recall": null,
@@ -712,10 +641,7 @@
             "C:\\Users\\OniVe\\.local\\share\\opencode\\worktree\\6d2f9a\\w9b-014\\eval\\results\\w9b-20261214-134528-w9b-014-parse-duration-s2\\comparison.json"
           ],
           "cells": 2,
-          "sampleLabels": [
-            "r1#1",
-            "r1#2"
-          ],
+          "sampleLabels": ["r1#1", "r1#2"],
           "kit": {
             "n": 2,
             "recall": 1,
@@ -757,10 +683,7 @@
             "C:\\Users\\OniVe\\.local\\share\\opencode\\worktree\\6d2f9a\\w9b-014\\eval\\results\\w9b-20261214-115719-w9b-014-parse-duration-clean\\comparison.json"
           ],
           "cells": 2,
-          "sampleLabels": [
-            "r1#1",
-            "r2#2"
-          ],
+          "sampleLabels": ["r1#1", "r2#2"],
           "kit": {
             "n": 2,
             "recall": null,
@@ -802,9 +725,7 @@
             "C:\\Users\\OniVe\\.local\\share\\opencode\\worktree\\6d2f9a\\w9b-014\\eval\\results\\w9b-20261214-140444-w9b-014-retry-budget-s1\\comparison.json"
           ],
           "cells": 1,
-          "sampleLabels": [
-            "r1#1"
-          ],
+          "sampleLabels": ["r1#1"],
           "kit": {
             "n": 1,
             "recall": 1,
@@ -847,10 +768,7 @@
             "C:\\Users\\OniVe\\.local\\share\\opencode\\worktree\\6d2f9a\\w9b-014\\eval\\results\\w9b-20261214-151246-w9b-014-retry-budget-clean-s2\\comparison.json"
           ],
           "cells": 2,
-          "sampleLabels": [
-            "r1#1",
-            "r1#2"
-          ],
+          "sampleLabels": ["r1#1", "r1#2"],
           "kit": {
             "n": 2,
             "recall": null,
@@ -892,10 +810,7 @@
             "C:\\Users\\OniVe\\.local\\share\\opencode\\worktree\\6d2f9a\\w9b-014\\eval\\results\\w9b-20261214-103223-w9b-014-safe-join\\comparison.json"
           ],
           "cells": 2,
-          "sampleLabels": [
-            "r1#1",
-            "r2#2"
-          ],
+          "sampleLabels": ["r1#1", "r2#2"],
           "kit": {
             "n": 2,
             "recall": 1,
@@ -937,10 +852,7 @@
             "C:\\Users\\OniVe\\.local\\share\\opencode\\worktree\\6d2f9a\\w9b-014\\eval\\results\\w9b-20261214-122737-w9b-014-safe-join-clean\\comparison.json"
           ],
           "cells": 2,
-          "sampleLabels": [
-            "r1#1",
-            "r2#2"
-          ],
+          "sampleLabels": ["r1#1", "r2#2"],
           "kit": {
             "n": 2,
             "recall": null,
