@@ -84,10 +84,13 @@ a documented bypass — see [Security Model](#security-model).
 
 ## Status And Maturity
 
-- **Pre-1.0 and experimental.** While the version is below 1.0, a breaking
-  change bumps the minor version. Pin the exact version you tested; published
-  versions and release notes live on [npm][npm-url] and
-  [GitHub Releases][releases-url].
+- **Current release: 0.14.1 (pre-1.0, experimental).** While the version is
+  below 1.0, a breaking change bumps the minor version. Pin the exact version
+  you tested; published versions and release notes live on [npm][npm-url] and
+  [GitHub Releases][releases-url]. 0.14.1 is packaging-only:
+  `tools/diff-context.ts` now ships in the npm tarball (`pack-smoke` checks it);
+  prompts and agents are unchanged from 0.14.0. CI covers Ubuntu, Windows and
+  macOS; live smoke stays manual-first.
 - **Single maintainer.** The bus factor is 1; there is no support SLA and no
   guaranteed response time.
 - **"Ready" is a process verdict, not a product guarantee.** In this kit,
@@ -97,6 +100,14 @@ a documented bypass — see [Security Model](#security-model).
   [`docs/en/process-ready-loop.md`](https://github.com/OniVe/opencode-orchestrator-uni/blob/main/docs/en/process-ready-loop.md).
 - **No security certification is claimed.** The kit has not been presented as a
   hardened or certified security product.
+- **Personal/niche audit kit, not a general product (D1).** Aimed at
+  high-stakes audits where a missed defect costs far more than the tokens, and
+  at PR/range audits with diff-scope. W9b measured Δ recall +10.3 pp (95% CI
+  2.1–20.5), FP clean 0 and H1/H2/H3 pass at **6.40×** cost on 16 authored
+  tasks; 0.13.0 was 6.11×, so cost did not improve. No general cost reduction
+  is claimed. See the
+  [W9b benchmark](https://github.com/OniVe/opencode-orchestrator-uni/blob/main/docs/planning/benchmark-0.14.0-2026-12-14.md)
+  and [handoff](https://github.com/OniVe/opencode-orchestrator-uni/blob/main/docs/planning/handoff-2026-12-14.md).
 
 <p align="right">(<a href="#readme-top">back to top</a>)</p>
 
@@ -310,12 +321,13 @@ npm run eval -- --cases merge-intervals --model empiric=deepseek/deepseek-v4-pro
 - `npm run verify:kit` runs locale parity, release truth, the test suite plus
   its shipped-count guard, Biome, and `tsc --noEmit` (6/6 on this checkout). It
   needs a git checkout with fetched tags; the npm package ships no `tools/`
-  (`stand: unavailable`).
+  except `tools/diff-context.ts` (`stand: unavailable`).
 - `bun tools/diff-context.ts --base <sha> [--head <sha>]` builds the diff-scoped
   context for a PR/range audit: `reports/context-<base>-<head>.md` with changed
   files, `unified=3` hunks, callers, related tests and a repo map.
   `--max-files`/`--max-bytes` bound it; the output is deterministic (no
-  timestamp/random prefix, no model or network). The audit mode puts the file
+  timestamp/random prefix, no model or network). The tool ships in the npm
+  tarball as of 0.14.1. The audit mode puts the file
   in the brief, and auditors fetch files only for `not_verified`/`truncated`
   gaps.
 - `npm run smoke:live` boots the real OpenCode CLI against this checkout as a
@@ -345,10 +357,10 @@ npm run eval -- --cases merge-intervals --model empiric=deepseek/deepseek-v4-pro
   (`--plugin` / `EVAL_PLUGIN_PATH` override the source), so the global config
   cannot substitute the published package.
 
-CI runs on Ubuntu, Windows and macOS. The macOS job runs typecheck, tests and
-lint plus `bun tools/kit-verify.ts` on a full-history checkout (tags are needed
-for `git describe`) and `bun tools/pack-smoke.ts`; release and commitlint stay in
-their own workflows.
+CI runs on Ubuntu, Windows and macOS; the macOS job (`macos-latest`) runs
+typecheck, tests and lint plus `bun tools/kit-verify.ts` on a full-history
+checkout (tags are needed for `git describe`) and `bun tools/pack-smoke.ts`;
+release and commitlint stay in their own workflows.
 
 The live-smoke workflow is manual-first. A `workflow_dispatch` run needs no
 variable and never starts on its own; only the nightly schedule is gated, by the
@@ -431,8 +443,9 @@ acceptance; they are still LLM agents, not a formal verifier.
 - **Results depend on the model and host.** Prompts, model variants, host
   versions, and event shapes change behaviour; the kit records provenance for
   eval runs but cannot make an LLM deterministic.
-- **No external benchmark.** There is no head-to-head measurement against
-  `oh-my-opencode`, a single-agent workflow, or any other tool.
+- **No external benchmark.** W9b is an internal baseline A/B on 16 authored
+  tasks with one model (flash), not a comparison against `oh-my-opencode` or
+  another tool, and not a real-world PR benchmark.
 - **Live CI needs auth and has no per-key cap.** The live-smoke workflow is
   manual-first: `workflow_dispatch` runs without a variable, the nightly
   schedule only with `OPENCODE_LIVE_SMOKE=true` (default: no scheduled spend),
@@ -486,6 +499,10 @@ rewritten.
   or deterministic compliance tool.
 - **In CI without an authenticated OpenCode CLI** if you expect live smoke to
   run: it will skip with rc=2, and a skip is not a pass.
+- **For routine code or cost-sensitive work.** W9b measured about 6.4× cost
+  for +10.3 pp recall; if a plain baseline already finds the defects or token
+  spend is the constraint, the loop is not worth it. For PR/range audits, use
+  diff-scope instead of a whole-case audit.
 - **For small one-shot edits.** The loop adds agents, artifacts, and prompt
   overhead; a single edit is cheaper with a normal coding session.
 - **If you need a platform support guarantee (including macOS) or an external
@@ -524,6 +541,19 @@ recall/recall MAJOR 1.00 in all 8 runs for $0.1045 on `deepseek/deepseek-flash`
 at $0.1038. One authored case with a maintainer-written key — evidence for the
 stand, not a quality benchmark on real tasks.
 
+**W9b (0.14.0, 16 authored tasks, flash).** An A/B against the same baseline
+agent gave Δ recall **+10.3 pp** (95% CI 2.1–20.5), recall 1.00 on every defect
+case, clean-case false positives 0, and H1/H2/H3 pass. Cost was **6.40×** the
+baseline, versus **6.11×** on 0.13.0 — no cost improvement. W1a prompt diet was
+safe but did not reduce full-set cost (the −6.1% seen on a 4-task A/B did not
+reproduce); W1b (compact output) and W3 (router) were rejected. W2a diff-scope
+is a separate win for PR/range audits: −32% (defect) / −50% (clean) cost on
+the diff fixture, and it does not apply to the whole-case W9b run. 0.14.1 is
+packaging-only, so these results carry over. Details:
+[benchmark](https://github.com/OniVe/opencode-orchestrator-uni/blob/main/docs/planning/benchmark-0.14.0-2026-12-14.md),
+[analysis](https://github.com/OniVe/opencode-orchestrator-uni/blob/main/docs/planning/benchmark-0.14.0-analysis.md),
+[handoff](https://github.com/OniVe/opencode-orchestrator-uni/blob/main/docs/planning/handoff-2026-12-14.md).
+
 The live smoke is one short prompt (roughly $0.002 on the smoke model), not a
 stored measurement. A real audit on a real project — many files, several
 rounds, fixes — is **not measured**; cost grows with prompt size, model, and
@@ -539,9 +569,10 @@ notice; the numbers above are not a guarantee.
 
 ## Comparison
 
-There is **no head-to-head benchmark** yet against `oh-my-opencode`, a single
-agent, or any other workflow. No claim of better code, lower defect count, or
-lower cost is made.
+There is **no external benchmark** yet against `oh-my-opencode` or another
+tool, and no real-world PR benchmark. W9b is an internal A/B against a
+standalone baseline agent on authored tasks; it supports a recall advantage
+there, not a general claim of better code or lower cost.
 
 Conceptually, the kit differs in three ways:
 
@@ -554,8 +585,10 @@ Conceptually, the kit differs in three ways:
   part of the kit, not an afterthought.
 
 The trade-off is overhead: more roles and more tokens than a single-agent
-session. Whether that trade-off pays off on real tasks is exactly what the
-external benchmark in the roadmap is meant to measure.
+session. W9b measured it at about 6.4× cost for +10.3 pp recall on authored
+tasks; that is a conditional win on high-stakes audits, not a general cost
+saving. A real-world PR benchmark would still be needed before any broader
+product claim.
 
 <p align="right">(<a href="#readme-top">back to top</a>)</p>
 
@@ -570,9 +603,11 @@ slice handoffs are written to `docs/planning/handoff-<YYYY-MM-DD>.md`.
   protocol guards) into smaller units without behaviour changes.
 - **W6b — external oracle and multi-model eval:** an independent key, 5–10 real
   tasks, 2–3 models, repeated runs, and provenance.
-- **W9 — benchmark and docs:** 10–20 tasks with an A/B against single-agent and
-  `oh-my-opencode`; if the advantage is not demonstrated, the project is
-  repositioned as a personal kit rather than a product claim.
+- **W9 — benchmark and docs:** W9b is done (16 authored tasks, flash: +10.3 pp
+  recall at 6.40× cost); D1 fixed the positioning as a personal/niche kit. The
+  token plan is closed (W1b/W3 rejected; W2a diff-scope ships for PR/range).
+  A real-world PR benchmark (10–20 fix commits with a test oracle) remains
+  optional, only if pursuing a broader product claim.
 
 Published versions and release notes are on [npm][npm-url] and
 [GitHub Releases][releases-url]; pin the exact version you tested. Pre-1.0, a

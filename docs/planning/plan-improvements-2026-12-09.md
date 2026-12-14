@@ -3,7 +3,7 @@
 - Дата: 2026-12-09
 - База: `324de05` (= tag `v0.10.0`), npm latest `0.10.0`
 - Основание: критический разбор проекта (сессия 2026-12-09)
-- Статус: W1–W9a, W8a–W8b-4, W6b external oracle, audit-loop и **W9b benchmark** выполнены. PR #6/#7 merged, релизы `v0.11.0`/`v0.11.1` опубликованы; main — `0.12.0` (PR #9, handoff compaction). W9b: flash Δ recall +11.8 п.п. (CI 2.8–21.5) при 6.11× cost; v4-pro не подтверждён (CI включает 0); рекомендация D1 — личный/нишевый kit. Публикация W9b ждёт решения владельца. Остаются W8c, live CI auth, macOS (см. `docs/planning/handoff-2026-12-09.md`, `docs/planning/benchmark-2026-12-11.md`)
+- Статус (2026-12-14): W1–W9b, W8a–W8b-4, audit-loop, token-plan W1a/W2a, live CI auth + macOS CI выполнены. PR #6/#7/#10/#13/#14/#15/#16; релизы 0.11.0–0.14.1. W9b 0.14.0: flash Δ recall +10.3 п.п. (CI 2.1–20.5) при **6.40×** cost; cost-цель не достигнута; token-план закрыт (W1b/W3 rejected). D1 — личный/нишевый kit; README/бенчмарк опубликованы. Остаётся W8c и малые residuals (см. `docs/planning/handoff-2026-12-14.md`)
 
 ## 1. Цель
 
