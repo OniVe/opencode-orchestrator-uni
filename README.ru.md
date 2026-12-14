@@ -86,13 +86,14 @@ root-оркестратор с аудиторским циклом, read-only с
 
 ## Статус и зрелость
 
-- **Текущий релиз — 0.14.1 (до 1.0, экспериментальный статус).** Пока версия
-  ниже 1.0, ломающее изменение повышает минорную версию. Фиксируйте
+- **Текущий релиз — latest 0.14.x (до 1.0, экспериментальный статус).** Пока
+  версия ниже 1.0, ломающее изменение повышает минорную версию. Фиксируйте
   протестированную версию; опубликованные версии и заметки о релизах — в
-  [npm][npm-url] и [GitHub Releases][releases-url]. 0.14.1 — только упаковка:
-  `tools/diff-context.ts` теперь входит в npm-тарбол (`pack-smoke` это
-  проверяет); промпты и агенты не менялись с 0.14.0. CI идёт на Ubuntu, Windows
-  и macOS; live smoke — manual-first.
+  [npm][npm-url] и [GitHub Releases][releases-url]. 0.14.1 был только
+  упаковкой (`tools/diff-context.ts` теперь входит в npm-тарбол, `pack-smoke`
+  это проверяет); 0.14.2 закрыл мелкие остатки (hardlink guard,
+  temperature/seed в eval, синхронизация RU/EN). Промпты и агенты не менялись
+  с 0.14.0. CI идёт на Ubuntu, Windows и macOS; live smoke — manual-first.
 - **Один maintainer.** Bus factor — 1; SLA и гарантированного времени ответа
   нет.
 - **«Ready» — это вердикт процесса, а не гарантия продукта.** В комплекте ready
@@ -559,8 +560,8 @@ FP на clean-кейсах 0 и H1/H2/H3 pass. Стоимость — **6.40×**
 и W3 (router) отклонены. W2a diff-scope — отдельный выигрыш для PR/range:
 −32% (defect) / −50% (clean) cost на diff-фикстуре; на whole-case W9b он не
 применяется.
-0.14.1 — только упаковка, промпты и агенты те же, поэтому результаты применимы.
-Детали:
+0.14.1 был только упаковкой, а 0.14.2 закрыл мелкие остатки; промпты и агенты
+те же, поэтому результаты применимы. Детали:
 [бенчмарк](https://github.com/OniVe/opencode-orchestrator-uni/blob/main/docs/planning/benchmark-0.14.0-2026-12-14.md),
 [analysis](https://github.com/OniVe/opencode-orchestrator-uni/blob/main/docs/planning/benchmark-0.14.0-analysis.md),
 [handoff](https://github.com/OniVe/opencode-orchestrator-uni/blob/main/docs/planning/handoff-2026-12-14.md).
