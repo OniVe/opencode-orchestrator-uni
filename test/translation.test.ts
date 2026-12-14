@@ -88,6 +88,17 @@ describe("locale content parity", () => {
     })
   }
 
+  test("process-ready-loop RU/EN pin the same convergence and consolidation semantics", async () => {
+    const russian = await readFile(path.join(KIT_ROOT, "docs", "ru", "process-ready-loop.md"), "utf8")
+    const english = await readFile(path.join(KIT_ROOT, "docs", "en", "process-ready-loop.md"), "utf8")
+    expect(russian).toContain("если цикл не сходится")
+    expect(english).toContain("when it does not converge")
+    expect(russian).toContain("пустая дельта — `not_consolidated`")
+    expect(english).toContain("an empty delta is `not_consolidated`")
+    expect(russian).toContain("`closed` — только после сведения")
+    expect(english).toContain("`closed` — only after consolidation")
+  })
+
   test("reference session_stats JSON example exposes the same keys in RU and EN", async () => {
     const marker = '{ "ok": true, "sessionID": "ses_…"'
     const russian = await readLocaleFile(DOCS_DIRECTORY, REFERENCE_LOCALE, "reference.md")

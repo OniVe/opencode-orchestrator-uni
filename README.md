@@ -314,7 +314,7 @@ npm run eval -- --cases merge-intervals --gate --allow-stale-provenance --baseli
 npm run eval -- --cases merge-intervals --model empiric=deepseek/deepseek-v4-pro --model invariant=deepseek/deepseek-v4-pro --gate --allow-stale-provenance --baseline eval/baselines/merge-v4pro-2026-12-10.json
 ```
 
-- `npm test` scans only `./test/` and runs **1025 tests in 33 files** — 1023 pass
+- `npm test` scans only `./test/` and runs **1026 tests in 33 files** — 1024 pass
   and 2 skip. A bare `bun test` from the root is red by design: it also picks up
   intentionally failing fixtures under `eval/cases/` and drafts under `lab/`;
   use `npm test`.
@@ -469,7 +469,7 @@ acceptance; they are still LLM agents, not a formal verifier.
   process-ready-loop ≤ 1000, root-runbook ≤ 3200, instruction-other-session
   ≤ 2250, every role prompt (factcheck, empiric, invariant, arbiter, meta,
   redteam, fix-runner, context-lint) within its own ceiling, and the mandatory
-  process docs (orchestrator + call-mechanics + process-ready-loop) ≤ 6650
+  process docs (orchestrator + call-mechanics + process-ready-loop) ≤ 6670
   combined; on-demand docs have separate ceilings.
 - **Platforms:** CI runs checks on Windows, Linux and macOS. macOS is tested
   but not a support guarantee.

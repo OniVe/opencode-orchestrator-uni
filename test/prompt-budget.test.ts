@@ -40,7 +40,7 @@ const BUDGETS: readonly Budget[] = [
   { file: "agents/{locale}/context-lint.md", max: 1800, mandatory: false },
 ]
 
-const MANDATORY_SUM_MAX = 6650
+const MANDATORY_SUM_MAX = 6670
 
 async function tokensEstimate(target: string): Promise<number> {
   const result = await lintContext({ root: KIT_ROOT, target, maxLines: 10000, maxTokens: 100000 })

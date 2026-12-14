@@ -320,7 +320,7 @@ npm run eval -- --cases merge-intervals --gate --allow-stale-provenance --baseli
 npm run eval -- --cases merge-intervals --model empiric=deepseek/deepseek-v4-pro --model invariant=deepseek/deepseek-v4-pro --gate --allow-stale-provenance --baseline eval/baselines/merge-v4pro-2026-12-10.json
 ```
 
-- `npm test` сканирует только `./test/` и насчитывает **1025 тестов в 33 файлах** — 1023 проходят, 2 пропущены. Голый `bun test` из корня красный по
+- `npm test` сканирует только `./test/` и насчитывает **1026 тестов в 33 файлах** — 1024 проходят, 2 пропущены. Голый `bun test` из корня красный по
   замыслу: он подхватывает и специально падающие фикстуры в `eval/cases/`, и
   черновики в `lab/`; используйте `npm test`.
 - `npm run verify:kit` прогоняет locale parity, release truth, тесты и их
@@ -474,7 +474,7 @@ CI-проверки, но не support-гарантию.
   process-ready-loop ≤ 1000, root-runbook ≤ 3200, instruction-other-session
   ≤ 2250, каждый промпт роли (factcheck, empiric, invariant, arbiter, meta,
   redteam, fix-runner, context-lint) в своём потолке, а обязательные процессные
-  документы (orchestrator + call-mechanics + process-ready-loop) ≤ 6650
+  документы (orchestrator + call-mechanics + process-ready-loop) ≤ 6670
   суммарно; у on-demand документов свои потолки.
 - **Платформы:** CI прогоняет проверки на Windows, Linux и macOS. macOS
   тестируется, но support-гарантии нет.
