@@ -84,7 +84,7 @@ a documented bypass — see [Security Model](#security-model).
 
 ## Status And Maturity
 
-- **Current release: latest 0.14.x (pre-1.0, experimental).** While the version
+- **Current release: the latest published version (pre-1.0, experimental).** While the version
   is below 1.0, a breaking change bumps the minor version. Pin the exact version
   you tested; published versions and release notes live on [npm][npm-url] and
   [GitHub Releases][releases-url]. 0.14.1 was packaging-only (shipped
@@ -455,7 +455,7 @@ acceptance; they are still LLM agents, not a formal verifier.
   [report](https://github.com/OniVe/opencode-orchestrator-uni/blob/main/docs/planning/benchmark-pr-world-2026-12-15.md))
   is an internal real-world benchmark on 15 valid real fix-commit tasks: a
   standalone `build` agent passed 13/15, while the kit (with the orchestrator
-  audit-slice trigger fixed in this branch) passed 12/15 after core-defect
+  audit-slice trigger fix shipped in 0.15.0) passed 12/15 after core-defect
   adjudication (11/15 strict) at about 9.7× total / 13.6× median cost and 6.1×
   median wall time. The kit's audit loop works on real code (15/15 runs wrote
   reports), but it is not shown to fix more real bugs on this set.
@@ -625,8 +625,7 @@ slice handoffs are written to `docs/planning/handoff-<YYYY-MM-DD>.md`.
   recall at 6.40× cost); D1 fixed the positioning as a personal/niche kit. The
   token plan is closed (W1b/W3 rejected; W2a diff-scope ships for PR/range).
   pr-world is done (15 valid real fix-commit cases; baseline 13/15 vs kit
-  12/15 adjudicated; the orchestrator audit-slice trigger fix is in this
-  branch;
+  12/15 adjudicated; the orchestrator audit-slice trigger fix shipped in 0.15.0;
   [report](https://github.com/OniVe/opencode-orchestrator-uni/blob/main/docs/planning/benchmark-pr-world-2026-12-15.md)).
   Remaining optional: an independent/third-party benchmark and multi-model
   repeats, only if pursuing a broader product claim.

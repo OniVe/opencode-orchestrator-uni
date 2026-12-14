@@ -86,7 +86,7 @@ root-оркестратор с аудиторским циклом, read-only с
 
 ## Статус и зрелость
 
-- **Текущий релиз — latest 0.14.x (до 1.0, экспериментальный статус).** Пока
+- **Текущий релиз — последняя опубликованная версия (до 1.0, экспериментальный статус).** Пока
   версия ниже 1.0, ломающее изменение повышает минорную версию. Фиксируйте
   протестированную версию; опубликованные версии и заметки о релизах — в
   [npm][npm-url] и [GitHub Releases][releases-url]. 0.14.1 был только
@@ -460,7 +460,7 @@ CI-проверки, но не support-гарантию.
   [отчёт](https://github.com/OniVe/opencode-orchestrator-uni/blob/main/docs/planning/benchmark-pr-world-2026-12-15.md))
   — внутренний real-world benchmark на 15 валидных задачах из реальных
   fix-коммитов: standalone `build`-агент прошёл 13/15, а комплект (с
-  исправленным в этой ветке триггером audit-slice в orchestrator) — 12/15 после
+  исправленным в 0.15.0 триггером audit-slice в orchestrator) — 12/15 после
   adjudication core-дефектов (11/15 strict) при примерно 9.7× total / 13.6×
   median cost и 6.1× median wall time. Аудиторский цикл комплекта работает на
   реальном коде (15/15 прогонов с отчётами), но на этом наборе не показано, что
@@ -633,7 +633,7 @@ handoff среза пишется в `docs/planning/handoff-<YYYY-MM-DD>.md`.
   личный/нишевый kit. Token-план закрыт (W1b/W3 отклонены; W2a diff-scope
   поставляется для PR/range). pr-world выполнен (15 валидных кейсов из реальных
   fix-коммитов; baseline 13/15 против kit 12/15 после adjudication; исправление
-  триггера audit-slice в orchestrator — в этой ветке;
+  триггера audit-slice в orchestrator вышло в 0.15.0;
   [отчёт](https://github.com/OniVe/opencode-orchestrator-uni/blob/main/docs/planning/benchmark-pr-world-2026-12-15.md)).
   Опционально остаётся: независимый/сторонний benchmark и повторы на нескольких
   моделях — только если pursue более широкий product claim.
