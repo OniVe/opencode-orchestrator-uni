@@ -166,7 +166,8 @@ root-оркестратор с аудиторским циклом, read-only с
 - **Git-чекаут** для `npm run check:locales` и `npm run verify:kit`; в
   npm-пакете каталог `tools/` не поставляется.
 - **Авторизованный OpenCode CLI** для live smoke; без него смоук завершается
-  с rc=2 (skip), а не pass.
+  с rc=2 (skip), а не pass. Live-smoke workflow авторизуется через секрет
+  `DEEPSEEK_API_KEY` (см. [Проверки](#проверки)).
 
 <p align="right">(<a href="#readme-top">наверх</a>)</p>
 
@@ -322,8 +323,9 @@ npm run eval -- --cases merge-intervals --model empiric=deepseek/deepseek-v4-pro
   timestamp/random в префиксе, без модели и сети). Аудиторский режим кладёт
   файл в бриф, а аудиторы добирают файлы только по `not_verified`/`truncated`.
 - `npm run smoke:live` поднимает настоящий OpenCode CLI на этом чекауте как
-  `file://`-плагин. Нужен авторизованный CLI; rc=2 означает, что бинарь не
-  найден и смоук пропущен, а не пройден. `--keep` оставляет временный проект.
+  `file://`-плагин. Нужен авторизованный CLI (workflow передаёт секрет
+  `DEEPSEEK_API_KEY`); rc=2 означает, что бинарь не найден и смоук пропущен, а
+  не пройден. `--keep` оставляет временный проект.
 - `npm run eval -- --gate --baseline <path>` падает с rc=1 при регрессии
   относительно baseline (пороги — в
   [`eval/README.md`](https://github.com/OniVe/opencode-orchestrator-uni/blob/main/eval/README.md)).
@@ -347,9 +349,34 @@ npm run eval -- --cases merge-intervals --model empiric=deepseek/deepseek-v4-pro
   (`--plugin` / `EVAL_PLUGIN_PATH` меняют источник), поэтому глобальный конфиг
   не подменит опубликованный пакет.
 
-CI работает на Ubuntu и Windows. Live-smoke workflow — opt-in: нужен
-авторизованный runner и repository variable `OPENCODE_LIVE_SMOKE=true`. macOS
-не заявлен как поддерживаемая платформа.
+CI работает на Ubuntu, Windows и macOS. macOS-job прогоняет typecheck, тесты и
+lint, а также `bun tools/kit-verify.ts` на полной истории (теги нужны для
+`git describe`) и `bun tools/pack-smoke.ts`; release и commitlint остаются в
+своих workflow.
+
+Live-smoke workflow — manual-first. Ручной `workflow_dispatch` не требует
+переменной и никогда не запускается сам; гейтится только ночной schedule, через
+repository variable `OPENCODE_LIVE_SMOKE=true`. По умолчанию автоматического
+расхода нет. Задайте repository secret `DEEPSEEK_API_KEY`; любой запуск с пустым
+ключом падает на preflight, а не пропускается. Необязательные repository
+variables:
+
+- `OPENCODE_SMOKE_MODEL` — модель для обоих smoke-скриптов (по умолчанию
+  `deepseek/deepseek-flash`);
+- `LIVE_SMOKE_RUNNER` — label runner'а для self-hosted runner с готовым и
+  авторизованным CLI (по умолчанию `ubuntu-latest`);
+- `LIVE_SMOKE_SKIP_INSTALL=true` — оставить этот CLI вместо установки
+  `@opencode/cli@2.5.1`.
+
+**Жёсткий лимит расхода.** DeepSeek не предоставляет per-key spend limit:
+ключи делят баланс аккаунта. Для жёсткого лимита используйте отдельный
+DeepSeek-аккаунт с малым prepaid-балансом или gateway с бюджетом на ключ, и
+положите этот ключ в `DEEPSEEK_API_KEY`.
+
+Промпты смоука минимальны: запуск стоит заметно меньше $0.01–0.02. Ежедневный
+ночной запуск — примерно $0.1–0.6/мес, если его включить. rc=2 любого скрипта
+означает, что CLI не найден и смоук пропущен, а не пройден. macOS получает
+CI-проверки, но не support-гарантию.
 
 <p align="right">(<a href="#readme-top">наверх</a>)</p>
 
@@ -413,8 +440,13 @@ CI работает на Ubuntu и Windows. Live-smoke workflow — opt-in: ну
   eval-прогонов, но не делает LLM детерминированной.
 - **Внешнего benchmark нет.** Нет head-to-head замера против
   `oh-my-opencode`, one-agent workflow или другого инструмента.
-- **Live CI требует auth.** Live-smoke workflow — opt-in; нужен авторизованный
-  runner и `OPENCODE_LIVE_SMOKE=true`; без CLI он завершается rc=2 (skip).
+- **Live CI требует auth и не имеет per-key лимита.** Live-smoke workflow —
+  manual-first: `workflow_dispatch` запускается без переменной, ночной schedule
+  — только с `OPENCODE_LIVE_SMOKE=true` (по умолчанию авторасхода нет), а
+  preflight падает, если секрет `DEEPSEEK_API_KEY` пуст. У DeepSeek нет
+  per-key spend limit; жёсткий лимит требует отдельного prepaid-аккаунта или
+  gateway с бюджетом. Без доступного CLI оба smoke-скрипта завершаются rc=2
+  (skip), и это не pass.
 - **Историческое дерево тега `v0.10.0` устарело.** Тег (и собранный из него
   npm-tarball) несёт `package.json` 0.1.0 и README, где всё ещё указан 0.5.1;
   рабочее дерево HEAD — исправленное дерево 0.10.0. История не переписывается.
@@ -428,8 +460,8 @@ CI работает на Ubuntu и Windows. Live-smoke workflow — opt-in: ну
   redteam, fix-runner, context-lint) в своём потолке, а обязательные процессные
   документы (orchestrator + call-mechanics + process-ready-loop) ≤ 6650
   суммарно; у on-demand документов свои потолки.
-- **Платформы:** CI покрывает Windows и Linux. macOS не заявлен и не
-  тестируется.
+- **Платформы:** CI прогоняет проверки на Windows, Linux и macOS. macOS
+  тестируется, но support-гарантии нет.
 - **Один maintainer:** ревью и исправления могут занимать время; support-контракта
   нет.
 - **Стоимость и длительность реального аудита не измерены.** Записанные цифры
@@ -463,8 +495,9 @@ README не заявляет сохранённый pass на каждом хо�
   пропустится с rc=2, а skip — не pass.
 - **Для маленьких одноразовых правок.** Цикл добавляет агентов, артефакты и
   overhead промпта; одну правку дешевле сделать в обычной сессии.
-- **Если нужны гарантии macOS или результат внешнего benchmark.** Ни то, ни
-  другое не заявлено.
+- **Если нужна support-гарантия платформы (включая macOS) или результат
+  внешнего benchmark.** CI проверяет macOS, но ни одна платформа не является
+  support-контрактом, и внешний benchmark не заявлен.
 
 <p align="right">(<a href="#readme-top">наверх</a>)</p>
 
