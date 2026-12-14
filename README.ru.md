@@ -86,10 +86,13 @@ root-оркестратор с аудиторским циклом, read-only с
 
 ## Статус и зрелость
 
-- **До 1.0, экспериментальный статус.** Пока версия ниже 1.0, ломающее
-  изменение повышает минорную версию. Фиксируйте протестированную версию;
-  опубликованные версии и заметки о релизах — в [npm][npm-url] и
-  [GitHub Releases][releases-url].
+- **Текущий релиз — 0.14.1 (до 1.0, экспериментальный статус).** Пока версия
+  ниже 1.0, ломающее изменение повышает минорную версию. Фиксируйте
+  протестированную версию; опубликованные версии и заметки о релизах — в
+  [npm][npm-url] и [GitHub Releases][releases-url]. 0.14.1 — только упаковка:
+  `tools/diff-context.ts` теперь входит в npm-тарбол (`pack-smoke` это
+  проверяет); промпты и агенты не менялись с 0.14.0. CI идёт на Ubuntu, Windows
+  и macOS; live smoke — manual-first.
 - **Один maintainer.** Bus factor — 1; SLA и гарантированного времени ответа
   нет.
 - **«Ready» — это вердикт процесса, а не гарантия продукта.** В комплекте ready
@@ -99,6 +102,14 @@ root-оркестратор с аудиторским циклом, read-only с
   [`docs/ru/process-ready-loop.md`](https://github.com/OniVe/opencode-orchestrator-uni/blob/main/docs/ru/process-ready-loop.md).
 - **Security-сертификация не заявлена.** Комплект не позиционируется как
   защищённый или сертифицированный security-продукт.
+- **Личный/нишевый audit kit, а не общий продукт (D1).** Для high-stakes
+  аудита, где цена пропущенного дефекта намного выше стоимости токенов, и для
+  PR/range-аудитов через diff-scope. W9b измерил Δ recall +10.3 п.п. (95% CI
+  2.1–20.5), FP clean 0 и H1/H2/H3 pass при **6.40×** cost на 16 authored-задачах;
+  у 0.13.0 было 6.11× — стоимость не улучшилась. Общего снижения стоимости не
+  обещаем. См.
+  [бенчмарк](https://github.com/OniVe/opencode-orchestrator-uni/blob/main/docs/planning/benchmark-0.14.0-2026-12-14.md)
+  и [handoff](https://github.com/OniVe/opencode-orchestrator-uni/blob/main/docs/planning/handoff-2026-12-14.md).
 
 <p align="right">(<a href="#readme-top">наверх</a>)</p>
 
@@ -314,13 +325,14 @@ npm run eval -- --cases merge-intervals --model empiric=deepseek/deepseek-v4-pro
   черновики в `lab/`; используйте `npm test`.
 - `npm run verify:kit` прогоняет locale parity, release truth, тесты и их
   count-guard, Biome и `tsc --noEmit` (6/6 на этом чекауте). Нужен git-чекаут с
-  подтянутыми тегами; в npm-пакете каталог `tools/` не поставляется
+  подтянутыми тегами; в npm-пакете нет `tools/`, кроме `tools/diff-context.ts`
   (`stand: unavailable`).
 - `bun tools/diff-context.ts --base <sha> [--head <sha>]` собирает diff-scoped
   контекст для аудита PR/диапазона: `reports/context-<base>-<head>.md` с
   изменёнными файлами, hunks `unified=3`, callers, related tests и картой репо.
   `--max-files`/`--max-bytes` ограничивают размер; вывод детерминирован (без
-  timestamp/random в префиксе, без модели и сети). Аудиторский режим кладёт
+  timestamp/random в префиксе, без модели и сети). С 0.14.1 инструмент входит
+  в npm-тарбол. Аудиторский режим кладёт
   файл в бриф, а аудиторы добирают файлы только по `not_verified`/`truncated`.
 - `npm run smoke:live` поднимает настоящий OpenCode CLI на этом чекауте как
   `file://`-плагин. Нужен авторизованный CLI (workflow передаёт секрет
@@ -349,10 +361,10 @@ npm run eval -- --cases merge-intervals --model empiric=deepseek/deepseek-v4-pro
   (`--plugin` / `EVAL_PLUGIN_PATH` меняют источник), поэтому глобальный конфиг
   не подменит опубликованный пакет.
 
-CI работает на Ubuntu, Windows и macOS. macOS-job прогоняет typecheck, тесты и
-lint, а также `bun tools/kit-verify.ts` на полной истории (теги нужны для
-`git describe`) и `bun tools/pack-smoke.ts`; release и commitlint остаются в
-своих workflow.
+CI работает на Ubuntu, Windows и macOS; macOS-job (`macos-latest`) прогоняет
+typecheck, тесты и lint, а также `bun tools/kit-verify.ts` на полной истории
+(теги нужны для `git describe`) и `bun tools/pack-smoke.ts`; release и
+commitlint остаются в своих workflow.
 
 Live-smoke workflow — manual-first. Ручной `workflow_dispatch` не требует
 переменной и никогда не запускается сам; гейтится только ночной schedule, через
@@ -438,8 +450,9 @@ CI-проверки, но не support-гарантию.
 - **Результат зависит от модели и хоста.** Промпты, варианты модели, версии
   хоста и формы событий меняют поведение; комплект фиксирует provenance для
   eval-прогонов, но не делает LLM детерминированной.
-- **Внешнего benchmark нет.** Нет head-to-head замера против
-  `oh-my-opencode`, one-agent workflow или другого инструмента.
+- **Внешнего benchmark нет.** W9b — внутренний A/B против baseline на 16
+  authored-задачах с одной моделью (flash), а не сравнение с `oh-my-opencode`
+  или другим инструментом и не real-world PR benchmark.
 - **Live CI требует auth и не имеет per-key лимита.** Live-smoke workflow —
   manual-first: `workflow_dispatch` запускается без переменной, ночной schedule
   — только с `OPENCODE_LIVE_SMOKE=true` (по умолчанию авторасхода нет), а
@@ -493,6 +506,10 @@ README не заявляет сохранённый pass на каждом хо�
   сертифицированным или детерминированным compliance-инструментом.
 - **В CI без авторизованного OpenCode CLI**, если ожидаете запуск live smoke: он
   пропустится с rc=2, а skip — не pass.
+- **Для рутинного кода и cost-sensitive задач.** W9b измерил около 6.4×
+  стоимости ради +10.3 п.п. recall; если обычный baseline и так находит
+  дефекты или расход токенов — ограничение, цикл не окупается. Для PR/range
+  используйте diff-scope, а не whole-case аудит.
 - **Для маленьких одноразовых правок.** Цикл добавляет агентов, артефакты и
   overhead промпта; одну правку дешевле сделать в обычной сессии.
 - **Если нужна support-гарантия платформы (включая macOS) или результат
@@ -531,6 +548,20 @@ recall MAJOR 1.00 во всех 8 прогонах: $0.1045 на `deepseek/deeps
 $0.1038. Один authored-кейс, ключ написан maintainer'ом — это доказательство
 работы стенда, а не benchmark качества на реальных задачах.
 
+**W9b (0.14.0, 16 authored-задач, flash).** A/B против того же baseline-агента
+дал Δ recall **+10.3 п.п.** (95% CI 2.1–20.5), recall 1.00 на всех defect-кейсах,
+FP на clean-кейсах 0 и H1/H2/H3 pass. Стоимость — **6.40×** от baseline против
+**6.11×** у 0.13.0: улучшения нет. W1a prompt diet безопасен, но полный набор
+не подешевел (−6.1% на A/B из 4 задач не воспроизвёлся); W1b (compact output)
+и W3 (router) отклонены. W2a diff-scope — отдельный выигрыш для PR/range:
+−32% (defect) / −50% (clean) cost на diff-фикстуре; на whole-case W9b он не
+применяется.
+0.14.1 — только упаковка, промпты и агенты те же, поэтому результаты применимы.
+Детали:
+[бенчмарк](https://github.com/OniVe/opencode-orchestrator-uni/blob/main/docs/planning/benchmark-0.14.0-2026-12-14.md),
+[analysis](https://github.com/OniVe/opencode-orchestrator-uni/blob/main/docs/planning/benchmark-0.14.0-analysis.md),
+[handoff](https://github.com/OniVe/opencode-orchestrator-uni/blob/main/docs/planning/handoff-2026-12-14.md).
+
 Live smoke — один короткий промпт (примерно $0.002 на модели смоука), это не
 сохранённый замер. Реальный аудит на реальном проекте — много файлов, несколько
 кругов, правки — **не измерен**; стоимость растёт с размером промпта, моделью и
@@ -546,9 +577,10 @@ Live smoke — один короткий промпт (примерно $0.002 �
 
 ## Сравнение
 
-**Head-to-head benchmark пока нет** — ни против `oh-my-opencode`, ни против
-одного агента, ни против другого workflow. Утверждений о лучшем коде, меньшем
-числе дефектов или меньшей стоимости не делается.
+**Внешнего benchmark пока нет** — против `oh-my-opencode` или другого
+инструмента, как и real-world PR benchmark. W9b — внутренний A/B против
+standalone baseline-агента на authored-задачах; он подтверждает преимущество
+по recall там, но не общее утверждение о лучшем коде или меньшей стоимости.
 
 Концептуально комплект отличается тремя вещами:
 
@@ -561,8 +593,10 @@ Live smoke — один короткий промпт (примерно $0.002 �
   часть комплекта, а не запоздалая мысль.
 
 Плата за это — overhead: больше ролей и больше токенов, чем в one-agent сессии.
-Окупается ли этот размен на реальных задачах — должен измерить внешний
-benchmark из дорожной карты.
+W9b измерил его как около 6.4× стоимости при +10.3 п.п. recall на
+authored-задачах; это условный выигрыш для high-stakes аудита, а не общее
+снижение стоимости. Для более широкого product claim всё ещё нужен real-world
+PR benchmark.
 
 <p align="right">(<a href="#readme-top">наверх</a>)</p>
 
@@ -577,9 +611,12 @@ handoff среза пишется в `docs/planning/handoff-<YYYY-MM-DD>.md`.
   protocol guards) на меньшие единицы без изменения поведения.
 - **W6b — внешний oracle и multi-model eval:** независимый ключ, 5–10 реальных
   задач, 2–3 модели, повторные прогоны и provenance.
-- **W9 — benchmark и документация:** 10–20 задач с A/B против one-agent и
-  `oh-my-opencode`; если преимущество не доказано, проект перепозиционируется
-  как личный комплект, а не продукт.
+- **W9 — benchmark и документация:** W9b выполнен (16 authored-задач, flash:
+  +10.3 п.п. recall при 6.40× cost); D1 зафиксировал позиционирование как
+  личный/нишевый kit. Token-план закрыт (W1b/W3 отклонены; W2a diff-scope
+  поставляется для PR/range). Real-world PR benchmark (10–20 fix-коммитов с
+  test-oracle) остаётся опциональным — только если pursue более широкий product
+  claim.
 
 Опубликованные версии и заметки о релизах — в [npm][npm-url] и
 [GitHub Releases][releases-url]; фиксируйте протестированную версию. До 1.0
