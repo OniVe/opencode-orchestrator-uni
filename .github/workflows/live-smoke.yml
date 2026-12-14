@@ -1,11 +1,19 @@
 name: Live smoke
 
 # Opt-in live smoke: boots the real OpenCode CLI with this checkout as a
-# `file://` plugin. Kept out of PR CI so forks without the CLI/auth stay green.
-# The workflow does not provision auth: enable it only on a runner where
-# `opencode` is already authenticated (set repository variable
-# OPENCODE_LIVE_SMOKE=true). Exit code 2 from the script means "CLI not found"
-# and is a skip, not a success.
+# `file://` plugin. Kept out of PR CI so forks without credentials stay green.
+#
+# Repository setup:
+#   - variable OPENCODE_LIVE_SMOKE=true enables the job (default: disabled);
+#   - secret DEEPSEEK_API_KEY is required — the preflight fails when it is
+#     empty instead of silently skipping;
+#   - optional variable OPENCODE_SMOKE_MODEL (default deepseek/deepseek-flash);
+#   - optional variable LIVE_SMOKE_RUNNER points at a self-hosted runner with
+#     a prepared/authenticated OpenCode CLI (default: ubuntu-latest);
+#   - optional variable LIVE_SMOKE_SKIP_INSTALL=true keeps that preinstalled
+#     CLI instead of installing @opencode/cli@2.5.1.
+# Exit code 2 from either script means "CLI not found" and is a skip, not a
+# success. With the variable enabled and the secret missing, the job fails.
 on:
   workflow_dispatch:
   schedule:
@@ -14,7 +22,12 @@ on:
 jobs:
   live-smoke:
     if: vars.OPENCODE_LIVE_SMOKE == 'true'
-    runs-on: ubuntu-latest
+    runs-on: ${{ vars.LIVE_SMOKE_RUNNER || 'ubuntu-latest' }}
+    timeout-minutes: 20
+    env:
+      OPENCODE_LIVE_SMOKE: "true"
+      OPENCODE_SMOKE_MODEL: ${{ vars.OPENCODE_SMOKE_MODEL || 'deepseek/deepseek-flash' }}
+      DEEPSEEK_API_KEY: ${{ secrets.DEEPSEEK_API_KEY }}
     steps:
       - uses: actions/checkout@v4
       - name: Set up Bun
@@ -25,7 +38,18 @@ jobs:
         uses: actions/setup-node@v4
         with:
           node-version: 24
+          cache: npm
+      - name: Preflight live smoke auth
+        shell: bash
+        run: |
+          if [ -z "${DEEPSEEK_API_KEY}" ]; then
+            echo "::error::DEEPSEEK_API_KEY is empty. Set the repository secret DEEPSEEK_API_KEY and repository variable OPENCODE_LIVE_SMOKE=true (optional: OPENCODE_SMOKE_MODEL, LIVE_SMOKE_RUNNER, LIVE_SMOKE_SKIP_INSTALL)."
+            exit 1
+          fi
+      - name: Install plugin dependencies
+        run: npm ci
       - name: Install OpenCode CLI
+        if: vars.LIVE_SMOKE_SKIP_INSTALL != 'true'
         run: npm i -g @opencode/cli@2.5.1
       - name: Live smoke against this checkout
         run: bun tools/live-smoke.ts
