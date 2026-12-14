@@ -62,9 +62,11 @@
  * shared hook environment live in `session-budget-contract`, the bounded state
  * and its persistence in `session-budget-store`, the request/tool hook bodies in
  * `session-budget-hooks`, and the compaction hook plus the event consumer in
- * `session-budget-compaction`. This module keeps the public facade, the setup,
- * the registrations and the cleanup; every existing import from
- * `lib/session-budget` keeps working through the re-exports below.
+ * `session-budget-compaction`. The split modules are internal: this file
+ * (`lib/session-budget.ts`) is the public API (barrel), and deep imports from
+ * the split modules are not part of the contract. This module keeps the public
+ * facade, the setup, the registrations and the cleanup; every existing import
+ * from `lib/session-budget` keeps working through the re-exports below.
  *
  * Everything here is fail-open: a hook error leaves the request/tool result
  * untouched and increments `errors`, because a broken guard must never break the

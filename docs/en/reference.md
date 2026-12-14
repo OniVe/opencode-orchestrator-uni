@@ -720,6 +720,11 @@ hard stop is 200k, at most one lossy compaction; a handoff compaction continues
 the same session, tool output goes to a file, and a
 slice ends with a handoff.
 
+The runtime layout is internal: `lib/session-budget.ts` is the only public entry
+point (barrel); `session-budget-contract.ts`, `session-budget-store.ts`,
+`session-budget-hooks.ts` and `session-budget-compaction.ts` are internal
+modules, and deep imports from them are not part of the contract.
+
 The runtime part is four hooks (`session.context`, `session.compaction`,
 `tool.execute.after`, and the opt-in `tool.execute.before` for `block`/`handoff`)
 plus a compaction-event subscription:

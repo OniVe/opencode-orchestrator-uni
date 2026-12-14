@@ -14,7 +14,7 @@
  * and disables persistence with one warning, never rejects a hook.
  */
 import type { Plugin } from "@opencode/plugin"
-import { DEFAULT_CONFIG, type SessionBudgetConfig } from "./session-budget-options"
+import { DEFAULT_CONFIG, type SessionBudgetConfig, type SessionGuardScope } from "./session-budget-options"
 import {
   type CounterStorage,
   counterStorage,
@@ -62,11 +62,8 @@ export interface SessionSlice {
   readonly promptTokensMax: number
   /** A loaded member's sticky stop, or the slice total at/above the hard threshold. */
   readonly budgetStop: boolean
-  readonly scope: SessionBudgetScope
+  readonly scope: SessionGuardScope
 }
-
-/** Local alias so the store does not import the options module's public type only for a field. */
-type SessionBudgetScope = SessionBudgetConfig["session"]["scope"]
 
 /**
  * Bounds of the guard's in-memory maps. Generous by default: a long-lived

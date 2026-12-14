@@ -18,7 +18,7 @@ import type { Plugin } from "@opencode/plugin"
 import type { EventJournal } from "./event-journal"
 import type { Locale } from "./locale"
 import type { SessionCompactLike, SessionGetLike } from "./session-budget-host"
-import type { SessionBudgetConfig, SessionOutputMode } from "./session-budget-options"
+import type { HardStopMode, SessionBudgetConfig, SessionOutputMode } from "./session-budget-options"
 import type { CompactionSource, SessionBudgetCounters } from "./session-budget-state"
 import type {
   SessionBudgetMemory,
@@ -66,7 +66,7 @@ export interface CostPolicyView {
 
 /** Effective hard-stop wiring, as reported by `session_stats.limits`. */
 export interface HardStopView {
-  readonly mode: SessionBudgetConfig["session"]["hardStopMode"]
+  readonly mode: HardStopMode
   /** `true` only when the `tool.execute.before` hook is registered and can refuse a call. */
   readonly enforced: boolean
 }
