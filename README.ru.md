@@ -320,7 +320,7 @@ npm run eval -- --cases merge-intervals --gate --allow-stale-provenance --baseli
 npm run eval -- --cases merge-intervals --model empiric=deepseek/deepseek-v4-pro --model invariant=deepseek/deepseek-v4-pro --gate --allow-stale-provenance --baseline eval/baselines/merge-v4pro-2026-12-10.json
 ```
 
-- `npm test` сканирует только `./test/` и насчитывает **1021 тест в 33 файлах** — 1019 проходят, 2 пропущены. Голый `bun test` из корня красный по
+- `npm test` сканирует только `./test/` и насчитывает **1022 теста в 33 файлах** — 1020 проходят, 2 пропущены. Голый `bun test` из корня красный по
   замыслу: он подхватывает и специально падающие фикстуры в `eval/cases/`, и
   черновики в `lab/`; используйте `npm test`.
 - `npm run verify:kit` прогоняет locale parity, release truth, тесты и их
@@ -408,13 +408,16 @@ CI-проверки, но не support-гарантию.
   каталога сессии запрещён.
 - Для allow realpath-containment резолвит корень локации, артефактный корень и
   цель. Junction или symlink, который реально выходит за артефактный корень
-  (включая сам корень `reports → src`), отклоняется. Ошибка realpath — deny с
+  (включая сам корень `reports → src`), отклоняется. Существующая цель-файл —
+  hardlink (`nlink > 1`, например на исходник) — тоже deny; обычные файлы,
+  каталоги и новые файлы не затрагиваются. Ошибка realpath — deny с
   однократным warning; отсутствующая локация сессии сохраняет лексический
   ответ.
 - На Windows хвостовые точки и пробелы сворачиваются перед сравнением;
   `.. `-подобные сегменты, которые Windows может разрешить как родителя,
   отклоняются. TOCTOU между realpath и фактической записью остаётся принятым
-  риском.
+  риском. Таймаут realpath 250 мс даёт deny, но не отменяет уже запущенный
+  запрос на мёртвой ФС (`needs_decision`; fail-closed сохраняется).
 - В части host-error путей guard fail-open: сломанный guard не ломает сессию.
   Эти пути записаны в принятых рисках.
 

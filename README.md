@@ -314,7 +314,7 @@ npm run eval -- --cases merge-intervals --gate --allow-stale-provenance --baseli
 npm run eval -- --cases merge-intervals --model empiric=deepseek/deepseek-v4-pro --model invariant=deepseek/deepseek-v4-pro --gate --allow-stale-provenance --baseline eval/baselines/merge-v4pro-2026-12-10.json
 ```
 
-- `npm test` scans only `./test/` and runs **1021 tests in 33 files** — 1019 pass
+- `npm test` scans only `./test/` and runs **1022 tests in 33 files** — 1020 pass
   and 2 skip. A bare `bun test` from the root is red by design: it also picks up
   intentionally failing fixtures under `eval/cases/` and drafts under `lab/`;
   use `npm test`.
@@ -404,11 +404,16 @@ accidental writes and self-grading; it does not contain hostile code.
   outside the session directory is denied.
 - For an allow, realpath containment resolves the location root, the artifact
   root, and the target. A junction or symlink that really leaves the artifact
-  root (including a `reports → src` root) is denied. A realpath failure denies
-  with a one-time warning; a missing session location keeps the lexical answer.
+  root (including a `reports → src` root) is denied. An existing artifact
+  target that is a hardlink (`nlink > 1`, e.g. to a source file) is denied too;
+  regular files, directories and new files are unaffected. A realpath failure
+  denies with a one-time warning; a missing session location keeps the lexical
+  answer.
 - On Windows, trailing dots and spaces are folded before comparison; `.. `-like
   segments that Windows may resolve as a parent are denied. TOCTOU between
-  realpath and the actual write remains an accepted risk.
+  realpath and the actual write remains an accepted risk. The 250 ms realpath
+  timeout denies the write but does not cancel an already-pending filesystem
+  request on a dead filesystem (`needs_decision`; fail-closed stays).
 - The guard fails open by design in some host-error paths: a broken guard does
   not break the session. Those paths are recorded as accepted risks.
 
