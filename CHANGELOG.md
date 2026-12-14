@@ -1,3 +1,11 @@
+## [0.14.2](https://github.com/OniVe/opencode-orchestrator-uni/compare/v0.14.1...v0.14.2) (2026-12-14)
+
+
+### Bug Fixes
+
+* **eval:** wire temperature/seed via sandbox agent request body ([2f2ab4a](https://github.com/OniVe/opencode-orchestrator-uni/commit/2f2ab4a685f24a7194b2b9c327935cf8d44add4f))
+* **guard:** deny hardlink artifact targets and record realpath residual ([3548e8d](https://github.com/OniVe/opencode-orchestrator-uni/commit/3548e8d4bc6ddc14582fa0a18fff446e62fd763f))
+
 ## [0.14.1](https://github.com/OniVe/opencode-orchestrator-uni/compare/v0.14.0...v0.14.1) (2026-12-14)
 
 
