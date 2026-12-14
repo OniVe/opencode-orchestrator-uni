@@ -66,9 +66,21 @@ export function sandboxEnvironment(
   return env
 }
 
+/** Generation request fields the eval stand can overlay per agent. */
+export interface SandboxGeneration {
+  readonly temperature?: number
+  readonly seed?: number
+}
+
+/** Optional sandbox agent request overlays; `roles` names the agents that receive them. */
+export interface SandboxConfigOptions extends SandboxGeneration {
+  readonly roles?: readonly string[]
+}
+
 export interface SandboxConfig {
   readonly $schema: string
   readonly plugins: string[]
+  readonly agents?: Record<string, { readonly request: { readonly body: Record<string, number> } }>
 }
 
 /** Plugin under test: the config reference and the local path behind it (null for a package spec). */
@@ -80,6 +92,28 @@ export interface PluginSource {
 export interface SandboxConfigWrite {
   readonly path: string
   readonly status: "written" | "kept"
+}
+
+/**
+ * Provenance fields for the generation overlay. `null` means the flag was not
+ * requested (historical baselines lack these fields and keep gating unchanged).
+ */
+export function generationProvenance(
+  temperature?: number,
+  seed?: number,
+): { readonly temperature: number | null; readonly seed: number | null } {
+  return {
+    temperature: temperature ?? null,
+    seed: seed ?? null,
+  }
+}
+
+/** Request-body overlay for one sandbox config; `undefined` when no generation flag is set. */
+function generationBody(options: SandboxGeneration): Record<string, number> | undefined {
+  const body: Record<string, number> = {}
+  if (options.temperature !== undefined) body.temperature = options.temperature
+  if (options.seed !== undefined) body.seed = options.seed
+  return Object.keys(body).length === 0 ? undefined : body
 }
 
 /**
@@ -96,12 +130,25 @@ export function resolvePluginRef(pluginPathOrSpec: string): string {
  * Pure `opencode.json` body for a sandbox. `pluginRef` is accepted as a second
  * argument so a caller that already resolved the reference does not check the
  * filesystem twice.
+ *
+ * `temperature`/`seed` have no `opencode run` CLI flags on the host; they are
+ * carried as an OpenCode V2 agent request-body overlay
+ * (`agents.<role>.request.body`), which the host merges into the outbound JSON
+ * request body (provider-specific; a provider may ignore or reject a field).
+ * Without generation flags the body is exactly `{$schema, plugins}`.
  */
 export function sandboxConfig(
   kitRootOrSpec: string,
   pluginRef: string = resolvePluginRef(kitRootOrSpec),
+  options: SandboxConfigOptions = {},
 ): SandboxConfig {
-  return { $schema: SANDBOX_CONFIG_SCHEMA, plugins: [pluginRef] }
+  const base: SandboxConfig = { $schema: SANDBOX_CONFIG_SCHEMA, plugins: [pluginRef] }
+  const body = generationBody(options)
+  const roles = options.roles ?? []
+  if (body === undefined || roles.length === 0) return base
+  const agents: Record<string, { readonly request: { readonly body: Record<string, number> } }> = {}
+  for (const role of roles) agents[role] = { request: { body: { ...body } } }
+  return { ...base, agents }
 }
 
 /** Resolve `--plugin`/`EVAL_PLUGIN_PATH`/default into the config ref and provenance path. */
@@ -120,9 +167,10 @@ export async function writeSandboxConfig(
   directory: string,
   kitRootOrSpec: string,
   pluginRef: string = resolvePluginRef(kitRootOrSpec),
+  options: SandboxConfigOptions = {},
 ): Promise<SandboxConfigWrite> {
   const file = path.join(directory, SANDBOX_CONFIG_FILE)
   if (existsSync(file)) return { path: file, status: "kept" }
-  await writeFile(file, `${JSON.stringify(sandboxConfig(kitRootOrSpec, pluginRef), null, 2)}\n`, "utf8")
+  await writeFile(file, `${JSON.stringify(sandboxConfig(kitRootOrSpec, pluginRef, options), null, 2)}\n`, "utf8")
   return { path: file, status: "written" }
 }

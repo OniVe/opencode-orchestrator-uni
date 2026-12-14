@@ -38,10 +38,12 @@ import {
 import type { CaseManifest, MatchResult } from "./matcher"
 import { mdTable, type ReportComparison, type ReportSummary, renderRunReport, runTableRows } from "./report"
 import {
+  generationProvenance,
   type PluginSource,
   resolvePluginSource,
   SANDBOX_LOCALE_VALUES,
   SANDBOX_LOCALES,
+  type SandboxConfigOptions,
   type SandboxLocale,
   sandboxEnvironment,
   writeSandboxConfig,
@@ -84,6 +86,9 @@ interface Options {
   plugin: string
   /** Locale of the evaluated agent prompts and of the sandbox environment. */
   locale: SandboxLocale
+  /** Request-body generation overlay passed to sandbox agents (host CLI has no flags). */
+  temperature?: number
+  seed?: number
 }
 
 function usage(): never {
@@ -99,6 +104,8 @@ function usage(): never {
       "  --baseline <path>              сохранить (файла нет) или сравнить (файл есть) JSON-итог",
       "  --plugin <path|spec>           плагин под тестом (по умолчанию этот checkout; EVAL_PLUGIN_PATH)",
       "  --locale <ru|en>               локаль промптов и окружения песочницы (по умолчанию ru)",
+      "  --temperature <n>              temperature через agents.<role>.request.body песочницы (число ≥0)",
+      "  --seed <n>                     seed через agents.<role>.request.body песочницы (целое)",
       "  --gate                         после прогона сравнить с baseline и выйти с rc=1 при регрессии",
       "  --allow-subset                 с --gate: неисполненные ячейки baseline — warning, не fail",
       "  --allow-stale-provenance       с --gate: расхождение provenance исторического baseline — warning, не fail",
@@ -192,6 +199,26 @@ function parseArgs(argv: string[]): Options {
           usage()
         }
         options.locale = value as SandboxLocale
+        break
+      }
+      case "--temperature": {
+        const raw = next()
+        const value = Number(raw)
+        if (raw.trim() === "" || !Number.isFinite(value) || value < 0) {
+          console.error(`eval/run.ts: --temperature ожидает число ≥0, получено "${raw}"`)
+          usage()
+        }
+        options.temperature = value
+        break
+      }
+      case "--seed": {
+        const raw = next()
+        const value = Number(raw)
+        if (raw.trim() === "" || !Number.isInteger(value)) {
+          console.error(`eval/run.ts: --seed ожидает целое число, получено "${raw}"`)
+          usage()
+        }
+        options.seed = value
         break
       }
       case "--gate":
@@ -401,6 +428,7 @@ async function buildProvenance(
     commit: readGitCommit(),
     hostVersion,
     locale: options.locale,
+    ...generationProvenance(options.temperature, options.seed),
     models: Object.fromEntries(options.roles.map((role) => [role, modelFor(options, role)])),
     roles: options.roles,
     cases: caseIds,
@@ -477,12 +505,17 @@ function toGateRun(run: GateRunSource): GateRun {
  * published package, so the eval would measure the wrong code. A config copied
  * from the manifest is kept as is (and warned about), never overwritten.
  */
-async function copySandbox(manifest: CaseManifest, dir: string, plugin: PluginSource): Promise<void> {
+async function copySandbox(
+  manifest: CaseManifest,
+  dir: string,
+  plugin: PluginSource,
+  configOptions: SandboxConfigOptions,
+): Promise<void> {
   await mkdir(dir, { recursive: true })
   for (const file of manifest.files) {
     await cp(path.join(CASES_DIR, manifest.id, file.path), path.join(dir, file.path))
   }
-  const config = await writeSandboxConfig(dir, plugin.path ?? plugin.ref, plugin.ref)
+  const config = await writeSandboxConfig(dir, plugin.path ?? plugin.ref, plugin.ref, configOptions)
   if (config.status === "kept") {
     console.warn(`  opencode.json из манифеста сохранён как есть (${config.path}); конфиг плагина не записан`)
   }
@@ -691,6 +724,10 @@ async function main(): Promise<void> {
   console.log(`  модели:     ${options.roles.map((r) => `${r}=${modelFor(options, r)}`).join(", ")}`)
   console.log(`  повторы:    ${options.repeats}`)
   console.log(`  локаль:     ${options.locale} (${SANDBOX_LOCALE_VALUES[options.locale]})`)
+  console.log(
+    `  temperature: ${options.temperature ?? "—"}${options.temperature === undefined ? "" : " (agents request.body)"}`,
+  )
+  console.log(`  seed:        ${options.seed ?? "—"}${options.seed === undefined ? "" : " (agents request.body)"}`)
   console.log(`  лимит:      $${options.limitUsd}`)
   console.log(`  песочницы:  ${runRoot}`)
   console.log(`  результатов: ${path.join(RESULTS_DIR, runId)}`)
@@ -756,6 +793,7 @@ async function main(): Promise<void> {
           limitUsd: options.limitUsd,
           repeats: options.repeats,
           locale: options.locale,
+          ...generationProvenance(options.temperature, options.seed),
           baseline: options.baseline ?? null,
         },
         totals,
@@ -822,7 +860,11 @@ async function main(): Promise<void> {
     console.log(`\n=== ${id} × ${role} (${model}) — повтор ${repeat}/${options.repeats} ===`)
     try {
       await rm(sandbox, { recursive: true, force: true })
-      await copySandbox(manifest, sandbox, plugin)
+      await copySandbox(manifest, sandbox, plugin, {
+        roles: options.roles,
+        ...(options.temperature === undefined ? {} : { temperature: options.temperature }),
+        ...(options.seed === undefined ? {} : { seed: options.seed }),
+      })
       const brief = await readFile(path.join(sandbox, "case.md"), "utf8")
       const run = await runOpencode(
         sandbox,
