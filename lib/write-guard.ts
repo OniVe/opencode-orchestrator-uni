@@ -35,9 +35,18 @@
  * or a Markdown override) cannot bypass the guard. A failure anywhere in the
  * guard is fail-open — a broken guard must never break the session — except a
  * realpath probe that exceeds its 250 ms bound: a write whose destination
- * cannot be proven is denied (one warning, never an unbounded await).
+ * cannot be proven is denied (one warning, never an unbounded await). The
+ * timeout bounds the await only: a pending filesystem request is not cancelled
+ * (cancelling it safely across the Bun/OpenCode runtime is an open decision);
+ * the next edit re-probes and still fails closed.
+ *
+ * An existing artifact target that is a hardlink (`nlink > 1`) is denied even
+ * when its realpath stays inside the artifact root: writing through it would
+ * modify the other link (for example, a source file) via the shared inode.
+ * Regular files (`nlink = 1`), directories and not-yet-existing files are
+ * unaffected.
  */
-import { realpath } from "node:fs/promises"
+import { realpath, stat } from "node:fs/promises"
 import path from "node:path"
 import type { Plugin } from "@opencode/plugin"
 import {
@@ -178,6 +187,7 @@ export interface EditOnDiskOptions {
    */
   readonly io?: {
     readonly realpath?: (target: string) => Promise<string>
+    readonly stat?: (target: string) => Promise<{ readonly nlink: number; isFile(): boolean }>
     readonly timeoutMs?: number
   }
 }
@@ -191,9 +201,11 @@ export interface EditOnDiskOptions {
  * is resolved on disk and the target's real path must stay inside it — a
  * junction/symlink that leaves the root (`reports/link → src`, or `reports`
  * itself linked into `src`) is denied, and an OS-level mismatch between the
- * expected root and its real path (8.3 names, links) is denied. A realpath
- * failure other than a missing component denies and is reported at most once
- * per guard by the caller's `warn`.
+ * expected root and its real path (8.3 names, links) is denied. An existing
+ * regular-file target with `nlink > 1` (a hardlink) is denied as well: its
+ * realpath stays inside the root, but a write would modify whichever other
+ * path shares the inode. A realpath/stat failure other than a missing target
+ * denies and is reported at most once per guard by the caller's `warn`.
  */
 export async function decideEditOnDisk(
   resource: string,
@@ -212,6 +224,7 @@ export async function decideEditOnDisk(
   const raw = resource.replaceAll("\\", "/")
   const target = isAbsoluteArtifactPath(raw) ? path.resolve(resource) : path.resolve(locationDirectory, resource)
   const resolveReal = options.io?.realpath ?? realpath
+  const resolveStat = options.io?.stat ?? stat
   const configuredTimeout = options.io?.timeoutMs
   const timeoutMs =
     typeof configuredTimeout === "number" && Number.isFinite(configuredTimeout) && configuredTimeout > 0
@@ -227,6 +240,21 @@ export async function decideEditOnDisk(
     if (!(error instanceof RealpathTimeoutError)) return undefined
     options.warn?.(`write guard: ${error.message}; denying the write`)
     return "deny"
+  }
+  /**
+   * True when `file` exists as a regular file with more than one link. A new
+   * artifact (ENOENT) or a directory is not a hardlink denial. Stat failures
+   * other than ENOENT propagate to the outer fail-closed handler.
+   */
+  const isHardlinkedFile = async (file: string): Promise<boolean> => {
+    let info: { readonly nlink: number; isFile(): boolean }
+    try {
+      info = await withTimeout(resolveStat(file), remaining(), file)
+    } catch (error) {
+      if (errorCode(error) === "ENOENT") return false
+      throw error
+    }
+    return info.isFile() && info.nlink > 1
   }
 
   let locationReal: string
@@ -265,9 +293,19 @@ export async function decideEditOnDisk(
       // containment check alone would accept `state.md -> src/app.ts`).
       const last = relative.at(-1)
       if (last === undefined) return "deny"
-      return samePath(targetReal, path.join(locationReal, last), platform) ? "allow" : "deny"
+      if (!samePath(targetReal, path.join(locationReal, last), platform)) return "deny"
+      if (await isHardlinkedFile(targetReal)) {
+        options.warn?.(`write guard: root artifact ${target} is a hardlink; denying the write`)
+        return "deny"
+      }
+      return "allow"
     }
-    return isInsidePath(expectedRoot, targetReal) ? "allow" : "deny"
+    if (!isInsidePath(expectedRoot, targetReal)) return "deny"
+    if (await isHardlinkedFile(targetReal)) {
+      options.warn?.(`write guard: artifact target ${target} is a hardlink; denying the write`)
+      return "deny"
+    }
+    return "allow"
   } catch (error) {
     const timeout = denyOnTimeout(error)
     if (timeout !== undefined) return timeout

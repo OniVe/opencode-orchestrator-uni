@@ -10,6 +10,7 @@ import { tmpdir } from "node:os"
 import path from "node:path"
 import { pathToFileURL } from "node:url"
 import {
+  generationProvenance,
   resolvePluginRef,
   resolvePluginSource,
   SANDBOX_AMBIENT_CONFIG_KEYS,
@@ -21,6 +22,7 @@ import {
   writeSandboxConfig,
 } from "../eval/sandbox"
 
+const KIT_ROOT = path.resolve(import.meta.dir, "..")
 const tempRoots: string[] = []
 
 async function tempDir(): Promise<string> {
@@ -70,6 +72,23 @@ describe("eval sandbox config: plugin reference", () => {
       ref: "opencode-orchestrator-uni@0.10.0",
       path: null,
     })
+  })
+
+  test("temperature/seed become per-role request.body overlays and provenance fields", async () => {
+    const dir = await tempDir()
+    const options = { roles: ["empiric", "invariant"], temperature: 0, seed: 42 }
+    const configured = sandboxConfig(dir, undefined, options)
+    expect(configured.agents).toEqual({
+      empiric: { request: { body: { temperature: 0, seed: 42 } } },
+      invariant: { request: { body: { temperature: 0, seed: 42 } } },
+    })
+    expect(configured.plugins).toEqual([pathToFileURL(path.resolve(dir)).href])
+    // No flags: the historical config contract stays byte-identical (no agents key).
+    const plain = sandboxConfig(dir, undefined, { roles: ["empiric"] })
+    expect("agents" in plain).toBe(false)
+    expect(plain).toEqual(sandboxConfig(dir))
+    expect(generationProvenance()).toEqual({ temperature: null, seed: null })
+    expect(generationProvenance(0.2, 42)).toEqual({ temperature: 0.2, seed: 42 })
   })
 })
 
@@ -139,5 +158,37 @@ describe("eval sandbox config: writer", () => {
     const written = await writeSandboxConfig(dir, dir)
     expect(written.status).toBe("kept")
     expect(await readFile(file, "utf8")).toBe(manifestConfig)
+  })
+
+  test("the writer carries temperature/seed into the sandbox config", async () => {
+    const dir = await tempDir()
+    const options = { roles: ["empiric"], temperature: 0.1, seed: 7 }
+    const written = await writeSandboxConfig(dir, dir, undefined, options)
+    expect(written.status).toBe("written")
+    const body = JSON.parse(await readFile(written.path, "utf8")) as Record<string, unknown>
+    expect(body).toEqual(sandboxConfig(dir, undefined, options) as unknown as Record<string, unknown>)
+    expect(body.agents).toEqual({ empiric: { request: { body: { temperature: 0.1, seed: 7 } } } })
+  })
+})
+
+describe("eval run CLI: temperature/seed flags", () => {
+  const runCli = (...args: string[]) =>
+    Bun.spawnSync([process.execPath, path.join(KIT_ROOT, "eval", "run.ts"), ...args], {
+      cwd: KIT_ROOT,
+      stdout: "pipe",
+      stderr: "pipe",
+    })
+
+  test("--dry accepts --temperature/--seed and prints them; invalid values fail", () => {
+    const ok = runCli("--dry", "--cases", "csv-split-line", "--temperature", "0", "--seed", "42")
+    expect(ok.exitCode).toBe(0)
+    expect(ok.stdout.toString()).toMatch(/temperature:\s+0/)
+    expect(ok.stdout.toString()).toMatch(/seed:\s+42/)
+    const badTemperature = runCli("--dry", "--temperature", "-1")
+    expect(badTemperature.exitCode).toBe(1)
+    expect(badTemperature.stderr.toString()).toContain("--temperature")
+    const badSeed = runCli("--dry", "--seed", "1.5")
+    expect(badSeed.exitCode).toBe(1)
+    expect(badSeed.stderr.toString()).toContain("--seed")
   })
 })

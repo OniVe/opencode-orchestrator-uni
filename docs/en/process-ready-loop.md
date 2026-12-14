@@ -27,7 +27,7 @@ At the release gates the loop is the same, plus after the first full ready — t
 1. All roles (the empiric, the invariant; at the gates — the red team too) — `verdict=ready`; no open MAJORs.
 2. MINOR/NIT are closed or **explicitly accepted** with a reason (a record in `risks-<id>.md`; in the summary/PR — "accepted as debt").
 3. All discrepancies are resolved by the arbiter; the unprovable → the owner's decision: the root frames the question, records the risk and escalates.
-4. The repeat run is **on the state after the fixes**, not on the old diff; no re-votings on the same snapshot. With several fixers, X1 is reached by consolidating their branches by commit SHA and checks on the consolidated state; `closed` — after consolidation.
+4. The repeat run is **on the state after the fixes**, not on the old diff; no re-votings on the same snapshot. With several fixers, X1 is reached by consolidating their branches by commit SHA and checks on the consolidated state; an empty delta is `not_consolidated`; `closed` — only after consolidation.
 5. At the release gates — **SHIP ⟺ `meta.gate`=pass ∧ `closing_list` is empty/closed ∧ `coverage_gaps` accepted by the owner (a record in `risks-<id>.md`); otherwise ship is forbidden.** MAJOR findings go into fixes only after independent verification; the verifier's default is "not confirmed" (fail-closed).
 6. The verdict and verification — with the state revision (hash/commit); a fix after the verdict → re-audit or an explicit downgrade.
 

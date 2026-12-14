@@ -98,7 +98,8 @@ bun eval/recompute.ts eval/results/20261015-122730
 Флаги: `--cases <ids|all>`, `--roles <r1,r2>`, `--model <role>=<provider/model>`
 (можно повторять; `*` — модель для всех ролей), `--limit-usd <n>` (по умолчанию `0.30`),
 `--repeats <n>` (целое `1..5`, по умолчанию `1`), `--tag <name>`, `--baseline <path>`,
-`--plugin <path|spec>`, `--locale <ru|en>` (по умолчанию `ru`), `--gate`,
+`--plugin <path|spec>`, `--locale <ru|en>` (по умолчанию `ru`), `--temperature <n>`
+(число ≥0), `--seed <n>` (целое), `--gate`,
 `--allow-subset`, `--allow-stale-provenance`, `--dry`.
 
 Run-id каталога — `<ts>-<safeTag>`: `safeTag` это `--tag` в lowercase, очищенный до
@@ -198,6 +199,21 @@ baseline, когда обе стороны их записали: расхожд
 гейтятся как раньше. Для baseline, снятого до правки промптов, расхождение можно
 явно понизить до warning флагом `--allow-stale-provenance` (см. «Gate»);
 отсутствие блока `provenance` остаётся fail при любом флаге.
+
+### Temperature и seed
+
+У `opencode run --help` (проверено на v2.5.1) **нет** флагов `--temperature`/`--seed`,
+поэтому eval передаёт их не через CLI, а через `opencode.json` песочницы:
+`agents.<role>.request.body = {temperature, seed}` для ролей из `--roles`.
+Это V2-overlay тела запроса (host сохраняет его в `opencode debug agents --standalone`
+и подмешивает в исходящее JSON-тело; конкретный провайдер может поле игнорировать
+или отклонить — это не гарантия детерминизма). Без флагов конфиг песочницы остаётся
+прежним `{$schema, plugins}`. Если кейс-манифест поставляет свой `opencode.json`,
+он сохраняется как есть и overlay не применяется. `provenance.temperature` и
+`provenance.seed` (и одноимённые поля `options` в `run.json`) пишут запрошенные
+числа или `null`; исторические baseline без этих полей гейтятся как раньше
+(`gateProvenanceFailures` сравнивает только `locale`/`promptHashes`). Живой эффект
+на провайдере в unit-тестах не проверяется — только разбор конфига и проводка.
 
 ### Плагин под тестом
 
@@ -301,10 +317,11 @@ boolean `relabeled` сторожит `test/consistency.test.ts` (блок баз
 (`git rev-parse HEAD`, `null` вне git), `hostVersion`
 (`opencode --version` через резолвер, `null` при недоступности), `locale`
 (effective `ru`/`en`), `models`, `roles`,
-`cases`, `promptHashes` (sha256 промптов effective locale, пути
-`agents/<locale>/*.md`) и `generatedAt` (ISO). `relabeled` —
-часть контракта базлайна: его наличие и boolean сторожит `test/consistency.test.ts`
-(блок базлайнов).
+`cases`, `temperature`/`seed` (запрошенные значения или `null`), `promptHashes`
+(sha256 промптов effective locale, пути `agents/<locale>/*.md`) и `generatedAt`
+(ISO). `relabeled` — часть контракта базлайна: его наличие и boolean сторожит
+`test/consistency.test.ts` (блок базлайнов). Исторические baseline без
+`temperature`/`seed` остаются валидными: поля additive.
 
 Исторические `run.json` поля не несут. При согласованной синхронизации `recompute`
 переносит `provenance` из прежнего baseline, если в пересчитанном `run.json` его нет

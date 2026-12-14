@@ -87,6 +87,16 @@ an accepted risk (I-M15), not a sandbox.
   junction/symlink, including a `reports → src` root itself) is denied. A
   realpath failure denies and warns once per guard; the exception is a missing
   location, where the lexical answer stands (fake fixtures, a deleted workspace).
+- An existing regular-file target with `nlink > 1` (a hardlink to another path,
+  such as a source file) is denied for artifact writes and root artifacts:
+  writing through the shared inode would modify the other path outside the
+  path root. Regular files (`nlink = 1`), directories and new files are
+  unaffected.
+- The realpath timeout (250 ms) bounds the wait and returns deny, but it does not
+  cancel an already-started probe on a dead filesystem: the request stays
+  pending until the OS/pool answers. Cancelling it with a worker thread was
+  rejected as a Bun/OpenCode runtime risk (`needs_decision`); the guard keeps
+  failing closed.
 - A `.. `-like segment (`..` plus only dots/spaces, e.g. `...`) that Windows may
   resolve as a parent or drop is denied on win32.
 - TOCTOU between realpath and the write stays an accepted risk. `shell` stays

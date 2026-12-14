@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test"
-import { mkdir, mkdtemp, realpath, rm, symlink, writeFile } from "node:fs/promises"
+import { link, mkdir, mkdtemp, realpath, rm, stat, symlink, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import path from "node:path"
 import { createWriteGuard, decideEdit, decideEditOnDisk, WRITE_GUARD_MESSAGE } from "../lib/write-guard"
@@ -55,6 +55,29 @@ async function detectFileLink(): Promise<boolean> {
 }
 
 const fileLinkStyle = await detectFileLink()
+
+/**
+ * Hardlinks are supported by NTFS and POSIX filesystems; some exotic/network
+ * filesystems refuse them. The test skips with a stated reason when `link`
+ * fails in the temp directory (or when the filesystem reports a single link).
+ */
+async function detectHardlink(): Promise<boolean> {
+  const base = await mkdtemp(path.join(tmpdir(), "write-guard-hardlink-probe-"))
+  const source = path.join(base, "source.txt")
+  const linked = path.join(base, "linked.txt")
+  try {
+    await writeFile(source, "x")
+    await link(source, linked)
+    // A hardlink has a different path but shares the inode (nlink > 1).
+    return (await stat(linked)).nlink > 1
+  } catch {
+    return false
+  } finally {
+    await rm(base, { recursive: true, force: true })
+  }
+}
+
+const hardlinkStyle = await detectHardlink()
 
 async function makeDirLink(target: string, link: string): Promise<void> {
   if (linkStyle === "junction") {
@@ -317,6 +340,38 @@ describe("decideEditOnDisk", () => {
         // A missing root artifact keeps the exact lexical target and is allowed.
         expect(await decideEditOnDisk("handoff-x.md", location)).toBe("allow")
         // A regular root artifact file is allowed.
+        await writeFile(path.join(location, "case-x.md"), "# case\n")
+        expect(await decideEditOnDisk("case-x.md", location)).toBe("allow")
+      } finally {
+        await rm(location, { recursive: true, force: true })
+      }
+    },
+  )
+
+  test.skipIf(!hardlinkStyle)(
+    "a hardlink in an artifact path or root artifact is denied (skipped: hardlinks unavailable)",
+    async () => {
+      const location = await mkdtemp(path.join(tmpdir(), "write-guard-hardlink-"))
+      try {
+        await mkdir(path.join(location, "src"))
+        await mkdir(path.join(location, "reports"))
+        await mkdir(path.join(location, "docs", "planning"), { recursive: true })
+        const source = path.join(location, "src", "app.ts")
+        await writeFile(source, "export {}\n")
+        // A hardlink shares the source inode while its realpath stays inside
+        // the allowed artifact root; writing it would modify src/app.ts.
+        await link(source, path.join(location, "reports", "linked.md"))
+        expect(await decideEditOnDisk("reports/linked.md", location)).toBe("deny")
+        await link(source, path.join(location, "docs", "planning", "linked.md"))
+        expect(await decideEditOnDisk("docs/planning/linked.md", location)).toBe("deny")
+        await link(source, path.join(location, "state.md"))
+        expect(await decideEditOnDisk("state.md", location)).toBe("deny")
+        // Regular files (nlink=1), directories and new files stay allowed.
+        await writeFile(path.join(location, "reports", "plain.md"), "ok\n")
+        expect(await decideEditOnDisk("reports/plain.md", location)).toBe("allow")
+        expect(await decideEditOnDisk("reports/new.md", location)).toBe("allow")
+        await mkdir(path.join(location, "reports", "sub"))
+        expect(await decideEditOnDisk("reports/sub", location)).toBe("allow")
         await writeFile(path.join(location, "case-x.md"), "# case\n")
         expect(await decideEditOnDisk("case-x.md", location)).toBe("allow")
       } finally {
