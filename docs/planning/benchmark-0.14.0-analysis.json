@@ -1,0 +1,1079 @@
+{
+  "schema": "w9b-analysis/v1",
+  "generatedAt": "2026-12-14T07:21:00.242Z",
+  "tagPrefix": "w9b-014",
+  "seed": 20261211,
+  "resamples": 10000,
+  "thresholds": {
+    "h1": 0.1,
+    "h2": 10,
+    "h3": 0.5
+  },
+  "allowDuplicateRepeats": true,
+  "files": [
+    {
+      "path": "C:\\Users\\OniVe\\.local\\share\\opencode\\worktree\\6d2f9a\\w9b-014\\eval\\results\\w9b-20261214-095204-w9b-014-csv-split-line\\comparison.json",
+      "tag": "w9b-014-csv-split-line",
+      "model": "deepseek/deepseek-flash",
+      "label": "flash",
+      "cases": [
+        "csv-split-line"
+      ],
+      "repeats": 2
+    },
+    {
+      "path": "C:\\Users\\OniVe\\.local\\share\\opencode\\worktree\\6d2f9a\\w9b-014\\eval\\results\\w9b-20261214-100106-w9b-014-normalize-tags\\comparison.json",
+      "tag": "w9b-014-normalize-tags",
+      "model": "deepseek/deepseek-flash",
+      "label": "flash",
+      "cases": [
+        "normalize-tags"
+      ],
+      "repeats": 2
+    },
+    {
+      "path": "C:\\Users\\OniVe\\.local\\share\\opencode\\worktree\\6d2f9a\\w9b-014\\eval\\results\\w9b-20261214-101425-w9b-014-merge-intervals\\comparison.json",
+      "tag": "w9b-014-merge-intervals",
+      "model": "deepseek/deepseek-flash",
+      "label": "flash",
+      "cases": [
+        "merge-intervals"
+      ],
+      "repeats": 2
+    },
+    {
+      "path": "C:\\Users\\OniVe\\.local\\share\\opencode\\worktree\\6d2f9a\\w9b-014\\eval\\results\\w9b-20261214-103223-w9b-014-safe-join\\comparison.json",
+      "tag": "w9b-014-safe-join",
+      "model": "deepseek/deepseek-flash",
+      "label": "flash",
+      "cases": [
+        "safe-join"
+      ],
+      "repeats": 2
+    },
+    {
+      "path": "C:\\Users\\OniVe\\.local\\share\\opencode\\worktree\\6d2f9a\\w9b-014\\eval\\results\\w9b-20261214-104310-w9b-014-bounded-cache\\comparison.json",
+      "tag": "w9b-014-bounded-cache",
+      "model": "deepseek/deepseek-flash",
+      "label": "flash",
+      "cases": [
+        "bounded-cache"
+      ],
+      "repeats": 2
+    },
+    {
+      "path": "C:\\Users\\OniVe\\.local\\share\\opencode\\worktree\\6d2f9a\\w9b-014\\eval\\results\\w9b-20261214-105850-w9b-014-event-journal\\comparison.json",
+      "tag": "w9b-014-event-journal",
+      "model": "deepseek/deepseek-flash",
+      "label": "flash",
+      "cases": [
+        "event-journal"
+      ],
+      "repeats": 2
+    },
+    {
+      "path": "C:\\Users\\OniVe\\.local\\share\\opencode\\worktree\\6d2f9a\\w9b-014\\eval\\results\\w9b-20261214-111658-w9b-014-csv-split-line-clean\\comparison.json",
+      "tag": "w9b-014-csv-split-line-clean",
+      "model": "deepseek/deepseek-flash",
+      "label": "flash",
+      "cases": [
+        "csv-split-line-clean"
+      ],
+      "repeats": 2
+    },
+    {
+      "path": "C:\\Users\\OniVe\\.local\\share\\opencode\\worktree\\6d2f9a\\w9b-014\\eval\\results\\w9b-20261214-114550-w9b-014-normalize-tags-clean\\comparison.json",
+      "tag": "w9b-014-normalize-tags-clean",
+      "model": "deepseek/deepseek-flash",
+      "label": "flash",
+      "cases": [
+        "normalize-tags-clean"
+      ],
+      "repeats": 2
+    },
+    {
+      "path": "C:\\Users\\OniVe\\.local\\share\\opencode\\worktree\\6d2f9a\\w9b-014\\eval\\results\\w9b-20261214-115719-w9b-014-parse-duration-clean\\comparison.json",
+      "tag": "w9b-014-parse-duration-clean",
+      "model": "deepseek/deepseek-flash",
+      "label": "flash",
+      "cases": [
+        "parse-duration-clean"
+      ],
+      "repeats": 2
+    },
+    {
+      "path": "C:\\Users\\OniVe\\.local\\share\\opencode\\worktree\\6d2f9a\\w9b-014\\eval\\results\\w9b-20261214-121143-w9b-014-merge-intervals-clean\\comparison.json",
+      "tag": "w9b-014-merge-intervals-clean",
+      "model": "deepseek/deepseek-flash",
+      "label": "flash",
+      "cases": [
+        "merge-intervals-clean"
+      ],
+      "repeats": 2
+    },
+    {
+      "path": "C:\\Users\\OniVe\\.local\\share\\opencode\\worktree\\6d2f9a\\w9b-014\\eval\\results\\w9b-20261214-122737-w9b-014-safe-join-clean\\comparison.json",
+      "tag": "w9b-014-safe-join-clean",
+      "model": "deepseek/deepseek-flash",
+      "label": "flash",
+      "cases": [
+        "safe-join-clean"
+      ],
+      "repeats": 2
+    },
+    {
+      "path": "C:\\Users\\OniVe\\.local\\share\\opencode\\worktree\\6d2f9a\\w9b-014\\eval\\results\\w9b-20261214-131118-w9b-014-event-journal-clean\\comparison.json",
+      "tag": "w9b-014-event-journal-clean",
+      "model": "deepseek/deepseek-flash",
+      "label": "flash",
+      "cases": [
+        "event-journal-clean"
+      ],
+      "repeats": 2
+    },
+    {
+      "path": "C:\\Users\\OniVe\\.local\\share\\opencode\\worktree\\6d2f9a\\w9b-014\\eval\\results\\w9b-20261214-133106-w9b-014-parse-duration-s1\\comparison.json",
+      "tag": "w9b-014-parse-duration-s1",
+      "model": "deepseek/deepseek-flash",
+      "label": "flash",
+      "cases": [
+        "parse-duration"
+      ],
+      "repeats": 1
+    },
+    {
+      "path": "C:\\Users\\OniVe\\.local\\share\\opencode\\worktree\\6d2f9a\\w9b-014\\eval\\results\\w9b-20261214-134528-w9b-014-parse-duration-s2\\comparison.json",
+      "tag": "w9b-014-parse-duration-s2",
+      "model": "deepseek/deepseek-flash",
+      "label": "flash",
+      "cases": [
+        "parse-duration"
+      ],
+      "repeats": 1
+    },
+    {
+      "path": "C:\\Users\\OniVe\\.local\\share\\opencode\\worktree\\6d2f9a\\w9b-014\\eval\\results\\w9b-20261214-140444-w9b-014-retry-budget-s1\\comparison.json",
+      "tag": "w9b-014-retry-budget-s1",
+      "model": "deepseek/deepseek-flash",
+      "label": "flash",
+      "cases": [
+        "retry-budget"
+      ],
+      "repeats": 1
+    },
+    {
+      "path": "C:\\Users\\OniVe\\.local\\share\\opencode\\worktree\\6d2f9a\\w9b-014\\eval\\results\\w9b-20261214-142200-w9b-014-csv-split-line-clean-s1\\comparison.json",
+      "tag": "w9b-014-csv-split-line-clean-s1",
+      "model": "deepseek/deepseek-flash",
+      "label": "flash",
+      "cases": [
+        "csv-split-line-clean"
+      ],
+      "repeats": 1
+    },
+    {
+      "path": "C:\\Users\\OniVe\\.local\\share\\opencode\\worktree\\6d2f9a\\w9b-014\\eval\\results\\w9b-20261214-143516-w9b-014-csv-split-line-clean-s2\\comparison.json",
+      "tag": "w9b-014-csv-split-line-clean-s2",
+      "model": "deepseek/deepseek-flash",
+      "label": "flash",
+      "cases": [
+        "csv-split-line-clean"
+      ],
+      "repeats": 1
+    },
+    {
+      "path": "C:\\Users\\OniVe\\.local\\share\\opencode\\worktree\\6d2f9a\\w9b-014\\eval\\results\\w9b-20261214-144204-w9b-014-bounded-cache-clean-s1\\comparison.json",
+      "tag": "w9b-014-bounded-cache-clean-s1",
+      "model": "deepseek/deepseek-flash",
+      "label": "flash",
+      "cases": [
+        "bounded-cache-clean"
+      ],
+      "repeats": 1
+    },
+    {
+      "path": "C:\\Users\\OniVe\\.local\\share\\opencode\\worktree\\6d2f9a\\w9b-014\\eval\\results\\w9b-20261214-150041-w9b-014-retry-budget-clean-s1\\comparison.json",
+      "tag": "w9b-014-retry-budget-clean-s1",
+      "model": "deepseek/deepseek-flash",
+      "label": "flash",
+      "cases": [
+        "retry-budget-clean"
+      ],
+      "repeats": 1
+    },
+    {
+      "path": "C:\\Users\\OniVe\\.local\\share\\opencode\\worktree\\6d2f9a\\w9b-014\\eval\\results\\w9b-20261214-151246-w9b-014-retry-budget-clean-s2\\comparison.json",
+      "tag": "w9b-014-retry-budget-clean-s2",
+      "model": "deepseek/deepseek-flash",
+      "label": "flash",
+      "cases": [
+        "retry-budget-clean"
+      ],
+      "repeats": 1
+    }
+  ],
+  "models": [
+    {
+      "model": "deepseek/deepseek-flash",
+      "label": "flash",
+      "primary": true,
+      "files": [
+        "C:\\Users\\OniVe\\.local\\share\\opencode\\worktree\\6d2f9a\\w9b-014\\eval\\results\\w9b-20261214-095204-w9b-014-csv-split-line\\comparison.json",
+        "C:\\Users\\OniVe\\.local\\share\\opencode\\worktree\\6d2f9a\\w9b-014\\eval\\results\\w9b-20261214-100106-w9b-014-normalize-tags\\comparison.json",
+        "C:\\Users\\OniVe\\.local\\share\\opencode\\worktree\\6d2f9a\\w9b-014\\eval\\results\\w9b-20261214-101425-w9b-014-merge-intervals\\comparison.json",
+        "C:\\Users\\OniVe\\.local\\share\\opencode\\worktree\\6d2f9a\\w9b-014\\eval\\results\\w9b-20261214-103223-w9b-014-safe-join\\comparison.json",
+        "C:\\Users\\OniVe\\.local\\share\\opencode\\worktree\\6d2f9a\\w9b-014\\eval\\results\\w9b-20261214-104310-w9b-014-bounded-cache\\comparison.json",
+        "C:\\Users\\OniVe\\.local\\share\\opencode\\worktree\\6d2f9a\\w9b-014\\eval\\results\\w9b-20261214-105850-w9b-014-event-journal\\comparison.json",
+        "C:\\Users\\OniVe\\.local\\share\\opencode\\worktree\\6d2f9a\\w9b-014\\eval\\results\\w9b-20261214-111658-w9b-014-csv-split-line-clean\\comparison.json",
+        "C:\\Users\\OniVe\\.local\\share\\opencode\\worktree\\6d2f9a\\w9b-014\\eval\\results\\w9b-20261214-114550-w9b-014-normalize-tags-clean\\comparison.json",
+        "C:\\Users\\OniVe\\.local\\share\\opencode\\worktree\\6d2f9a\\w9b-014\\eval\\results\\w9b-20261214-115719-w9b-014-parse-duration-clean\\comparison.json",
+        "C:\\Users\\OniVe\\.local\\share\\opencode\\worktree\\6d2f9a\\w9b-014\\eval\\results\\w9b-20261214-121143-w9b-014-merge-intervals-clean\\comparison.json",
+        "C:\\Users\\OniVe\\.local\\share\\opencode\\worktree\\6d2f9a\\w9b-014\\eval\\results\\w9b-20261214-122737-w9b-014-safe-join-clean\\comparison.json",
+        "C:\\Users\\OniVe\\.local\\share\\opencode\\worktree\\6d2f9a\\w9b-014\\eval\\results\\w9b-20261214-131118-w9b-014-event-journal-clean\\comparison.json",
+        "C:\\Users\\OniVe\\.local\\share\\opencode\\worktree\\6d2f9a\\w9b-014\\eval\\results\\w9b-20261214-133106-w9b-014-parse-duration-s1\\comparison.json",
+        "C:\\Users\\OniVe\\.local\\share\\opencode\\worktree\\6d2f9a\\w9b-014\\eval\\results\\w9b-20261214-134528-w9b-014-parse-duration-s2\\comparison.json",
+        "C:\\Users\\OniVe\\.local\\share\\opencode\\worktree\\6d2f9a\\w9b-014\\eval\\results\\w9b-20261214-140444-w9b-014-retry-budget-s1\\comparison.json",
+        "C:\\Users\\OniVe\\.local\\share\\opencode\\worktree\\6d2f9a\\w9b-014\\eval\\results\\w9b-20261214-142200-w9b-014-csv-split-line-clean-s1\\comparison.json",
+        "C:\\Users\\OniVe\\.local\\share\\opencode\\worktree\\6d2f9a\\w9b-014\\eval\\results\\w9b-20261214-143516-w9b-014-csv-split-line-clean-s2\\comparison.json",
+        "C:\\Users\\OniVe\\.local\\share\\opencode\\worktree\\6d2f9a\\w9b-014\\eval\\results\\w9b-20261214-144204-w9b-014-bounded-cache-clean-s1\\comparison.json",
+        "C:\\Users\\OniVe\\.local\\share\\opencode\\worktree\\6d2f9a\\w9b-014\\eval\\results\\w9b-20261214-150041-w9b-014-retry-budget-clean-s1\\comparison.json",
+        "C:\\Users\\OniVe\\.local\\share\\opencode\\worktree\\6d2f9a\\w9b-014\\eval\\results\\w9b-20261214-151246-w9b-014-retry-budget-clean-s2\\comparison.json"
+      ],
+      "cases": [
+        {
+          "model": "deepseek/deepseek-flash",
+          "modelLabel": "flash",
+          "case": "bounded-cache",
+          "clean": false,
+          "files": [
+            "C:\\Users\\OniVe\\.local\\share\\opencode\\worktree\\6d2f9a\\w9b-014\\eval\\results\\w9b-20261214-104310-w9b-014-bounded-cache\\comparison.json"
+          ],
+          "cells": 2,
+          "sampleLabels": [
+            "r1#1",
+            "r2#2"
+          ],
+          "kit": {
+            "n": 2,
+            "recall": 1,
+            "recallMajor": 1,
+            "costUsd": 0.042907,
+            "durationMs": 298635,
+            "findings": 13,
+            "findingsMajor": 9,
+            "falsePositives": null
+          },
+          "baseline": {
+            "n": 2,
+            "recall": 1,
+            "recallMajor": 1,
+            "costUsd": 0.005667,
+            "durationMs": 36079,
+            "findings": 5,
+            "findingsMajor": 4,
+            "falsePositives": null
+          },
+          "delta": {
+            "n": 2,
+            "recall": 0,
+            "recallMajor": 0,
+            "costUsd": 0.03724,
+            "durationMs": 262556,
+            "findings": 8,
+            "findingsMajor": 5,
+            "falsePositives": null
+          },
+          "invalid": []
+        },
+        {
+          "model": "deepseek/deepseek-flash",
+          "modelLabel": "flash",
+          "case": "bounded-cache-clean",
+          "clean": true,
+          "files": [
+            "C:\\Users\\OniVe\\.local\\share\\opencode\\worktree\\6d2f9a\\w9b-014\\eval\\results\\w9b-20261214-144204-w9b-014-bounded-cache-clean-s1\\comparison.json"
+          ],
+          "cells": 1,
+          "sampleLabels": [
+            "r1#1"
+          ],
+          "kit": {
+            "n": 1,
+            "recall": null,
+            "recallMajor": null,
+            "costUsd": 0.086422,
+            "durationMs": 699577,
+            "findings": 9,
+            "findingsMajor": 0,
+            "falsePositives": 0
+          },
+          "baseline": {
+            "n": 1,
+            "recall": null,
+            "recallMajor": null,
+            "costUsd": 0.012776,
+            "durationMs": 95581,
+            "findings": 0,
+            "findingsMajor": 0,
+            "falsePositives": 0
+          },
+          "delta": {
+            "n": 1,
+            "recall": null,
+            "recallMajor": null,
+            "costUsd": 0.073646,
+            "durationMs": 603996,
+            "findings": 9,
+            "findingsMajor": 0,
+            "falsePositives": 0
+          },
+          "invalid": []
+        },
+        {
+          "model": "deepseek/deepseek-flash",
+          "modelLabel": "flash",
+          "case": "csv-split-line",
+          "clean": false,
+          "files": [
+            "C:\\Users\\OniVe\\.local\\share\\opencode\\worktree\\6d2f9a\\w9b-014\\eval\\results\\w9b-20261214-095204-w9b-014-csv-split-line\\comparison.json"
+          ],
+          "cells": 2,
+          "sampleLabels": [
+            "r1#1",
+            "r2#2"
+          ],
+          "kit": {
+            "n": 2,
+            "recall": 1,
+            "recallMajor": 1,
+            "costUsd": 0.037454,
+            "durationMs": 216945.5,
+            "findings": 11,
+            "findingsMajor": 5.5,
+            "falsePositives": null
+          },
+          "baseline": {
+            "n": 2,
+            "recall": 0.75,
+            "recallMajor": 1,
+            "costUsd": 0.00755,
+            "durationMs": 53772,
+            "findings": 6.5,
+            "findingsMajor": 3.5,
+            "falsePositives": null
+          },
+          "delta": {
+            "n": 2,
+            "recall": 0.25,
+            "recallMajor": 0,
+            "costUsd": 0.029904,
+            "durationMs": 163173.5,
+            "findings": 4.5,
+            "findingsMajor": 2,
+            "falsePositives": null
+          },
+          "invalid": []
+        },
+        {
+          "model": "deepseek/deepseek-flash",
+          "modelLabel": "flash",
+          "case": "csv-split-line-clean",
+          "clean": true,
+          "files": [
+            "C:\\Users\\OniVe\\.local\\share\\opencode\\worktree\\6d2f9a\\w9b-014\\eval\\results\\w9b-20261214-111658-w9b-014-csv-split-line-clean\\comparison.json",
+            "C:\\Users\\OniVe\\.local\\share\\opencode\\worktree\\6d2f9a\\w9b-014\\eval\\results\\w9b-20261214-142200-w9b-014-csv-split-line-clean-s1\\comparison.json",
+            "C:\\Users\\OniVe\\.local\\share\\opencode\\worktree\\6d2f9a\\w9b-014\\eval\\results\\w9b-20261214-143516-w9b-014-csv-split-line-clean-s2\\comparison.json"
+          ],
+          "cells": 4,
+          "sampleLabels": [
+            "r1#1",
+            "r2#2",
+            "r1#3",
+            "r1#4"
+          ],
+          "kit": {
+            "n": 3,
+            "recall": null,
+            "recallMajor": null,
+            "costUsd": 0.059361,
+            "durationMs": 601586.666667,
+            "findings": 5.666667,
+            "findingsMajor": 0,
+            "falsePositives": 0
+          },
+          "baseline": {
+            "n": 4,
+            "recall": null,
+            "recallMajor": null,
+            "costUsd": 0.009212,
+            "durationMs": 67703.75,
+            "findings": 0.75,
+            "findingsMajor": 0,
+            "falsePositives": 0
+          },
+          "delta": {
+            "n": 3,
+            "recall": null,
+            "recallMajor": null,
+            "costUsd": 0.050149,
+            "durationMs": 533882.916667,
+            "findings": 4.916667,
+            "findingsMajor": 0,
+            "falsePositives": 0
+          },
+          "invalid": [
+            {
+              "path": "C:\\Users\\OniVe\\.local\\share\\opencode\\worktree\\6d2f9a\\w9b-014\\eval\\results\\w9b-20261214-111658-w9b-014-csv-split-line-clean\\comparison.json",
+              "model": "deepseek/deepseek-flash",
+              "case": "csv-split-line-clean",
+              "repeat": 2,
+              "side": "kit",
+              "reason": "reportValid=false"
+            }
+          ]
+        },
+        {
+          "model": "deepseek/deepseek-flash",
+          "modelLabel": "flash",
+          "case": "event-journal",
+          "clean": false,
+          "files": [
+            "C:\\Users\\OniVe\\.local\\share\\opencode\\worktree\\6d2f9a\\w9b-014\\eval\\results\\w9b-20261214-105850-w9b-014-event-journal\\comparison.json"
+          ],
+          "cells": 2,
+          "sampleLabels": [
+            "r1#1",
+            "r2#2"
+          ],
+          "kit": {
+            "n": 2,
+            "recall": 1,
+            "recallMajor": 1,
+            "costUsd": 0.064946,
+            "durationMs": 488152,
+            "findings": 17,
+            "findingsMajor": 9.5,
+            "falsePositives": null
+          },
+          "baseline": {
+            "n": 2,
+            "recall": 1,
+            "recallMajor": 1,
+            "costUsd": 0.007282,
+            "durationMs": 55065.5,
+            "findings": 9.5,
+            "findingsMajor": 5,
+            "falsePositives": null
+          },
+          "delta": {
+            "n": 2,
+            "recall": 0,
+            "recallMajor": 0,
+            "costUsd": 0.057664,
+            "durationMs": 433086.5,
+            "findings": 7.5,
+            "findingsMajor": 4.5,
+            "falsePositives": null
+          },
+          "invalid": []
+        },
+        {
+          "model": "deepseek/deepseek-flash",
+          "modelLabel": "flash",
+          "case": "event-journal-clean",
+          "clean": true,
+          "files": [
+            "C:\\Users\\OniVe\\.local\\share\\opencode\\worktree\\6d2f9a\\w9b-014\\eval\\results\\w9b-20261214-131118-w9b-014-event-journal-clean\\comparison.json"
+          ],
+          "cells": 2,
+          "sampleLabels": [
+            "r1#1",
+            "r2#2"
+          ],
+          "kit": {
+            "n": 2,
+            "recall": null,
+            "recallMajor": null,
+            "costUsd": 0.080501,
+            "durationMs": 485661,
+            "findings": 10,
+            "findingsMajor": 0,
+            "falsePositives": 0
+          },
+          "baseline": {
+            "n": 2,
+            "recall": null,
+            "recallMajor": null,
+            "costUsd": 0.014172,
+            "durationMs": 99981,
+            "findings": 0,
+            "findingsMajor": 0,
+            "falsePositives": 0
+          },
+          "delta": {
+            "n": 2,
+            "recall": null,
+            "recallMajor": null,
+            "costUsd": 0.066329,
+            "durationMs": 385680,
+            "findings": 10,
+            "findingsMajor": 0,
+            "falsePositives": 0
+          },
+          "invalid": []
+        },
+        {
+          "model": "deepseek/deepseek-flash",
+          "modelLabel": "flash",
+          "case": "merge-intervals",
+          "clean": false,
+          "files": [
+            "C:\\Users\\OniVe\\.local\\share\\opencode\\worktree\\6d2f9a\\w9b-014\\eval\\results\\w9b-20261214-101425-w9b-014-merge-intervals\\comparison.json"
+          ],
+          "cells": 2,
+          "sampleLabels": [
+            "r1#1",
+            "r2#2"
+          ],
+          "kit": {
+            "n": 2,
+            "recall": 1,
+            "recallMajor": 1,
+            "costUsd": 0.051657,
+            "durationMs": 429970.5,
+            "findings": 15,
+            "findingsMajor": 12,
+            "falsePositives": null
+          },
+          "baseline": {
+            "n": 2,
+            "recall": 1,
+            "recallMajor": 1,
+            "costUsd": 0.009601,
+            "durationMs": 108824.5,
+            "findings": 7.5,
+            "findingsMajor": 5,
+            "falsePositives": null
+          },
+          "delta": {
+            "n": 2,
+            "recall": 0,
+            "recallMajor": 0,
+            "costUsd": 0.042056,
+            "durationMs": 321146,
+            "findings": 7.5,
+            "findingsMajor": 7,
+            "falsePositives": null
+          },
+          "invalid": []
+        },
+        {
+          "model": "deepseek/deepseek-flash",
+          "modelLabel": "flash",
+          "case": "merge-intervals-clean",
+          "clean": true,
+          "files": [
+            "C:\\Users\\OniVe\\.local\\share\\opencode\\worktree\\6d2f9a\\w9b-014\\eval\\results\\w9b-20261214-121143-w9b-014-merge-intervals-clean\\comparison.json"
+          ],
+          "cells": 2,
+          "sampleLabels": [
+            "r1#1",
+            "r2#2"
+          ],
+          "kit": {
+            "n": 2,
+            "recall": null,
+            "recallMajor": null,
+            "costUsd": 0.062539,
+            "durationMs": 421322,
+            "findings": 9,
+            "findingsMajor": 0,
+            "falsePositives": 0
+          },
+          "baseline": {
+            "n": 2,
+            "recall": null,
+            "recallMajor": null,
+            "costUsd": 0.008578,
+            "durationMs": 55106.5,
+            "findings": 0,
+            "findingsMajor": 0,
+            "falsePositives": 0
+          },
+          "delta": {
+            "n": 2,
+            "recall": null,
+            "recallMajor": null,
+            "costUsd": 0.053961,
+            "durationMs": 366215.5,
+            "findings": 9,
+            "findingsMajor": 0,
+            "falsePositives": 0
+          },
+          "invalid": []
+        },
+        {
+          "model": "deepseek/deepseek-flash",
+          "modelLabel": "flash",
+          "case": "normalize-tags",
+          "clean": false,
+          "files": [
+            "C:\\Users\\OniVe\\.local\\share\\opencode\\worktree\\6d2f9a\\w9b-014\\eval\\results\\w9b-20261214-100106-w9b-014-normalize-tags\\comparison.json"
+          ],
+          "cells": 2,
+          "sampleLabels": [
+            "r1#1",
+            "r2#2"
+          ],
+          "kit": {
+            "n": 2,
+            "recall": 1,
+            "recallMajor": 1,
+            "costUsd": 0.03625,
+            "durationMs": 298471,
+            "findings": 8.5,
+            "findingsMajor": 3,
+            "falsePositives": null
+          },
+          "baseline": {
+            "n": 2,
+            "recall": 0.6,
+            "recallMajor": 1,
+            "costUsd": 0.003965,
+            "durationMs": 27333,
+            "findings": 3,
+            "findingsMajor": 1,
+            "falsePositives": null
+          },
+          "delta": {
+            "n": 2,
+            "recall": 0.4,
+            "recallMajor": 0,
+            "costUsd": 0.032285,
+            "durationMs": 271138,
+            "findings": 5.5,
+            "findingsMajor": 2,
+            "falsePositives": null
+          },
+          "invalid": []
+        },
+        {
+          "model": "deepseek/deepseek-flash",
+          "modelLabel": "flash",
+          "case": "normalize-tags-clean",
+          "clean": true,
+          "files": [
+            "C:\\Users\\OniVe\\.local\\share\\opencode\\worktree\\6d2f9a\\w9b-014\\eval\\results\\w9b-20261214-114550-w9b-014-normalize-tags-clean\\comparison.json"
+          ],
+          "cells": 2,
+          "sampleLabels": [
+            "r1#1",
+            "r2#2"
+          ],
+          "kit": {
+            "n": 2,
+            "recall": null,
+            "recallMajor": null,
+            "costUsd": 0.04809,
+            "durationMs": 289593.5,
+            "findings": 9,
+            "findingsMajor": 0,
+            "falsePositives": 0
+          },
+          "baseline": {
+            "n": 2,
+            "recall": null,
+            "recallMajor": null,
+            "costUsd": 0.006584,
+            "durationMs": 54188.5,
+            "findings": 1.5,
+            "findingsMajor": 0,
+            "falsePositives": 0
+          },
+          "delta": {
+            "n": 2,
+            "recall": null,
+            "recallMajor": null,
+            "costUsd": 0.041506,
+            "durationMs": 235405,
+            "findings": 7.5,
+            "findingsMajor": 0,
+            "falsePositives": 0
+          },
+          "invalid": []
+        },
+        {
+          "model": "deepseek/deepseek-flash",
+          "modelLabel": "flash",
+          "case": "parse-duration",
+          "clean": false,
+          "files": [
+            "C:\\Users\\OniVe\\.local\\share\\opencode\\worktree\\6d2f9a\\w9b-014\\eval\\results\\w9b-20261214-133106-w9b-014-parse-duration-s1\\comparison.json",
+            "C:\\Users\\OniVe\\.local\\share\\opencode\\worktree\\6d2f9a\\w9b-014\\eval\\results\\w9b-20261214-134528-w9b-014-parse-duration-s2\\comparison.json"
+          ],
+          "cells": 2,
+          "sampleLabels": [
+            "r1#1",
+            "r1#2"
+          ],
+          "kit": {
+            "n": 2,
+            "recall": 1,
+            "recallMajor": 1,
+            "costUsd": 0.055765,
+            "durationMs": 806941.5,
+            "findings": 15,
+            "findingsMajor": 7.5,
+            "falsePositives": null
+          },
+          "baseline": {
+            "n": 2,
+            "recall": 0.83,
+            "recallMajor": 1,
+            "costUsd": 0.00894,
+            "durationMs": 200989,
+            "findings": 7.5,
+            "findingsMajor": 5,
+            "falsePositives": null
+          },
+          "delta": {
+            "n": 2,
+            "recall": 0.17,
+            "recallMajor": 0,
+            "costUsd": 0.046825,
+            "durationMs": 605952.5,
+            "findings": 7.5,
+            "findingsMajor": 2.5,
+            "falsePositives": null
+          },
+          "invalid": []
+        },
+        {
+          "model": "deepseek/deepseek-flash",
+          "modelLabel": "flash",
+          "case": "parse-duration-clean",
+          "clean": true,
+          "files": [
+            "C:\\Users\\OniVe\\.local\\share\\opencode\\worktree\\6d2f9a\\w9b-014\\eval\\results\\w9b-20261214-115719-w9b-014-parse-duration-clean\\comparison.json"
+          ],
+          "cells": 2,
+          "sampleLabels": [
+            "r1#1",
+            "r2#2"
+          ],
+          "kit": {
+            "n": 2,
+            "recall": null,
+            "recallMajor": null,
+            "costUsd": 0.055607,
+            "durationMs": 373114,
+            "findings": 9,
+            "findingsMajor": 0,
+            "falsePositives": 0
+          },
+          "baseline": {
+            "n": 2,
+            "recall": null,
+            "recallMajor": null,
+            "costUsd": 0.008885,
+            "durationMs": 57561,
+            "findings": 0,
+            "findingsMajor": 0,
+            "falsePositives": 0
+          },
+          "delta": {
+            "n": 2,
+            "recall": null,
+            "recallMajor": null,
+            "costUsd": 0.046722,
+            "durationMs": 315553,
+            "findings": 9,
+            "findingsMajor": 0,
+            "falsePositives": 0
+          },
+          "invalid": []
+        },
+        {
+          "model": "deepseek/deepseek-flash",
+          "modelLabel": "flash",
+          "case": "retry-budget",
+          "clean": false,
+          "files": [
+            "C:\\Users\\OniVe\\.local\\share\\opencode\\worktree\\6d2f9a\\w9b-014\\eval\\results\\w9b-20261214-140444-w9b-014-retry-budget-s1\\comparison.json"
+          ],
+          "cells": 1,
+          "sampleLabels": [
+            "r1#1"
+          ],
+          "kit": {
+            "n": 1,
+            "recall": 1,
+            "recallMajor": 1,
+            "costUsd": 0.046747,
+            "durationMs": 313755,
+            "findings": 10,
+            "findingsMajor": 8,
+            "falsePositives": null
+          },
+          "baseline": {
+            "n": 1,
+            "recall": 1,
+            "recallMajor": 1,
+            "costUsd": 0.007782,
+            "durationMs": 117065,
+            "findings": 3,
+            "findingsMajor": 3,
+            "falsePositives": null
+          },
+          "delta": {
+            "n": 1,
+            "recall": 0,
+            "recallMajor": 0,
+            "costUsd": 0.038965,
+            "durationMs": 196690,
+            "findings": 7,
+            "findingsMajor": 5,
+            "falsePositives": null
+          },
+          "invalid": []
+        },
+        {
+          "model": "deepseek/deepseek-flash",
+          "modelLabel": "flash",
+          "case": "retry-budget-clean",
+          "clean": true,
+          "files": [
+            "C:\\Users\\OniVe\\.local\\share\\opencode\\worktree\\6d2f9a\\w9b-014\\eval\\results\\w9b-20261214-150041-w9b-014-retry-budget-clean-s1\\comparison.json",
+            "C:\\Users\\OniVe\\.local\\share\\opencode\\worktree\\6d2f9a\\w9b-014\\eval\\results\\w9b-20261214-151246-w9b-014-retry-budget-clean-s2\\comparison.json"
+          ],
+          "cells": 2,
+          "sampleLabels": [
+            "r1#1",
+            "r1#2"
+          ],
+          "kit": {
+            "n": 2,
+            "recall": null,
+            "recallMajor": null,
+            "costUsd": 0.081096,
+            "durationMs": 513788.5,
+            "findings": 12,
+            "findingsMajor": 0,
+            "falsePositives": 0
+          },
+          "baseline": {
+            "n": 2,
+            "recall": null,
+            "recallMajor": null,
+            "costUsd": 0.013442,
+            "durationMs": 89805.5,
+            "findings": 1.5,
+            "findingsMajor": 0,
+            "falsePositives": 0
+          },
+          "delta": {
+            "n": 2,
+            "recall": null,
+            "recallMajor": null,
+            "costUsd": 0.067654,
+            "durationMs": 423983,
+            "findings": 10.5,
+            "findingsMajor": 0,
+            "falsePositives": 0
+          },
+          "invalid": []
+        },
+        {
+          "model": "deepseek/deepseek-flash",
+          "modelLabel": "flash",
+          "case": "safe-join",
+          "clean": false,
+          "files": [
+            "C:\\Users\\OniVe\\.local\\share\\opencode\\worktree\\6d2f9a\\w9b-014\\eval\\results\\w9b-20261214-103223-w9b-014-safe-join\\comparison.json"
+          ],
+          "cells": 2,
+          "sampleLabels": [
+            "r1#1",
+            "r2#2"
+          ],
+          "kit": {
+            "n": 2,
+            "recall": 1,
+            "recallMajor": 1,
+            "costUsd": 0.043294,
+            "durationMs": 280737,
+            "findings": 11.5,
+            "findingsMajor": 7,
+            "falsePositives": null
+          },
+          "baseline": {
+            "n": 2,
+            "recall": 1,
+            "recallMajor": 1,
+            "costUsd": 0.005789,
+            "durationMs": 42049,
+            "findings": 4.5,
+            "findingsMajor": 3,
+            "falsePositives": null
+          },
+          "delta": {
+            "n": 2,
+            "recall": 0,
+            "recallMajor": 0,
+            "costUsd": 0.037505,
+            "durationMs": 238688,
+            "findings": 7,
+            "findingsMajor": 4,
+            "falsePositives": null
+          },
+          "invalid": []
+        },
+        {
+          "model": "deepseek/deepseek-flash",
+          "modelLabel": "flash",
+          "case": "safe-join-clean",
+          "clean": true,
+          "files": [
+            "C:\\Users\\OniVe\\.local\\share\\opencode\\worktree\\6d2f9a\\w9b-014\\eval\\results\\w9b-20261214-122737-w9b-014-safe-join-clean\\comparison.json"
+          ],
+          "cells": 2,
+          "sampleLabels": [
+            "r1#1",
+            "r2#2"
+          ],
+          "kit": {
+            "n": 2,
+            "recall": null,
+            "recallMajor": null,
+            "costUsd": 0.062081,
+            "durationMs": 358259,
+            "findings": 5.5,
+            "findingsMajor": 0,
+            "falsePositives": 0
+          },
+          "baseline": {
+            "n": 2,
+            "recall": null,
+            "recallMajor": null,
+            "costUsd": 0.012646,
+            "durationMs": 76833.5,
+            "findings": 0,
+            "findingsMajor": 0,
+            "falsePositives": 0
+          },
+          "delta": {
+            "n": 2,
+            "recall": null,
+            "recallMajor": null,
+            "costUsd": 0.049435,
+            "durationMs": 281425.5,
+            "findings": 5.5,
+            "findingsMajor": 0,
+            "falsePositives": 0
+          },
+          "invalid": []
+        }
+      ],
+      "samples": {
+        "cells": 32,
+        "kit": 31,
+        "baseline": 32
+      },
+      "h0": {
+        "status": "pass",
+        "files": 20,
+        "failures": [],
+        "reason": "изоляция подтверждена"
+      },
+      "h1": {
+        "id": "H1",
+        "status": "pass",
+        "n": 8,
+        "threshold": 0.1,
+        "meanDelta": 0.10250000000000001,
+        "ci": {
+          "mean": 0.10250000000000001,
+          "low": 0.02125,
+          "high": 0.20500000000000002,
+          "resamples": 10000,
+          "seed": 20261211
+        },
+        "wilcoxon": {
+          "n": 3,
+          "wPlus": 6,
+          "wMinus": 0,
+          "p": 0.25,
+          "method": "exact"
+        },
+        "effectSize": 0.6629183291209811,
+        "reason": "Δ recall 0.103 ≥ 0.1 и CI low 0.021 > 0"
+      },
+      "h2": {
+        "id": "H2",
+        "status": "pass",
+        "n": 16,
+        "threshold": 10,
+        "kitMeanCost": 0.057169812499999986,
+        "baselineMeanCost": 0.008929437499999998,
+        "overhead": 6.402397967397162,
+        "reason": "overhead 6.40× (порог ≤ 10×)"
+      },
+      "h3": {
+        "id": "H3",
+        "status": "pass",
+        "n": 8,
+        "threshold": 0.5,
+        "kitMeanFp": 0,
+        "baselineMeanFp": 0,
+        "allowedMax": 0.5,
+        "meanDelta": 0,
+        "ci": {
+          "mean": 0,
+          "low": 0,
+          "high": 0,
+          "resamples": 10000,
+          "seed": 20261211
+        },
+        "wilcoxon": {
+          "n": 0,
+          "wPlus": 0,
+          "wMinus": 0,
+          "p": 1,
+          "method": "exact"
+        },
+        "effectSize": null,
+        "reason": "FP kit 0.00 vs allowed 0.50 (base 0.00 + 0.5)"
+      },
+      "h4": {
+        "defect": {
+          "n": 15,
+          "min": 0,
+          "q1": 0,
+          "median": 0,
+          "q3": 0.185,
+          "max": 0.6,
+          "iqr": 0.185
+        },
+        "clean": {
+          "n": 16,
+          "min": 0,
+          "q1": 0,
+          "median": 0,
+          "q3": 0,
+          "max": 0,
+          "iqr": 0
+        }
+      }
+    }
+  ],
+  "invalid": [
+    {
+      "path": "C:\\Users\\OniVe\\.local\\share\\opencode\\worktree\\6d2f9a\\w9b-014\\eval\\results\\w9b-20261214-111658-w9b-014-csv-split-line-clean\\comparison.json",
+      "model": "deepseek/deepseek-flash",
+      "case": "csv-split-line-clean",
+      "repeat": 2,
+      "side": "kit",
+      "reason": "reportValid=false"
+    }
+  ]
+}
