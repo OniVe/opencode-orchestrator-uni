@@ -62,6 +62,12 @@ const PUBLISHED_RELEASE_CLAIMS: readonly RegExp[] = [
   /Текущий опубликованный релиз\s*[—–-]\s*\*{0,2}(v?\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)/gi,
 ]
 
+/** README current-release pointer lines (both locales); the version or series is capture group 1. */
+const CURRENT_RELEASE_CLAIMS: readonly RegExp[] = [
+  /Current release:\s*(?:\*{1,2}\s*)?(?:latest\s+)?(?:\*{1,2}\s*)?(v?\d+\.\d+(?:\.\d+|\.x))/gi,
+  /Текущий релиз\s*[—–:-]\s*(?:\*{1,2}\s*)?(?:latest\s+)?(?:\*{1,2}\s*)?(v?\d+\.\d+(?:\.\d+|\.x))/gi,
+]
+
 /** README instructions to install a pinned package version; the version is capture group 1. */
 const PIN_CLAIMS: readonly RegExp[] = [
   /opencode-orchestrator-uni@(v?\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)/gi,
@@ -106,6 +112,20 @@ export function releaseTruthIssues(input: ReleaseTruthInput): string[] {
         const claimed = tagVersion(match[1]!)
         if (claimed !== version) {
           issues.push(`${readme.name} claims the published release is ${claimed}, but the tag is ${input.tag}`)
+        }
+      }
+    }
+    for (const pattern of CURRENT_RELEASE_CLAIMS) {
+      for (const match of readme.text.matchAll(pattern)) {
+        const claimed = tagVersion(match[1]!)
+        if (/\.x$/i.test(claimed)) {
+          const claimedSeries = claimed.split(".").slice(0, 2).join(".")
+          const versionSeries = version.split(".").slice(0, 2).join(".")
+          if (claimedSeries !== versionSeries) {
+            issues.push(`${readme.name} claims the current release series is ${claimed}, but the tag is ${input.tag}`)
+          }
+        } else if (claimed !== version) {
+          issues.push(`${readme.name} claims the current release is ${claimed}, but the tag is ${input.tag}`)
         }
       }
     }

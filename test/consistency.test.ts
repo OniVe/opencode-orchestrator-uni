@@ -370,6 +370,68 @@ describe("auditor efficiency markers", () => {
         expect(markdown, `${file} names 150`).toContain("150")
         expect(markdown, `${file} names the snapshot tool`).toContain("tools.orch_uni.snapshot")
         expect(markdown, `${file} names not_verified`).toContain("not_verified")
+        expect(markdown, `${file} ranks the contract above shipped tests`).toContain(
+          locale === "ru" ? "выше поставляемых тестов" : "outranks shipped tests",
+        )
+        expect(markdown, `${file} treats a spec-deviation test as a finding`).toContain(
+          locale === "ru" ? "отклонение от спеки, — находка" : "pins a spec deviation is itself a finding",
+        )
+      }
+    }
+    const factcheckMarkers = {
+      ru: [
+        "Определи источник контракта (задача владельца/спека/стандарт/названные доки)",
+        "находка, не authority",
+        "Контракт: <источник>; противоречия:",
+      ],
+      en: [
+        "Identify the contract source (owner task/spec/standard/named docs)",
+        "a conflict is a finding, not authority",
+        "Contract: <source>; contradictions:",
+      ],
+    } as const
+    const fixRunnerMarkers = {
+      ru: [
+        "baseline существующего тест-сьюта ДО правок",
+        "перезапусти его ПОСЛЕ",
+        "новое падение = `not_closed`",
+        "не самооправдывать как принятый риск",
+        "явно `not_verified` в отчёте (существующий сьют не прогнан)",
+        "не заявляй «тесты прошли» без прогона",
+        "наблюдаемых изменений поведения вне находки",
+        "(`out_of_scope`)",
+        "Существующие тесты не переписывай под правку",
+        "каждое изменение теста укажи с id находки/обоснованием",
+        "откати её и верни `not_closed`/`needs_decision`",
+        "контрольные случаи",
+        "Изменение на контрольном случае — регрессия",
+        "не самооправдывать как риск",
+      ],
+      en: [
+        "baseline result of the existing test suite BEFORE edits",
+        "rerun the existing suite AFTER",
+        "any new failure = `not_closed`",
+        "never self-accept a regression as accepted risk",
+        "report explicitly `not_verified` (existing suite not run)",
+        "never claim tests pass without a run",
+        "no observable behavior change outside a listed finding",
+        "(`out_of_scope`)",
+        "Do not rewrite existing tests to make a fix pass",
+        "list every test change with the finding id/justification",
+        "revert it and return `not_closed`/`needs_decision` rather than chasing",
+        "control cases",
+        "A control-case behavior change is a regression",
+        "never self-accepted as a risk",
+      ],
+    } as const
+    for (const locale of SUPPORTED_LOCALES) {
+      const factcheck = await readFile(path.join(AGENTS_DIRECTORY, locale, "factcheck.md"), "utf8")
+      for (const marker of factcheckMarkers[locale]) {
+        expect(factcheck, `${locale}/factcheck.md carries contract marker "${marker}"`).toContain(marker)
+      }
+      const fixRunner = await readFile(path.join(AGENTS_DIRECTORY, locale, "fix-runner.md"), "utf8")
+      for (const marker of fixRunnerMarkers[locale]) {
+        expect(fixRunner, `${locale}/fix-runner.md carries regression/scope marker "${marker}"`).toContain(marker)
       }
     }
   })
@@ -380,6 +442,76 @@ describe("auditor efficiency markers", () => {
       ru: ["аудит кода/среза", "Аудит <область>: найти дефекты, исправить, доказать закрытие", "простой правке"],
     } as const
     const reportArtifacts = ["reports/case-", "reports/summary-", "reports/risks-"] as const
+    const authorityMarkers = {
+      en: [
+        "Contract authority = owner task + spec/standard/named docs",
+        "shipped tests/code show current behavior, not the contract",
+        "a contradiction with the spec is a finding, not justification",
+      ],
+      ru: [
+        "Контракт: задача владельца + спека/стандарт/названные доки",
+        "поставляемые тесты/код — текущее поведение, не контракт",
+        "расхождение со спекой — находка, не оправдание",
+      ],
+    } as const
+    const precedenceMarkers = {
+      en: [
+        "AUDIT MODE overrides the general cycle",
+        "never skip the loop or delegate an audit request straight to fix-runner/general",
+      ],
+      ru: [
+        "АУДИТОРСКИЙ РЕЖИМ важнее общего цикла",
+        "не пропускай цикл и не делегируй аудит-запрос сразу fix-runner/general",
+      ],
+    } as const
+    const auditOnlyMarkers = {
+      en: ["Audit-only (owner asked only to audit/find defects", "STOP without launching `fix-runner`"],
+      ru: ["Аудит-онли (владелец просил лишь аудит/находки", "СТОП без запуска `fix-runner`"],
+    } as const
+    const fixListMarkers = {
+      en: ["Fix list = only confirmed in-scope findings", "out-of-scope ones go to risks/the next list"],
+      ru: ["Список правок — только подтверждённые находки в области", "смежные/вне — в риски/следующий список"],
+    } as const
+    const regressionMarkers = {
+      en: ["Existing test suite: baseline before, rerun after", "a new failure = `not_closed`, never an accepted risk"],
+      ru: ["Существующий тест-сьют: baseline до, повтор после", "новое падение = `not_closed`"],
+    } as const
+    const processLoopMarkers = {
+      en: [
+        "existing test suite",
+        "owner-accepted risk",
+        "fix-induced regression → revert/re-plan, not chasing",
+        "The contract (owner task/spec/standard) outranks shipped tests",
+        "Audit-only",
+        "all findings processed/reported",
+      ],
+      ru: [
+        "существующий тест-сьют проекта",
+        "принятый владельцем риск",
+        "откат/перепланирование, не погоня",
+        "Контракт (задача владельца/спека/стандарт) выше поставляемых тестов",
+        "Аудит-онли",
+        "все находки обработаны/доложены",
+      ],
+    } as const
+    const runbookMarkers = {
+      en: [
+        "Contract/authority:",
+        "owner task > spec/standard > existing tests/code",
+        "contradictions are findings",
+        "available test commands / absent deps",
+        "baseline of the existing test suite before fixes",
+        "new failure = `not_closed`",
+      ],
+      ru: [
+        "Контракт/авторитет:",
+        "задача владельца > спека/стандарт > существующие тесты/код",
+        "противоречия — находки",
+        "доступные тест-команды / отсутствие зависимостей",
+        "baseline существующего тест-сьюта до правок",
+        "новое падение = `not_closed`",
+      ],
+    } as const
     for (const locale of SUPPORTED_LOCALES) {
       const markdown = await readFile(path.join(AGENTS_DIRECTORY, locale, "orchestrator.md"), "utf8")
       expect(markdown, `${locale}/orchestrator.md names the snapshot tool`).toContain("tools.orch_uni.snapshot")
@@ -389,6 +521,31 @@ describe("auditor efficiency markers", () => {
       }
       for (const artifact of reportArtifacts) {
         expect(markdown, `${locale}/orchestrator.md names audit-slice artifact ${artifact}`).toContain(artifact)
+      }
+      for (const marker of authorityMarkers[locale]) {
+        expect(markdown, `${locale}/orchestrator.md carries contract-authority marker "${marker}"`).toContain(marker)
+      }
+      for (const marker of precedenceMarkers[locale]) {
+        expect(markdown, `${locale}/orchestrator.md carries precedence marker "${marker}"`).toContain(marker)
+      }
+      for (const marker of auditOnlyMarkers[locale]) {
+        expect(markdown, `${locale}/orchestrator.md carries audit-only marker "${marker}"`).toContain(marker)
+      }
+      for (const marker of fixListMarkers[locale]) {
+        expect(markdown, `${locale}/orchestrator.md carries confirmed/in-scope fix-list marker "${marker}"`).toContain(
+          marker,
+        )
+      }
+      for (const marker of regressionMarkers[locale]) {
+        expect(markdown, `${locale}/orchestrator.md carries regression-check marker "${marker}"`).toContain(marker)
+      }
+      const processLoop = await readFile(path.join(DOCS_DIRECTORY, locale, "process-ready-loop.md"), "utf8")
+      for (const marker of processLoopMarkers[locale]) {
+        expect(processLoop, `${locale}/process-ready-loop.md carries marker "${marker}"`).toContain(marker)
+      }
+      const runbook = await readFile(path.join(DOCS_DIRECTORY, locale, "root-runbook.md"), "utf8")
+      for (const marker of runbookMarkers[locale]) {
+        expect(runbook, `${locale}/root-runbook.md carries marker "${marker}"`).toContain(marker)
       }
     }
   })

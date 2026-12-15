@@ -88,6 +88,64 @@ describe("release truth", () => {
       "README.md claims the published release is 0.5.1, but the tag is v0.10.0",
       "README.ru.md claims the published release is 0.5.1, but the tag is v0.10.0",
     ])
+
+    // Stale exact "Current release" pointer in both locales.
+    const staleExact = releaseTruthIssues(
+      consistentInput({
+        readmes: [
+          { name: "README.md", text: "- **Current release: 0.9.0 (pre-1.0).**\n" },
+          { name: "README.ru.md", text: "- **Текущий релиз — 0.9.0 (до 1.0).**\n" },
+        ],
+      }),
+    )
+    expect(staleExact).toEqual([
+      "README.md claims the current release is 0.9.0, but the tag is v0.10.0",
+      "README.ru.md claims the current release is 0.9.0, but the tag is v0.10.0",
+    ])
+
+    // Stale series wildcard "Current release" pointer in both locales.
+    const staleSeries = releaseTruthIssues(
+      consistentInput({
+        readmes: [
+          { name: "README.md", text: "- **Current release: latest 0.9.x (pre-1.0).**\n" },
+          { name: "README.ru.md", text: "- **Текущий релиз — latest 0.9.x (до 1.0).**\n" },
+        ],
+      }),
+    )
+    expect(staleSeries).toEqual([
+      "README.md claims the current release series is 0.9.x, but the tag is v0.10.0",
+      "README.ru.md claims the current release series is 0.9.x, but the tag is v0.10.0",
+    ])
+
+    // Matching series wildcard produces no issue.
+    expect(
+      releaseTruthIssues(
+        consistentInput({
+          readmes: [
+            { name: "README.md", text: "- **Current release: latest 0.10.x (pre-1.0).**\n" },
+            { name: "README.ru.md", text: "- **Текущий релиз — latest 0.10.x (до 1.0).**\n" },
+          ],
+        }),
+      ),
+    ).toEqual([])
+
+    // The version-agnostic README wording produces no issue.
+    expect(
+      releaseTruthIssues(
+        consistentInput({
+          readmes: [
+            {
+              name: "README.md",
+              text: "- **Current release: the latest published version (pre-1.0, experimental).**\n",
+            },
+            {
+              name: "README.ru.md",
+              text: "- **Текущий релиз — последняя опубликованная версия (до 1.0, экспериментальный статус).**\n",
+            },
+          ],
+        }),
+      ),
+    ).toEqual([])
   })
 
   test("CHANGELOG and migration notes must not claim 'not published' while a tag exists", () => {
