@@ -4,17 +4,6 @@ on:
   push:
     branches: [main]
   workflow_dispatch:
-    inputs:
-      npm_admin:
-        description: "One-off npm admin action (empty = normal release)"
-        required: false
-        default: ""
-        type: choice
-        options:
-          - ""
-          - "whoami"
-          - "unpublish-0.17.0"
-          - "deprecate-all"
 
 permissions:
   contents: write # create the GitHub release and tag
@@ -63,30 +52,3 @@ jobs:
       # the npm artifact was built from. The pre-step above keeps the HEAD check.
       - name: Release truth (tag tree)
         run: bun tools/release-truth.ts --release --tag "$(git describe --tags --abbrev=0)"
-  npm-admin:
-    if: github.event_name == 'workflow_dispatch' && inputs.npm_admin != ''
-    runs-on: ubuntu-latest
-    permissions:
-      id-token: write
-      contents: read
-    steps:
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 24
-      - name: npm admin
-        run: |
-          npm --version
-          case "${{ inputs.npm_admin }}" in
-            whoami)
-              npm whoami --registry=https://registry.npmjs.org/
-              ;;
-            unpublish-0.17.0)
-              npm unpublish opencode-orchestrator-uni@0.17.0 --force --registry=https://registry.npmjs.org/
-              ;;
-            deprecate-all)
-              npm deprecate opencode-orchestrator-uni "Repository is private; no longer publicly maintained" --registry=https://registry.npmjs.org/
-              ;;
-            *)
-              echo "unknown action"; exit 2
-              ;;
-          esac
