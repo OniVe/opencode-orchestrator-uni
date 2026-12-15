@@ -1,3 +1,10 @@
+# [0.16.0](https://github.com/OniVe/opencode-orchestrator-uni/compare/v0.15.1...v0.16.0) (2026-12-15)
+
+
+### Features
+
+* **eval:** add blind pr-world mode and issue-world real-issue benchmark ([8e08a56](https://github.com/OniVe/opencode-orchestrator-uni/commit/8e08a565fa34166851d572e699871b368d67e09a))
+
 ## [0.15.1](https://github.com/OniVe/opencode-orchestrator-uni/compare/v0.15.0...v0.15.1) (2026-12-15)
 
 
