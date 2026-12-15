@@ -1,3 +1,13 @@
+## [0.15.1](https://github.com/OniVe/opencode-orchestrator-uni/compare/v0.15.0...v0.15.1) (2026-12-15)
+
+
+### Bug Fixes
+
+* **docs:** make README release pointer fully version-agnostic ([c83b2c9](https://github.com/OniVe/opencode-orchestrator-uni/commit/c83b2c9cb1f28067164bc6f787ab801ca5417e75))
+* **docs:** remove README release pointer entirely ([9e56b67](https://github.com/OniVe/opencode-orchestrator-uni/commit/9e56b67966758f8d9598ea7a8d9c9048fbf1874e))
+* **kit:** enforce contract authority, regression, scope and audit-only rules ([757cee8](https://github.com/OniVe/opencode-orchestrator-uni/commit/757cee8e67cd95f58bea69d9f556d9b8eb498022))
+* **release-truth:** catch stale README current-release series claims ([c475bfd](https://github.com/OniVe/opencode-orchestrator-uni/commit/c475bfddf9fbf9628ce222d3c9a03b1d2c6773b5))
+
 # [0.15.0](https://github.com/OniVe/opencode-orchestrator-uni/compare/v0.14.3...v0.15.0) (2026-12-14)
 
 
