@@ -84,14 +84,10 @@ a documented bypass — see [Security Model](#security-model).
 
 ## Status And Maturity
 
-- **Current release: the latest published version (pre-1.0, experimental).** While the version
-  is below 1.0, a breaking change bumps the minor version. Pin the exact version
-  you tested; published versions and release notes live on [npm][npm-url] and
-  [GitHub Releases][releases-url]. 0.14.1 was packaging-only (shipped
-  `tools/diff-context.ts`, which `pack-smoke` checks); 0.14.2 closed small
-  residuals (hardlink guard, eval temperature/seed, RU/EN sync). Prompts and
-  agents are unchanged from 0.14.0. CI covers Ubuntu, Windows and macOS; live
-  smoke stays manual-first.
+- **Pre-1.0, experimental.** While the version is below 1.0, a breaking change
+  bumps the minor version. Pin the exact version you tested; published versions
+  and release notes live on [npm][npm-url] and [GitHub Releases][releases-url].
+  CI covers Ubuntu, Windows and macOS; live smoke stays manual-first.
 - **Single maintainer.** The bus factor is 1; there is no support SLA and no
   guaranteed response time.
 - **"Ready" is a process verdict, not a product guarantee.** In this kit,
