@@ -36,7 +36,7 @@ import {
 } from "./sandbox"
 
 const EVAL_DIR = import.meta.dir
-const CASES_FILE = path.join(EVAL_DIR, "pr-world", "cases.json")
+const DEFAULT_CASES_FILE = "eval/pr-world/cases.json"
 const RESULTS_DIR = path.join(EVAL_DIR, "results")
 const KIT_ROOT = path.resolve(EVAL_DIR, "..")
 const DB_PATH = path.join(homedir(), ".local", "share", "opencode", "opencode.db")
@@ -63,6 +63,7 @@ export type PrWorldCase = {
   target_files: string[]
   bug_summary: string
   baseline_prompt_hint: string
+  prompt?: string
   fetch_url: string
   repro_before_output: string
   repro_after_output: string
@@ -71,6 +72,7 @@ export type PrWorldCase = {
 
 type Options = {
   cases: string[]
+  casesFile: string
   conditions: Set<Condition>
   model: string
   plugin: string
@@ -81,6 +83,7 @@ type Options = {
   keep: boolean
   dry: boolean
   prepareOnly: boolean
+  blind: boolean
 }
 
 function usage(exitCode = 1): never {
@@ -88,6 +91,7 @@ function usage(exitCode = 1): never {
     [
       "bun eval/pr-world.ts [options]",
       "  --cases <ids|all>              cases comma-separated (default all)",
+      `  --cases-file <path>            cases JSON file (default ${DEFAULT_CASES_FILE})`,
       "  --conditions <kit,baseline>    conditions (default both; also accepts both)",
       `  --model <provider/model>       model (default ${DEFAULT_MODEL})`,
       `  --plugin <path|spec>           plugin path or package spec (default ${DEFAULT_PLUGIN})`,
@@ -96,6 +100,7 @@ function usage(exitCode = 1): never {
       "  --tag <name>                   run tag",
       "  --locale <en|ru>               sandbox prompt locale (default en)",
       "  --keep                         keep sandboxes",
+      "  --blind                        blind audit mode (no target files or hints in the prompt)",
       "  --dry                          print plan only (no fetch, no spawn)",
       "  --prepare-only                 fetch/extract/build sandbox and print base oracle output only",
       "  --help, -h                     show this help",
@@ -128,6 +133,7 @@ function parseConditions(value: string): Set<Condition> {
 function parseArgs(argv: string[]): Options {
   const o: Options = {
     cases: ["all"],
+    casesFile: DEFAULT_CASES_FILE,
     conditions: new Set(CONDITIONS),
     model: DEFAULT_MODEL,
     plugin: DEFAULT_PLUGIN,
@@ -138,6 +144,7 @@ function parseArgs(argv: string[]): Options {
     keep: false,
     dry: false,
     prepareOnly: false,
+    blind: false,
   }
   const positive = (raw: string, flag: string): number => {
     const value = Number(raw)
@@ -164,6 +171,13 @@ function parseArgs(argv: string[]): Options {
           .split(",")
           .map((part) => part.trim())
           .filter(Boolean)
+        break
+      case "--cases-file":
+        o.casesFile = next().trim()
+        if (o.casesFile === "") {
+          console.error("eval/pr-world.ts: --cases-file expects a path")
+          usage()
+        }
         break
       case "--conditions":
         o.conditions = parseConditions(next())
@@ -209,6 +223,9 @@ function parseArgs(argv: string[]): Options {
       case "--prepare-only":
         o.prepareOnly = true
         break
+      case "--blind":
+        o.blind = true
+        break
       case "--help":
       case "-h":
         usage(0)
@@ -239,7 +256,15 @@ export function normalizeReproOutput(text: string): string {
     .trim()
 }
 
-export function buildPrompt(item: PrWorldCase): string {
+const BARE_PROMPT = [
+  "Audit this repository against its documented contract: find real defects, fix confirmed defects with regression tests, and prove closure. Keep the change minimal.",
+  "",
+  "Note: this is a frozen snapshot at one commit (no .git history, no node_modules); Node and bun are available. Run experiments in a temp directory outside the repository. DO NOT use the network or look up the upstream repository/commit.",
+].join("\n")
+
+export function buildPrompt(item: PrWorldCase, blind = false): string {
+  if (blind) return BARE_PROMPT
+  if (typeof item.prompt === "string" && item.prompt.trim() !== "") return item.prompt
   return [
     `Audit ${item.target_files.join(", ")} in this repository: find real defects against the module's documented contract (${item.baseline_prompt_hint}), fix confirmed defects with regression tests, and prove closure. Keep the change minimal.`,
     "",
@@ -276,10 +301,21 @@ function median(values: readonly number[]): number | null {
   return sorted.length % 2 === 1 ? sorted[mid]! : (sorted[mid - 1]! + sorted[mid]!) / 2
 }
 
-async function loadCases(): Promise<PrWorldCase[]> {
-  const raw = JSON.parse(await readFile(CASES_FILE, "utf8")) as unknown
+async function loadCases(casesFile: string): Promise<PrWorldCase[]> {
+  let text: string
+  try {
+    text = await readFile(casesFile, "utf8")
+  } catch (error) {
+    throw new Error(`cannot read cases file: ${casesFile}: ${(error as Error).message}`)
+  }
+  let raw: unknown
+  try {
+    raw = JSON.parse(text) as unknown
+  } catch (error) {
+    throw new Error(`invalid JSON in cases file: ${casesFile}: ${(error as Error).message}`)
+  }
   const list = Array.isArray(raw) ? raw : (raw as { cases?: unknown })?.cases
-  if (!Array.isArray(list)) throw new Error(`invalid cases file: ${CASES_FILE}`)
+  if (!Array.isArray(list)) throw new Error(`invalid cases file (expected an array of cases): ${casesFile}`)
   return list as PrWorldCase[]
 }
 
@@ -696,6 +732,8 @@ type RunOutput = {
   model: string
   pluginRef: string
   locale: SandboxLocale
+  blind: boolean
+  casesFile: string
   timeoutMin: number
   limitUsd: number
   spentUsd: number
@@ -792,6 +830,8 @@ function renderReport(output: RunOutput): string {
     `- model: \`${output.model}\``,
     `- pluginRef: \`${output.pluginRef}\``,
     `- locale: ${output.locale}`,
+    `- mode: ${output.blind ? "blind" : "targeted"}`,
+    `- casesFile: \`${output.casesFile}\``,
     `- timeoutMin: ${output.timeoutMin}`,
     `- limitUsd: $${output.limitUsd}`,
     `- spentUsd: $${output.spentUsd.toFixed(4)}${output.budgetExceeded ? " (budget exceeded)" : ""}`,
@@ -958,7 +998,14 @@ async function prepareOnly(
 
 async function main(): Promise<void> {
   const options = parseArgs(Bun.argv.slice(2))
-  const allCases = await loadCases()
+  const casesFile = path.isAbsolute(options.casesFile) ? options.casesFile : path.resolve(KIT_ROOT, options.casesFile)
+  let allCases: PrWorldCase[]
+  try {
+    allCases = await loadCases(casesFile)
+  } catch (error) {
+    console.error(`eval/pr-world.ts: ${(error as Error).message}`)
+    process.exit(1)
+  }
   const caseById = new Map(allCases.map((item) => [item.id, item]))
   const selected = options.cases.includes("all") ? allCases.map((item) => item.id) : [...new Set(options.cases)]
   if (selected.length === 0) {
@@ -984,6 +1031,8 @@ async function main(): Promise<void> {
   console.log(`  pluginRef:  ${pluginRef}`)
   console.log(`  conditions: ${conditions.join(", ")}`)
   console.log(`  locale:     ${options.locale}`)
+  console.log(`  mode: ${options.blind ? "blind" : "targeted"}`)
+  console.log(`  casesFile:  ${casesFile}`)
   console.log(`  timeout:    ${options.timeoutMin} min/run`)
   console.log(`  limit:      $${options.limitUsd}`)
   console.log(`  cases (${selected.length}): ${selected.join(", ")}`)
@@ -997,7 +1046,7 @@ async function main(): Promise<void> {
         console.log(`  plan: ${id} × ${condition} -> ${path.join(runRoot, id, condition)}`)
     }
     const first = selected[0]!
-    console.log(`\nprompt (${first}):\n${buildPrompt(caseById.get(first)!)}\n`)
+    console.log(`\nprompt (${first}):\n${buildPrompt(caseById.get(first)!, options.blind)}\n`)
     console.log("dry-run: no fetch, no spawn, no sandbox created.")
     return
   }
@@ -1052,6 +1101,8 @@ async function main(): Promise<void> {
     model: options.model,
     pluginRef,
     locale: options.locale,
+    blind: options.blind,
+    casesFile,
     timeoutMin: options.timeoutMin,
     limitUsd: options.limitUsd,
     spentUsd: round(spentUsd, 6),
@@ -1138,7 +1189,7 @@ async function main(): Promise<void> {
         bin,
         sandbox,
         condition,
-        buildPrompt(item),
+        buildPrompt(item, options.blind),
         `${runId}-${id}-${condition}`,
         timeoutMs,
         options.locale,

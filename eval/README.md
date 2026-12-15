@@ -456,10 +456,14 @@ bun eval/pr-world.ts --cases all --conditions kit,baseline \
 bun eval/pr-world.ts --prepare-only --cases all
 ```
 
-Флаги: `--cases <ids|all>`, `--conditions <kit,baseline|both>`, `--model`,
+Флаги: `--cases <ids|all>`, `--cases-file <path>` (по умолчанию `eval/pr-world/cases.json`),
+`--conditions <kit,baseline|both>`, `--model`,
 `--plugin <path|spec>` (по умолчанию `opencode-orchestrator-uni@0.14.3`),
 `--timeout-min <n>` (по умолчанию 20), `--limit-usd <n>` (по умолчанию 5),
-`--tag <name>`, `--locale <en|ru>`, `--keep`, `--dry`, `--prepare-only`.
+`--tag <name>`, `--locale <en|ru>`, `--keep`, `--blind` (слепой режим: общий промпт
+без target-файлов и подсказок; переопределяет per-case `prompt`), `--dry`, `--prepare-only`.
+Необязательное поле кейса `prompt` в не-слепом режиме используется дословно вместо
+шаблона с `target_files`/`baseline_prompt_hint`.
 Результаты пишутся в gitignored `eval/results/pr-world-<ts>-<tag>/`:
 `run.json`, `report.md`, `logs/<id>.<condition>.out.jsonl` и `.err.log`.
 
@@ -584,3 +588,29 @@ bun eval/pr-world.ts --prepare-only --cases all
   материал разбора); при необходимости удалите `$TEMP/opencode/eval-runs/<run-id>/`. Живой
   фоновый сервис OpenCode держит каталоги сессий, поэтому пустые каталоги могут
   остаться залоченными до его рестарта.
+
+## issue-world — blind issue-driven benchmark
+
+`eval/issue-world.ts` — слепой benchmark по реальным issue (`eval/issue-world/cases.json`,
+oracle-патчи в `eval/issue-world/patches/<id>.patch`). Кейс задаёт base-коммит,
+санитизированный текст issue и скрытый регрессионный тест; харнесс кеширует
+base-снимок и `node_modules` в `$TEMP/opencode/issue-world-cache/`, проверяет, что
+oracle-тест падает на чистом base, затем для условий `kit` (`orchestrator` + плагин)
+и `baseline` (`build` без плагина) запускает агента на одном и том же промпте (без
+target-файлов и подсказок), после чего применяет oracle-патч к копии итогового дерева
+(при конфликте — overlay исходников агента на чистый base + oracle-патч) и пишет
+`run.json`/`report.md` в `eval/results/issue-world-<ts>-<tag>/`.
+
+```bash
+bun eval/issue-world.ts --dry --cases all --tag dry
+bun eval/issue-world.ts --dry --audit-prompt --cases destr-decimal --tag t
+bun eval/issue-world.ts --prepare-only --cases destr-decimal
+bun eval/issue-world.ts --cases all --conditions kit,baseline --audit-prompt --limit-usd 5 --tag pilot
+```
+
+Флаги: `--cases <ids|all>`, `--conditions <kit,baseline|both>`, `--model`,
+`--plugin <path|spec>` (по умолчанию `opencode-orchestrator-uni@0.15.1`),
+`--timeout-min <n>` (по умолчанию 35), `--limit-usd <n>` (по умолчанию 5),
+`--tag <name>`, `--locale <en|ru>` (по умолчанию en), `--keep`, `--audit-prompt`
+(оборачивает issue в явный запрос аудита; по умолчанию выключен), `--dry`,
+`--prepare-only`, `--help`.
