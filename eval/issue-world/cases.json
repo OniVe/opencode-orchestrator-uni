@@ -10,9 +10,7 @@
     "prompt": "parsing decimals incorrectly\n\n### Environment\n\ndestr: 2.0.1(latest)\nnodejs: 18.18.1\n\n### Reproduction\n\n```ts\nconst value = Math.random().toString() // => '0.5207845927625354'\ndestr(value) // => '0.5207845927625354' ❌ should be number\nJSON.parse(value) // => 0.5207845927625354 🟢 correct\n```\n\n### Describe the bug\n\nParsing a string of numbers with more than 14 decimals gives incorrect results, it should return the number but actually returns the original string.\n\nThis should have something to do with the regex here：\n\nhttps://github.com/unjs/destr/blob/37210516ccef951dcc870f17a5abee52122a3122/src/index.ts#L8\n",
     "prompt_source": "issue",
     "leaks_location": true,
-    "target_files_upstream": [
-      "src/index.ts"
-    ],
+    "target_files_upstream": ["src/index.ts"],
     "fetch_url": "https://codeload.github.com/unjs/destr/tar.gz/37210516ccef951dcc870f17a5abee52122a3122",
     "test_command": "./node_modules/.bin/vitest run test/index.test.ts -t \"parses number\"",
     "deps_install_command": "bun install",
@@ -35,9 +33,7 @@
     "prompt": "`pathe.basename` behaves differently w/ `path.basename` when handling trailing separator\n\n### Environment\n\nNode.js 18 & 22\n\n### Reproduction\n\n```ts\nconst path = require(\"path\");\nconst pathe = require(\"pathe\");\n\nconsole.log({\n  path: path.basename(\"sbin/a/\"),\n  pathe: pathe.basename(\"sbin/a/\"),\n});\n\n// { path: 'a', pathe: '' }\n\nconsole.log({\n  path: path.basename(\"sbin/a///\"),\n  pathe: pathe.basename(\"sbin/a///\"),\n});\n\n// { path: 'a', pathe: '' }\n```\n\nhttps://replit.com/@isukkaw/ColossalGloriousWamp\n\n### Describe the bug\n\n`pathe.basename(\"sbin/a/\")` should return `a` instead of an empty string.\n\n### Additional context\n\nPer Node.js `basename` documents: https://nodejs.org/api/path.html#pathbasenamepath-suffix\n\n> Trailing [directory separators](https://nodejs.org/api/path.html#pathsep) are ignored.\n",
     "prompt_source": "issue",
     "leaks_location": false,
-    "target_files_upstream": [
-      "src/path.ts"
-    ],
+    "target_files_upstream": ["src/path.ts"],
     "fetch_url": "https://codeload.github.com/unjs/pathe/tar.gz/c885fe6adf89b7e54b445a219d54f7602ca92e84",
     "test_command": "./node_modules/.bin/vitest run test/index.spec.ts",
     "deps_install_command": "bun install",
@@ -57,9 +53,7 @@
     "prompt": "stringifyYAML writes invalid nesting for values parsed from a flat YAML document\n\n### Environment\n\nconfbox 0.3.1 (current `main`), Node.js 22.\n\n### Reproduction\n\n```js\nimport { parseYAML, stringifyYAML } from \"confbox\";\n\nconst config = parseYAML(\"a: 1\\n\");\nconfig.b = { c: [1, 2] };\n\nconst out = stringifyYAML(config);\nconsole.log(JSON.stringify(out));\n// \"a: 1\\nb:\\nc:\\n- 1\\n- 2\\n\"\n\nconsole.log(parseYAML(out));\n// { a: 1, b: null, c: [ 1, 2 ] }\n```\n\n### Expected\n\n```yaml\na: 1\nb:\n  c:\n    - 1\n    - 2\n```\n\n### Actual\n\nNested keys are written at column 0, so `b` becomes `null` and `c` moves to the top level. No error is raised. The same happens for a document whose only nesting is a zero-indented sequence, for example `list:\\n- a\\n`.\n\n### Cause\n\n`parseYAML` stores a sample of the source, and `stringifyYAML` passes the indent that `detect-indent` finds in it to `js-yaml`'s `dump`. A document without indented lines yields an indent of `\"\"`, so `dump` runs with `indent: 0`.",
     "prompt_source": "issue",
     "leaks_location": true,
-    "target_files_upstream": [
-      "src/yaml.ts"
-    ],
+    "target_files_upstream": ["src/yaml.ts"],
     "fetch_url": "https://codeload.github.com/unjs/confbox/tar.gz/bdd384091f43903e19ec69af5b865936515c15d0",
     "test_command": "./node_modules/.bin/vitest run test/index.test.ts -t \"stringify nested values added to a flat document|stringify nested values added to a flat sequence|stringify with an explicit zero indent\"",
     "deps_install_command": "bun install",
@@ -82,9 +76,7 @@
     "prompt": "Backtick code fence at EOF does not interrupt a paragraph\n\n### Marked version\n\nCurrent `master` (18.0.7 at time of testing)\n\n### Describe the bug\n\nA fenced code block at the end of the document is parsed as literal paragraph text when it immediately follows a paragraph. This affects both backtick and tilde fences. CommonMark allows fenced code blocks to interrupt paragraphs, and an unclosed fenced code block continues until the end of the containing block.\n\n### To reproduce\n\n```js\nimport { marked } from 'marked';\n\nconsole.log(marked.parse('foo\\n```', { gfm: false }));\nconsole.log(marked.parse('foo\\n~~~', { gfm: false }));\n```\n\nActual:\n\n```html\n<p>foo\n```</p>\n```\n\nand\n\n```html\n<p>foo\n~~~</p>\n```\n\nExpected for both fence characters:\n\n```html\n<p>foo</p>\n<pre><code></code></pre>\n```\n\n### Compatibility\n\nThis only affects EOF fence recognition when checking whether a paragraph/table row should be interrupted.",
     "prompt_source": "issue",
     "leaks_location": false,
-    "target_files_upstream": [
-      "src/rules.ts"
-    ],
+    "target_files_upstream": ["src/rules.ts"],
     "fetch_url": "https://codeload.github.com/markedjs/marked/tar.gz/2e21cd3554ea5016760f868cc16fd2a647f7a5bd",
     "test_command": "node --test --test-reporter=spec test/run-spec-tests.js",
     "deps_install_command": "npm ci --no-audit --no-fund",
@@ -104,9 +96,7 @@
     "prompt": "[fix] proxy protocol casing makes ctx.secure false and rejects secure cookies\n\n## Describe the bug\n\n**Node.js version:** 24.22.1\n**OS version:** Windows (loopback HTTP reproduction)\n**Koa version:** 3.2.1 / current `master` at `b786e7b456782c2cff1d6549cd4c8dba3feeb262`\n\n**Description:** With `app.proxy` enabled, changing only the case of `X-Forwarded-Proto: https` makes `ctx.secure` false and causes a secure-cookie write to fail. [URI scheme names are case-insensitive](https://www.rfc-editor.org/rfc/rfc3986#section-3.1).\n\n## Actual behavior\n\n| `X-Forwarded-Proto` | `ctx.protocol` | `ctx.secure` | Secure cookie |\n|---|---|---|---|\n| `https` | `https` | `true` | succeeds |\n| `HTTPS` | `HTTPS` | `false` | throws `Cannot send secure cookie over unencrypted connection` |\n| `Https` | `Https` | `false` | same error |\n\n## Expected behavior\n\nAll three forms should represent HTTPS when the proxy setting trusts this header, and the secure-cookie operation should behave consistently.\n\n## Code to reproduce\n\n```js\nconst http = require('node:http')\nconst Koa = require('koa')\n\nconst app = new Koa({ proxy: true })\napp.use(ctx => {\n  let cookieError = null\n  try { ctx.cookies.set('session', 'token', { secure: true }) }\n  catch (err) { cookieError = err.message }\n  ctx.body = { protocol: ctx.protocol, secure: ctx.secure, cookieError }\n})\nconst server = app.listen(0, async () => {\n  const port = server.address().port\n  for (const proto of ['https', 'HTTPS', 'Https']) {\n    const result = await new Promise((resolve, reject) => {\n      http.get({ hostname: '127.0.0.1', port, headers: {\n        Host: 'example.com', 'X-Forwarded-Proto': proto\n      } }, res => {\n        let body = ''\n        res.on('data', chunk => { body += chunk })\n        res.on('end', () => resolve(JSON.parse(body)))\n      }).on('error', reject)\n    })\n    console.log(proto, result)\n  }\n  server.close()\n})\n```\n\n`request.protocol` returns the forwarded token without normalizing its case; `request.secure` compares it strictly with lowercase `'https'`.",
     "prompt_source": "issue",
     "leaks_location": true,
-    "target_files_upstream": [
-      "lib/request.js"
-    ],
+    "target_files_upstream": ["lib/request.js"],
     "fetch_url": "https://codeload.github.com/koajs/koa/tar.gz/f2ec5f1607cda5dc87d0df6c435b386180b1b45e",
     "test_command": "node --test __tests__/request/protocol.test.js",
     "deps_install_command": "npm ci --no-audit --no-fund",
@@ -129,10 +119,7 @@
     "prompt": "New options object for isHexColor breaks Array.filter\n\n**Describe the bug**\nUsing Array.filter with isHexColor on an array of colour strings now throws an exception.\n\nThe exception is from the `merge.js` file because the new options object for isHexColor method is assumed to be param index 1, and is assumed to be an object. Array.filter automatically passes the current array index as param 1, which is not an object and which therefore cannot be merged with the default options.\n\n**Examples**\nThe following will throw an exception:\n```\nimport isHexColor from \"validator/es/lib/isHexColor\";\nconst validColors = [\"#000000\", \"#FFFFFF\"].filter(isHexColor);\n```\n\n**Additional context**\nValidator version: 13.15.26\nPull request introducing the bug: [validatorjs/validator.js/pull/2535](https://github.com/validatorjs/validator.js/pull/2535)\nAll node versions\nAll platforms",
     "prompt_source": "issue",
     "leaks_location": true,
-    "target_files_upstream": [
-      "src/lib/isHexColor.js",
-      "src/lib/util/merge.js"
-    ],
+    "target_files_upstream": ["src/lib/isHexColor.js", "src/lib/util/merge.js"],
     "fetch_url": "https://codeload.github.com/validatorjs/validator.js/tar.gz/88e0d3d86ae0b6492b7348d1b6804f211401b3bd",
     "test_command": "./node_modules/.bin/mocha --require @babel/register --reporter spec --grep \"hexadecimal color strings\" test/validators.test.js",
     "deps_install_command": "npm install --legacy-peer-deps --no-audit --no-fund",
@@ -155,9 +142,7 @@
     "prompt": "val() getters read values from later matched controls\n\nOn current main (`fe7e3c02db5380193156dcbf41b0d112f10593e4`), `.val()` can read values from later elements instead of limiting the getter to the first matched element.\n\n```js\nimport { load } from 'cheerio';\n\nconst $ = load('<textarea>first</textarea><textarea>second</textarea>');\nconsole.log($('textarea').val());\n// Actual:   'firstsecond'\n// Expected: 'first'\n\nconst $$ = load(\n  '<select multiple><option value=\"first\" selected>first</option></select>' +\n  '<select multiple><option value=\"second\" selected>second</option></select>'\n);\nconsole.log($$('select').val());\n// Actual:   ['first', 'second']\n// Expected: ['first']\n```\n\nThe empty-first cases are affected too: an empty first textarea picks up text from later matched nodes, and an empty first select picks up another select's selected options.\n\n[jQuery documents the getter as reading the first matched element](https://api.jquery.com/val/). Running the two examples with jQuery 4.0.0 in jsdom 30.1.2 produces the expected results above. No HTTP requests are needed to reproduce this.\n\nThe textarea branch currently calls `this.text()`, which concatenates the whole selection. The select branch calls `this.find('option:selected')` across the whole selection. Limiting those two getter paths to the first element should address the problem while retaining setter behavior.\n\nThis is separate from #5610 / #5611 (mixed-control setters) and #5484 (multiple-select option values versus their text).\n\nReproduced on Windows with Node 24.18.0. Five focused regression cases fail on unchanged main; a control checking that the textarea setter updates every matched textarea passes.",
     "prompt_source": "issue",
     "leaks_location": true,
-    "target_files_upstream": [
-      "src/api/attributes.ts"
-    ],
+    "target_files_upstream": ["src/api/attributes.ts"],
     "fetch_url": "https://codeload.github.com/cheeriojs/cheerio/tar.gz/3a1993ac71f52222a06c5cd3c38b541304f1a42b",
     "test_command": "./node_modules/.bin/vitest run src/api/attributes.spec.ts",
     "deps_install_command": "npm ci --no-audit --no-fund",
@@ -180,9 +165,7 @@
     "prompt": "`replace`/`replaceAll` mishandle `$` substitution patterns and insert `undefined` for an unmatched group\n\n### Version\n\n`v1.2.3` / `master` @ 5473bfb\n\n### What happens\n\nA capture group that does not participate in the match puts the text `undefined` into the\noutput:\n\n```js\nimport MagicString from 'magic-string'\n\nnew MagicString('ac').replace(/a(b)?/, '[$1]').toString()\n// '[undefined]c'\n'ac'.replace(/a(b)?/, '[$1]')\n// '[]c'\n```\n\nNothing is thrown. An optional group that happens not to match is ordinary, so this\nsilently writes `undefined` into generated code.\n\n### The rest of the table\n\n`_replaceRegexp` links to the MDN table of `$` patterns, and implements three of its six\nentries. Every other entry is either wrong or absent:\n\n```js\n// `$0` names no group, so it is literal - it expands to the whole match instead\nnew MagicString('abcabc').replace(/(a)/, '[$0]').toString() // '[a]bcabc'\n'abcabc'.replace(/(a)/, '[$0]')                             // '[$0]bcabc'\n\n// `$nn` never falls back to `$n`, so it stays literal when there is no group nn\nnew MagicString('ab').replace(/(a)/, '[$12]').toString()    // '[$12]b'\n'ab'.replace(/(a)/, '[$12]')                                // '[a2]b'\n\n// `$<name>` is not recognised\nnew MagicString('ab').replace(/(?<first>a)/, '[$<first>]').toString() // '[$<first>]b'\n'ab'.replace(/(?<first>a)/, '[$<first>]')                             // '[a]b'\n\n// `` $` `` and `$'` are not recognised\nnew MagicString('abcabc').replace(/b/, '$`').toString()  // 'a$`cabc'\n'abcabc'.replace(/b/, '$`')                              // 'aacabc'\nnew MagicString('abcabc').replace(/b/, '$\\'').toString() // \"a$'cabc\"\n'abcabc'.replace(/b/, '$\\'')                             // 'acabccabc'\n```\n\n### A string search value expands nothing at all\n\n`_replaceString` and `_replaceAllString` pass the replacement through untouched, so the\nsame replacement behaves differently depending only on whether the pattern is a string or\nan equivalent regexp:\n\n```js\nnew MagicString('abcabc').replace('b', '$$').toString() // 'a$$cabc'\nnew MagicString('abcabc').replace(/b/, '$$').toString() // 'a$cabc'\n'abcabc'.replace('b', '$$')                             // 'a$cabc'  <- both should be this\n```\n\n`$&`, `` $` `` and `$'` are affected the same way. `$n` and `$<name>` are correctly literal\nfor a string search value, because there are no capture groups of either kind — that part\n`String.prototype.replace` also does.\n\n### Cause\n\nThe substitution is one pass of `replacement.replace(/\\$(\\$|&|\\d+)/g, ...)`:\n\n```js\nconst num = +i\nif (num < match.length)\n  return match[+i]\nreturn `$${i}`\n```\n\n- for a group that did not participate, `match[n]` is `undefined`. It is returned from the\n  replacer and coerced to `\"undefined\"` when concatenated.\n- the same guard admits `i === '0'`, and `match[0]` is the whole match, so `$0` expands to\n  it rather than staying literal.\n- `\\d+` is greedy, so `$12` is always read as index 12. `String.prototype.replace` prefers\n  the two-digit reading only when that group exists, and otherwise falls back to one digit,\n  which is why `$12` is group 1 followed by a literal `2` when the pattern has one group.\n- ``$` ``, `$'` and `$<name>` are not in the pattern, so they were never candidates.\n\n### Scope\n\nComparing against `String.prototype.replace`/`replaceAll` as the reference, over random\nsources, patterns (0–3 groups, named groups, optional groups, zero-length matches, global\nand not) and replacement strings assembled from the substitution tokens: **32,902 of\n136,000 comparisons disagree on master**. Every disagreement is one of the cases above.\n\nThe `undefined` case is the only one that corrupts output silently. The others leak a `$`\nsequence into the output verbatim, or — for `$0` — substitute text that was not asked for.",
     "prompt_source": "issue",
     "leaks_location": true,
-    "target_files_upstream": [
-      "src/MagicString.ts"
-    ],
+    "target_files_upstream": ["src/MagicString.ts"],
     "fetch_url": "https://codeload.github.com/Rich-Harris/magic-string/tar.gz/910a39c960406c261042861a8f2ae61cf3cf0dcb",
     "test_command": "./node_modules/.bin/vitest run test/MagicString.test.ts",
     "deps_install_command": "bun install --ignore-scripts",
