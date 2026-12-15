@@ -1,3 +1,10 @@
+# [0.17.0](https://github.com/OniVe/opencode-orchestrator-uni/compare/v0.16.0...v0.17.0) (2026-12-15)
+
+
+### Features
+
+* **plugin:** add light default mode with opt-in full audit mode ([b6923c9](https://github.com/OniVe/opencode-orchestrator-uni/commit/b6923c93bc55f1f22c9b666507974fabc736c55d))
+
 # [0.16.0](https://github.com/OniVe/opencode-orchestrator-uni/compare/v0.15.1...v0.16.0) (2026-12-15)
 
 
