@@ -463,7 +463,11 @@ function createdReportFiles(before: Map<string, string>, after: Map<string, stri
 }
 
 async function writeSandboxConfigFile(dir: string, model: string, pluginRef: string | null): Promise<void> {
-  const body = { $schema: SANDBOX_CONFIG_SCHEMA, model, plugins: pluginRef === null ? [] : [pluginRef] }
+  const body = {
+    $schema: SANDBOX_CONFIG_SCHEMA,
+    model,
+    plugins: pluginRef === null ? [] : [{ package: pluginRef, options: { mode: "full" } }],
+  }
   await writeFile(path.join(dir, SANDBOX_CONFIG_FILE), `${JSON.stringify(body, null, 2)}\n`, "utf8")
 }
 

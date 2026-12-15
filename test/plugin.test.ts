@@ -425,7 +425,7 @@ describe("opencode-orchestrator-uni", () => {
   })
 
   test("B1: double setup of one location shares a single registration set and refcounted cleanup", async () => {
-    const harness = createHarness()
+    const harness = createHarness({ mode: "full" })
     const first = await plugin.setup(harness.ctx)
     const registered = harness.registrations
     expect(registered.agent).toBe(1)
@@ -452,8 +452,8 @@ describe("opencode-orchestrator-uni", () => {
   })
 
   test("B1: different locations get independent instances", async () => {
-    const left = createHarness()
-    const right = createHarness()
+    const left = createHarness({ mode: "full" })
+    const right = createHarness({ mode: "full" })
     const leftCleanup = await plugin.setup(left.ctx)
     const rightCleanup = await plugin.setup(right.ctx)
     expect(left.registrations.agent).toBe(1)
@@ -470,12 +470,12 @@ describe("opencode-orchestrator-uni", () => {
 
   test("B1: a failed setup clears the registry entry", async () => {
     const directory = uniqueHarnessDirectory()
-    const broken = createHarness({}, { failingCommands: true }, directory)
+    const broken = createHarness({ mode: "full" }, { failingCommands: true }, directory)
     await expect(plugin.setup(broken.ctx)).rejects.toThrow("command transform failed")
 
     // A fresh setup of the same location must register instead of replaying the
     // cached rejection.
-    const healthy = createHarness({}, {}, directory)
+    const healthy = createHarness({ mode: "full" }, {}, directory)
     const cleanup = await plugin.setup(healthy.ctx)
     pendingCleanups.push(cleanup)
     expect(healthy.registrations.agent).toBe(1)
@@ -484,7 +484,7 @@ describe("opencode-orchestrator-uni", () => {
   })
 
   test("A5: setup passes costPolicy to the guard; general#max warns at request time, model unchanged", async () => {
-    const harness = createHarness()
+    const harness = createHarness({ mode: "full" })
     const cleanup = await plugin.setup(harness.ctx)
     const contexts = harness.sessionHooks.get("context") ?? []
     expect(contexts.length).toBeGreaterThan(0)
@@ -514,7 +514,7 @@ describe("opencode-orchestrator-uni", () => {
   for (const locale of ["ru", "en"] as const) {
     test(`registers every shipped ${locale} agent definition without warnings`, async () => {
       const shipped = await agentFiles(locale)
-      const { agents, warnings } = await runSetup({ locale })
+      const { agents, warnings } = await runSetup({ mode: "full", locale })
 
       expect(shipped.length).toBe(Object.keys(SYSTEM_MARKERS[locale]).length)
       expect(shipped.length).toBe(9)
@@ -531,7 +531,7 @@ describe("opencode-orchestrator-uni", () => {
   }
 
   test("an unsupported options.locale warns and falls back to detection", async () => {
-    const { agents, warnings } = await runSetup({ locale: "fr" })
+    const { agents, warnings } = await runSetup({ mode: "full", locale: "fr" })
     expect(warnings.some((line) => line.includes("options.locale"))).toBe(true)
     expect(agents.size).toBe(9)
   })
@@ -548,19 +548,103 @@ describe("opencode-orchestrator-uni", () => {
       },
     }
     for (const value of [10n, cyclic, hostile]) {
-      const { agents, warnings } = await runSetup({ locale: value })
+      const { agents, warnings } = await runSetup({ mode: "full", locale: value })
       expect(agents.size).toBe(9)
       expect(warnings.some((line) => line.includes("options.locale"))).toBe(true)
     }
   })
 
+  test("default mode (no options) is light: no kit agents or guards, hygiene stays", async () => {
+    for (const options of [undefined, {}]) {
+      const { agents, references, tools, commands, registrations, warnings } = await runSetup(options)
+      expect(warnings).toEqual([])
+      expect(agents.size).toBe(0)
+      expect(registrations.agent).toBe(0)
+      expect(registrations.reference).toBe(1)
+      expect(references.has(REFERENCE_NAME)).toBe(true)
+      expect(registrations.tool).toBe(1)
+      expect(tools.has("orch_uni.session_stats")).toBe(true)
+      expect([...commands.keys()].sort()).toEqual(["agents-md", "handoff", "spec"])
+      expect(registrations.permissionHooks).toBe(0)
+      expect(registrations.sessionHooks).toBeGreaterThan(0)
+      expect(registrations.toolHooks).toBeGreaterThan(0)
+    }
+    // `"full"` is explicit opt-in for the kit agents and guards.
+    const full = await runSetup({ mode: "full" })
+    expect(full.warnings).toEqual([])
+    expect(full.agents.size).toBe(9)
+    expect(full.registrations.agent).toBe(1)
+  })
+
+  test("light mode keeps the reference, tools, commands and hygiene hooks without kit agents or guards", async () => {
+    const { agents, references, tools, commands, registrations, warnings } = await runSetup({ mode: "light" })
+    expect(warnings).toEqual([])
+    expect(agents.size).toBe(0)
+    expect(registrations.agent).toBe(0)
+    expect(registrations.reference).toBe(1)
+    expect(references.has(REFERENCE_NAME)).toBe(true)
+    expect(registrations.tool).toBe(1)
+    expect([...tools.keys()].sort()).toEqual([
+      "orch_uni.context_lint",
+      "orch_uni.list_tools",
+      "orch_uni.session_stats",
+      "orch_uni.sessions",
+      "orch_uni.snapshot",
+      "orch_uni.validate_report",
+      "orch_uni_validate_report",
+    ])
+    expect([...commands.keys()].sort()).toEqual(["agents-md", "handoff", "spec"])
+    expect(registrations.command).toBe(1)
+    expect(registrations.permissionHooks).toBe(0)
+    expect(registrations.sessionHooks).toBeGreaterThan(0)
+    expect(registrations.toolHooks).toBeGreaterThan(0)
+
+    const stats = tools.get("orch_uni.session_stats") as
+      | { execute: (input: unknown, context: unknown) => Promise<{ content: string }> }
+      | undefined
+    const response = await stats?.execute({}, { sessionID: "ses_light", signal: new AbortController().signal })
+    const body = JSON.parse(String(response?.content)) as Record<string, unknown>
+    expect(body.protocol).toBeNull()
+  })
+
+  test("an invalid options.mode warns and falls back to light; mode is case-insensitive and trimmed", async () => {
+    const invalid = await runSetup({ mode: "turbo" })
+    expect(invalid.warnings.some((line) => line.includes("options.mode"))).toBe(true)
+    expect(invalid.agents.size).toBe(0)
+    expect(invalid.registrations.agent).toBe(0)
+
+    const full = await runSetup({ mode: "  FuLl  " })
+    expect(full.warnings).toEqual([])
+    expect(full.agents.size).toBe(9)
+    expect(full.registrations.agent).toBe(1)
+
+    const light = await runSetup({ mode: "  LiGhT  " })
+    expect(light.warnings).toEqual([])
+    expect(light.agents.size).toBe(0)
+  })
+
+  test("light mode warns once and ignores options.model and options.agents", async () => {
+    const { agents, warnings } = await runSetup({
+      mode: "light",
+      model: "deepseek/deepseek-flash#max",
+      agents: { meta: "deepseek/deepseek-reasoner" },
+    })
+    expect(agents.size).toBe(0)
+    expect(warnings).toHaveLength(1)
+    expect(warnings[0]).toContain(
+      `options.mode: "light" — kit agents are not registered; options.model/options.agents are ignored`,
+    )
+    expect(warnings.filter((line) => line.includes("uses variant"))).toEqual([])
+  })
+
   test("agents carry no model without options (subagents inherit the session model)", async () => {
-    const { agents } = await runSetup()
+    const { agents } = await runSetup({ mode: "full" })
+    expect(agents.size).toBe(9)
     for (const agent of agents.values()) expect(agent.model).toBeUndefined()
   })
 
   test("orchestrator delegates code edits: edit is denied except audit/state artifacts", async () => {
-    const { agents } = await runSetup()
+    const { agents } = await runSetup({ mode: "full" })
     const orchestrator = agents.get("orchestrator")!
     expect(orchestrator.mode).toBe("primary")
     expect(effectiveEffect(orchestrator, "shell")).toBe("allow")
@@ -587,7 +671,7 @@ describe("opencode-orchestrator-uni", () => {
   })
 
   test("registers the write guard permission hook", async () => {
-    const { permissionHooks } = await runSetup({ locale: "ru" })
+    const { permissionHooks } = await runSetup({ mode: "full", locale: "ru" })
     interface EvaluateEventDraft {
       sessionID?: string
       agent?: string
@@ -627,7 +711,7 @@ describe("opencode-orchestrator-uni", () => {
   })
 
   test("audit subagents are read-only, fix-runner may write", async () => {
-    const { agents } = await runSetup()
+    const { agents } = await runSetup({ mode: "full" })
     const auditors = ["factcheck", "empiric", "invariant", "arbiter", "meta", "redteam", "context-lint"]
     for (const id of auditors) {
       const agent = agents.get(id)!
@@ -644,7 +728,7 @@ describe("opencode-orchestrator-uni", () => {
   })
 
   test("options.model applies to every kit agent", async () => {
-    const { agents, warnings } = await runSetup({ model: "deepseek/deepseek-flash" })
+    const { agents, warnings } = await runSetup({ mode: "full", model: "deepseek/deepseek-flash" })
     expect(warnings).toEqual([])
     expect(agents.size).toBe(9)
     for (const agent of agents.values()) {
@@ -654,6 +738,7 @@ describe("opencode-orchestrator-uni", () => {
 
   test("options.agents overrides the default per agent (string and expanded forms)", async () => {
     const { agents, warnings } = await runSetup({
+      mode: "full",
       model: "deepseek/deepseek-flash",
       agents: {
         meta: "deepseek/deepseek-reasoner",
@@ -672,6 +757,7 @@ describe("opencode-orchestrator-uni", () => {
 
   test("invalid options warn and are ignored", async () => {
     const { agents, warnings } = await runSetup({
+      mode: "full",
       model: "not-a-model",
       agents: { meta: 42, "no-such-agent": "deepseek/deepseek-flash" },
     })
@@ -686,7 +772,7 @@ describe("opencode-orchestrator-uni", () => {
   })
 
   test("costPolicy warns for variant max outside the allowlist", async () => {
-    const { agents, warnings } = await runSetup({ model: "deepseek/deepseek-flash#max" })
+    const { agents, warnings } = await runSetup({ mode: "full", model: "deepseek/deepseek-flash#max" })
     const policy = warnings.filter((line) => line.includes("options.costPolicy:") && line.includes("uses variant"))
     expect(policy).toHaveLength(6)
     for (const id of ["orchestrator", "arbiter", "redteam"]) {
@@ -709,6 +795,7 @@ describe("opencode-orchestrator-uni", () => {
 
   test("costPolicy.enabled=false suppresses the warnings", async () => {
     const { warnings } = await runSetup({
+      mode: "full",
       model: "deepseek/deepseek-flash#max",
       costPolicy: { enabled: false },
     })
@@ -717,6 +804,7 @@ describe("opencode-orchestrator-uni", () => {
 
   test("a per-agent model override wins over the default for costPolicy", async () => {
     const { warnings } = await runSetup({
+      mode: "full",
       model: "deepseek/deepseek-flash#max",
       agents: { "fix-runner": "deepseek/deepseek-flash" },
     })
@@ -725,6 +813,7 @@ describe("opencode-orchestrator-uni", () => {
     expect(policy.some((line) => line.includes("empiric uses"))).toBe(true)
 
     const overridden = await runSetup({
+      mode: "full",
       model: "deepseek/deepseek-flash",
       agents: { empiric: "deepseek/deepseek-flash#max" },
     })
@@ -735,6 +824,7 @@ describe("opencode-orchestrator-uni", () => {
 
   test("an empty maxVariantAgents warns for every max agent", async () => {
     const { warnings } = await runSetup({
+      mode: "full",
       model: "deepseek/deepseek-flash#max",
       costPolicy: { maxVariantAgents: [] },
     })
@@ -745,6 +835,7 @@ describe("opencode-orchestrator-uni", () => {
 
   test("invalid costPolicy fields warn and fall back to the defaults", async () => {
     const invalid = await runSetup({
+      mode: "full",
       model: "deepseek/deepseek-flash#max",
       costPolicy: { enabled: "yes", maxVariantAgents: "nope" },
     })
@@ -755,6 +846,7 @@ describe("opencode-orchestrator-uni", () => {
     expect(policy.some((line) => line.includes("orchestrator uses"))).toBe(false)
 
     const nonObject = await runSetup({
+      mode: "full",
       model: "deepseek/deepseek-flash#max",
       costPolicy: true,
     })
@@ -762,6 +854,7 @@ describe("opencode-orchestrator-uni", () => {
     expect(nonObject.warnings.filter((line) => line.includes("uses variant"))).toHaveLength(6)
 
     const unknownKey = await runSetup({
+      mode: "full",
       model: "deepseek/deepseek-flash#max",
       costPolicy: { unknownKey: "ignored" },
     })
@@ -770,7 +863,7 @@ describe("opencode-orchestrator-uni", () => {
 
   test("max variant matching is case-insensitive and never rewrites the model", async () => {
     for (const variant of ["MAX", "Max", "max"]) {
-      const { agents, warnings } = await runSetup({ model: `deepseek/deepseek-flash#${variant}` })
+      const { agents, warnings } = await runSetup({ mode: "full", model: `deepseek/deepseek-flash#${variant}` })
       expect(
         warnings.filter((line) => line.includes("uses variant")),
         variant,
@@ -784,7 +877,7 @@ describe("opencode-orchestrator-uni", () => {
   })
 
   test("options.agents.general is unknown and does not trigger costPolicy", async () => {
-    const { warnings } = await runSetup({ agents: { general: "deepseek/deepseek-flash#max" } })
+    const { warnings } = await runSetup({ mode: "full", agents: { general: "deepseek/deepseek-flash#max" } })
     expect(
       warnings.some((line) => line.includes(`options.agents["general"]`) && line.includes("unknown kit agent")),
     ).toBe(true)
@@ -792,13 +885,13 @@ describe("opencode-orchestrator-uni", () => {
   })
 
   test("a non-max variant and an unset model stay silent", async () => {
-    const nonMax = await runSetup({ model: "deepseek/deepseek-flash#default" })
+    const nonMax = await runSetup({ mode: "full", model: "deepseek/deepseek-flash#default" })
     expect(nonMax.warnings.filter((line) => line.includes("uses variant"))).toEqual([])
   })
 
   test("existing definitions are not overridden; configured models still apply", async () => {
-    // Without options an existing definition stays fully untouched.
-    const plain = createHarness()
+    // Without model options an existing definition stays fully untouched.
+    const plain = createHarness({ mode: "full" })
     plain.agents.set("orchestrator", seedExistingAgent("orchestrator"))
     await trackSetup(plain.ctx)
     const kept = plain.agents.get("orchestrator")!
@@ -808,7 +901,7 @@ describe("opencode-orchestrator-uni", () => {
     expect(kept.model).toBeUndefined()
 
     // With options the model is applied, the rest stays untouched.
-    const withOptions = createHarness({ model: "deepseek/deepseek-flash" })
+    const withOptions = createHarness({ mode: "full", model: "deepseek/deepseek-flash" })
     withOptions.agents.set("orchestrator", seedExistingAgent("orchestrator"))
     await trackSetup(withOptions.ctx)
     const updated = withOptions.agents.get("orchestrator")!
@@ -859,7 +952,7 @@ describe("opencode-orchestrator-uni", () => {
   })
 
   test("setup registers the guard hooks and subscribes to guard events", async () => {
-    const { sessionHooks, toolHooks, subscriptionSignals } = await runSetup({ locale: "ru" })
+    const { sessionHooks, toolHooks, subscriptionSignals } = await runSetup({ mode: "full", locale: "ru" })
     // The compaction hook is registered on every host (it counts attempts and
     // provides liveness when the stream dies); the event stream is the primary
     // source for confirmed compactions. The protocol guard registers a second
@@ -893,7 +986,7 @@ describe("opencode-orchestrator-uni", () => {
   })
 
   test("a host without an event stream falls back to the compaction hook", async () => {
-    const harness = createHarness({ locale: "ru" })
+    const harness = createHarness({ mode: "full", locale: "ru" })
     delete (harness.ctx as unknown as { event?: unknown }).event
     await trackSetup(harness.ctx)
     expect([...harness.sessionHooks.keys()].sort()).toEqual(["compaction", "context"])
@@ -901,7 +994,7 @@ describe("opencode-orchestrator-uni", () => {
   })
 
   test("cleanup aborts every guard event subscription", async () => {
-    const harness = createHarness({ locale: "ru" })
+    const harness = createHarness({ mode: "full", locale: "ru" })
     const cleanup = await trackSetup(harness.ctx)
     expect(harness.subscriptionSignals).toHaveLength(3)
     expect(harness.subscriptionSignals.every((signal) => signal.aborted)).toBe(false)
@@ -1038,7 +1131,7 @@ describe("opencode-orchestrator-uni", () => {
   }
 
   test("a failing command registration aborts the tools subscription", async () => {
-    const harness = createHarness({ locale: "ru" }, { failingCommands: true })
+    const harness = createHarness({ mode: "full", locale: "ru" }, { failingCommands: true })
     await expect(trackSetup(harness.ctx)).rejects.toThrow("command transform failed")
     expect(harness.aborted).toBe(true)
     // B3: the transforms registered before the failure are disposed as well.
@@ -1050,7 +1143,7 @@ describe("opencode-orchestrator-uni", () => {
   test("a host without the command API still registers agents and tools", async () => {
     // PR audit A5: `ctx.command` is optional in a host build; a missing optional
     // API must not take the whole kit down.
-    const { agents, tools, warnings } = await runSetup({ locale: "ru" }, { noCommandApi: true })
+    const { agents, tools, warnings } = await runSetup({ mode: "full", locale: "ru" }, { noCommandApi: true })
     expect(agents.size).toBe(9)
     expect(tools.has("orch_uni.context_lint")).toBe(true)
     expect(warnings.some((line) => line.includes("command API"))).toBe(true)
@@ -1067,7 +1160,7 @@ describe("opencode-orchestrator-uni", () => {
   })
 
   test("B3: a failing tool transform aborts the session-index subscription and rolls back", async () => {
-    const harness = createHarness({ locale: "ru" }, { failingToolTransform: true })
+    const harness = createHarness({ mode: "full", locale: "ru" }, { failingToolTransform: true })
     await expect(trackSetup(harness.ctx)).rejects.toThrow("tool transform failed")
     // The index subscription started before the transform: it must be aborted.
     expect(harness.aborted).toBe(true)
@@ -1078,7 +1171,7 @@ describe("opencode-orchestrator-uni", () => {
   })
 
   test("B3: cleanup disposes the tool/agent/reference transforms in reverse order", async () => {
-    const harness = createHarness({ locale: "ru" })
+    const harness = createHarness({ mode: "full", locale: "ru" })
     const cleanup = await trackSetup(harness.ctx)
     if (cleanup === undefined) throw new Error("setup returned no cleanup")
     expect(harness.toolTransformDisposals).toBe(0)
@@ -1095,7 +1188,7 @@ describe("opencode-orchestrator-uni", () => {
   })
 
   test("a successful cleanup disposes the write guard registration exactly once", async () => {
-    const harness = createHarness({ locale: "ru" })
+    const harness = createHarness({ mode: "full", locale: "ru" })
     const cleanup = await trackSetup(harness.ctx)
     if (cleanup === undefined) throw new Error("setup returned no cleanup")
     expect(harness.permissionDisposals).toBe(0)
@@ -1107,13 +1200,13 @@ describe("opencode-orchestrator-uni", () => {
   })
 
   test("a failing command registration disposes the write guard registration", async () => {
-    const harness = createHarness({ locale: "ru" }, { failingCommands: true })
+    const harness = createHarness({ mode: "full", locale: "ru" }, { failingCommands: true })
     await expect(trackSetup(harness.ctx)).rejects.toThrow("command transform failed")
     expect(harness.permissionDisposals).toBe(1)
   })
 
   test("a failing command dispose still disposes the write guard registration", async () => {
-    const harness = createHarness({ locale: "ru" }, { failingDispose: true })
+    const harness = createHarness({ mode: "full", locale: "ru" }, { failingDispose: true })
     const cleanup = await trackSetup(harness.ctx)
     if (cleanup === undefined) throw new Error("setup returned no cleanup")
     await expect(cleanup()).rejects.toThrow("dispose failed")

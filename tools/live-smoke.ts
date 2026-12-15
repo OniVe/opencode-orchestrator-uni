@@ -3,10 +3,11 @@
  * tools/live-smoke.ts — live smoke of this checkout as an OpenCode plugin.
  *
  * Boots the real `opencode` CLI (v2) in a throwaway project whose `opencode.json`
- * points at this repository via a `file://` URL, runs the `orchestrator` agent
- * with the cheapest possible prompt and requires the literal `SMOKE-OK`. The
- * session is archived (`--archived`) and the temp project is removed, so the
- * shared session store is not polluted.
+ * points at this repository via a `file://` URL in `"mode": "full"` (so the
+ * `orchestrator` agent exists), runs the `orchestrator` agent with the cheapest
+ * possible prompt and requires the literal `SMOKE-OK`. The session is archived
+ * (`--archived`) and the temp project is removed, so the shared session store
+ * is not polluted.
  *
  * Exit codes: 0 = OK, 1 = FAIL, 2 = SKIP (no `opencode` binary found — an
  * explicit skip, not a success).
@@ -210,7 +211,7 @@ async function main(): Promise<number> {
   try {
     const config: Record<string, unknown> = {
       $schema: "https://opencode.ai/config.json",
-      plugins: [pathToFileURL(ROOT).href],
+      plugins: [{ package: pathToFileURL(ROOT).href, options: { mode: "full" } }],
     }
     if (model) config.model = model
     await writeFile(path.join(project, "opencode.json"), `${JSON.stringify(config, null, 2)}\n`, "utf8")

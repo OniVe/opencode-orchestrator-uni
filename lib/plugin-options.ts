@@ -14,6 +14,7 @@ import { asRecord } from "./util"
 
 /** Top-level keys the kit reads from the plugin entry options. */
 export interface PluginOptions {
+  readonly mode?: unknown
   readonly locale?: unknown
   readonly model?: unknown
   readonly agents?: unknown
@@ -28,6 +29,7 @@ export interface PluginOptions {
 
 /** Runtime list of the keys in `PluginOptions`, in documentation order. */
 export const KNOWN_PLUGIN_OPTIONS = [
+  "mode",
   "locale",
   "model",
   "agents",

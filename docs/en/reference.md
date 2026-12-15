@@ -6,7 +6,8 @@ session protocol, model and locale configuration, and precedence rules.
 
 [Back to the README](../../README.md)
 
-The kit registers on setup via `ctx.agent.transform` / `ctx.reference.transform`.
+The kit registers on setup via `ctx.agent.transform` / `ctx.reference.transform`
+(`ctx.agent.transform` only in `"full"` mode; see [Mode](#mode)).
 Both registrations, the tool transform and the event subscriptions are kept for
 the instance lifetime and disposed on plugin cleanup in reverse registration
 order; a setup that fails after a registration rolls the earlier ones back, so a
@@ -29,6 +30,51 @@ directory; OpenCode lists it as an additional local directory, so agents read
 `instruction-other-session.md`, `context-efficiency.md` and
 `session-discipline.md` — for example
 `<reference path>/process-ready-loop.md`.
+
+## Mode
+
+`options.mode` selects how much of the kit is registered: `"light"` (default)
+keeps only the process/hygiene layer for a normal host agent (`build`, `plan`,
+…) and leaves existing host agents untouched; `"full"` is explicit opt-in for
+the multi-agent audit loop (the `orchestrator` agent plus the audit subagents).
+Values are trimmed and case-insensitive; an invalid value warns and falls back
+to `"light"`.
+
+| Registration                                              | `"light"` (default)                         | `"full"` (opt-in) |
+| --------------------------------------------------------- | ------------------------------------------- | ----------------- |
+| Kit agents (`agents/<locale>/*.md`)                       | no (`ctx.agent.transform` unused)           | yes               |
+| `audit-kit` reference                                     | yes                                         | yes               |
+| `orch_uni` tools                                          | yes                                         | yes               |
+| `/agents-md`, `/spec`, `/handoff`                         | yes                                         | yes               |
+| Session hygiene (`sessionGuard`, handoff compaction, `toolOutputGuard`, `costGuard`, `auditBudget`, `sessionJournal`) | yes | yes               |
+| `model` / `agents` / `costPolicy` option overrides        | ignored (`model`/`agents` warn)             | yes               |
+| Write guard (`permission.hook("evaluate")`)               | no                                          | yes               |
+| Protocol guard (loop metric, artifact gate, events)       | no (`session_stats.protocol` null)          | yes               |
+
+Default (`"light"`) configuration:
+
+```jsonc
+{
+  "plugins": [
+    { "package": "opencode-orchestrator-uni", "options": { "mode": "light" } }
+  ]
+}
+```
+
+To register the kit agents and enable the audit loop, write guard and protocol
+guard, opt in explicitly (omitting `mode` stays `"light"`):
+
+```jsonc
+{
+  "plugins": [
+    { "package": "opencode-orchestrator-uni", "options": { "mode": "full" } }
+  ]
+}
+```
+
+In light mode `tools.orch_uni.session_stats` reports `protocol: null` and
+`limits.costPolicy` is omitted; the session guard runs without the kit cost
+policy.
 
 ## Write Guard
 
@@ -1225,7 +1271,8 @@ maxArtifactEntries: 500 }`.
 ## Models
 
 Agent definitions carry no `model`; models are configured on the plugin entry in
-`opencode.json(c)`:
+`opencode.json(c)` in `"full"` mode (the default `"light"` mode registers no kit
+agents and ignores `model`, `agents` and `costPolicy`):
 
 ```jsonc
 {
@@ -1234,6 +1281,7 @@ Agent definitions carry no `model`; models are configured on the plugin entry in
     {
       "package": "opencode-orchestrator-uni",
       "options": {
+        "mode": "full",
         // Default for every kit agent.
         "model": "deepseek/deepseek-flash",
         // Per-agent overrides (id -> string or expanded form).
@@ -1249,7 +1297,8 @@ Agent definitions carry no `model`; models are configured on the plugin entry in
 
 - `model` — default model for every kit agent; `agents.<id>` — per-agent override.
   Both accept `"provider/model[#variant]"` or `{ providerID, model, variant }`.
-- Without options, kit agents keep no model, so subagents inherit the session's model.
+- In `"full"` mode without model options, kit agents keep no model, so subagents
+  inherit the session's model; `"light"` mode registers no kit agents.
 - Invalid values are ignored with a warning (`[orchestrator.uni] …`).
 - Subagents run on their configured model; the primary `orchestrator` runs on the
   session's model, so a model set for `orchestrator` is informational for clients
@@ -1283,16 +1332,18 @@ translation of the Russian originals). The kit picks one locale in this order:
   "plugins": [
     {
       "package": "opencode-orchestrator-uni",
-      "options": { "locale": "ru", "model": "deepseek/deepseek-flash" }
+      "options": { "mode": "full", "locale": "ru", "model": "deepseek/deepseek-flash" }
     }
   ]
 }
 ```
 
 A requested locale that ships no content falls back to the default locale and is
-reported with a warning in the plugin log. Both locales register the same agents
-under the same ids — switching the locale only changes the language of the
-prompts, the process documents and the reference description.
+reported with a warning in the plugin log. In `"full"` mode both locales
+register the same agents under the same ids — switching the locale only changes
+the language of the prompts, the process documents and the reference
+description (in `"light"` mode locale controls the reference description and
+the command prompts; no kit agents are registered).
 
 ## Precedence
 

@@ -208,7 +208,7 @@ baseline, когда обе стороны их записали: расхожд
 Это V2-overlay тела запроса (host сохраняет его в `opencode debug agents --standalone`
 и подмешивает в исходящее JSON-тело; конкретный провайдер может поле игнорировать
 или отклонить — это не гарантия детерминизма). Без флагов конфиг песочницы остаётся
-прежним `{$schema, plugins}`. Если кейс-манифест поставляет свой `opencode.json`,
+`{$schema, plugins}` с entry плагина (`options.mode: "full"`). Если кейс-манифест поставляет свой `opencode.json`,
 он сохраняется как есть и overlay не применяется. `provenance.temperature` и
 `provenance.seed` (и одноимённые поля `options` в `run.json`) пишут запрошенные
 числа или `null`; исторические baseline без этих полей гейтятся как раньше
@@ -218,7 +218,7 @@ baseline, когда обе стороны их записали: расхожд
 ### Плагин под тестом
 
 Каждая песочница получает `opencode.json` вида
-`{"$schema": "https://opencode.ai/config.json", "plugins": ["<file URL>"]}`,
+`{"$schema": "https://opencode.ai/config.json", "plugins": [{"package": "<file URL>", "options": {"mode": "full"}}]}`,
 направленный на этот чекаут. Одного конфига в `cwd` недостаточно: фоновый
 сервис OpenCode держит глобальный конфиг, подмешивает опубликованный плагин
 рядом с HEAD, и в `debug agents` побеждают агенты глобального (проверено на
