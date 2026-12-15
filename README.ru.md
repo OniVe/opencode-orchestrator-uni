@@ -132,8 +132,9 @@ root-оркестратор с аудиторским циклом, read-only с
 
 Все агенты поставляются без модели; определения лежат в
 [`agents/`](https://github.com/OniVe/opencode-orchestrator-uni/tree/main/agents)
-и парсятся при setup. «Read-only» означает: `edit` запрещён и промпт запрещает
-запись; `shell` остаётся для проверок (принятый риск I-M15).
+и парсятся при setup в режиме `"full"` (режим по умолчанию `"light"` не
+регистрирует kit-агентов). «Read-only» означает: `edit` запрещён и промпт
+запрещает запись; `shell` остаётся для проверок (принятый риск I-M15).
 
 ### Инструменты
 
@@ -198,7 +199,10 @@ opencode service restart
 }
 ```
 
-Зафиксируйте протестированную версию: `opencode-orchestrator-uni@<версия>`;
+Обычная установка работает в режиме по умолчанию `"light"`; чтобы
+использовать `orchestrator` и аудиторских субагентов, задайте
+`"mode": "full"` (см. [Настройку](#настройка)). Зафиксируйте протестированную
+версию: `opencode-orchestrator-uni@<версия>`;
 опубликованные версии — в [npm][npm-url] и
 [GitHub Releases][releases-url]. Для настройки моделей используйте объектную
 форму — см. [Настройку](#настройка) и
@@ -209,8 +213,38 @@ hooks, tools и подписки один раз.
 
 ### Настройка
 
-Все опции необязательны и живут в записи плагина:
+Все опции необязательны и живут в записи плагина. Режим по умолчанию
+`"light"` — это слой процесса и гигиены; чтобы использовать агента
+`orchestrator` и аудиторских субагентов с аудиторским циклом, включите
+`"mode": "full"`:
 
+```jsonc
+{
+  "plugins": [
+    { "package": "opencode-orchestrator-uni", "options": { "mode": "full" } }
+  ]
+}
+```
+
+Запись режима по умолчанию (`"light"`) выглядит так:
+
+```jsonc
+{
+  "plugins": [
+    { "package": "opencode-orchestrator-uni", "options": { "mode": "light" } }
+  ]
+}
+```
+
+- `mode` — `"light"` (по умолчанию) или `"full"`. `"light"` — слой процесса
+  и гигиены для обычного host-агента: он оставляет
+  `sessionGuard`/handoff-компакцию/`toolOutputGuard`/`costGuard`/
+  `sessionJournal`, инструменты `orch_uni`, `/agents-md` `/spec` `/handoff` и
+  reference `audit-kit`, а kit-агентов, write guard, protocol guard и
+  переопределения `model`/`agents`/`costPolicy` пропускает. `"full"` — явный
+  opt-in для мультиагентного аудиторского цикла: он регистрирует kit-агентов
+  (`orchestrator`, аудиторских субагентов, `fix-runner`), write guard и
+  protocol guard.
 - `locale` — `"ru"` или `"en"`; полные теги вроде `"ru-RU"` принимаются.
 - `model` / `agents` — модель по умолчанию и переопределения по агентам в форме
   `"provider/model[#variant]"` или `{ providerID, model, variant }`.
@@ -267,6 +301,13 @@ hooks, tools и подписки один раз.
 
 ## Быстрый старт
 
+**Быстрый старт использует аудиторский цикл.** Задайте `"mode": "full"` в
+опциях плагина (см. [Настройку](#настройка)); без этого плагин работает в
+режиме по умолчанию `"light"`, который оставляет host-агентов (`build`,
+`plan`, …), гигиену сессии, инструменты `orch_uni`, `/agents-md` `/spec`
+`/handoff` и reference `audit-kit`, но не регистрирует kit-агентов
+(`orchestrator`, аудиторских субагентов, `fix-runner`).
+
 1. Установите плагин, перезапустите OpenCode и откройте сессию в каталоге
    проекта.
 2. Задайте `model` — или оставьте пусто, чтобы субагенты наследовали модель
@@ -318,7 +359,7 @@ npm run eval -- --cases merge-intervals --gate --allow-stale-provenance --baseli
 npm run eval -- --cases merge-intervals --model empiric=deepseek/deepseek-v4-pro --model invariant=deepseek/deepseek-v4-pro --gate --allow-stale-provenance --baseline eval/baselines/merge-v4pro-2026-12-10.json
 ```
 
-- `npm test` сканирует только `./test/` и насчитывает **1026 тестов в 33 файлах** — 1024 проходят, 2 пропущены. Голый `bun test` из корня красный по
+- `npm test` сканирует только `./test/` и насчитывает **1030 тестов в 33 файлах** — 1028 проходят, 2 пропущены. Голый `bun test` из корня красный по
   замыслу: он подхватывает и специально падающие фикстуры в `eval/cases/`, и
   черновики в `lab/`; используйте `npm test`.
 - `npm run verify:kit` прогоняет locale parity, release truth, тесты и их

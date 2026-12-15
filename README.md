@@ -129,8 +129,9 @@ the shipped entry point.
 
 All agents ship without a model; definitions live in
 [`agents/`](https://github.com/OniVe/opencode-orchestrator-uni/tree/main/agents)
-and are parsed at setup. "Read-only" means `edit` is denied and the prompt
-forbids writes; `shell` stays allowed for verification (accepted risk I-M15).
+and are parsed at setup in `"full"` mode (the default `"light"` mode registers
+no kit agents). "Read-only" means `edit` is denied and the prompt forbids
+writes; `shell` stays allowed for verification (accepted risk I-M15).
 
 ### Tools
 
@@ -194,6 +195,8 @@ Or add it to the `plugins` array in `~/.config/opencode/opencode.json(c)`:
 }
 ```
 
+A plain install runs in the default `"light"` mode; to use `orchestrator` and
+the audit subagents, set `"mode": "full"` (see [Configuration](#configuration)).
 Pin the exact version you tested (`opencode-orchestrator-uni@<version>`);
 published versions are on [npm][npm-url] and
 [GitHub Releases][releases-url]. For model options, use the object form — see
@@ -205,8 +208,37 @@ registers the hooks, tools and subscriptions once.
 
 ### Configuration
 
-All options are optional and live on the plugin entry:
+All options are optional and live on the plugin entry. The default `"light"`
+mode is the process/hygiene layer; to use the `orchestrator` agent and the
+audit subagents with the audit loop, opt in with `"mode": "full"`:
 
+```jsonc
+{
+  "plugins": [
+    { "package": "opencode-orchestrator-uni", "options": { "mode": "full" } }
+  ]
+}
+```
+
+The default (`"light"`) entry looks like this:
+
+```jsonc
+{
+  "plugins": [
+    { "package": "opencode-orchestrator-uni", "options": { "mode": "light" } }
+  ]
+}
+```
+
+- `mode` — `"light"` (default) or `"full"`. `"light"` is the process/hygiene
+  layer for a normal host agent: it keeps
+  `sessionGuard`/compaction handoff/`toolOutputGuard`/`costGuard`/
+  `sessionJournal`, the `orch_uni` tools, `/agents-md` `/spec` `/handoff` and
+  the `audit-kit` reference, and skips kit agents, the write guard, the
+  protocol guard and `model`/`agents`/`costPolicy` overrides. `"full"` is
+  explicit opt-in for the multi-agent audit loop: it registers the kit agents
+  (`orchestrator`, the audit subagents, `fix-runner`), the write guard and the
+  protocol guard.
 - `locale` — `"en"` or `"ru"`; full tags such as `"ru-RU"` are accepted.
 - `model` / `agents` — default and per-agent models in
   `"provider/model[#variant]"` or `{ providerID, model, variant }` form.
@@ -262,6 +294,13 @@ and
 
 ## Quick Start
 
+**Quick Start uses the audit loop.** Set `"mode": "full"` in the plugin options
+(see [Configuration](#configuration)); without it the plugin runs in the
+default `"light"` mode, which keeps the host agents (`build`, `plan`, …),
+session hygiene, the `orch_uni` tools, `/agents-md` `/spec` `/handoff` and the
+`audit-kit` reference, but registers no kit agents (`orchestrator`, audit
+subagents, `fix-runner`).
+
 1. Install the plugin, restart OpenCode, and open a session in the project
    directory.
 2. Set `model` — or leave it unset so subagents inherit the session model.
@@ -311,7 +350,7 @@ npm run eval -- --cases merge-intervals --gate --allow-stale-provenance --baseli
 npm run eval -- --cases merge-intervals --model empiric=deepseek/deepseek-v4-pro --model invariant=deepseek/deepseek-v4-pro --gate --allow-stale-provenance --baseline eval/baselines/merge-v4pro-2026-12-10.json
 ```
 
-- `npm test` scans only `./test/` and runs **1026 tests in 33 files** — 1024 pass
+- `npm test` scans only `./test/` and runs **1030 tests in 33 files** — 1028 pass
   and 2 skip. A bare `bun test` from the root is red by design: it also picks up
   intentionally failing fixtures under `eval/cases/` and drafts under `lab/`;
   use `npm test`.

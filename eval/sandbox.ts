@@ -72,14 +72,25 @@ export interface SandboxGeneration {
   readonly seed?: number
 }
 
+/** Plugin mode written into the sandbox plugin entry; `"full"` registers the kit agents. */
+export type SandboxPluginMode = "full" | "light"
+
+/** OpenCode V2 `plugins` config entry: package reference plus plugin options. */
+export interface SandboxPluginEntry {
+  readonly package: string
+  readonly options: { readonly mode: SandboxPluginMode }
+}
+
 /** Optional sandbox agent request overlays; `roles` names the agents that receive them. */
 export interface SandboxConfigOptions extends SandboxGeneration {
   readonly roles?: readonly string[]
+  /** Plugin mode for the sandbox config entry; defaults to `"full"`. */
+  readonly pluginMode?: SandboxPluginMode
 }
 
 export interface SandboxConfig {
   readonly $schema: string
-  readonly plugins: string[]
+  readonly plugins: SandboxPluginEntry[]
   readonly agents?: Record<string, { readonly request: { readonly body: Record<string, number> } }>
 }
 
@@ -135,14 +146,19 @@ export function resolvePluginRef(pluginPathOrSpec: string): string {
  * carried as an OpenCode V2 agent request-body overlay
  * (`agents.<role>.request.body`), which the host merges into the outbound JSON
  * request body (provider-specific; a provider may ignore or reject a field).
- * Without generation flags the body is exactly `{$schema, plugins}`.
+ * Without generation flags the body is exactly `{$schema, plugins}`, with one
+ * plugin entry `{package, options: {mode}}`.
  */
 export function sandboxConfig(
   kitRootOrSpec: string,
   pluginRef: string = resolvePluginRef(kitRootOrSpec),
   options: SandboxConfigOptions = {},
 ): SandboxConfig {
-  const base: SandboxConfig = { $schema: SANDBOX_CONFIG_SCHEMA, plugins: [pluginRef] }
+  const pluginMode = options.pluginMode ?? "full"
+  const base: SandboxConfig = {
+    $schema: SANDBOX_CONFIG_SCHEMA,
+    plugins: [{ package: pluginRef, options: { mode: pluginMode } }],
+  }
   const body = generationBody(options)
   const roles = options.roles ?? []
   if (body === undefined || roles.length === 0) return base

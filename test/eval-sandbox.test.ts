@@ -39,20 +39,23 @@ describe("eval sandbox config: plugin reference", () => {
   test("an existing path becomes a file:// URL (Windows drive letters included)", async () => {
     const dir = await tempDir()
     const config = sandboxConfig(dir)
-    expect(config.plugins).toEqual([pathToFileURL(path.resolve(dir)).href])
-    expect(config.plugins[0]!.startsWith("file://")).toBe(true)
-    expect(config.plugins[0]).not.toContain("\\")
+    const expected = pathToFileURL(path.resolve(dir)).href
+    expect(config.plugins).toEqual([{ package: expected, options: { mode: "full" } }])
+    expect(config.plugins[0]!.package.startsWith("file://")).toBe(true)
+    expect(config.plugins[0]!.package).not.toContain("\\")
   })
 
   test("a package spec is preserved verbatim", () => {
     const spec = "opencode-orchestrator-uni@0.10.0"
     expect(resolvePluginRef(spec)).toBe(spec)
-    expect(sandboxConfig(spec).plugins).toEqual([spec])
+    expect(sandboxConfig(spec).plugins).toEqual([{ package: spec, options: { mode: "full" } }])
   })
 
   test("an explicit pluginRef wins over the path lookup", () => {
     const ref = "file:///opt/kit"
-    expect(sandboxConfig("no-such-directory-anywhere", ref).plugins).toEqual([ref])
+    expect(sandboxConfig("no-such-directory-anywhere", ref).plugins).toEqual([
+      { package: ref, options: { mode: "full" } },
+    ])
   })
 
   test("the JSON body carries $schema and plugins", async () => {
@@ -82,7 +85,7 @@ describe("eval sandbox config: plugin reference", () => {
       empiric: { request: { body: { temperature: 0, seed: 42 } } },
       invariant: { request: { body: { temperature: 0, seed: 42 } } },
     })
-    expect(configured.plugins).toEqual([pathToFileURL(path.resolve(dir)).href])
+    expect(configured.plugins).toEqual([{ package: pathToFileURL(path.resolve(dir)).href, options: { mode: "full" } }])
     // No flags: the historical config contract stays byte-identical (no agents key).
     const plain = sandboxConfig(dir, undefined, { roles: ["empiric"] })
     expect("agents" in plain).toBe(false)
@@ -148,6 +151,12 @@ describe("eval sandbox config: writer", () => {
     expect(path.basename(written.path)).toBe(SANDBOX_CONFIG_FILE)
     const body = JSON.parse(await readFile(written.path, "utf8")) as Record<string, unknown>
     expect(body).toEqual(sandboxConfig(dir) as unknown as Record<string, unknown>)
+    const lightDir = await tempDir()
+    const light = await writeSandboxConfig(lightDir, lightDir, undefined, { pluginMode: "light" })
+    const lightBody = JSON.parse(await readFile(light.path, "utf8")) as Record<string, unknown>
+    expect(lightBody.plugins).toEqual([
+      { package: pathToFileURL(path.resolve(lightDir)).href, options: { mode: "light" } },
+    ])
   })
 
   test("a manifest-provided opencode.json is kept byte-for-byte", async () => {

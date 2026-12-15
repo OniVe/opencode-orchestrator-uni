@@ -44,6 +44,14 @@
  * `DEFAULT_LOCALE` (`en`). A locale that ships no content falls back with a
  * warning — first to `DEFAULT_LOCALE`, then to the flat pre-locale layout.
  *
+ * Modes: `options.mode: "light"` (default) registers only the process/hygiene
+ * layer — the `audit-kit` reference, the read-only tools, the slash commands,
+ * the event journal and the session-budget hooks — plus the locale; kit agent
+ * definitions, the write guard and the protocol guard are skipped and
+ * `options.model`/`options.agents`/`options.costPolicy` are ignored. Full mode
+ * (`options.mode: "full"`) is explicit opt-in for the kit agents, configured
+ * models, write guard and protocol guard.
+ *
  * The only runtime dependency is `gray-matter` (frontmatter parsing). OpenCode
  * installs package plugin dependencies automatically.
  */
@@ -59,6 +67,7 @@ import { warnUnknownPluginOptions } from "./lib/plugin-options"
 import { createProtocolGuard, readProtocolGuardOptions } from "./lib/protocol-guard"
 import { createSessionBudget, readSessionBudgetOptions, safeJson } from "./lib/session-budget"
 import { registerAuditTools, SessionIndex } from "./lib/tools"
+import { asRecord } from "./lib/util"
 import { createWriteGuard } from "./lib/write-guard"
 
 /** Stable plugin id: diagnostics, enable/disable selectors, storage scope. */
@@ -440,6 +449,27 @@ async function loadKitAgents(locale: Locale): Promise<KitAgent[]> {
   return agents
 }
 
+/** Plugin operating mode: `light` keeps process hygiene only; `full` registers the audit kit. */
+export type PluginMode = "full" | "light"
+
+/** Default mode: process/hygiene layer only; `"full"` is explicit opt-in for the audit loop. */
+export const DEFAULT_PLUGIN_MODE: PluginMode = "light"
+
+/**
+ * `options.mode`, case-insensitive and trimmed; absent means `"light"`, and an
+ * invalid value is reported and falls back to `"light"`.
+ */
+export function readModeOptions(options: unknown): PluginMode {
+  const raw = asRecord(options)?.mode
+  if (raw === undefined) return DEFAULT_PLUGIN_MODE
+  if (typeof raw === "string") {
+    const normalized = raw.trim().toLowerCase()
+    if (normalized === "full" || normalized === "light") return normalized
+  }
+  warn(`options.mode: expected "full"|"light", got ${safeJson(raw)}, using "${DEFAULT_PLUGIN_MODE}"`)
+  return DEFAULT_PLUGIN_MODE
+}
+
 /** `options.locale`, when present and supported; invalid values fall through to detection. */
 function readLocaleOptions(options: unknown): Locale | undefined {
   if (typeof options !== "object" || options === null) return undefined
@@ -549,16 +579,30 @@ async function setup(ctx: Plugin.Context): Promise<Plugin.Cleanup> {
 
 async function createInstance(ctx: Plugin.Context): Promise<Plugin.Cleanup> {
   warnUnknownPluginOptions(ctx.options, warn)
-  const models = readModelOptions(ctx.options)
-  const locale = readLocaleOptions(ctx.options) ?? pickLocale(localeCandidates())
-  const agents = await loadKitAgents(locale)
-  const defined = new Set(agents.map((agent) => agent.id))
-  for (const id of models.perAgent.keys()) {
-    if (!defined.has(id)) warn(`options.agents["${id}"]: unknown kit agent, override ignored`)
+  const mode = readModeOptions(ctx.options)
+  let models: ModelOptions = { perAgent: new Map() }
+  let locale: Locale
+  let agents: KitAgent[] = []
+  let overrides = new Map<string, Model.Ref>()
+  let costPolicy: CostPolicyConfig | undefined
+  if (mode === "full") {
+    models = readModelOptions(ctx.options)
+    locale = readLocaleOptions(ctx.options) ?? pickLocale(localeCandidates())
+    agents = await loadKitAgents(locale)
+    const defined = new Set(agents.map((agent) => agent.id))
+    for (const id of models.perAgent.keys()) {
+      if (!defined.has(id)) warn(`options.agents["${id}"]: unknown kit agent, override ignored`)
+    }
+    overrides = new Map([...models.perAgent].filter(([id]) => defined.has(id)))
+    costPolicy = readCostPolicyOptions(ctx.options)
+    warnCostPolicy(agents, overrides, models.defaultModel, costPolicy)
+  } else {
+    locale = readLocaleOptions(ctx.options) ?? pickLocale(localeCandidates())
+    const root = asRecord(ctx.options)
+    if (root?.model !== undefined || root?.agents !== undefined) {
+      warn(`options.mode: "light" — kit agents are not registered; options.model/options.agents are ignored`)
+    }
   }
-  const overrides = new Map([...models.perAgent].filter(([id]) => defined.has(id)))
-  const costPolicy = readCostPolicyOptions(ctx.options)
-  warnCostPolicy(agents, overrides, models.defaultModel, costPolicy)
   // `agent.transform`/`reference.transform` stay registered for the lifetime of
   // the plugin instance: their disposers must run on cleanup and on a failed
   // setup, or a half-registered plugin leaves the callbacks behind.
@@ -577,30 +621,32 @@ async function createInstance(ctx: Plugin.Context): Promise<Plugin.Cleanup> {
     }
   }
   try {
-    if (agents.length === 0) {
-      warn(`no agent definitions found for locale "${locale}" under ${AGENTS_DIRECTORY}`)
-    } else {
-      transformRegistrations.push(
-        await ctx.agent.transform((editor) => {
-          for (const agent of agents) {
-            const exists = editor.get(agent.id) !== undefined
-            const model = overrides.get(agent.id) ?? models.defaultModel
-            // Definitions provided by another source stay untouched; a configured
-            // model still applies, so the kit follows config models even when the
-            // agent is defined locally.
-            if (exists && model === undefined) continue
-            editor.update(agent.id, (target) => {
-              if (!exists) {
-                if (agent.description !== undefined) target.description = agent.description
-                target.mode = agent.mode
-                if (agent.system) target.system = agent.system
-                for (const rule of agent.permissions) target.permissions.push(rule)
-              }
-              if (model !== undefined) target.model = model
-            })
-          }
-        }),
-      )
+    if (mode === "full") {
+      if (agents.length === 0) {
+        warn(`no agent definitions found for locale "${locale}" under ${AGENTS_DIRECTORY}`)
+      } else {
+        transformRegistrations.push(
+          await ctx.agent.transform((editor) => {
+            for (const agent of agents) {
+              const exists = editor.get(agent.id) !== undefined
+              const model = overrides.get(agent.id) ?? models.defaultModel
+              // Definitions provided by another source stay untouched; a configured
+              // model still applies, so the kit follows config models even when the
+              // agent is defined locally.
+              if (exists && model === undefined) continue
+              editor.update(agent.id, (target) => {
+                if (!exists) {
+                  if (agent.description !== undefined) target.description = agent.description
+                  target.mode = agent.mode
+                  if (agent.system) target.system = agent.system
+                  for (const rule of agent.permissions) target.permissions.push(rule)
+                }
+                if (model !== undefined) target.model = model
+              })
+            }
+          }),
+        )
+      }
     }
 
     // `description` is part of the runtime schema (`Reference.LocalSource`) and is
@@ -641,19 +687,29 @@ async function createInstance(ctx: Plugin.Context): Promise<Plugin.Cleanup> {
   // keeps the loop metric and queues the missing-cycle / missing-artifact
   // warning for the root's next context. It never throws and stays a no-op on a
   // host without the event stream — a missing API is reported, never fatal.
-  const protocolGuard = await createProtocolGuard(ctx, readProtocolGuardOptions(ctx.options, warn), locale, warn, {
+  // In light mode it stays disabled: no context hook, no event subscription,
+  // and `session_stats.protocol` reports null.
+  const protocolGuardConfig =
+    mode === "light"
+      ? { ...readProtocolGuardOptions(ctx.options, warn), enabled: false }
+      : readProtocolGuardOptions(ctx.options, warn)
+  const protocolGuard = await createProtocolGuard(ctx, protocolGuardConfig, locale, warn, {
     journal,
   })
   // The path-root write guard enforces the orchestrator's artifact-only edit
   // contract beyond what flat `permissions` can express (see `lib/write-guard.ts`).
   // It registers on the host's permission hook and stays a no-op on a host without
   // that API — a missing hook is reported, never fatal. Its observer feeds the
-  // protocol guard's source-write counter for every agent.
-  const writeGuard = await createWriteGuard(ctx, {
-    locationDirectory: String(ctx.location.directory),
-    warn,
-    onEvaluate: protocolGuard.recordWrite,
-  })
+  // protocol guard's source-write counter for every agent. Light mode registers
+  // no permission hook at all and uses a no-op guard.
+  const writeGuard =
+    mode === "light"
+      ? { available: false, cleanup: async () => {} }
+      : await createWriteGuard(ctx, {
+          locationDirectory: String(ctx.location.directory),
+          warn,
+          onEvaluate: protocolGuard.recordWrite,
+        })
   // One session index owns the child→parent tree. The guard uses it for slice
   // accounting (`sessionGuard.scope: "slice"`), and the audit tools reuse the
   // same instance, so the event stream has exactly one index subscription and
@@ -663,7 +719,7 @@ async function createInstance(ctx: Plugin.Context): Promise<Plugin.Cleanup> {
   await sessionIndex.ensureLoaded()
   const sessionBudget = await createSessionBudget(ctx, readSessionBudgetOptions(ctx.options, warn), locale, warn, {
     journal,
-    costPolicy,
+    costPolicy: mode === "light" ? undefined : costPolicy,
     tree: sessionIndex,
   })
   let toolsCleanup: Plugin.Cleanup

@@ -7,7 +7,8 @@
 [Назад в README](../../README.ru.md)
 
 Комплект регистрируется при setup через `ctx.agent.transform` /
-`ctx.reference.transform`. Обе регистрации, tool-transform и подписки на события
+`ctx.reference.transform` (`ctx.agent.transform` — только в режиме `"full"`, см.
+[Режим](#режим)). Обе регистрации, tool-transform и подписки на события
 хранятся на время жизни инстанса и депозятся при cleanup в обратном порядке;
 setup, упавший после регистрации, откатывает более ранние, так что
 полу-зарегистрированный плагин не оставляет слушателей и callback'ов. Cleanup
@@ -28,6 +29,51 @@ Setup — **singleton на каталог локации и id плагина**:
 разрешивший обе, получает один runtime-инстанс. Ключ — каталог локации, поэтому
 действуют опции **первого** setup; перезагрузка конфига, которая должна применить
 новые опции, обязана сначала освободить (cleanup) старый инстанс.
+
+## Режим
+
+`options.mode` выбирает, какая часть комплекта регистрируется: `"light"` (по
+умолчанию) оставляет только слой процесса и гигиены для обычного host-агента
+(`build`, `plan`, …) и не трогает существующих host-агентов; `"full"` — явный
+opt-in для мультиагентного аудиторского цикла (агент `orchestrator` плюс
+аудиторские субагенты). Значения обрезаются по пробелам и регистронезависимы;
+неверное значение даёт warning и откатывается к `"light"`.
+
+| Регистрация                                               | `"light"` (по умолчанию)                    | `"full"` (opt-in) |
+| --------------------------------------------------------- | ------------------------------------------- | ----------------- |
+| Kit-агенты (`agents/<locale>/*.md`)                       | нет (`ctx.agent.transform` не вызывается)   | да                |
+| Reference `audit-kit`                                     | да                                          | да                |
+| Инструменты `orch_uni`                                    | да                                          | да                |
+| `/agents-md`, `/spec`, `/handoff`                         | да                                          | да                |
+| Гигиена сессии (`sessionGuard`, handoff-компакция, `toolOutputGuard`, `costGuard`, `auditBudget`, `sessionJournal`) | да | да             |
+| Переопределения `model` / `agents` / `costPolicy`         | игнорируются (`model`/`agents` — warning)   | да                |
+| Write guard (`permission.hook("evaluate")`)               | нет                                         | да                |
+| Protocol guard (метрика цикла, артефактный гейт, события) | нет (`session_stats.protocol` — null)       | да                |
+
+Конфигурация по умолчанию (`"light"`):
+
+```jsonc
+{
+  "plugins": [
+    { "package": "opencode-orchestrator-uni", "options": { "mode": "light" } }
+  ]
+}
+```
+
+Чтобы зарегистрировать kit-агентов и включить аудиторский цикл, write guard и
+protocol guard, включите режим явно (если `mode` не задан, остаётся `"light"`):
+
+```jsonc
+{
+  "plugins": [
+    { "package": "opencode-orchestrator-uni", "options": { "mode": "full" } }
+  ]
+}
+```
+
+В light-режиме `tools.orch_uni.session_stats` возвращает `protocol: null`, а
+`limits.costPolicy` отсутствует; session guard работает без kit-политики
+стоимости.
 
 ## Защита записи
 
@@ -1216,7 +1262,8 @@ requirePair: true, artifactWarnings: true, maxArtifactEntries: 500 }`.
 ## Модели
 
 Определения агентов не несут `model`; модели настраиваются у записи плагина в
-`opencode.json(c)`:
+`opencode.json(c)` в режиме `"full"` (режим по умолчанию `"light"` не
+регистрирует kit-агентов и игнорирует `model`, `agents` и `costPolicy`):
 
 ```jsonc
 {
@@ -1225,6 +1272,7 @@ requirePair: true, artifactWarnings: true, maxArtifactEntries: 500 }`.
     {
       "package": "opencode-orchestrator-uni",
       "options": {
+        "mode": "full",
         // Модель по умолчанию для всех агентов комплекта.
         "model": "deepseek/deepseek-flash",
         // Переопределения по агентам (id -> строка или развёрнутая форма).
@@ -1241,8 +1289,9 @@ requirePair: true, artifactWarnings: true, maxArtifactEntries: 500 }`.
 - `model` — модель по умолчанию для всех агентов комплекта; `agents.<id>` —
   переопределение по агенту. Оба принимают `"provider/model[#variant]"` или
   `{ providerID, model, variant }`.
-- Без опций агенты комплекта остаются без модели — субагенты наследуют модель
-  сессии.
+- В режиме `"full"` без опций модели агенты комплекта остаются без модели —
+  субагенты наследуют модель сессии; режим `"light"` kit-агентов не
+  регистрирует.
 - Неверные значения игнорируются с предупреждением (`[orchestrator.uni] …`).
 - Субагенты работают на своей настроенной модели; основной `orchestrator` — на
   модели сессии, поэтому модель, заданная для `orchestrator`, — информационная
@@ -1276,16 +1325,18 @@ requirePair: true, artifactWarnings: true, maxArtifactEntries: 500 }`.
   "plugins": [
     {
       "package": "opencode-orchestrator-uni",
-      "options": { "locale": "ru", "model": "deepseek/deepseek-flash" }
+      "options": { "mode": "full", "locale": "ru", "model": "deepseek/deepseek-flash" }
     }
   ]
 }
 ```
 
 Если для запрошенной локали контент не поставлен, происходит откат к дефолтной
-локали с предупреждением в логе плагина. Обе локали регистрируют одних и тех же
-агентов под одними и теми же id — переключение локали меняет только язык
-промптов, процессных документов и описания reference.
+локали с предупреждением в логе плагина. В режиме `"full"` обе локали
+регистрируют одних и тех же агентов под одними и теми же id — переключение
+локали меняет только язык промптов, процессных документов и описания reference
+(в режиме `"light"` локаль управляет описанием reference и промптами команд;
+kit-агенты не регистрируются).
 
 ## Приоритет
 
