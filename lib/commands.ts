@@ -1,36 +1,118 @@
 /**
- * Slash commands of the kit: `/agents-md`, `/spec` and `/handoff`.
+ * Slash commands of the kit: `/agents-md`, `/spec`, `/handoff` and `/uni`.
  *
- * Commands are prompts, not writers: `execute` injects a short workflow prompt
- * into the current session, and the orchestrator runs it with the usual
+ * The first three are prompts, not writers: `execute` injects a short workflow
+ * prompt into the current session, and the orchestrator runs it with the usual
  * evidence/approval rules. The detailed templates and checklists live in
  * `docs/<locale>/context-efficiency.md` and `docs/<locale>/session-discipline.md`.
+ * `/uni` is a runtime switch of the plugin mode (`light`/`team`/`full`/`reset`)
+ * backed by the same controller the Desktop UI reaches through the mode RPC.
  */
 import type { Plugin } from "@opencode/plugin"
 import { boundedWait, DEFAULT_BOUNDED_WAIT_MS, isTimeoutError } from "./bounded"
 import type { EventJournal } from "./event-journal"
+import { type ModeState, type PluginMode, parsePluginMode } from "./plugin-mode"
 
 type CommandLocale = "ru" | "en"
 
 /** Arguments typed after the slash command, without a duplicated command token. */
 function commandArgs(text: string): string {
-  return text.replace(/^\s*\/(?:agents-md|spec|handoff)\b/i, "").trim()
+  return text.replace(/^\s*\/(?:agents-md|spec|handoff|uni)\b/i, "").trim()
+}
+
+/** Controller surface `/uni` needs from the plugin mode controller. */
+export interface CommandModeController {
+  state(): ModeState
+  setMode(mode: PluginMode): Promise<ModeState>
+  resetMode(): Promise<ModeState>
 }
 
 const DESCRIPTIONS: Record<
   CommandLocale,
-  { readonly agentsMd: string; readonly spec: string; readonly handoff: string }
+  { readonly agentsMd: string; readonly spec: string; readonly handoff: string; readonly uni: string }
 > = {
   ru: {
     agentsMd: "Создать или проверить AGENTS.md по шаблону context-efficiency.md.",
     spec: "Создать или проверить SPEC.md по шаблону context-efficiency.md.",
     handoff: "Сформировать handoff среза по шаблону session-discipline.md.",
+    uni: "Показать или переключить режим плагина: light | team | full | reset.",
   },
   en: {
     agentsMd: "Create or audit AGENTS.md using the context-efficiency.md template.",
     spec: "Create or audit SPEC.md using the context-efficiency.md template.",
     handoff: "Write the slice handoff using the session-discipline.md template.",
+    uni: "Show or switch the plugin mode: light | team | full | reset.",
   },
+}
+
+function modeSourceLabel(locale: CommandLocale, state: ModeState): string {
+  if (state.source === "stored") return locale === "ru" ? "выбрано /uni" : "selected by /uni"
+  return locale === "ru" ? `из options.mode` : "from options.mode"
+}
+
+function uniStatusText(locale: CommandLocale, state: ModeState): string {
+  if (locale === "ru") {
+    return (
+      `Режим orchestrator.uni: ${state.mode} (${modeSourceLabel(locale, state)}; ` +
+      `options.mode: ${state.configuredMode}). Доступно: /uni light | team | full | reset.`
+    )
+  }
+  return (
+    `orchestrator.uni mode: ${state.mode} (${modeSourceLabel(locale, state)}; ` +
+    `options.mode: ${state.configuredMode}). Use /uni light | team | full | reset.`
+  )
+}
+
+function uniSwitchText(locale: CommandLocale, state: ModeState, previous: PluginMode): string {
+  if (state.mode === previous) {
+    return locale === "ru"
+      ? `Режим orchestrator.uni уже "${state.mode}".`
+      : `orchestrator.uni mode is already "${state.mode}".`
+  }
+  return locale === "ru"
+    ? `Режим orchestrator.uni переключён: ${previous} → ${state.mode}. Новый набор инструментов и агентов применяется со следующего запроса.`
+    : `orchestrator.uni mode switched: ${previous} → ${state.mode}. The new tool and agent set applies from the next request.`
+}
+
+function uniResetText(locale: CommandLocale, state: ModeState, previous: PluginMode): string {
+  if (state.mode === previous) {
+    return locale === "ru"
+      ? `Выбор /uni сброшен; режим остаётся "${state.mode}" (options.mode).`
+      : `The /uni choice was cleared; the mode stays "${state.mode}" (options.mode).`
+  }
+  return locale === "ru"
+    ? `Выбор /uni сброшен: ${previous} → ${state.mode} (options.mode).`
+    : `The /uni choice was cleared: ${previous} → ${state.mode} (options.mode).`
+}
+
+function uniInvalidText(locale: CommandLocale, argument: string): string {
+  return locale === "ru"
+    ? `Неизвестный режим "${argument}". Доступно: /uni light | team | full | reset.`
+    : `Unknown mode "${argument}". Use /uni light | team | full | reset.`
+}
+
+/**
+ * Best-effort transcript notice for `/uni`: a synthetic inbox item with
+ * `resume: false` so switching the mode never wakes the model or consumes a
+ * turn. Hosts without `session.synthetic` still switch silently.
+ */
+async function notifyMode(ctx: Plugin.Context, sessionID: string, text: string, mode: PluginMode): Promise<void> {
+  const session = (ctx as { session?: { synthetic?: unknown } }).session
+  if (session === undefined || typeof session.synthetic !== "function") return
+  try {
+    await Promise.resolve(
+      (session.synthetic as (input: unknown) => Promise<unknown>).call(session, {
+        sessionID,
+        text,
+        description: `Ensemble mode: ${mode}`,
+        metadata: { source: "orchestrator.uni.mode", mode },
+        delivery: "steer",
+        resume: false,
+      }),
+    )
+  } catch {
+    // The mode switch already happened; a notice failure must not fail `/uni`.
+  }
 }
 
 function agentsMdPrompt(locale: CommandLocale, goal: string): string {
@@ -124,6 +206,8 @@ function handoffPrompt(locale: CommandLocale, goal: string): string {
 export interface KitCommandsOptions {
   /** Bound on `command.list()`; defaults to `DEFAULT_BOUNDED_WAIT_MS`. */
   readonly timeoutMs?: number
+  /** Runtime mode controller used by `/uni`; `/uni` is registered only when present. */
+  readonly modeController?: CommandModeController
 }
 
 /** Register `/agents-md`, `/spec` and `/handoff`; the cleanup disposes the transform registration. */
@@ -237,6 +321,38 @@ export async function registerKitCommands(
             throw error
           }
           await journal?.append(input.sessionID, { kind: "command", command: "handoff" })
+        },
+      })
+    }
+    if (options.modeController !== undefined && !existing.has("uni")) {
+      const modeController = options.modeController
+      editor.add({
+        name: "uni",
+        description: DESCRIPTIONS[locale].uni,
+        execute: async (input) => {
+          try {
+            const argument = commandArgs(input.prompt.text).trim().toLowerCase()
+            const previous = modeController.state().mode
+            let next: ModeState
+            let text: string
+            if (argument === "") {
+              next = modeController.state()
+              text = uniStatusText(locale, next)
+            } else if (argument === "reset") {
+              next = await modeController.resetMode()
+              text = uniResetText(locale, next, previous)
+            } else {
+              const mode = parsePluginMode(argument)
+              if (mode === undefined) throw new Error(uniInvalidText(locale, argument))
+              next = await modeController.setMode(mode)
+              text = uniSwitchText(locale, next, previous)
+            }
+            await notifyMode(ctx, input.sessionID, text, next.mode)
+          } catch (error) {
+            await journal?.append(input.sessionID, { kind: "command", command: "uni", skipped: true })
+            throw error
+          }
+          await journal?.append(input.sessionID, { kind: "command", command: "uni" })
         },
       })
     }

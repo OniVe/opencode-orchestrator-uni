@@ -47,7 +47,7 @@ light-слоя; `"full"` — явный opt-in для мультиагентно
 | Reference `audit-kit`                                     | да                                          | да                                  | да                |
 | Read-only инструменты `orch_uni`                          | да                                          | да                                  | да                |
 | Командные инструменты (десять, пространство `orch_uni`)   | нет                                         | да (командный режим off на корне)   | да (командный режим off на корне) |
-| `/agents-md`, `/spec`, `/handoff`                         | да                                          | да                                  | да                |
+| `/agents-md`, `/spec`, `/handoff`, `/uni`                 | да                                          | да                                  | да                |
 | Гигиена сессии (`sessionGuard`, handoff-компакция, `toolOutputGuard`, `costGuard`, `auditBudget`, `sessionJournal`) | да | да             | да                |
 | Переопределения `model` / `agents` / `costPolicy`         | игнорируются (`model`/`agents` — warning)   | игнорируются (`model`/`agents` — warning) | да          |
 | Write guard (`permission.hook("evaluate")`)               | нет                                         | нет                                 | да                |
@@ -83,6 +83,31 @@ protocol guard, включите режим явно (если `mode` не за�
 корневой сессии, пока её лид не вызовет
 `tools.orch_uni.team_mode({ enabled: true })`; до этого остальные командные
 инструменты отвечают `TEAM_DISABLED`.
+
+`options.mode` — настроенный режим по умолчанию. Активный режим можно
+переключать на лету без переустановки плагина и перезапуска сервера:
+
+- `/uni` показывает текущий режим; `/uni light`, `/uni team` и `/uni full`
+  сохраняют явный выбор для каталога рабочей области и заменяют слой режима, а
+  `/uni reset` удаляет выбор и возвращает `options.mode`. Неудачное
+  переключение оставляет прежний режим и сохранённый выбор. Уведомление `/uni`
+  — синтетический элемент inbox с `resume: false`, поэтому модель не будится.
+- Серверный плагин отдаёт тот же контроллер через RPC `orchestrator.uni`
+  (`getMode`, `setMode`, `resetMode`) и после каждого фактического изменения
+  публикует `rpc.orchestrator.uni.changed`. GUI-часть Desktop
+  (`./gui-experimental` → `gui/plugin.toml`, capability `server-rpc`)
+  добавляет пилюлю `Uni · <mode>` над composer'ом и строку «Режим плагина» в
+  Settings › Plugins; она читает RPC для каталога рабочей области и следит за
+  событием.
+- Приоритет: сохранённый выбор `/uni`/RPC (для нормализованного каталога
+  локации, под ключом
+  `orchestrator.uni/plugin-mode/v1/<encoded directory>`) → `options.mode` →
+  `"light"`. Переключение между `full` и другим режимом снимает и создаёт
+  заново слой режима (kit-агенты, write guard, protocol guard, командный
+  сервис, session budget с его cost policy и инструменты); журнал событий и
+  session index при этом живут. Текущий ход доигрывает со старыми
+  регистрациями, следующий запрос использует новый режим. Командный режим на
+  корне (`tools.orch_uni.team_mode`) остаётся отдельным переключателем.
 
 ## Защита записи
 
@@ -1483,12 +1508,14 @@ Markdown-файл в `~/.config/opencode/agents/` (либо `.opencode/agents/`)
   плагинов.
 - Id плагина: `orchestrator.uni`.
 - Пакет загружается напрямую из TypeScript: `exports["."]` и
-  `exports["./server"]` обе указывают на `index.ts`. Шага сборки и каталога
-  `dist/` нет (тот же приём, что в `@opencode/plugin-figma`). Оба спецификатора
+  `exports["./server"]` обе указывают на `index.ts`; `exports["./rpc"]` отдаёт
+  контракт mode RPC, а `exports["./gui-experimental"]` указывает на манифест
+  GUI-части Desktop `gui/plugin.toml`. Шага сборки и каталога `dist/` нет (тот
+  же приём, что в `@opencode/plugin-figma`). Оба серверных спецификатора
   разрешаются в один модуль; singleton setup (каталог локации + id плагина)
   делает двойную загрузку безопасной — второй вызывающий делит регистрации
   первого.
-- Поставляются только файлы из `package.json#files`: `index.ts`, `lib/`, `schemas/`,
-  `agents/`, `docs/`, `README.md`, `README.ru.md`, `LICENSE`.
+- Поставляются только файлы из `package.json#files`: `index.ts`, `lib/`,
+  `gui/`, `schemas/`, `agents/`, `docs/`, `README.md`, `README.ru.md`, `LICENSE`.
 
 <p align="right">(<a href="../../README.ru.md">назад в README</a>)</p>

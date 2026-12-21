@@ -26,7 +26,8 @@
  *   documents directly.
  * - Slash commands (`/agents-md`, `/spec`, `/handoff`) are registered through
  *   `ctx.command.transform`; their handlers inject a workflow prompt into the
- *   current session and never write files themselves.
+ *   current session and never write files themselves. `/uni` shares the mode
+ *   controller with the `orchestrator.uni` RPC and the Desktop GUI part.
  *
  * Models are configuration, not definition: the agent files carry no `model`,
  * and the plugin applies models from its `plugins` entry options —
@@ -55,6 +56,13 @@
  * the kit agents, configured models, write guard, protocol guard and the
  * evidence gate on task completion.
  *
+ * Runtime switching: `options.mode` is the configured default; `/uni`, the
+ * `orchestrator.uni` RPC (`getMode`/`setMode`/`resetMode`) and the Desktop UI
+ * persist an explicit per-location choice in plugin storage and replace the
+ * active mode layer without restarting the server. `/uni reset` clears the
+ * choice and returns to `options.mode`. The event journal and session index
+ * stay alive across switches; the next request uses the new tool/agent set.
+ *
  * The only runtime dependency is `gray-matter` (frontmatter parsing). OpenCode
  * installs package plugin dependencies automatically.
  */
@@ -66,10 +74,19 @@ import matter from "gray-matter"
 import { registerKitCommands } from "./lib/commands"
 import { EventJournal, readSessionJournalOptions } from "./lib/event-journal"
 import { DEFAULT_LOCALE, type Locale, SUPPORTED_LOCALES } from "./lib/locale"
+import { createModeController } from "./lib/mode-controller"
+import { type ModeRpcHandle, registerModeRpc } from "./lib/mode-rpc"
+import {
+  type ModeState,
+  type ModeStorage,
+  type PluginMode,
+  readModeOptions,
+  readStoredPluginMode,
+} from "./lib/plugin-mode"
 import { warnUnknownPluginOptions } from "./lib/plugin-options"
-import { createProtocolGuard, readProtocolGuardOptions } from "./lib/protocol-guard"
-import { createSessionBudget, readSessionBudgetOptions, safeJson } from "./lib/session-budget"
-import { readTeamOptions } from "./lib/team/options"
+import { createProtocolGuard, type ProtocolGuardConfig, readProtocolGuardOptions } from "./lib/protocol-guard"
+import { createSessionBudget, readSessionBudgetOptions, type SessionBudgetConfig, safeJson } from "./lib/session-budget"
+import { readTeamOptions, type TeamConfig } from "./lib/team/options"
 import { createTeamService, type TeamService } from "./lib/team/service"
 import { teamToolDefinitions } from "./lib/team/tools"
 import { registerAuditTools, SessionIndex } from "./lib/tools"
@@ -95,6 +112,13 @@ export const DOCS_DIRECTORY = fileURLToPath(new URL("./docs/", import.meta.url))
  * re-export keeps the public surface unchanged.
  */
 export { DEFAULT_LOCALE, type Locale, SUPPORTED_LOCALES } from "./lib/locale"
+
+/**
+ * Runtime mode surface: `options.mode`, `readModeOptions` and the mode type
+ * live in `lib/plugin-mode` so `/uni`, the mode RPC and the Desktop GUI can
+ * share them without importing this entry point. Re-exported unchanged.
+ */
+export { DEFAULT_PLUGIN_MODE, type PluginMode, readModeOptions } from "./lib/plugin-mode"
 
 /** `<root>/<locale>/` — where one locale's content lives. */
 export function localeDirectory(root: string, locale: Locale): string {
@@ -455,27 +479,6 @@ async function loadKitAgents(locale: Locale): Promise<KitAgent[]> {
   return agents
 }
 
-/** Plugin operating mode: `light` keeps process hygiene; `team` adds the Team core; `full` adds the audit kit. */
-export type PluginMode = "full" | "light" | "team"
-
-/** Default mode: process/hygiene layer only; `"full"` is explicit opt-in for the audit loop. */
-export const DEFAULT_PLUGIN_MODE: PluginMode = "light"
-
-/**
- * `options.mode`, case-insensitive and trimmed; absent means `"light"`, and an
- * invalid value is reported and falls back to `"light"`.
- */
-export function readModeOptions(options: unknown): PluginMode {
-  const raw = asRecord(options)?.mode
-  if (raw === undefined) return DEFAULT_PLUGIN_MODE
-  if (typeof raw === "string") {
-    const normalized = raw.trim().toLowerCase()
-    if (normalized === "full" || normalized === "light" || normalized === "team") return normalized
-  }
-  warn(`options.mode: expected "full"|"team"|"light", got ${safeJson(raw)}, using "${DEFAULT_PLUGIN_MODE}"`)
-  return DEFAULT_PLUGIN_MODE
-}
-
 /** `options.locale`, when present and supported; invalid values fall through to detection. */
 function readLocaleOptions(options: unknown): Locale | undefined {
   if (typeof options !== "object" || options === null) return undefined
@@ -583,78 +586,91 @@ async function setup(ctx: Plugin.Context): Promise<Plugin.Cleanup> {
   return instanceCleanup(key, entry)
 }
 
+/** Warn once at startup when model options are ignored in a non-full effective mode. */
+function warnIgnoredModelOptions(options: unknown, mode: PluginMode): void {
+  const root = asRecord(options)
+  if (root?.model !== undefined || root?.agents !== undefined) {
+    warn(`options.mode: "${mode}" — kit agents are not registered; options.model/options.agents are ignored`)
+  }
+}
+
 async function createInstance(ctx: Plugin.Context): Promise<Plugin.Cleanup> {
   warnUnknownPluginOptions(ctx.options, warn)
-  const mode = readModeOptions(ctx.options)
-  let models: ModelOptions = { perAgent: new Map() }
-  let locale: Locale
-  let agents: KitAgent[] = []
-  let overrides = new Map<string, Model.Ref>()
-  let costPolicy: CostPolicyConfig | undefined
-  if (mode === "full") {
-    models = readModelOptions(ctx.options)
-    locale = readLocaleOptions(ctx.options) ?? pickLocale(localeCandidates())
-    agents = await loadKitAgents(locale)
-    const defined = new Set(agents.map((agent) => agent.id))
-    for (const id of models.perAgent.keys()) {
-      if (!defined.has(id)) warn(`options.agents["${id}"]: unknown kit agent, override ignored`)
-    }
-    overrides = new Map([...models.perAgent].filter(([id]) => defined.has(id)))
-    costPolicy = readCostPolicyOptions(ctx.options)
-    warnCostPolicy(agents, overrides, models.defaultModel, costPolicy)
-  } else {
-    locale = readLocaleOptions(ctx.options) ?? pickLocale(localeCandidates())
-    const root = asRecord(ctx.options)
-    if (root?.model !== undefined || root?.agents !== undefined) {
-      warn(`options.mode: "${mode}" — kit agents are not registered; options.model/options.agents are ignored`)
-    }
+  const configuredMode = readModeOptions(ctx.options, warn)
+  const locationDirectory = String(ctx.location.directory)
+  const locale = readLocaleOptions(ctx.options) ?? pickLocale(localeCandidates())
+  const modeStorage = ctx.storage as unknown as ModeStorage
+  const storedMode = await readStoredPluginMode(modeStorage, locationDirectory, warn)
+  const initialMode = storedMode ?? configuredMode
+  const initialSource: "config" | "stored" = storedMode === undefined ? "config" : "stored"
+  if (initialMode !== "full") warnIgnoredModelOptions(ctx.options, initialMode)
+
+  interface FullAssets {
+    readonly agents: KitAgent[]
+    readonly overrides: Map<string, Model.Ref>
+    readonly defaultModel?: Model.Ref
+    readonly costPolicy: CostPolicyConfig
   }
-  // `agent.transform`/`reference.transform` stay registered for the lifetime of
-  // the plugin instance: their disposers must run on cleanup and on a failed
-  // setup, or a half-registered plugin leaves the callbacks behind.
-  const transformRegistrations: TransformRegistration[] = []
-  const disposeTransforms = async (): Promise<void> => {
-    // Reverse registration order: the last registered callback is removed first.
-    while (transformRegistrations.length > 0) {
-      const registration = transformRegistrations.pop()!
-      try {
-        await registration.dispose()
-      } catch (error) {
-        // A failing transform disposal must not stop the remaining ones or mask
-        // the error being rolled back; it is reported instead.
-        warn(`cannot dispose an agent/reference transform: ${error instanceof Error ? error.message : String(error)}`)
+  /** Model/agent/cost-policy options are parsed once, on first entering `full`. */
+  let fullAssetsPromise: Promise<FullAssets> | undefined
+  async function fullAssets(): Promise<FullAssets> {
+    fullAssetsPromise ??= (async (): Promise<FullAssets> => {
+      const models = readModelOptions(ctx.options)
+      const agents = await loadKitAgents(locale)
+      const defined = new Set(agents.map((agent) => agent.id))
+      for (const id of models.perAgent.keys()) {
+        if (!defined.has(id)) warn(`options.agents["${id}"]: unknown kit agent, override ignored`)
       }
-    }
-  }
-  try {
-    if (mode === "full") {
+      const overrides = new Map([...models.perAgent].filter(([id]) => defined.has(id)))
+      const costPolicy = readCostPolicyOptions(ctx.options)
+      warnCostPolicy(agents, overrides, models.defaultModel, costPolicy)
       if (agents.length === 0) {
         warn(`no agent definitions found for locale "${locale}" under ${AGENTS_DIRECTORY}`)
-      } else {
-        transformRegistrations.push(
-          await ctx.agent.transform((editor) => {
-            for (const agent of agents) {
-              const exists = editor.get(agent.id) !== undefined
-              const model = overrides.get(agent.id) ?? models.defaultModel
-              // Definitions provided by another source stay untouched; a configured
-              // model still applies, so the kit follows config models even when the
-              // agent is defined locally.
-              if (exists && model === undefined) continue
-              editor.update(agent.id, (target) => {
-                if (!exists) {
-                  if (agent.description !== undefined) target.description = agent.description
-                  target.mode = agent.mode
-                  if (agent.system) target.system = agent.system
-                  for (const rule of agent.permissions) target.permissions.push(rule)
-                }
-                if (model !== undefined) target.model = model
-              })
-            }
-          }),
-        )
       }
-    }
+      return {
+        agents,
+        overrides,
+        ...(models.defaultModel === undefined ? {} : { defaultModel: models.defaultModel }),
+        costPolicy,
+      }
+    })()
+    return await fullAssetsPromise
+  }
 
+  // Static option sections are parsed once per plugin instance; the mode layer
+  // only re-registers behavior and never re-emits the same option warnings.
+  let protocolGuardBase: ProtocolGuardConfig | undefined
+  const protocolGuardConfig = (): ProtocolGuardConfig => {
+    protocolGuardBase ??= readProtocolGuardOptions(ctx.options, warn)
+    return protocolGuardBase
+  }
+  let sessionBudgetBase: SessionBudgetConfig | undefined
+  const sessionBudgetConfig = (): SessionBudgetConfig => {
+    sessionBudgetBase ??= readSessionBudgetOptions(ctx.options, warn)
+    return sessionBudgetBase
+  }
+  const teamConfigs = new Map<boolean, TeamConfig>()
+  const teamOptions = (requireEvidenceDefault: boolean): TeamConfig => {
+    let config = teamConfigs.get(requireEvidenceDefault)
+    if (config === undefined) {
+      config = readTeamOptions(ctx.options, warn, requireEvidenceDefault)
+      teamConfigs.set(requireEvidenceDefault, config)
+    }
+    return config
+  }
+
+  // The event journal and the session index are instance-scoped: they survive
+  // mode switches so protocol history and the session tree are not lost.
+  const journal = new EventJournal(ctx.storage, readSessionJournalOptions(ctx.options, warn), warn)
+  const sessionIndex = new SessionIndex(ctx.storage)
+  await sessionIndex.ensureLoaded()
+
+  /**
+   * The reference is mode-independent and registered once; the kit agents exist
+   * only while the active mode is `full` and are disposed with its layer.
+   */
+  let referenceRegistration: TransformRegistration | undefined
+  try {
     // `description` is part of the runtime schema (`Reference.LocalSource`) and is
     // rendered for models in session context. The promise editor's parameter type uses
     // the public client shape, which does not declare it, so the source is built as a
@@ -666,168 +682,219 @@ async function createInstance(ctx: Plugin.Context): Promise<Plugin.Cleanup> {
       path: docs.directory as Reference.LocalSource["path"],
       description: REFERENCE_DESCRIPTIONS[locale],
     }
-    transformRegistrations.push(
-      await ctx.reference.transform((editor) => {
-        if (editor.get(REFERENCE_NAME)) return
-        editor.add(REFERENCE_NAME, docsReference)
-      }),
-    )
+    referenceRegistration = await ctx.reference.transform((editor) => {
+      if (editor.get(REFERENCE_NAME)) return
+      editor.add(REFERENCE_NAME, docsReference)
+    })
   } catch (error) {
-    await disposeTransforms()
+    await journal.flush().catch(() => undefined)
     throw error
   }
 
-  // Deterministic, read-only audit tools: five core tools in `orch_uni`, the
-  // `list_tools` discovery tool and the one flat `orch_uni_validate_report`
-  // compatibility alias (see `lib/tools.ts` and README «Tools»). The session
-  // budget registers the protocol hooks (context/compaction/tool output); the
-  // tools cleanup stops the background session-index subscription; the commands
-  // cleanup disposes the command transform registration. A failure after the
-  // tools are registered must abort that subscription too — otherwise a
-  // half-registered plugin leaks an event listener for the lifetime of the server.
-  // The event journal is one instance shared by the guard (reminder/compaction),
-  // the protocol guard (loop/artifact snapshots), the commands (command facts) and
-  // the tools (validation facts + stats view).
-  const journal = new EventJournal(ctx.storage, readSessionJournalOptions(ctx.options, warn), warn)
-  // The protocol guard observes edit evaluations and root terminal events: it
-  // keeps the loop metric and queues the missing-cycle / missing-artifact
-  // warning for the root's next context. It never throws and stays a no-op on a
-  // host without the event stream — a missing API is reported, never fatal.
-  // In light mode it stays disabled: no context hook, no event subscription,
-  // and `session_stats.protocol` reports null.
-  const protocolGuardConfig =
-    mode !== "full"
-      ? { ...readProtocolGuardOptions(ctx.options, warn), enabled: false }
-      : readProtocolGuardOptions(ctx.options, warn)
-  const protocolGuard = await createProtocolGuard(ctx, protocolGuardConfig, locale, warn, {
-    journal,
-  })
-  // The path-root write guard enforces the orchestrator's artifact-only edit
-  // contract beyond what flat `permissions` can express (see `lib/write-guard.ts`).
-  // It registers on the host's permission hook and stays a no-op on a host without
-  // that API — a missing hook is reported, never fatal. Its observer feeds the
-  // protocol guard's source-write counter for every agent. Light mode registers
-  // no permission hook at all and uses a no-op guard.
-  const writeGuard =
-    mode !== "full"
-      ? { available: false, cleanup: async () => {} }
-      : await createWriteGuard(ctx, {
-          locationDirectory: String(ctx.location.directory),
-          warn,
-          onEvaluate: protocolGuard.recordWrite,
-        })
-  // One session index owns the child→parent tree. The guard uses it for slice
-  // accounting (`sessionGuard.scope: "slice"`), and the audit tools reuse the
-  // same instance, so the event stream has exactly one index subscription and
-  // `session_stats` reports the same tree the hard stop enforces. Loading is
-  // bounded by the index timeout and starts empty on a dead storage.
-  const sessionIndex = new SessionIndex(ctx.storage)
-  await sessionIndex.ensureLoaded()
-  // Team core (team/full modes): durable shared task board and peer inbox.
-  // Team mode itself is opt-in per root session (`team_mode`); the service
-  // answers TEAM_DISABLED until the lead enables it. Light mode registers no
-  // team tools or subscriptions.
-  const teamService: TeamService | undefined =
-    mode === "light"
-      ? undefined
-      : await createTeamService(ctx, {
-          sessionIndex,
-          config: readTeamOptions(ctx.options, warn, mode === "full"),
-          warn,
-        })
-  const sessionBudget = await createSessionBudget(ctx, readSessionBudgetOptions(ctx.options, warn), locale, warn, {
-    journal,
-    costPolicy: mode === "light" ? undefined : costPolicy,
-    tree: sessionIndex,
-  })
-  let toolsCleanup: Plugin.Cleanup
-  try {
-    toolsCleanup = await registerAuditTools(ctx, {
-      sessionBudget,
-      journal,
-      protocolGuard,
-      warn,
-      sessionIndex,
-      ...(teamService === undefined ? {} : { teamTools: teamToolDefinitions(teamService) }),
-    })
-  } catch (error) {
-    try {
-      // `registerAuditTools` owns the index only after a successful
-      // registration; on a failed transform it aborted the subscription but
-      // never returned a cleanup, so the creator flushes it here (bounded).
-      await sessionIndex.close()
-    } finally {
-      try {
-        await sessionBudget.cleanup()
-        await teamService?.cleanup()
-        await writeGuard.cleanup()
-        await protocolGuard.cleanup()
-      } finally {
-        await disposeTransforms()
-      }
-    }
-    throw error
-  }
-  let commandsCleanup: Plugin.Cleanup
-  try {
-    commandsCleanup = await registerKitCommands(ctx, locale, journal)
-  } catch (error) {
-    try {
-      await toolsCleanup()
-    } finally {
-      try {
-        await sessionBudget.cleanup()
-      } finally {
+  /**
+   * Register the behavior of one mode. The returned cleanup disposes the layer
+   * in reverse registration order; every step runs even when an earlier one
+   * fails, so a failed mode switch or unload cannot leak hooks/subscriptions.
+   */
+  async function activateMode(mode: PluginMode): Promise<Plugin.Cleanup> {
+    let agentRegistration: TransformRegistration | undefined
+    let protocolGuard: Awaited<ReturnType<typeof createProtocolGuard>> | undefined
+    let writeGuard: Awaited<ReturnType<typeof createWriteGuard>> | undefined
+    let teamService: TeamService | undefined
+    let sessionBudget: Awaited<ReturnType<typeof createSessionBudget>> | undefined
+    let toolsCleanup: Plugin.Cleanup | undefined
+    let cleaned = false
+
+    const cleanup = async (): Promise<void> => {
+      if (cleaned) return
+      cleaned = true
+      const step = async (what: string, run: (() => Promise<void> | void) | undefined): Promise<void> => {
+        if (run === undefined) return
         try {
-          await teamService?.cleanup()
-        } finally {
-          try {
-            await writeGuard.cleanup()
-          } finally {
-            try {
-              await protocolGuard.cleanup()
-            } finally {
-              await disposeTransforms()
-            }
-          }
+          await run()
+        } catch (error) {
+          warn(`cannot dispose ${what}: ${error instanceof Error ? error.message : String(error)}`)
         }
       }
+      await step("tool transform", toolsCleanup)
+      await step("team service", teamService === undefined ? undefined : () => teamService?.cleanup())
+      await step("session guard", sessionBudget === undefined ? undefined : () => sessionBudget?.cleanup())
+      await step("write guard", writeGuard === undefined ? undefined : () => writeGuard?.cleanup())
+      await step("protocol guard", protocolGuard === undefined ? undefined : () => protocolGuard?.cleanup())
+      await step("agent transform", agentRegistration === undefined ? undefined : () => agentRegistration?.dispose())
     }
-    throw error
-  }
-  return async () => {
-    // Reverse registration order: commands, tools, session guard, write guard,
-    // protocol guard, then the transform callbacks registered at the start of
-    // setup. Each step runs even when an earlier disposal throws.
+
     try {
-      await commandsCleanup()
-    } finally {
-      try {
-        await toolsCleanup()
-      } finally {
-        try {
-          await teamService?.cleanup()
-        } finally {
-          try {
-            await sessionBudget.cleanup()
-          } finally {
-            try {
-              await writeGuard.cleanup()
-            } finally {
-              try {
-                await protocolGuard.cleanup()
-              } finally {
-                try {
-                  await disposeTransforms()
-                } finally {
-                  await journal.flush()
-                }
+      const full = mode === "full" ? await fullAssets() : undefined
+      if (full !== undefined && full.agents.length > 0) {
+        const agents = full.agents
+        const overrides = full.overrides
+        const defaultModel = full.defaultModel
+        agentRegistration = await ctx.agent.transform((editor) => {
+          for (const agent of agents) {
+            const exists = editor.get(agent.id) !== undefined
+            const model = overrides.get(agent.id) ?? defaultModel
+            // Definitions provided by another source stay untouched; a configured
+            // model still applies, so the kit follows config models even when the
+            // agent is defined locally.
+            if (exists && model === undefined) continue
+            editor.update(agent.id, (target) => {
+              if (!exists) {
+                if (agent.description !== undefined) target.description = agent.description
+                target.mode = agent.mode
+                if (agent.system) target.system = agent.system
+                for (const rule of agent.permissions) target.permissions.push(rule)
               }
-            }
+              if (model !== undefined) target.model = model
+            })
           }
-        }
+        })
+      }
+
+      const baseProtocol = protocolGuardConfig()
+      protocolGuard = await createProtocolGuard(
+        ctx,
+        mode === "full" ? baseProtocol : { ...baseProtocol, enabled: false },
+        locale,
+        warn,
+        { journal },
+      )
+      writeGuard =
+        mode === "full"
+          ? await createWriteGuard(ctx, {
+              locationDirectory: String(ctx.location.directory),
+              warn,
+              onEvaluate: protocolGuard.recordWrite,
+            })
+          : { available: false, cleanup: async () => {} }
+      const nextTeamService: TeamService | undefined =
+        mode === "light"
+          ? undefined
+          : await createTeamService(ctx, {
+              sessionIndex,
+              config: teamOptions(mode === "full"),
+              warn,
+            })
+      teamService = nextTeamService
+      const nextSessionBudget = await createSessionBudget(ctx, sessionBudgetConfig(), locale, warn, {
+        journal,
+        ...(full === undefined ? {} : { costPolicy: full.costPolicy }),
+        tree: sessionIndex,
+      })
+      sessionBudget = nextSessionBudget
+      toolsCleanup = await registerAuditTools(ctx, {
+        sessionBudget: nextSessionBudget,
+        journal,
+        protocolGuard,
+        warn,
+        sessionIndex,
+        ...(nextTeamService === undefined ? {} : { teamTools: teamToolDefinitions(nextTeamService) }),
+      })
+      return cleanup
+    } catch (error) {
+      await cleanup()
+      throw error
+    }
+  }
+
+  const controller = createModeController({
+    directory: locationDirectory,
+    storage: modeStorage,
+    configuredMode,
+    initialMode,
+    initialSource,
+    apply: activateMode,
+    warn,
+  })
+  let rpcHandle: ModeRpcHandle | undefined
+  let commandsCleanup: Plugin.Cleanup | undefined
+  const disposeReference = async (): Promise<void> => {
+    const registration = referenceRegistration
+    referenceRegistration = undefined
+    if (registration === undefined) return
+    try {
+      await registration.dispose()
+    } catch (error) {
+      warn(`cannot dispose the reference transform: ${error instanceof Error ? error.message : String(error)}`)
+    }
+  }
+
+  try {
+    await controller.start()
+    rpcHandle = await registerModeRpc(ctx, controller, warn)
+    controller.setOnChange(async (state: ModeState) => {
+      if (rpcHandle === undefined) return
+      try {
+        await rpcHandle.emitChanged(state)
+      } catch (error) {
+        warn(`plugin mode: cannot emit the changed event (${error instanceof Error ? error.message : String(error)})`)
+      }
+    })
+    if (rpcHandle !== undefined) {
+      // Announce the initial state once the plugin instance is loaded (the
+      // Desktop window may already be open with the composer pill waiting).
+      try {
+        await rpcHandle.emitChanged(controller.state())
+      } catch (error) {
+        warn(
+          `plugin mode: cannot emit the initial mode event (${error instanceof Error ? error.message : String(error)})`,
+        )
       }
     }
+    commandsCleanup = await registerKitCommands(ctx, locale, journal, { modeController: controller })
+  } catch (error) {
+    if (commandsCleanup !== undefined) {
+      try {
+        await commandsCleanup()
+      } catch {
+        // best effort rollback; the original setup error is reported
+      }
+    }
+    if (rpcHandle !== undefined) {
+      try {
+        await rpcHandle.cleanup()
+      } catch {
+        // best effort rollback
+      }
+    }
+    try {
+      await controller.dispose()
+    } catch {
+      // controller cleanup reports its own failures
+    }
+    await disposeReference()
+    await journal.flush().catch(() => undefined)
+    throw error
+  }
+
+  let disposed = false
+  return async () => {
+    if (disposed) return
+    disposed = true
+    let firstError: unknown
+    const attempt = async (run: () => Promise<void> | void): Promise<void> => {
+      try {
+        await run()
+      } catch (error) {
+        if (firstError === undefined) firstError = error
+      }
+    }
+    // Reverse registration order: commands, mode RPC, mode layer (tools, team,
+    // session guard, write/protocol guards, agent transform), reference, journal.
+    await attempt(async () => {
+      if (commandsCleanup !== undefined) await commandsCleanup()
+    })
+    await attempt(async () => {
+      if (rpcHandle !== undefined) await rpcHandle.cleanup()
+    })
+    await attempt(async () => {
+      await controller.dispose()
+    })
+    await attempt(disposeReference)
+    await attempt(async () => {
+      await journal.flush()
+    })
+    if (firstError !== undefined) throw firstError
   }
 }
 

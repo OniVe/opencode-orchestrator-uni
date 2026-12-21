@@ -47,7 +47,7 @@ case-insensitive; an invalid value warns and falls back to `"light"`.
 | `audit-kit` reference                                     | yes                                         | yes                                 | yes               |
 | Read-only `orch_uni` tools                                | yes                                         | yes                                 | yes               |
 | Team tools (ten, `orch_uni` namespace)                    | no                                          | yes (Team mode off per root)        | yes (Team mode off per root) |
-| `/agents-md`, `/spec`, `/handoff`                         | yes                                         | yes                                 | yes               |
+| `/agents-md`, `/spec`, `/handoff`, `/uni`                 | yes                                         | yes                                 | yes               |
 | Session hygiene (`sessionGuard`, handoff compaction, `toolOutputGuard`, `costGuard`, `auditBudget`, `sessionJournal`) | yes | yes               | yes               |
 | `model` / `agents` / `costPolicy` option overrides        | ignored (`model`/`agents` warn)             | ignored (`model`/`agents` warn)     | yes               |
 | Write guard (`permission.hook("evaluate")`)               | no                                          | no                                  | yes               |
@@ -82,6 +82,29 @@ policy.
 Team mode (`"team"` or `"full"`) is still off for a concrete root session
 until its lead calls `tools.orch_uni.team_mode({ enabled: true })`; every
 other Team tool answers `TEAM_DISABLED` until then.
+
+`options.mode` is the configured default. The active mode can be switched at
+runtime without reinstalling the plugin or restarting the server:
+
+- `/uni` shows the current mode; `/uni light`, `/uni team` and `/uni full` persist
+  an explicit choice for the current workspace directory and replace the mode
+  layer, while `/uni reset` removes the choice and returns to `options.mode`. A
+  failed switch keeps the previous mode and stored choice. The `/uni` notice is
+  a synthetic inbox item with `resume: false`, so it does not wake the model.
+- The server plugin exposes the same controller through the `orchestrator.uni`
+  RPC (`getMode`, `setMode`, `resetMode`) and emits
+  `rpc.orchestrator.uni.changed` after each effective change. The Desktop GUI
+  part (`./gui-experimental` → `gui/plugin.toml`, capability `server-rpc`) adds
+  a `Uni · <mode>` composer pill and a "Plugin mode" row in Settings › Plugins;
+  it reads the RPC per workspace directory and follows the event.
+- Precedence: stored `/uni`/RPC choice (per normalized location directory, under
+  `orchestrator.uni/plugin-mode/v1/<encoded directory>`) → `options.mode` →
+  `"light"`. Switching between `full` and another mode disposes and recreates
+  the mode layer (kit agents, write guard, protocol guard, team service,
+  session budget with its cost policy and the tools); the event journal and
+  the session index stay alive. The in-flight turn finishes with the old
+  registrations and the next request uses the new mode. Team mode per root
+  (`tools.orch_uni.team_mode`) remains a separate switch.
 
 ## Write Guard
 
@@ -1480,11 +1503,13 @@ overriding the plugin-provided definitions.
   for frontmatter parsing. OpenCode installs package plugin dependencies automatically.
 - Plugin id: `orchestrator.uni`.
 - The package loads directly from TypeScript: `exports["."]` and
-  `exports["./server"]` both point at `index.ts`. There is no build step and no
-  `dist/` (same pattern as `@opencode/plugin-figma`). Both specifiers resolve to
-  the same module; the singleton setup (location directory + plugin id) makes a
+  `exports["./server"]` both point at `index.ts`; `exports["./rpc"]` exposes the
+  mode RPC contract and `exports["./gui-experimental"]` points at the Desktop
+  GUI manifest `gui/plugin.toml`. There is no build step and no `dist/` (same
+  pattern as `@opencode/plugin-figma`). Both server specifiers resolve to the
+  same module; the singleton setup (location directory + plugin id) makes a
   double load harmless — the second caller shares the first registrations.
-- Ships only the files listed in `package.json#files`: `index.ts`, `lib/`, `schemas/`,
-  `agents/`, `docs/`, `README.md`, `README.ru.md`, `LICENSE`.
+- Ships only the files listed in `package.json#files`: `index.ts`, `lib/`,
+  `gui/`, `schemas/`, `agents/`, `docs/`, `README.md`, `README.ru.md`, `LICENSE`.
 
 <p align="right">(<a href="../../README.md">back to README</a>)</p>

@@ -95,7 +95,9 @@ export type JournalLoop = "none" | "audit" | "audit+fix"
 
 const LOOPS: ReadonlySet<string> = new Set<JournalLoop>(["none", "audit", "audit+fix"])
 
-const COMMANDS: ReadonlySet<string> = new Set(["handoff", "spec", "agents-md"])
+export type JournalCommand = "handoff" | "spec" | "agents-md" | "uni"
+
+const COMMANDS: ReadonlySet<string> = new Set(["handoff", "spec", "agents-md", "uni"])
 
 /** Whitelisted event payloads (the journal adds `at` itself). */
 export type JournalEventInput =
@@ -115,7 +117,7 @@ export type JournalEventInput =
     }
   | {
       readonly kind: "command"
-      readonly command: "handoff" | "spec" | "agents-md"
+      readonly command: JournalCommand
       readonly skipped?: boolean
     }
   | {
@@ -239,7 +241,7 @@ export function sanitizeEvent(input: unknown, at: number = Date.now()): JournalE
       return {
         kind: "command",
         at: timestamp,
-        command: command as "handoff" | "spec" | "agents-md",
+        command: command as JournalCommand,
         ...(typeof skipped === "boolean" ? { skipped } : {}),
       }
     }

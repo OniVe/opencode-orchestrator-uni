@@ -27,11 +27,14 @@
   ],
   "exports": {
     ".": "./index.ts",
-    "./server": "./index.ts"
+    "./server": "./index.ts",
+    "./rpc": "./lib/mode-rpc.ts",
+    "./gui-experimental": "./gui/plugin.toml"
   },
   "files": [
     "index.ts",
     "lib",
+    "gui",
     "schemas",
     "agents",
     "docs/en",
@@ -55,6 +58,7 @@
     "smoke:team:full": "bun tools/live-team-full-smoke.ts",
     "smoke:team:lease": "bun tools/live-team-lease-smoke.ts",
     "smoke:team:interrupt": "bun tools/live-team-interrupt-smoke.ts",
+    "smoke:mode": "bun tools/live-mode-smoke.ts",
     "eval": "bun eval/run.ts",
     "eval:team": "bun eval/team-run.ts",
     "eval:selfcheck": "bun eval/selfcheck.ts",

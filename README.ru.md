@@ -165,9 +165,36 @@ DAG зависимостей, арендами и гейтом доказате�
 | `/agents-md` | Вставляет workflow аудита/черновика AGENTS.md: шаблон `context-efficiency.md`, `tools.orch_uni.context_lint`, `context-lint`, подтверждение перед записью.                              |
 | `/spec`      | Вставляет workflow SPEC.md: бриф, уточняющие вопросы, EARS/AC/трассировка, `tools.orch_uni.context_lint`, `context-lint`, подтверждение перед записью.                                 |
 | `/handoff`   | Вставляет workflow закрытия среза: факты сессии и рабочего дерева, шаблон handoff из `session-discipline.md`, запись `docs/planning/handoff-<YYYY-MM-DD>.md`.                    |
+| `/uni`       | Показывает или переключает режим плагина на лету: `/uni`, `/uni light`, `/uni team`, `/uni full`, `/uni reset`. Сохраняет выбор для каталога рабочей области и применяет новый слой инструментов/агентов со следующего запроса; уведомление синтетическое и не будит модель. |
 
 Команда — это промпт, а не писатель: она вставляет workflow в текущую сессию, а
 оркестратор дальше работает по обычным правилам evidence и подтверждения.
+Исключение — `/uni`: она переключает режим серверного плагина и общая с
+Desktop UI и RPC `orchestrator.uni` (`getMode`, `setMode`, `resetMode`,
+событие `rpc.orchestrator.uni.changed`).
+
+### Desktop UI
+
+Тот же npm-пакет поставляет GUI-часть для Desktop (`./gui-experimental` →
+`gui/plugin.toml`), поэтому одна запись в `opencode.json` устанавливает обе
+части. После включения плагина Desktop показывает:
+
+- пилюлю `Uni · <mode>` над полем ввода; её поповер переключает
+  `light` / `team` / `full`, отмечает текущий режим и предлагает
+  `Сбросить к options.mode` после явного выбора;
+- строку **Режим плагина** в Settings › Plugins с сегментированным контролом
+  `light | team | full`, кнопкой сброса и источником режима
+  (`options.mode` или явный выбор `/uni`).
+
+GUI-часть запрашивает только capability `server-rpc` и вызывает RPC
+серверного плагина для каталога рабочей области сессии; сам режим хранится в
+хранилище серверного плагина для локации, поэтому пилюля Desktop, Settings,
+`/uni` в CLI и несколько окон остаются синхронизированы. Переключение режима
+не перезапускает сервер и не переустанавливает плагин — следующий запрос
+подхватывает новый набор инструментов и агентов, а текущий ход доигрывает со
+старым. GUI-плагины Desktop экспериментальные (контракт `1.22` в OpenCode
+Desktop 2.6.6), и Desktop один раз спрашивает подтверждение включения плагина
+и его capability.
 
 ### Справочник
 
@@ -262,6 +289,9 @@ hooks, tools и подписки один раз.
   цикла: командное ядро плюс kit-агенты (`orchestrator`, аудиторские
   субагенты, `fix-runner`), write guard, protocol guard и гейт доказательств
   при завершении задачи.
+  Все три режима переключаются на лету через `/uni` или Desktop UI без
+  переустановки плагина: явный выбор хранится для каталога рабочей области и
+  перекрывает `options.mode`, пока не выполнен `/uni reset`.
 - `locale` — `"ru"` или `"en"`; полные теги вроде `"ru-RU"` принимаются.
 - `model` / `agents` — модель по умолчанию и переопределения по агентам в форме
   `"provider/model[#variant]"` или `{ providerID, model, variant }`.
@@ -387,7 +417,7 @@ npm run eval -- --cases merge-intervals --gate --allow-stale-provenance --baseli
 npm run eval -- --cases merge-intervals --model empiric=deepseek/deepseek-v4-pro --model invariant=deepseek/deepseek-v4-pro --gate --allow-stale-provenance --baseline eval/baselines/merge-v4pro-2026-12-10.json
 ```
 
-- `npm test` сканирует только `./test/` и насчитывает **1097 тестов в 39 файлах** — 1095 проходят, 2 пропущены. Голый `bun test` из корня красный по
+- `npm test` сканирует только `./test/` и насчитывает **1125 тестов в 40 файлах** — 1123 проходят, 2 пропущены. Голый `bun test` из корня красный по
   замыслу: он подхватывает и специально падающие фикстуры в `eval/cases/`, и
   черновики в `lab/`; используйте `npm test`.
 - `npm run verify:kit` прогоняет locale parity, release truth, тесты и их
@@ -422,6 +452,11 @@ npm run eval -- --cases merge-intervals --model empiric=deepseek/deepseek-v4-pro
   rc=2-пропуска, что у `smoke:live`. `npm run eval:team` — живая командная
   eval-ячейка (лид + тиммейт) со всеми пятью командными метриками и baseline
   (`eval/baselines/team-csv-split-line-2026-12-21.json`).
+- `npm run smoke:mode` поднимает `opencode serve` с плагином в `"light"` и
+  проверяет переключение режимов без перезапуска: `/uni` есть в списке команд,
+  `/uni team` и RPC `setMode full` переключают живой слой сервера (девять
+  kit-агентов появляются в `/api/agent`), а `resetMode` возвращает `light` и
+  убирает их.
 - `npm run eval -- --gate --baseline <path>` падает с rc=1 при регрессии
   относительно baseline (пороги — в
   [`eval/README.md`](https://github.com/OniVe/opencode-orchestrator-uni/blob/main/eval/README.md)).
@@ -713,6 +748,12 @@ handoff среза пишется в `docs/planning/handoff-<YYYY-MM-DD>.md`.
   `context-lint` — на `lib/context-lint/*`, `tools` — на `lib/tools/*`, каждый
   за неизменным barrel-файлом и каждый модуль меньше 700 строк; граф импортов
   `lib` ацикличен, это стережёт `test/import-graph.test.ts`.
+- **Переключение режимов на лету + Desktop UI (выполнено):** `/uni`, RPC
+  `orchestrator.uni` и пилюля/строка Settings в Desktop переключают
+  `light`/`team`/`full` без переустановки и перезапуска; выбор хранится для
+  каталога рабочей области. Проверено юнит/интеграционными тестами и
+  `tools/live-mode-smoke.ts` на реальном сервере OpenCode
+  (`light → team → full → light`).
 - **W6b — внешний oracle и multi-model eval:** независимый ключ, 5–10 реальных
   задач, 2–3 модели, повторные прогоны и provenance.
 - **W9 — benchmark и документация:** W9b выполнен (16 authored-задач, flash:

@@ -162,9 +162,35 @@ Team tools add no system-prompt text.
 | `/agents-md` | Injects the AGENTS.md audit/draft workflow: `context-efficiency.md` template, `tools.orch_uni.context_lint`, `context-lint`, approval before writing.                  |
 | `/spec`      | Injects the SPEC.md workflow: brief, clarifying questions, EARS/AC/traceability, `tools.orch_uni.context_lint`, `context-lint`, approval before writing.               |
 | `/handoff`   | Injects the slice-closing workflow: session and working-tree facts, the `session-discipline.md` handoff template, writes `docs/planning/handoff-<YYYY-MM-DD>.md`. |
+| `/uni`       | Shows or switches the plugin mode at runtime: `/uni`, `/uni light`, `/uni team`, `/uni full`, `/uni reset`. Persists the choice per workspace directory and applies the new tool/agent layer from the next request; the notice is synthetic and does not wake the model. |
 
 A command is a prompt, not a writer: it injects a workflow into the current
 session, and the orchestrator follows the usual evidence and approval rules.
+`/uni` is the exception: it switches the server plugin's mode and is shared
+with the Desktop UI and the `orchestrator.uni` RPC (`getMode`, `setMode`,
+`resetMode`, event `rpc.orchestrator.uni.changed`).
+
+### Desktop UI
+
+The same npm package ships a Desktop GUI part (`./gui-experimental` →
+`gui/plugin.toml`), so one `opencode.json` entry installs both parts. Once the
+plugin is enabled, Desktop shows:
+
+- a `Uni · <mode>` composer pill above the input; its popover switches
+  `light` / `team` / `full`, marks the current mode and offers
+  `Reset to options.mode` after an explicit choice;
+- a **Plugin mode** row in Settings › Plugins with a segmented
+  `light | team | full` control, the reset button and the mode source
+  (`options.mode` or explicit `/uni` choice).
+
+The GUI part requests only the `server-rpc` capability and calls the server
+plugin's RPC for the session's workspace directory; the mode itself lives in
+the server plugin's storage per location, so the Desktop pill, Settings, `/uni`
+in the CLI and multiple windows stay in sync. Switching modes never restarts
+the server or reinstalls the plugin — the next request picks up the new tool
+and agent set, while an in-flight turn finishes with the previous one. Desktop
+GUI plugins are experimental (contract `1.22` in OpenCode Desktop 2.6.6), and
+Desktop asks once to enable the plugin and confirm its capability.
 
 ### Reference
 
@@ -255,6 +281,9 @@ The default (`"light"`) entry looks like this:
   kit. `"full"` is explicit opt-in for the multi-agent audit loop: Team core
   plus the kit agents (`orchestrator`, the audit subagents, `fix-runner`), the
   write guard, the protocol guard and the evidence gate on task completion.
+  All three modes can be switched at runtime with `/uni` or the Desktop UI
+  without reinstalling the plugin: the explicit choice is stored per workspace
+  directory and overrides `options.mode` until `/uni reset`.
 - `locale` — `"en"` or `"ru"`; full tags such as `"ru-RU"` are accepted.
 - `model` / `agents` — default and per-agent models in
   `"provider/model[#variant]"` or `{ providerID, model, variant }` form.
@@ -376,7 +405,7 @@ npm run eval -- --cases merge-intervals --gate --allow-stale-provenance --baseli
 npm run eval -- --cases merge-intervals --model empiric=deepseek/deepseek-v4-pro --model invariant=deepseek/deepseek-v4-pro --gate --allow-stale-provenance --baseline eval/baselines/merge-v4pro-2026-12-10.json
 ```
 
-- `npm test` scans only `./test/` and runs **1097 tests in 39 files** — 1095 pass
+- `npm test` scans only `./test/` and runs **1125 tests in 40 files** — 1123 pass
   and 2 skip. A bare `bun test` from the root is red by design: it also picks up
   intentionally failing fixtures under `eval/cases/` and drafts under `lab/`;
   use `npm test`.
@@ -413,6 +442,10 @@ npm run eval -- --cases merge-intervals --model empiric=deepseek/deepseek-v4-pro
   `smoke:live`. `npm run eval:team` is the live two-person team eval cell with
   all five team metrics and its baseline
   (`eval/baselines/team-csv-split-line-2026-12-21.json`).
+- `npm run smoke:mode` boots `opencode serve` with the plugin in `"light"` and
+  verifies runtime mode switching without restart: `/uni` is listed, `/uni team`
+  and RPC `setMode full` switch the live server layer (the nine kit agents
+  appear in `/api/agent`), and `resetMode` returns to `light` and removes them.
 - `npm run eval -- --gate --baseline <path>` fails with rc=1 on a regression
   against the baseline (thresholds in
   [`eval/README.md`](https://github.com/OniVe/opencode-orchestrator-uni/blob/main/eval/README.md)).
@@ -701,6 +734,12 @@ slice handoffs are written to `docs/planning/handoff-<YYYY-MM-DD>.md`.
   `context-lint` into `lib/context-lint/*` and `tools` into `lib/tools/*`,
   each behind an unchanged barrel and every module under 700 lines; the lib
   import graph is acyclic, guarded by `test/import-graph.test.ts`.
+- **Runtime mode switch + Desktop UI (done):** `/uni`, the `orchestrator.uni`
+  mode RPC and the Desktop composer pill/Settings row switch
+  `light`/`team`/`full` without reinstalling or restarting; the choice persists
+  per workspace directory. Verified by unit/integration tests and
+  `tools/live-mode-smoke.ts` on a real OpenCode server
+  (`light → team → full → light`).
 - **W6b — external oracle and multi-model eval:** an independent key, 5–10 real
   tasks, 2–3 models, repeated runs, and provenance.
 - **W9 — benchmark and docs:** W9b is done (16 authored tasks, flash: +10.3 pp

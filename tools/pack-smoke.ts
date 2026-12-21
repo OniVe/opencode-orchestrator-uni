@@ -106,7 +106,16 @@ function checkDocsPayload(consumer: string): void {
     const reference = path.join(installed, "docs", locale, "reference.md")
     if (!existsSync(reference)) throw new Error(`tarball is missing docs/${locale}/reference.md`)
   }
+  for (const payload of [
+    path.join("gui", "plugin.toml"),
+    path.join("gui", "init.js"),
+    path.join("gui", "locales", "en.json"),
+    path.join("gui", "locales", "ru.json"),
+  ]) {
+    if (!existsSync(path.join(installed, payload))) throw new Error(`tarball is missing ${payload} (Desktop GUI part)`)
+  }
   console.log(`pack-smoke: docs payload OK (no docs/planning, docs/{${SHIPPED_LOCALES.join(",")}}/reference.md)`)
+  console.log("pack-smoke: Desktop GUI payload OK (gui/plugin.toml, gui/init.js, gui/locales)")
 }
 
 /**

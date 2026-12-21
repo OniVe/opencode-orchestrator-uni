@@ -106,20 +106,26 @@ function createHarness(
     readonly failingToolTransform?: boolean
   } = {},
   directory: string = uniqueHarnessDirectory(),
+  sharedStorage?: Map<string, unknown>,
 ) {
   const agents = new Map<string, AgentDraft>()
   const references = new Map<string, unknown>()
   const tools = new Map<string, unknown>()
   const commands = new Map<string, CommandDraft>()
   const prompts: unknown[] = []
-  const storage = new Map<string, unknown>()
+  const syntheticNotices: unknown[] = []
+  const storage = sharedStorage ?? new Map<string, unknown>()
   const sessionHooks = new Map<string, unknown[]>()
   const toolHooks = new Map<string, unknown[]>()
   const permissionHooks = new Map<string, unknown[]>()
   const subscriptionSignals: AbortSignal[] = []
   const disposalOrder: string[] = []
+  const rpcDefinitions = new Map<string, unknown>()
+  const rpcHandlers = new Map<string, Record<string, (...args: unknown[]) => Promise<unknown>>>()
+  const rpcEvents: { readonly id: string; readonly name: string; readonly data: unknown }[] = []
   let subscriptionSignal: AbortSignal | undefined
   let permissionDisposals = 0
+  let rpcDisposals = 0
   let agentTransformDisposals = 0
   let referenceTransformDisposals = 0
   let toolTransformDisposals = 0
@@ -127,37 +133,104 @@ function createHarness(
   let referenceTransformRegistrations = 0
   let toolTransformRegistrations = 0
   let commandTransformRegistrations = 0
-  const agentEditor = {
-    list: () => [...agents.values()],
-    get: (id: string) => agents.get(id),
-    default: () => {},
-    update: (id: string, fn: (draft: AgentDraft) => void) => {
-      const current: AgentDraft = agents.get(id) ?? {
-        id,
-        name: id,
-        request: { settings: {}, headers: {}, body: {} },
-        mode: "primary",
-        hidden: false,
-        permissions: [{ action: "*", resource: "*", effect: "allow" }],
-      }
-      if (!agents.has(id)) agents.set(id, current)
-      fn(current)
-      current.id = id
-    },
-    remove: (id: string) => {
-      agents.delete(id)
-    },
+
+  const hookRegistration = (hooks: Map<string, unknown[]>, name: string, callback: unknown, onDispose?: () => void) => {
+    let disposed = false
+    const list = hooks.get(name) ?? []
+    list.push(callback)
+    hooks.set(name, list)
+    return {
+      dispose: async () => {
+        if (disposed) return
+        disposed = true
+        const index = list.indexOf(callback)
+        if (index >= 0) list.splice(index, 1)
+        if (list.length === 0) hooks.delete(name)
+        onDispose?.()
+      },
+    }
   }
-  const referenceEditor = {
-    add: (name: string, source: unknown) => {
-      references.set(name, source)
-    },
-    remove: (name: string) => {
-      references.delete(name)
-    },
-    list: () => [...references.entries()],
-    get: (name: string) => references.get(name),
+
+  const agentTransform = async (callback: (editor: unknown) => void) => {
+    agentTransformRegistrations += 1
+    const before = new Map<string, AgentDraft | undefined>()
+    const editor = {
+      list: () => [...agents.values()],
+      get: (id: string) => agents.get(id),
+      default: () => {},
+      update: (id: string, fn: (draft: AgentDraft) => void) => {
+        if (!before.has(id)) before.set(id, agents.has(id) ? structuredClone(agents.get(id)!) : undefined)
+        const current: AgentDraft = agents.get(id) ?? {
+          id,
+          name: id,
+          request: { settings: {}, headers: {}, body: {} },
+          mode: "primary",
+          hidden: false,
+          permissions: [{ action: "*", resource: "*", effect: "allow" }],
+        }
+        if (!agents.has(id)) agents.set(id, current)
+        fn(current)
+        current.id = id
+      },
+      remove: (id: string) => {
+        if (!before.has(id)) before.set(id, agents.has(id) ? structuredClone(agents.get(id)!) : undefined)
+        agents.delete(id)
+      },
+    }
+    callback(editor)
+    let disposed = false
+    return {
+      dispose: async () => {
+        if (disposed) return
+        disposed = true
+        agentTransformDisposals += 1
+        disposalOrder.push("agent")
+        for (const [id, original] of [...before.entries()].reverse()) {
+          if (original === undefined) agents.delete(id)
+          else agents.set(id, original)
+        }
+      },
+    }
   }
+
+  const referenceTransform = async (callback: (editor: unknown) => void) => {
+    referenceTransformRegistrations += 1
+    const before = new Map<string, { readonly present: boolean; readonly value: unknown }>()
+    const remember = (name: string): void => {
+      if (before.has(name)) return
+      before.set(
+        name,
+        references.has(name) ? { present: true, value: references.get(name) } : { present: false, value: undefined },
+      )
+    }
+    const editor = {
+      add: (name: string, source: unknown) => {
+        remember(name)
+        references.set(name, source)
+      },
+      remove: (name: string) => {
+        remember(name)
+        references.delete(name)
+      },
+      list: () => [...references.entries()],
+      get: (name: string) => references.get(name),
+    }
+    callback(editor)
+    let disposed = false
+    return {
+      dispose: async () => {
+        if (disposed) return
+        disposed = true
+        referenceTransformDisposals += 1
+        disposalOrder.push("reference")
+        for (const [name, original] of [...before.entries()].reverse()) {
+          if (original.present) references.set(name, original.value)
+          else references.delete(name)
+        }
+      },
+    }
+  }
+
   const commandEditor = {
     add: (definition: CommandDraft) => {
       commands.set(definition.name, definition)
@@ -194,29 +267,39 @@ function createHarness(
         prompts.push(input)
         return { id: "msg_test" }
       },
-      hook: async (name: string, callback: unknown) => {
-        sessionHooks.set(name, [...(sessionHooks.get(name) ?? []), callback])
-        return { dispose: async () => {} }
+      synthetic: async (input: unknown) => {
+        syntheticNotices.push(input)
+        return { id: "msg_synthetic_test" }
       },
+      hook: async (name: string, callback: unknown) => hookRegistration(sessionHooks, name, callback),
     },
     permission: {
-      hook: async (name: string, callback: unknown) => {
-        permissionHooks.set(name, [...(permissionHooks.get(name) ?? []), callback])
-        return {
-          dispose: async () => {
-            permissionDisposals += 1
-          },
-        }
-      },
+      hook: async (name: string, callback: unknown) =>
+        hookRegistration(permissionHooks, name, callback, () => {
+          permissionDisposals += 1
+        }),
     },
     command: {
       transform: async (callback: (editor: typeof commandEditor) => void) => {
         if (faults.failingCommands) throw new Error("command transform failed")
         commandTransformRegistrations += 1
-        callback(commandEditor)
+        const added = new Map<string, CommandDraft | undefined>()
+        callback({
+          add: (definition: CommandDraft) => {
+            if (!added.has(definition.name)) added.set(definition.name, commands.get(definition.name))
+            commands.set(definition.name, definition)
+          },
+        })
+        let disposed = false
         return {
           dispose: async () => {
+            if (disposed) return
+            disposed = true
             disposalOrder.push("command")
+            for (const [name, previous] of [...added.entries()].reverse()) {
+              if (previous === undefined) commands.delete(name)
+              else commands.set(name, previous)
+            }
             if (faults.failingDispose) throw new Error("dispose failed")
           },
         }
@@ -224,18 +307,18 @@ function createHarness(
       list: async () => ({ location: { directory }, data: [...commands.values()] }),
     },
     tool: {
-      hook: async (name: string, callback: unknown) => {
-        toolHooks.set(name, [...(toolHooks.get(name) ?? []), callback])
-        return { dispose: async () => {} }
-      },
+      hook: async (name: string, callback: unknown) => hookRegistration(toolHooks, name, callback),
       transform: async (callback: (editor: unknown) => void) => {
         if (faults.failingToolTransform === true) throw new Error("tool transform failed")
         toolTransformRegistrations += 1
-        callback({
+        const added = new Map<string, unknown>()
+        const editor = {
           namespace: () => {},
           add: (tool: { name: string; options?: { namespace?: string } }) => {
             const namespace = tool.options?.namespace
-            tools.set(namespace === undefined ? tool.name : `${namespace}.${tool.name}`, tool)
+            const key = namespace === undefined ? tool.name : `${namespace}.${tool.name}`
+            added.set(key, tool)
+            tools.set(key, tool)
           },
           list: () => [...tools.values()],
           get: (id: string) => tools.get(id),
@@ -243,35 +326,46 @@ function createHarness(
           remove: (id: string) => {
             tools.delete(id)
           },
-        })
+        }
+        callback(editor)
+        let disposed = false
         return {
           dispose: async () => {
+            if (disposed) return
+            disposed = true
             toolTransformDisposals += 1
             disposalOrder.push("tool")
+            for (const key of added.keys()) tools.delete(key)
           },
         }
       },
     },
     agent: {
-      transform: async (callback: (editor: typeof agentEditor) => void) => {
-        agentTransformRegistrations += 1
-        callback(agentEditor)
-        return {
-          dispose: async () => {
-            agentTransformDisposals += 1
-            disposalOrder.push("agent")
-          },
-        }
-      },
+      transform: agentTransform,
     },
     reference: {
-      transform: async (callback: (editor: typeof referenceEditor) => void) => {
-        referenceTransformRegistrations += 1
-        callback(referenceEditor)
+      transform: referenceTransform,
+    },
+    rpc: {
+      register: async (
+        definition: { readonly id: string },
+        handlers: Record<string, (...args: unknown[]) => Promise<unknown>>,
+      ) => {
+        rpcDefinitions.set(definition.id, definition)
+        rpcHandlers.set(definition.id, handlers)
+        let disposed = false
         return {
           dispose: async () => {
-            referenceTransformDisposals += 1
-            disposalOrder.push("reference")
+            if (disposed) return
+            disposed = true
+            rpcDisposals += 1
+            rpcDefinitions.delete(definition.id)
+            if (rpcHandlers.get(definition.id) === handlers) rpcHandlers.delete(definition.id)
+          },
+          events: {
+            emit: async (name: string, data: unknown) => {
+              rpcEvents.push({ id: definition.id, name, data })
+            },
           },
         }
       },
@@ -284,16 +378,26 @@ function createHarness(
     tools,
     commands,
     prompts,
+    syntheticNotices,
     sessionHooks,
     toolHooks,
     permissionHooks,
     subscriptionSignals,
+    rpcDefinitions,
+    rpcHandlers,
+    rpcEvents,
     storage,
     get aborted() {
       return subscriptionSignal?.aborted ?? false
     },
+    get activeSubscriptions() {
+      return subscriptionSignals.filter((signal) => !signal.aborted).length
+    },
     get permissionDisposals() {
       return permissionDisposals
+    },
+    get rpcDisposals() {
+      return rpcDisposals
     },
     get agentTransformDisposals() {
       return agentTransformDisposals
@@ -342,7 +446,8 @@ async function runSetup(
   } finally {
     console.warn = original
   }
-  return { ...harness, warnings }
+  // Keep the harness getters live when callers inspect state after setup.
+  return Object.assign(harness, { warnings })
 }
 
 /** Effective permission effect: the last matching rule wins. */
@@ -566,7 +671,7 @@ describe("opencode-orchestrator-uni", () => {
       expect(references.has(REFERENCE_NAME)).toBe(true)
       expect(registrations.tool).toBe(1)
       expect(tools.has("orch_uni.session_stats")).toBe(true)
-      expect([...commands.keys()].sort()).toEqual(["agents-md", "handoff", "spec"])
+      expect([...commands.keys()].sort()).toEqual(["agents-md", "handoff", "spec", "uni"])
       expect(registrations.permissionHooks).toBe(0)
       expect(registrations.sessionHooks).toBeGreaterThan(0)
       expect(registrations.toolHooks).toBeGreaterThan(0)
@@ -595,7 +700,7 @@ describe("opencode-orchestrator-uni", () => {
       "orch_uni.validate_report",
       "orch_uni_validate_report",
     ])
-    expect([...commands.keys()].sort()).toEqual(["agents-md", "handoff", "spec"])
+    expect([...commands.keys()].sort()).toEqual(["agents-md", "handoff", "spec", "uni"])
     expect(registrations.command).toBe(1)
     expect(registrations.permissionHooks).toBe(0)
     expect(registrations.sessionHooks).toBeGreaterThan(0)
@@ -1008,7 +1113,7 @@ describe("opencode-orchestrator-uni", () => {
   test("setup registers all slash commands", async () => {
     const { commands, warnings } = await runSetup({ locale: "ru" })
     expect(warnings).toEqual([])
-    expect([...commands.keys()].sort()).toEqual(["agents-md", "handoff", "spec"])
+    expect([...commands.keys()].sort()).toEqual(["agents-md", "handoff", "spec", "uni"])
     expect(commands.get("agents-md")?.description).toContain("AGENTS.md")
   })
 
@@ -1182,7 +1287,7 @@ describe("opencode-orchestrator-uni", () => {
     expect(harness.toolTransformDisposals).toBe(1)
     expect(harness.agentTransformDisposals).toBe(1)
     expect(harness.referenceTransformDisposals).toBe(1)
-    expect(harness.disposalOrder).toEqual(["command", "tool", "reference", "agent"])
+    expect(harness.disposalOrder).toEqual(["command", "tool", "agent", "reference"])
     // A repeated cleanup is idempotent and does not dispose a transform twice.
     await cleanup()
     expect(harness.toolTransformDisposals).toBe(1)
@@ -1354,5 +1459,256 @@ describe("team mode: the Team core inside the plugin", () => {
     const warned = await runSetup({ mode: "team", team: { maxTasks: 0 } })
     expect(warned.warnings.some((line) => line.includes("options.team.maxTasks:"))).toBe(true)
     expect(warned.tools.has("orch_uni.team_mode")).toBe(true)
+  })
+})
+
+describe("runtime mode switching (/uni, RPC, persistence, Desktop bridge)", () => {
+  const CORE_TOOL_IDS = [
+    "orch_uni.context_lint",
+    "orch_uni.list_tools",
+    "orch_uni.session_stats",
+    "orch_uni.sessions",
+    "orch_uni.snapshot",
+    "orch_uni.validate_report",
+    "orch_uni_validate_report",
+  ]
+  const TEAM_TOOL_IDS = TEAM_TOOL_NAMES.map((name) => `orch_uni.${name}`)
+  type RpcError = { readonly type?: string; readonly message?: string; readonly data?: { message?: string } }
+  const rpcContext = {
+    signal: new AbortController().signal,
+    error: (type: string, message: string, data?: unknown) => ({ type, message, data }),
+  }
+  const callRpc = async (harness: ReturnType<typeof createHarness>, method: string, input: unknown = {}) => {
+    const handlers = harness.rpcHandlers.get("orchestrator.uni")
+    if (handlers === undefined) throw new Error("mode RPC handlers are not registered")
+    const handler = handlers[method]
+    if (handler === undefined) throw new Error(`missing RPC method ${method}`)
+    return (await handler(input, rpcContext)) as Record<string, unknown>
+  }
+  const executeUni = async (
+    harness: ReturnType<typeof createHarness>,
+    text: string,
+    sessionID = "ses_mode",
+  ): Promise<void> => {
+    const command = harness.commands.get("uni")
+    if (command === undefined) throw new Error("/uni is not registered")
+    await command.execute({ sessionID, prompt: { text }, delivery: "queue" })
+  }
+  const activeSubscriptions = (harness: ReturnType<typeof createHarness>): number =>
+    harness.subscriptionSignals.filter((signal) => !signal.aborted).length
+
+  test("/uni switches light -> team -> full -> light with clean layer disposal and a silent notice", async () => {
+    const harness = await runSetup({ mode: "light", locale: "en" })
+    expect([...harness.tools.keys()].sort()).toEqual([...CORE_TOOL_IDS].sort())
+    expect(harness.agents.size).toBe(0)
+    expect(harness.registrations.permissionHooks).toBe(0)
+    expect(activeSubscriptions(harness)).toBe(2)
+    const lightHooks = harness.registrations.sessionHooks
+
+    await executeUni(harness, "/uni team")
+    expect([...harness.tools.keys()].sort()).toEqual([...CORE_TOOL_IDS, ...TEAM_TOOL_IDS].sort())
+    expect(harness.agents.size).toBe(0)
+    expect(harness.registrations.permissionHooks).toBe(0)
+    expect(activeSubscriptions(harness)).toBe(3)
+    expect(harness.registrations.sessionHooks).toBe(lightHooks)
+    expect(harness.syntheticNotices).toHaveLength(1)
+    expect(harness.syntheticNotices[0]).toMatchObject({
+      sessionID: "ses_mode",
+      description: "Ensemble mode: team",
+      resume: false,
+      metadata: { source: "orchestrator.uni.mode", mode: "team" },
+    })
+    expect(String((harness.syntheticNotices[0] as { text?: string }).text)).toContain("light → team")
+    // The notice is an inbox remark, not a model turn.
+    expect(harness.prompts).toEqual([])
+
+    await executeUni(harness, "/uni full")
+    expect([...harness.tools.keys()].sort()).toEqual([...CORE_TOOL_IDS, ...TEAM_TOOL_IDS].sort())
+    expect(harness.agents.size).toBe(9)
+    expect(harness.registrations.agent).toBe(1)
+    expect(harness.registrations.permissionHooks).toBeGreaterThan(0)
+    expect(activeSubscriptions(harness)).toBe(4)
+
+    await executeUni(harness, "/uni light")
+    expect([...harness.tools.keys()].sort()).toEqual([...CORE_TOOL_IDS].sort())
+    expect(harness.agents.size).toBe(0)
+    expect(harness.agentTransformDisposals).toBe(1)
+    expect(harness.registrations.permissionHooks).toBe(0)
+    expect(harness.permissionDisposals).toBe(1)
+    expect(activeSubscriptions(harness)).toBe(2)
+    expect(harness.registrations.sessionHooks).toBe(lightHooks)
+  })
+
+  test("/uni with no argument reports status; invalid arguments reject and change nothing", async () => {
+    const harness = await runSetup({ mode: "light", locale: "en" })
+    await executeUni(harness, "/uni")
+    expect(harness.syntheticNotices).toHaveLength(1)
+    expect(String((harness.syntheticNotices[0] as { text?: string }).text)).toContain(
+      "orchestrator.uni mode: light (from options.mode; options.mode: light)",
+    )
+    expect(harness.syntheticNotices[0]).toMatchObject({ description: "Ensemble mode: light", resume: false })
+    expect([...harness.tools.keys()].sort()).toEqual([...CORE_TOOL_IDS].sort())
+
+    await expect(executeUni(harness, "/uni turbo")).rejects.toThrow('Unknown mode "turbo"')
+    expect(harness.syntheticNotices).toHaveLength(1)
+    expect([...harness.tools.keys()].sort()).toEqual([...CORE_TOOL_IDS].sort())
+    // The failed attempt is journaled as a skipped command fact.
+    const document = harness.storage.get(`${JOURNAL_KEY_PREFIX}ses_mode`) as {
+      events?: { command?: string; skipped?: boolean }[]
+    }
+    expect(document.events?.at(-1)).toMatchObject({ kind: "command", command: "uni", skipped: true })
+  })
+
+  test("/uni reset clears the stored choice and returns to options.mode", async () => {
+    const harness = await createHarness({ mode: "team", locale: "en" })
+    const cleanup = await plugin.setup(harness.ctx)
+    try {
+      await executeUni(harness, "/uni full")
+      expect(harness.agents.size).toBe(9)
+      // The key is normalized/encoded by lib/plugin-mode; at least one mode key exists and is removed by reset.
+      const modeKeys = [...harness.storage.keys()].filter((key) => key.startsWith("orchestrator.uni/plugin-mode/v1/"))
+      expect(modeKeys).toHaveLength(1)
+      await executeUni(harness, "/uni reset")
+      expect(harness.agents.size).toBe(0)
+      expect([...harness.tools.keys()].sort()).toEqual([...CORE_TOOL_IDS, ...TEAM_TOOL_IDS].sort())
+      expect([...harness.storage.keys()].filter((key) => key.startsWith("orchestrator.uni/plugin-mode/v1/"))).toEqual(
+        [],
+      )
+      expect(await callRpc(harness, "getMode")).toEqual({ mode: "team", source: "config", configuredMode: "team" })
+      expect(String((harness.syntheticNotices.at(-1) as { text?: string }).text)).toContain("full → team")
+    } finally {
+      await cleanup()
+    }
+  })
+
+  test("mode RPC exposes getMode/setMode/resetMode and emits changed events", async () => {
+    const harness = await runSetup({ mode: "light", locale: "en" })
+    expect(harness.rpcDefinitions.has("orchestrator.uni")).toBe(true)
+    expect(await callRpc(harness, "getMode")).toEqual({ mode: "light", source: "config", configuredMode: "light" })
+    expect(harness.rpcEvents).toHaveLength(1)
+    expect(harness.rpcEvents[0]).toMatchObject({
+      id: "orchestrator.uni",
+      name: "changed",
+      data: { mode: "light", source: "config", configuredMode: "light" },
+    })
+
+    expect(await callRpc(harness, "setMode", { mode: "team" })).toEqual({
+      mode: "team",
+      source: "stored",
+      configuredMode: "light",
+    })
+    expect(harness.rpcEvents).toHaveLength(2)
+    expect(harness.rpcEvents[1]).toMatchObject({
+      id: "orchestrator.uni",
+      name: "changed",
+      data: { mode: "team", source: "stored", configuredMode: "light" },
+    })
+    expect(harness.tools.has("orch_uni.team_mode")).toBe(true)
+
+    // A repeated choice keeps the stored source without emitting a duplicate event.
+    expect(await callRpc(harness, "setMode", { mode: "team" })).toEqual({
+      mode: "team",
+      source: "stored",
+      configuredMode: "light",
+    })
+    expect(harness.rpcEvents).toHaveLength(2)
+
+    expect(await callRpc(harness, "resetMode")).toEqual({
+      mode: "light",
+      source: "config",
+      configuredMode: "light",
+    })
+    expect(harness.rpcEvents).toHaveLength(3)
+    expect(harness.tools.has("orch_uni.team_mode")).toBe(false)
+  })
+
+  test("mode RPC validation and switch failures answer mode_error without changing the mode", async () => {
+    const harness = createHarness({ mode: "light", locale: "en" })
+    const handlers = () => {
+      const registered = harness.rpcHandlers.get("orchestrator.uni")
+      if (registered === undefined) throw new Error("mode RPC not registered")
+      return registered
+    }
+    const cleanup = await plugin.setup(harness.ctx)
+    try {
+      const invalid = (await handlers().setMode!({ mode: "turbo" }, rpcContext)) as RpcError
+      expect(invalid.type).toBe("mode_error")
+      expect(invalid.message).toContain("mode must be one of light, team, full")
+      expect(harness.tools.has("orch_uni.team_mode")).toBe(false)
+
+      // A failing storage write fails the RPC call closed: the mode stays unchanged.
+      const originalSet = (harness.ctx.storage as { set: (key: string, value: unknown) => Promise<void> }).set
+      ;(harness.ctx as unknown as { storage: { set: (key: string, value: unknown) => Promise<void> } }).storage.set =
+        async () => {
+          throw new Error("storage offline")
+        }
+      const failed = (await handlers().setMode!({ mode: "full" }, rpcContext)) as RpcError
+      expect(failed.type).toBe("mode_error")
+      expect(failed.message).toContain("storage offline")
+      expect(harness.agents.size).toBe(0)
+      ;(harness.ctx as unknown as { storage: { set: (key: string, value: unknown) => Promise<void> } }).storage.set =
+        originalSet
+    } finally {
+      await cleanup()
+    }
+  })
+
+  test("stored mode survives cleanup/reload; another location on the same storage stays independent", async () => {
+    const sharedStorage = new Map<string, unknown>()
+    const first = createHarness({ mode: "light", locale: "en" }, {}, undefined, sharedStorage)
+    const cleanupFirst = await plugin.setup(first.ctx)
+    await executeUni(first, "/uni full")
+    expect(first.agents.size).toBe(9)
+    await cleanupFirst()
+
+    // Reload the same location: the stored full choice wins over options.mode light.
+    const reloaded = createHarness({ mode: "light", locale: "en" }, {}, first.ctx.location.directory, sharedStorage)
+    const cleanupReloaded = await plugin.setup(reloaded.ctx)
+    try {
+      expect(reloaded.agents.size).toBe(9)
+      expect(await callRpc(reloaded, "getMode")).toEqual({
+        mode: "full",
+        source: "stored",
+        configuredMode: "light",
+      })
+    } finally {
+      await cleanupReloaded()
+    }
+
+    // Another location sharing the same storage map has its own key and keeps its config mode.
+    const other = createHarness({ mode: "light", locale: "en" }, {}, undefined, sharedStorage)
+    const cleanupOther = await plugin.setup(other.ctx)
+    try {
+      expect(other.agents.size).toBe(0)
+      expect(await callRpc(other, "getMode")).toEqual({
+        mode: "light",
+        source: "config",
+        configuredMode: "light",
+      })
+    } finally {
+      await cleanupOther()
+    }
+  })
+
+  test("a host without the RPC domain still runs /uni and warns once instead of failing setup", async () => {
+    const harness = createHarness({ mode: "light", locale: "en" })
+    delete (harness.ctx as unknown as { rpc?: unknown }).rpc
+    const warnings: string[] = []
+    const original = console.warn
+    console.warn = (...args: unknown[]) => warnings.push(args.map(String).join(" "))
+    let cleanup: (() => Promise<void> | void) | undefined
+    try {
+      cleanup = await plugin.setup(harness.ctx)
+    } finally {
+      console.warn = original
+    }
+    try {
+      expect(warnings.some((line) => line.includes("RPC API"))).toBe(true)
+      expect(harness.tools.has("orch_uni.session_stats")).toBe(true)
+      await executeUni(harness, "/uni team")
+      expect(harness.tools.has("orch_uni.team_mode")).toBe(true)
+    } finally {
+      await cleanup?.()
+    }
   })
 })
