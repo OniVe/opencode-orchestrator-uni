@@ -8,6 +8,7 @@ import type { Plugin } from "@opencode/plugin"
 import type { TeamConfig } from "../lib/team/options"
 import { createTeamService, type TeamService } from "../lib/team/service"
 import { TEAM_LEDGER_KEY_PREFIX, TEAM_METADATA_KEY, TeamError, type TeamTaskView } from "../lib/team/types"
+import { buildTeamBoard } from "../lib/team/ui-board"
 import { SESSION_INDEX_KEY, SessionIndex } from "../lib/tools"
 import { memoryStorage } from "./support/harness"
 
@@ -30,6 +31,7 @@ interface HostOptions {
   readonly failSet?: boolean
   readonly hangGet?: boolean
   readonly metadata?: Record<string, Record<string, unknown>>
+  readonly noStorage?: boolean
 }
 
 async function host(options: HostOptions = {}) {
@@ -59,7 +61,7 @@ async function host(options: HostOptions = {}) {
   const ctx = {
     location: { directory: process.cwd() },
     options: {},
-    storage: wrappedStorage,
+    ...(options.noStorage === true ? {} : { storage: wrappedStorage }),
     session: {
       get: async (input: { sessionID: string }) => {
         const info = sessions.get(input.sessionID)
@@ -89,7 +91,7 @@ async function host(options: HostOptions = {}) {
   await index.ensureLoaded()
   const service: TeamService = await createTeamService(ctx as unknown as Plugin.Context, {
     sessionIndex: index,
-    storage: wrappedStorage as unknown as Plugin.Context["storage"],
+    ...(options.noStorage === true ? {} : { storage: wrappedStorage as unknown as Plugin.Context["storage"] }),
     events: false,
     ...(options.config === undefined ? {} : { config: options.config }),
     ...(options.writerId === undefined ? {} : { writerId: options.writerId }),
@@ -99,6 +101,7 @@ async function host(options: HostOptions = {}) {
   return {
     service,
     storage,
+    storageApi: wrappedStorage,
     sessions,
     synthetic,
     interrupted,
@@ -754,5 +757,66 @@ describe("team service: coordination telemetry", () => {
       telemetry: { claimCollisions: 0, staleLeaseReclaims: 0, wakes: 0, duplicateWakes: 0, duplicateWakeRate: null },
     })
     expect((await errorOf(service.teamStats("ses_root", "nope")))?.code).toBe("TEAM_INVALID_ARGUMENT")
+  })
+})
+
+describe("team service: board snapshot", () => {
+  test("boardSnapshot uses one ledger read and keeps limit/total, counts, telemetry and members consistent", async () => {
+    const h = await host({ sessions: TREE, index: INDEX, config: { defaultEnabled: true } })
+    const { service } = h
+    await service.createTask("ses_root", { subject: "one", description: "d" })
+    await service.createTask("ses_root", { subject: "two", description: "d" })
+    await service.createTask("ses_root", { subject: "three", description: "d" })
+    await service.updateTask("ses_a", { task_id: "task-1", expected_revision: 1, action: "claim" })
+    await service.updateTask("ses_root", { task_id: "task-2", expected_revision: 1, action: "delete" })
+
+    const originalGet = h.storageApi.get
+    let gets = 0
+    h.storageApi.get = async (key: string) => {
+      gets += 1
+      return await originalGet(key)
+    }
+    gets = 0
+    const full = await service.boardSnapshot("ses_a", 100)
+    expect(gets).toBe(1)
+    expect(full).toMatchObject({
+      root: "ses_root",
+      enabled: true,
+      total: 2,
+      counts: { pending: 1, in_progress: 1, completed: 0, deleted: 1 },
+      telemetry: { claimCollisions: 0, staleLeaseReclaims: 0, wakes: 0, duplicateWakes: 0, duplicateWakeRate: null },
+    })
+    expect(full.tasks.map((task) => task.id)).toEqual(["task-1", "task-3"])
+    expect(full.members.find((member) => member.sessionID === "ses_a")).toMatchObject({ current: true })
+    expect(full.members.find((member) => member.sessionID === "ses_root")).toMatchObject({
+      name: "lead",
+      current: false,
+    })
+
+    gets = 0
+    const limited = await service.boardSnapshot("ses_root", 1)
+    expect(gets).toBe(1)
+    expect(limited.tasks.map((task) => task.id)).toEqual(["task-1"])
+    expect(limited.total).toBe(2)
+
+    // Disabled Team mode: tasks/total are empty, while counts, telemetry and members stay from the snapshot.
+    await service.mode("ses_root", { enabled: false })
+    const disabled = await service.boardSnapshot("ses_a", 100)
+    expect(disabled.enabled).toBe(false)
+    expect(disabled.tasks).toEqual([])
+    expect(disabled.total).toBe(0)
+    expect(disabled.counts).toEqual({ pending: 1, in_progress: 1, completed: 0, deleted: 1 })
+    expect(disabled.telemetry).toMatchObject({ claimCollisions: 0, staleLeaseReclaims: 0 })
+    expect(disabled.members.find((member) => member.sessionID === "ses_a")).toMatchObject({ current: true })
+  })
+
+  test("a service without storage answers TEAM_UNAVAILABLE from boardSnapshot and buildTeamBoard throws", async () => {
+    const h = await host({ sessions: TREE, index: INDEX, noStorage: true })
+    expect(h.service.available).toBe(false)
+    const error = await errorOf(h.service.boardSnapshot("ses_root", 100))
+    expect(error?.code).toBe("TEAM_UNAVAILABLE")
+    await expect(buildTeamBoard(h.service, "ses_root")).rejects.toThrow(
+      "team service is unavailable: plugin storage is missing",
+    )
   })
 })

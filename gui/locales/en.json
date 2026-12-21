@@ -22,7 +22,7 @@
   "team.description": "Read-only Team task board of the current session, refreshed live from Team tool activity and mode changes.",
   "team.loading": "Loading Team tasks…",
   "team.refresh": "Refresh",
-  "team.unavailable": "Team is unavailable in this server mode (switch to /uni team or /uni full).",
+  "team.unavailable": "Team is not active in this server mode (switch to /uni team or /uni full).",
   "team.disabled": "Team mode is off for this root session. Call team_mode({ enabled: true }) from the root to enable it.",
   "team.counts": "{{pending}} pending · {{inProgress}} in progress · {{completed}} completed",
   "team.members": "Members: {{names}}",
@@ -43,5 +43,6 @@
   "team.status.deleted": "deleted",
   "error.offline": "OpenCode server is offline",
   "error.unavailable": "orchestrator.uni did not answer the mode RPC",
+  "error.teamUnavailable": "orchestrator.uni did not answer the Team RPC",
   "toast.failed": "Couldn't switch the orchestrator.uni mode"
 }

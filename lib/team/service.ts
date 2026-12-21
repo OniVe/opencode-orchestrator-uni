@@ -112,6 +112,17 @@ export interface TeamStatsReport {
   readonly telemetry: TeamTelemetry
 }
 
+/** One consistent read of the Team board: caller tree, ledger state and derived views. */
+export interface TeamBoardSnapshot {
+  readonly root: string
+  readonly enabled: boolean
+  readonly tasks: readonly TeamTaskView[]
+  readonly total: number
+  readonly counts: Readonly<Record<string, number>>
+  readonly telemetry: TeamTelemetry
+  readonly members: ReadonlyArray<TeamMember & { readonly current: boolean }>
+}
+
 export interface TeamServiceOptions {
   readonly sessionIndex: SessionIndex
   readonly config?: Partial<TeamConfig>
@@ -144,6 +155,8 @@ export interface TeamService {
   waitAgent(sessionID: string, args: unknown, signal?: AbortSignal): Promise<TeamWaitReport>
   interruptAgent(sessionID: string, args: unknown, signal?: AbortSignal): Promise<TeamInterruptReport>
   teamStats(sessionID: string, args: unknown, signal?: AbortSignal): Promise<TeamStatsReport>
+  /** Consistent read-only board snapshot for the Desktop `getTeam` RPC. */
+  boardSnapshot(sessionID: string, limit: number, signal?: AbortSignal): Promise<TeamBoardSnapshot>
   /** Feed one host event (used by the live subscription and tests). */
   handleEvent(event: unknown): Promise<void>
   cleanup(): Promise<void>
@@ -274,6 +287,7 @@ export async function createTeamService(ctx: Plugin.Context, options: TeamServic
       waitAgent: async () => unavailable(),
       interruptAgent: async () => unavailable(),
       teamStats: async () => unavailable(),
+      boardSnapshot: async () => unavailable(),
       handleEvent: async () => {},
       cleanup: async () => {},
     }
@@ -891,6 +905,33 @@ export async function createTeamService(ctx: Plugin.Context, options: TeamServic
     return { root: rootId, enabled: isEnabled(state), tasks, telemetry: deriveTeamTelemetry(state) }
   }
 
+  /**
+   * Read-only board snapshot: one caller/member resolution and one ledger read,
+   * so mode, tasks, counts, telemetry and members all derive from the same
+   * state. When Team mode is off for the root, tasks and total stay empty while
+   * counts, telemetry and members still reflect the snapshot.
+   */
+  const boardSnapshot = async (sessionID: string, limit: number, signal?: AbortSignal): Promise<TeamBoardSnapshot> => {
+    const { rootId, members } = await callerOf(sessionID)
+    const state = await ledger.read(rootId, signal)
+    const enabled = isEnabled(state)
+    const counts: Record<string, number> = { pending: 0, in_progress: 0, completed: 0, deleted: 0 }
+    for (const task of state.tasks) counts[task.status] = (counts[task.status] ?? 0) + 1
+    const nonDeleted = state.tasks.filter((task) => task.status !== "deleted")
+    const at = now()
+    const max = Number.isFinite(limit) && limit > 0 ? Math.floor(limit) : 0
+    const tasks = enabled ? nonDeleted.slice(0, max).map((task) => projectTaskView(state, task, at)) : []
+    return {
+      root: rootId,
+      enabled,
+      tasks,
+      total: enabled ? nonDeleted.length : 0,
+      counts,
+      telemetry: deriveTeamTelemetry(state),
+      members: members.map((member) => ({ ...member, current: member.sessionID === sessionID })),
+    }
+  }
+
   /** Renew leases of in-progress tasks owned by `sessionID` when less than half the lease remains. */
   const handleActivity = async (sessionID: string): Promise<void> => {
     const rootId = await rootOf(sessionID)
@@ -1040,6 +1081,7 @@ export async function createTeamService(ctx: Plugin.Context, options: TeamServic
     waitAgent,
     interruptAgent,
     teamStats,
+    boardSnapshot,
     handleEvent,
     cleanup,
   }

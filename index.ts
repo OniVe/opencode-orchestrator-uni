@@ -69,6 +69,7 @@ import path from "node:path"
 import { fileURLToPath } from "node:url"
 import type { Agent, Model, Plugin, Reference } from "@opencode/plugin"
 import matter from "gray-matter"
+import { boundedWait, DEFAULT_BOUNDED_WAIT_MS, isTimeoutError } from "./lib/bounded"
 import { registerKitCommands } from "./lib/commands"
 import { EventJournal, readSessionJournalOptions } from "./lib/event-journal"
 import { DEFAULT_LOCALE, type Locale, SUPPORTED_LOCALES } from "./lib/locale"
@@ -712,10 +713,23 @@ async function createInstance(ctx: Plugin.Context): Promise<Plugin.Cleanup> {
   let rpcHandle: ModeRpcHandle | undefined
   let activeTeamService: TeamService | undefined
 
+  /** Team tools whose successful call mutates the ledger and changes the board. */
+  const MUTATING_TEAM_TOOLS = new Set(["team_task_create", "team_task_update", "send_message", "wait_agent"])
+
+  /** `true` when this Team tool call changes the ledger (reads and failure ignored). */
+  function mutatesTeamBoard(name: string, input: unknown): boolean {
+    if (MUTATING_TEAM_TOOLS.has(name)) return true
+    if (name !== "team_mode") return false
+    if (typeof input !== "object" || input === null || Array.isArray(input)) return false
+    return "enabled" in input && (input as { readonly enabled?: unknown }).enabled !== undefined
+  }
+
   /**
-   * Wrap the Team tools so every successful call announces a board change to
-   * the Desktop Team panel (`teamChanged`). Results, descriptions and input
-   * schemas stay unchanged; a failing event emit is logged and never breaks
+   * Wrap the Team tools so every successful mutating call announces a board
+   * change to the Desktop Team panel (`teamChanged`): task create/update,
+   * send_message, wait_agent and an explicit team_mode write. Read-only tools
+   * and failed calls emit nothing. Results, descriptions and input schemas stay
+   * unchanged; a failing or hung event emit is bounded, logged and never breaks
    * the tool.
    */
   const withTeamChangeEvents = (service: TeamService) =>
@@ -728,13 +742,21 @@ async function createInstance(ctx: Plugin.Context): Promise<Plugin.Cleanup> {
         const result = await definition.execute(input, context)
         try {
           const parsed = JSON.parse(result.content) as { readonly ok?: unknown }
-          if (parsed?.ok === true && rpcHandle !== undefined) {
+          if (parsed?.ok === true && rpcHandle !== undefined && mutatesTeamBoard(definition.name, input)) {
             try {
-              await rpcHandle.emitTeamChanged(context.sessionID)
-            } catch (error) {
-              warn(
-                `team: cannot emit the teamChanged event (${error instanceof Error ? error.message : String(error)})`,
+              await boundedWait(
+                rpcHandle.emitTeamChanged(context.sessionID),
+                DEFAULT_BOUNDED_WAIT_MS,
+                "teamChanged event",
               )
+            } catch (error) {
+              if (isTimeoutError(error)) {
+                warn(`team: teamChanged event timed out after ${DEFAULT_BOUNDED_WAIT_MS} ms`)
+              } else {
+                warn(
+                  `team: cannot emit the teamChanged event (${error instanceof Error ? error.message : String(error)})`,
+                )
+              }
             }
           }
         } catch {

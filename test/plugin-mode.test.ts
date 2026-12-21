@@ -23,13 +23,7 @@ import {
   storedModeRecord,
 } from "../lib/plugin-mode"
 import { safeJson } from "../lib/session-budget"
-import type {
-  TeamAgentsReport,
-  TeamModeReport,
-  TeamService,
-  TeamStatsReport,
-  TeamTaskListReport,
-} from "../lib/team/service"
+import type { TeamBoardSnapshot, TeamService } from "../lib/team/service"
 import type { TeamTaskView } from "../lib/team/types"
 import {
   buildTeamBoard,
@@ -40,6 +34,10 @@ import {
 } from "../lib/team/ui-board"
 
 const ROOT = path.resolve(fileURLToPath(new URL("..", import.meta.url)))
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms))
+}
 
 function memoryStorage(): ModeStorage & { readonly map: Map<string, unknown> } {
   const map = new Map<string, unknown>()
@@ -83,6 +81,7 @@ function controllerWith(
     readonly initialMode?: "light" | "team" | "full"
     readonly initialSource?: "config" | "stored"
     readonly timeoutMs?: number
+    readonly layerTimeoutMs?: number
     readonly directory?: string
   } = {},
 ) {
@@ -98,6 +97,7 @@ function controllerWith(
     apply: rec.apply as (mode: "light" | "team" | "full") => Promise<() => Promise<void> | void>,
     warn: (message) => warnings.push(message),
     ...(options.timeoutMs === undefined ? {} : { timeoutMs: options.timeoutMs }),
+    ...(options.layerTimeoutMs === undefined ? {} : { layerTimeoutMs: options.layerTimeoutMs }),
   })
   controller.setOnChange((state) => {
     events.push({ mode: state.mode, source: state.source, configuredMode: state.configuredMode })
@@ -435,6 +435,228 @@ describe("mode controller", () => {
     expect(controller.state().mode).toBe("light")
     await controller.dispose()
   })
+
+  test("a timed-out storage set that settles late restores the previous persisted choice", async () => {
+    const map = new Map<string, unknown>()
+    const directory = path.join(ROOT, "work", "late-set")
+    const key = modeStorageKey(directory)
+    let settle: (() => void) | undefined
+    const storage: ModeStorage = {
+      get: async (storageKey) => map.get(storageKey),
+      set: (storageKey, value) =>
+        new Promise<void>((resolve) => {
+          settle = () => {
+            map.set(storageKey, value)
+            resolve()
+          }
+        }),
+      remove: async (storageKey) => {
+        map.delete(storageKey)
+      },
+    }
+    const rec = recorder()
+    const controller = createModeController({
+      directory,
+      storage,
+      configuredMode: "light",
+      initialMode: "light",
+      initialSource: "config",
+      apply: rec.apply as (mode: "light" | "team" | "full") => Promise<() => Promise<void> | void>,
+      timeoutMs: 20,
+    })
+    await controller.start()
+    await expect(controller.setMode("team")).rejects.toThrow("timed out")
+    expect(controller.state()).toEqual({ mode: "light", source: "config", configuredMode: "light" })
+    expect(map.has(key)).toBe(false)
+    settle?.()
+    await sleep(20)
+    expect(map.has(key)).toBe(false)
+    expect(controller.state()).toEqual({ mode: "light", source: "config", configuredMode: "light" })
+    await controller.dispose()
+  })
+
+  test("a timed-out storage remove that settles late restores the previous persisted choice", async () => {
+    const store = memoryStorage()
+    const directory = path.join(ROOT, "work", "late-remove")
+    const key = modeStorageKey(directory)
+    await store.set?.(key, storedModeRecord("team"))
+    let settle: (() => void) | undefined
+    const delayedRemove: ModeStorage = {
+      get: store.get,
+      set: store.set,
+      remove: (storageKey) =>
+        new Promise<void>((resolve) => {
+          settle = () => {
+            store.map.delete(storageKey)
+            resolve()
+          }
+        }),
+    }
+    const rec = recorder()
+    const controller = createModeController({
+      directory,
+      storage: delayedRemove,
+      configuredMode: "light",
+      initialMode: "team",
+      initialSource: "stored",
+      apply: rec.apply as (mode: "light" | "team" | "full") => Promise<() => Promise<void> | void>,
+      timeoutMs: 20,
+    })
+    await controller.start()
+    await expect(controller.resetMode()).rejects.toThrow("timed out")
+    expect(controller.state()).toEqual({ mode: "team", source: "stored", configuredMode: "light" })
+    expect(store.map.get(key)).toEqual({ version: 1, mode: "team" })
+    settle?.()
+    await sleep(20)
+    expect(store.map.get(key)).toEqual({ version: 1, mode: "team" })
+    expect(controller.state()).toEqual({ mode: "team", source: "stored", configuredMode: "light" })
+    await controller.dispose()
+  })
+
+  test("a late write from a timed-out switch cannot overwrite a later successful choice", async () => {
+    const map = new Map<string, unknown>()
+    const directory = path.join(ROOT, "work", "late-then-next")
+    const key = modeStorageKey(directory)
+    let settleFirst: (() => void) | undefined
+    let first = true
+    const storage: ModeStorage = {
+      get: async (storageKey) => map.get(storageKey),
+      set: (storageKey, value) => {
+        if (first) {
+          first = false
+          return new Promise<void>((resolve) => {
+            settleFirst = () => {
+              map.set(storageKey, value)
+              resolve()
+            }
+          })
+        }
+        map.set(storageKey, value)
+        return Promise.resolve()
+      },
+      remove: async (storageKey) => {
+        map.delete(storageKey)
+      },
+    }
+    const rec = recorder()
+    const controller = createModeController({
+      directory,
+      storage,
+      configuredMode: "light",
+      initialMode: "light",
+      initialSource: "config",
+      apply: rec.apply as (mode: "light" | "team" | "full") => Promise<() => Promise<void> | void>,
+      timeoutMs: 20,
+    })
+    await controller.start()
+    await expect(controller.setMode("team")).rejects.toThrow("timed out")
+    expect(await controller.setMode("full")).toEqual({ mode: "full", source: "stored", configuredMode: "light" })
+    expect(map.get(key)).toEqual({ version: 1, mode: "full" })
+    settleFirst?.()
+    await sleep(20)
+    expect(map.get(key)).toEqual({ version: 1, mode: "full" })
+    expect(controller.state().mode).toBe("full")
+    await controller.dispose()
+  })
+
+  test("a never-resolving change listener is bounded and does not block setMode/resetMode/dispose", async () => {
+    const store = memoryStorage()
+    const rec = recorder()
+    const directory = path.join(ROOT, "work", "hung-listener")
+    const { controller, warnings } = controllerWith(store, rec, {
+      directory,
+      timeoutMs: 20,
+      layerTimeoutMs: 100,
+    })
+    controller.setOnChange(() => new Promise<never>(() => {}))
+    await controller.start()
+    const started = Date.now()
+    expect((await controller.setMode("team")).mode).toBe("team")
+    expect((await controller.resetMode()).mode).toBe("light")
+    await controller.dispose()
+    expect(Date.now() - started).toBeLessThan(1000)
+    expect(warnings.filter((line) => line.includes("change listener timed out"))).toHaveLength(2)
+    expect(rec.disposed).toContain("team")
+  })
+
+  test("a hung layer apply is bounded, rolls back, and runs its late cleanup when it settles", async () => {
+    const store = memoryStorage()
+    const directory = path.join(ROOT, "work", "hung-apply")
+    const applied: string[] = []
+    const events: string[] = []
+    const warnings: string[] = []
+    let releaseApply: ((cleanup: () => Promise<void>) => void) | undefined
+    const apply = async (mode: string): Promise<(() => Promise<void>) | void> => {
+      applied.push(mode)
+      if (mode === "team") {
+        return await new Promise<() => Promise<void>>((resolve) => {
+          releaseApply = resolve
+        })
+      }
+      return async () => {
+        events.push(`cleanup:${mode}`)
+      }
+    }
+    const controller = createModeController({
+      directory,
+      storage: store,
+      configuredMode: "light",
+      initialMode: "light",
+      initialSource: "config",
+      apply: apply as (mode: "light" | "team" | "full") => Promise<() => Promise<void> | void>,
+      warn: (message) => warnings.push(message),
+      timeoutMs: 50,
+      layerTimeoutMs: 30,
+    })
+    await controller.start()
+    const started = Date.now()
+    await expect(controller.setMode("team")).rejects.toThrow("timed out")
+    expect(Date.now() - started).toBeLessThan(1000)
+    expect(controller.state().mode).toBe("light")
+    expect(applied).toEqual(["light", "team", "light"])
+    expect(warnings.some((line) => line.includes("layer apply timed out"))).toBe(true)
+    releaseApply?.(async () => {
+      events.push("late-cleanup")
+      throw new Error("late cleanup broke")
+    })
+    await sleep(30)
+    expect(events).toContain("late-cleanup")
+    expect(
+      warnings.some((line) => line.includes("late layer cleanup failed") && line.includes("late cleanup broke")),
+    ).toBe(true)
+    await controller.dispose()
+  })
+
+  test("hung layer cleanups are bounded during a switch and dispose", async () => {
+    const store = memoryStorage()
+    const directory = path.join(ROOT, "work", "hung-cleanup")
+    const applied: string[] = []
+    const warnings: string[] = []
+    const apply = async (mode: string): Promise<() => Promise<void>> => {
+      applied.push(mode)
+      return () => new Promise<never>(() => {})
+    }
+    const controller = createModeController({
+      directory,
+      storage: store,
+      configuredMode: "light",
+      initialMode: "light",
+      initialSource: "config",
+      apply: apply as (mode: "light" | "team" | "full") => Promise<() => Promise<void> | void>,
+      warn: (message) => warnings.push(message),
+      timeoutMs: 50,
+      layerTimeoutMs: 25,
+    })
+    await controller.start()
+    const started = Date.now()
+    expect((await controller.setMode("team")).mode).toBe("team")
+    expect(Date.now() - started).toBeLessThan(1000)
+    await controller.dispose()
+    expect(Date.now() - started).toBeLessThan(2000)
+    expect(applied).toEqual(["light", "team"])
+    expect(warnings.some((line) => line.includes("previous layer cleanup timed out"))).toBe(true)
+    expect(warnings.some((line) => line.includes("layer cleanup timed out"))).toBe(true)
+  })
 })
 
 describe("mode RPC", () => {
@@ -451,7 +673,7 @@ describe("mode RPC", () => {
     })
     expect(PluginModeRpc.methods.getTeam.input).toMatchObject({
       type: "object",
-      properties: { sessionID: { type: "string" } },
+      properties: { sessionID: { type: "string", minLength: 1, maxLength: 512 } },
       required: ["sessionID"],
       additionalProperties: false,
     })
@@ -537,6 +759,13 @@ describe("mode RPC", () => {
       message: "sessionID must be a non-empty string",
       data: { message: "sessionID must be a non-empty string" },
     })
+    const tooLongTeam = await registered.handlers?.getTeam?.({ sessionID: "x".repeat(513) }, rpcContext)
+    expect(tooLongTeam).toMatchObject({
+      type: "team_error",
+      message: "sessionID must be at most 512 characters",
+      data: { message: "sessionID must be at most 512 characters" },
+    })
+    expect(await registered.handlers?.getTeam?.({ sessionID: "x".repeat(512) }, rpcContext)).toEqual(emptyTeamBoard())
     await handle?.emitChanged(state as never)
     await handle?.emitTeamChanged("ses_board")
     expect(emitted).toEqual([
@@ -629,6 +858,7 @@ function teamServiceStub(overrides: Partial<TeamService> = {}): TeamService {
     waitAgent: notStubbed as TeamService["waitAgent"],
     interruptAgent: notStubbed as TeamService["interruptAgent"],
     teamStats: notStubbed as TeamService["teamStats"],
+    boardSnapshot: notStubbed as TeamService["boardSnapshot"],
     handleEvent: async () => {},
     cleanup: async () => {},
     ...overrides,
@@ -655,6 +885,19 @@ const taskView: TeamTaskView = {
   ready: false,
   leaseExpired: false,
   writeScopeWarnings: [],
+}
+
+function boardSnapshot(overrides: Partial<TeamBoardSnapshot> = {}): TeamBoardSnapshot {
+  return {
+    root: "ses_root",
+    enabled: false,
+    tasks: [],
+    total: 0,
+    counts: { pending: 0, in_progress: 0, completed: 0, deleted: 0 },
+    telemetry: { claimCollisions: 0, staleLeaseReclaims: 0, wakes: 0, duplicateWakes: 0, duplicateWakeRate: null },
+    members: [],
+    ...overrides,
+  }
 }
 
 describe("Team board projection", () => {
@@ -727,41 +970,41 @@ describe("Team board projection", () => {
     expect(telemetrySchema.properties.duplicateWakeRate.type).toBe("number")
   })
 
-  test("buildTeamBoard answers the empty board when the service is missing or unavailable", async () => {
+  test("buildTeamBoard answers the empty board for light (missing service) and throws for an unavailable active service", async () => {
     expect(await buildTeamBoard(undefined, "ses_root")).toEqual(emptyTeamBoard())
     const calls: string[] = []
     const unavailable = teamServiceStub({
       available: false,
-      mode: async () => {
-        calls.push("mode")
+      boardSnapshot: async () => {
+        calls.push("boardSnapshot")
         throw new Error("must not be called")
       },
     })
-    expect(await buildTeamBoard(unavailable, "ses_root")).toEqual(emptyTeamBoard())
+    await expect(buildTeamBoard(unavailable, "ses_root")).rejects.toThrow(
+      "team service is unavailable: plugin storage is missing",
+    )
     expect(calls).toEqual([])
   })
 
-  test("buildTeamBoard rejects an empty sessionID", async () => {
-    const service = teamServiceStub()
+  test("buildTeamBoard rejects empty, whitespace, non-string and over-long sessionIDs but keeps 512 chars valid", async () => {
+    const service = teamServiceStub({ boardSnapshot: async () => boardSnapshot() })
     await expect(buildTeamBoard(service, "")).rejects.toThrow("sessionID")
     await expect(buildTeamBoard(service, "   ")).rejects.toThrow("sessionID")
     await expect(buildTeamBoard(service, 42 as unknown as string)).rejects.toThrow("sessionID")
+    await expect(buildTeamBoard(service, "x".repeat(513))).rejects.toThrow("at most 512")
+    expect((await buildTeamBoard(service, "x".repeat(512))).available).toBe(true)
   })
 
-  test("disabled Team mode keeps counts/telemetry from teamStats and skips task/member listing", async () => {
+  test("disabled Team mode maps one snapshot: empty tasks/total while counts, telemetry and members stay", async () => {
     const signal = new AbortController().signal
     const seen: string[] = []
     const service = teamServiceStub({
-      mode: async (sessionID, args, passed): Promise<TeamModeReport> => {
-        seen.push(`mode:${sessionID}:${JSON.stringify(args)}:${passed === signal}`)
-        return { root: "ses_root", enabled: false, selection: null, defaultEnabled: false }
-      },
-      teamStats: async (sessionID, args, passed): Promise<TeamStatsReport> => {
-        seen.push(`stats:${sessionID}:${JSON.stringify(args)}:${passed === signal}`)
-        return {
+      boardSnapshot: async (sessionID, limit, passed) => {
+        seen.push(`snapshot:${sessionID}:${limit}:${passed === signal}`)
+        return boardSnapshot({
           root: "ses_root",
           enabled: false,
-          tasks: { pending: 2, in_progress: 1, completed: 3, deleted: 4 },
+          counts: { pending: 2, in_progress: 1, completed: 3, deleted: 4 },
           telemetry: {
             claimCollisions: 1,
             staleLeaseReclaims: 2,
@@ -769,40 +1012,43 @@ describe("Team board projection", () => {
             duplicateWakes: 1,
             duplicateWakeRate: 1 / 3,
           },
-        }
-      },
-      listTasks: async (): Promise<TeamTaskListReport> => {
-        seen.push("listTasks")
-        throw new Error("must not list tasks when Team mode is off")
-      },
-      listAgents: async (): Promise<TeamAgentsReport> => {
-        seen.push("listAgents")
-        throw new Error("must not list agents when Team mode is off")
+          members: [
+            { name: "lead", sessionID: "ses_root", role: "lead", current: true },
+            { name: "empiric", sessionID: "ses_child", role: "member", agent: "empiric", current: false },
+          ],
+        })
       },
     })
     const board = await buildTeamBoard(service, "ses_root", signal)
-    expect(seen).toEqual(["mode:ses_root:{}:true", "stats:ses_root:{}:true"])
+    expect(seen).toEqual(["snapshot:ses_root:100:true"])
     expect(board).toEqual({
       available: true,
       enabled: false,
       root: "ses_root",
       tasks: [],
       total: 0,
-      members: [],
+      members: [
+        { name: "lead", sessionID: "ses_root", role: "lead", agent: "", current: true },
+        { name: "empiric", sessionID: "ses_child", role: "member", agent: "empiric", current: false },
+      ],
       counts: { pending: 2, in_progress: 1, completed: 3, deleted: 4 },
       telemetry: { claimCollisions: 1, staleLeaseReclaims: 2, wakes: 3, duplicateWakes: 1, duplicateWakeRate: 1 / 3 },
     })
   })
 
-  test("disabled Team mode fills missing counts and a null duplicateWakeRate with zeros", async () => {
+  test("buildTeamBoard fills missing counts and a null duplicateWakeRate with zeros", async () => {
     const service = teamServiceStub({
-      mode: async () => ({ root: "ses_root", enabled: false, selection: false, defaultEnabled: false }),
-      teamStats: async () => ({
-        root: "ses_root",
-        enabled: false,
-        tasks: { pending: 5 },
-        telemetry: { claimCollisions: 0, staleLeaseReclaims: 0, wakes: 0, duplicateWakes: 0, duplicateWakeRate: null },
-      }),
+      boardSnapshot: async () =>
+        boardSnapshot({
+          counts: { pending: 5 },
+          telemetry: {
+            claimCollisions: 0,
+            staleLeaseReclaims: 0,
+            wakes: 0,
+            duplicateWakes: 0,
+            duplicateWakeRate: null,
+          },
+        }),
     })
     const board = await buildTeamBoard(service, "ses_root")
     expect(board.counts).toEqual({ pending: 5, in_progress: 0, completed: 0, deleted: 0 })
@@ -815,25 +1061,15 @@ describe("Team board projection", () => {
     })
   })
 
-  test("enabled Team mode lists up to 100 tasks and members with the documented fallbacks", async () => {
+  test("enabled Team mode maps the snapshot tasks and members with the documented fallbacks", async () => {
     const signal = new AbortController().signal
     const calls: string[] = []
     const service = teamServiceStub({
-      mode: async (): Promise<TeamModeReport> => ({
-        root: "ses_root",
-        enabled: true,
-        selection: true,
-        defaultEnabled: false,
-      }),
-      teamStats: async (): Promise<TeamStatsReport> => ({
-        root: "ses_root",
-        enabled: true,
-        tasks: { pending: 1, in_progress: 1, completed: 0, deleted: 0 },
-        telemetry: { claimCollisions: 0, staleLeaseReclaims: 0, wakes: 2, duplicateWakes: 1, duplicateWakeRate: 0.5 },
-      }),
-      listTasks: async (sessionID, args, passed): Promise<TeamTaskListReport> => {
-        calls.push(`listTasks:${sessionID}:${JSON.stringify(args)}:${passed === signal}`)
-        return {
+      boardSnapshot: async (sessionID, limit, passed): Promise<TeamBoardSnapshot> => {
+        calls.push(`boardSnapshot:${sessionID}:${limit}:${passed === signal}`)
+        return boardSnapshot({
+          root: "ses_root",
+          enabled: true,
           tasks: [
             taskView,
             {
@@ -856,21 +1092,17 @@ describe("Team board projection", () => {
             },
           ],
           total: 7,
-        }
-      },
-      listAgents: async (sessionID, passed): Promise<TeamAgentsReport> => {
-        calls.push(`listAgents:${sessionID}:${passed === signal}`)
-        return {
-          teamRoot: "ses_root",
+          counts: { pending: 1, in_progress: 1, completed: 0, deleted: 0 },
+          telemetry: { claimCollisions: 0, staleLeaseReclaims: 0, wakes: 2, duplicateWakes: 1, duplicateWakeRate: 0.5 },
           members: [
             { name: "lead", sessionID: "ses_root", role: "lead", current: true },
             { name: "empiric", sessionID: "ses_child", role: "member", agent: "empiric", current: false },
           ],
-        }
+        })
       },
     })
     const board = await buildTeamBoard(service, "ses_root", signal)
-    expect(calls).toEqual(['listTasks:ses_root:{"limit":100}:true', "listAgents:ses_root:true"])
+    expect(calls).toEqual(["boardSnapshot:ses_root:100:true"])
     expect(board.available).toBe(true)
     expect(board.enabled).toBe(true)
     expect(board.root).toBe("ses_root")
@@ -984,7 +1216,19 @@ function guiMock(options: {
   const toasts: unknown[] = []
   const events: { prefix: string; callback: (event: unknown) => void }[] = []
   const routedCallbacks: ((session: { id: string; directory: string } | undefined) => void)[] = []
+  const connectedCallbacks: ((connected: boolean) => void)[] = []
   const signals: { version: number }[] = []
+  const deferred: Record<string, { promise: Promise<void>; release: () => void }[]> = {}
+  const deferNext = (method: string) => {
+    let release: () => void = () => {}
+    const promise = new Promise<void>((resolve) => {
+      release = resolve
+    })
+    const gate = { promise, release }
+    if (deferred[method] === undefined) deferred[method] = []
+    deferred[method].push(gate)
+    return gate
+  }
   let pill:
     | {
         show: (props: { sessionId: string; directory: string }) => Record<string, unknown> | null
@@ -1023,9 +1267,16 @@ function guiMock(options: {
   }
   const teamState: Record<string, unknown> = { ...(options.teamBoards ?? {}) }
   let teamEnvelope = options.teamEnvelope ?? "direct"
+  let modeEnvelope: "direct" | "deep" = "direct"
   let failNextGet = false
   let failNextSet = false
   let failNextTeam = false
+  let failNextTeamEmpty = false
+  const deepWrap = (value: unknown): unknown => {
+    let wrapped: unknown = value
+    for (let depth = 0; depth < 50; depth += 1) wrapped = { data: wrapped }
+    return wrapped
+  }
 
   const t = (key: string, params?: Record<string, unknown>): string => {
     const template = options.dictionary[key] ?? key
@@ -1035,12 +1286,22 @@ function guiMock(options: {
     IsLive: () => true,
     RpcAsync: async (id: string, method: string, input: unknown, requestOptions: unknown) => {
       calls.push({ id, method, input, options: requestOptions })
+      const gate = deferred[method]?.shift()
+      if (gate !== undefined) await gate.promise
+      const requestDirectory = (requestOptions as { readonly directory?: string } | undefined)?.directory
+      const targetDirectory =
+        typeof requestDirectory === "string" && requestDirectory !== "" ? requestDirectory : options.directory
       if (method === "getMode") {
         if (failNextGet) {
           failNextGet = false
           return { ok: false, status: 500, error: "RPC unavailable" }
         }
-        return { ok: true, status: 200, json: state[options.directory] }
+        state[targetDirectory] ??= { mode: "light", source: "config", configuredMode: "light" }
+        return {
+          ok: true,
+          status: 200,
+          json: modeEnvelope === "deep" ? deepWrap(state[targetDirectory]) : state[targetDirectory],
+        }
       }
       if (method === "setMode") {
         if (failNextSet) {
@@ -1048,22 +1309,26 @@ function guiMock(options: {
           return { ok: false, status: 500, error: "RPC unavailable" }
         }
         const mode = (input as { mode: string }).mode
-        state[options.directory] = {
+        state[targetDirectory] = {
           mode,
           source: "stored",
-          configuredMode: state[options.directory]?.configuredMode ?? "light",
+          configuredMode: state[targetDirectory]?.configuredMode ?? "light",
         }
-        return { ok: true, status: 200, json: state[options.directory] }
+        return { ok: true, status: 200, json: state[targetDirectory] }
       }
       if (method === "resetMode") {
-        state[options.directory] = {
-          mode: state[options.directory]?.configuredMode ?? "light",
+        state[targetDirectory] = {
+          mode: state[targetDirectory]?.configuredMode ?? "light",
           source: "config",
-          configuredMode: state[options.directory]?.configuredMode ?? "light",
+          configuredMode: state[targetDirectory]?.configuredMode ?? "light",
         }
-        return { ok: true, status: 200, json: state[options.directory] }
+        return { ok: true, status: 200, json: state[targetDirectory] }
       }
       if (method === "getTeam") {
+        if (failNextTeamEmpty) {
+          failNextTeamEmpty = false
+          return { ok: false, status: 500 }
+        }
         if (failNextTeam) {
           failNextTeam = false
           return { ok: false, status: 500, error: "RPC unavailable" }
@@ -1092,7 +1357,11 @@ function guiMock(options: {
         events.push({ prefix, callback })
       },
     }),
-    Connected: { Connect: () => {} },
+    Connected: {
+      Connect: (callback: (connected: boolean) => void) => {
+        connectedCallbacks.push(callback)
+      },
+    },
   }
   const Sessions = {
     Routed: () => ({ id: "ses_gui", directory: options.directory }),
@@ -1151,7 +1420,7 @@ function guiMock(options: {
     },
   }
   const flush = async (): Promise<void> => {
-    for (let tick = 0; tick < 12; tick += 1) await Promise.resolve()
+    for (let tick = 0; tick < 40; tick += 1) await Promise.resolve()
   }
   return {
     ctx,
@@ -1162,6 +1431,10 @@ function guiMock(options: {
     state,
     teamState,
     flush,
+    deferNext,
+    triggerConnected: () => {
+      for (const callback of connectedCallbacks) callback(true)
+    },
     get pill() {
       return pill
     },
@@ -1183,11 +1456,17 @@ function guiMock(options: {
     failNextTeam: () => {
       failNextTeam = true
     },
+    failNextTeamEmpty: () => {
+      failNextTeamEmpty = true
+    },
     setTeamBoard: (sessionId: string, board: unknown) => {
       teamState[sessionId] = board
     },
     setTeamEnvelope: (value: "direct" | "output" | "data" | "dataOutput") => {
       teamEnvelope = value
+    },
+    setModeEnvelope: (value: "direct" | "deep") => {
+      modeEnvelope = value
     },
     view: {
       Memo: (_key: string, _version: string, build: () => GuiNode) => build(),
@@ -1563,5 +1842,221 @@ describe("Desktop GUI part", () => {
     mock.panel?.render(mock.view, { sessionId: "ses_gui", directory })
     await mock.flush()
     expect(mock.calls.filter((call) => call.method === "getTeam")).toHaveLength(count)
+  })
+
+  test("a forced mode reload during an in-flight setMode does not wedge busy; state updates and the next switch works", async () => {
+    const directory = path.join(ROOT, "work", "gui-busy-race")
+    const mock = guiMock({ dictionary, directory })
+    loadGuiPlugin()(mock.ctx)
+    await mock.flush()
+    const initial = mock.pill?.show({ sessionId: "ses_gui", directory })
+    const rows = initial?.rows as { id: string; run: () => void }[]
+    const gate = mock.deferNext("setMode")
+    rows.find((row) => row.id === "team")?.run()
+    await mock.flush()
+    // setMode is in flight; a forced loadMode (reconnect) arrives during it.
+    mock.triggerConnected()
+    await mock.flush()
+    expect(mock.calls.filter((call) => call.method === "getMode")).toHaveLength(1)
+    gate.release()
+    await mock.flush()
+    expect(mock.pill?.show({ sessionId: "ses_gui", directory })?.label).toBe("Uni · team")
+    expect(mock.calls.filter((call) => call.method === "getMode").length).toBe(2)
+    expect(mock.calls.filter((call) => call.method === "setMode")).toHaveLength(1)
+    // busy was reset in finally: another switch is accepted.
+    const storedRows = mock.pill?.show({ sessionId: "ses_gui", directory })?.rows as { id: string; run: () => void }[]
+    storedRows.find((row) => row.id === "full")?.run()
+    await mock.flush()
+    expect(mock.calls.filter((call) => call.method === "setMode")).toHaveLength(2)
+    expect(mock.pill?.show({ sessionId: "ses_gui", directory })?.label).toBe("Uni · full")
+  })
+
+  test("a forced mode reload during an in-flight getMode is not lost and applies the newest state", async () => {
+    const directory = path.join(ROOT, "work", "gui-loadmode-pending")
+    const mock = guiMock({ dictionary, directory })
+    const first = mock.deferNext("getMode")
+    const second = mock.deferNext("getMode")
+    loadGuiPlugin()(mock.ctx)
+    await mock.flush()
+    expect(mock.calls.filter((call) => call.method === "getMode")).toHaveLength(1)
+    mock.state[directory] = { mode: "team", source: "stored", configuredMode: "light" }
+    mock.triggerConnected()
+    await mock.flush()
+    expect(mock.calls.filter((call) => call.method === "getMode")).toHaveLength(1)
+    first.release()
+    await mock.flush()
+    expect(mock.calls.filter((call) => call.method === "getMode")).toHaveLength(2)
+    mock.state[directory] = { mode: "full", source: "stored", configuredMode: "light" }
+    second.release()
+    await mock.flush()
+    expect(mock.pill?.show({ sessionId: "ses_gui", directory })?.label).toBe("Uni · full")
+  })
+
+  test("a forced team reload during an in-flight getTeam reruns and shows the fresh board", async () => {
+    const directory = path.join(ROOT, "work", "gui-team-pending")
+    const mock = guiMock({ dictionary, directory, teamBoards: { ses_gui: activeBoard } })
+    loadGuiPlugin()(mock.ctx)
+    await mock.flush()
+    const first = mock.deferNext("getTeam")
+    const second = mock.deferNext("getTeam")
+    mock.panel?.render(mock.view, { sessionId: "ses_gui", directory })
+    await mock.flush()
+    expect(mock.calls.filter((call) => call.method === "getTeam")).toHaveLength(1)
+    mock.events
+      .find((entry) => entry.prefix === "rpc.orchestrator.uni.teamChanged")
+      ?.callback({
+        type: "rpc.orchestrator.uni.teamChanged",
+        directory,
+        data: { sessionID: "ses_gui" },
+      })
+    await mock.flush()
+    expect(mock.calls.filter((call) => call.method === "getTeam")).toHaveLength(1)
+    first.release()
+    await mock.flush()
+    expect(mock.calls.filter((call) => call.method === "getTeam")).toHaveLength(2)
+    mock.setTeamBoard("ses_gui", {
+      ...activeBoard,
+      tasks: [{ ...activeBoard.tasks[0], subject: "Fresh task" }, activeBoard.tasks[1]],
+    })
+    second.release()
+    await mock.flush()
+    expect(textValues(mock.panel?.render(mock.view, { sessionId: "ses_gui", directory }) as GuiNode)).toContain(
+      "Fresh task",
+    )
+  })
+
+  test("events carry the workspace in event.location.directory: only the matching directory is updated", async () => {
+    const dirA = path.join(ROOT, "work", "gui-ws-a")
+    const dirB = path.join(ROOT, "work", "gui-ws-b")
+    const boardA = {
+      ...activeBoard,
+      root: "ses_a",
+      total: 1,
+      tasks: [{ ...activeBoard.tasks[0], id: "task-a", subject: "Board A" }],
+    }
+    const boardB = {
+      ...activeBoard,
+      root: "ses_b",
+      total: 1,
+      tasks: [{ ...activeBoard.tasks[0], id: "task-b", subject: "Board B" }],
+    }
+    const mock = guiMock({ dictionary, directory: dirA, teamBoards: { ses_a: boardA, ses_b: boardB } })
+    mock.state[dirB] = { mode: "team", source: "stored", configuredMode: "light" }
+    loadGuiPlugin()(mock.ctx)
+    await mock.flush()
+    mock.pill?.show({ sessionId: "ses_a", directory: dirA })
+    mock.pill?.show({ sessionId: "ses_b", directory: dirB })
+    await mock.flush()
+    expect(mock.pill?.show({ sessionId: "ses_a", directory: dirA })?.label).toBe("Uni · light")
+    expect(mock.pill?.show({ sessionId: "ses_b", directory: dirB })?.label).toBe("Uni · team")
+    mock.state[dirB] = { mode: "full", source: "config", configuredMode: "light" }
+    mock.events
+      .find((entry) => entry.prefix === "rpc.orchestrator.uni.changed")
+      ?.callback({
+        type: "rpc.orchestrator.uni.changed",
+        location: { directory: dirB },
+        data: { mode: "full", source: "config", configuredMode: "light" },
+      })
+    expect(mock.pill?.show({ sessionId: "ses_a", directory: dirA })?.label).toBe("Uni · light")
+    expect(mock.pill?.show({ sessionId: "ses_b", directory: dirB })?.label).toBe("Uni · full")
+    mock.panel?.render(mock.view, { sessionId: "ses_a", directory: dirA })
+    mock.panel?.render(mock.view, { sessionId: "ses_b", directory: dirB })
+    await mock.flush()
+    const teamCalls = () => mock.calls.filter((call) => call.method === "getTeam")
+    expect(teamCalls()).toHaveLength(2)
+    mock.events
+      .find((entry) => entry.prefix === "rpc.orchestrator.uni.teamChanged")
+      ?.callback({
+        type: "rpc.orchestrator.uni.teamChanged",
+        location: { directory: dirB },
+        data: { sessionID: "ses_b" },
+      })
+    await mock.flush()
+    expect(teamCalls()).toHaveLength(3)
+    expect(teamCalls().at(-1)).toMatchObject({ input: { sessionID: "ses_b" }, options: { directory: dirB } })
+    expect(textValues(mock.panel?.render(mock.view, { sessionId: "ses_a", directory: dirA }) as GuiNode)).toContain(
+      "Board A",
+    )
+    expect(textValues(mock.panel?.render(mock.view, { sessionId: "ses_b", directory: dirB }) as GuiNode)).toContain(
+      "Board B",
+    )
+  })
+
+  test("a refresh failure stays visible over the cached Team board and cached mode state", async () => {
+    const directory = path.join(ROOT, "work", "gui-cached-error")
+    const mock = guiMock({ dictionary, directory, teamBoards: { ses_gui: activeBoard } })
+    loadGuiPlugin()(mock.ctx)
+    await mock.flush()
+    mock.failNextGet()
+    mock.triggerConnected()
+    await mock.flush()
+    const settings = mock.setting?.render(mock.view) as GuiNode
+    expect(findNode(settings, "segmented")?.props).toMatchObject({ value: "light" })
+    const modeError = collectNodes(settings, "text").find((node) => node.text === "RPC unavailable")
+    expect(modeError?.props).toMatchObject({ color: "status-danger" })
+    expect(mock.pill?.show({ sessionId: "ses_gui", directory })?.label).toBe("Uni · light")
+
+    mock.panel?.render(mock.view, { sessionId: "ses_gui", directory })
+    await mock.flush()
+    const loaded = mock.panel?.render(mock.view, { sessionId: "ses_gui", directory }) as GuiNode
+    expect(textValues(loaded)).toContain("Audit the parser")
+    mock.failNextTeam()
+    const refresh = findNode(loaded, "button")
+    const onRefresh = refresh?.props?.onPress
+    expect(typeof onRefresh).toBe("function")
+    if (typeof onRefresh === "function") onRefresh()
+    await mock.flush()
+    const failed = mock.panel?.render(mock.view, { sessionId: "ses_gui", directory }) as GuiNode
+    expect(textValues(failed)).toContain("RPC unavailable")
+    expect(textValues(failed)).toContain("Audit the parser")
+    const teamError = collectNodes(failed, "text").find((node) => node.text === "RPC unavailable")
+    expect(teamError?.props).toMatchObject({ color: "status-danger" })
+  })
+
+  test("deep envelopes and malformed task entries never break the GUI", async () => {
+    const deepDir = path.join(ROOT, "work", "gui-deep")
+    const deepMock = guiMock({ dictionary, directory: deepDir })
+    deepMock.setModeEnvelope("deep")
+    loadGuiPlugin()(deepMock.ctx)
+    await deepMock.flush()
+    const settings = deepMock.setting?.render(deepMock.view) as GuiNode
+    const deepError = collectNodes(settings, "text").find((node) => node.text === dictionary["error.unavailable"])
+    expect(deepError?.props).toMatchObject({ color: "status-danger" })
+    expect(deepMock.pill?.show({ sessionId: "ses_gui", directory: deepDir })).toBeNull()
+
+    const badDir = path.join(ROOT, "work", "gui-bad-tasks")
+    const malformed = {
+      ...activeBoard,
+      tasks: [
+        null,
+        { id: "broken" },
+        { ...activeBoard.tasks[0], subject: "Valid task", blockedBy: null, evidence: "nope" },
+        42,
+      ],
+    }
+    const mock = guiMock({ dictionary, directory: badDir, teamBoards: { ses_gui: malformed } })
+    loadGuiPlugin()(mock.ctx)
+    await mock.flush()
+    mock.panel?.render(mock.view, { sessionId: "ses_gui", directory: badDir })
+    await mock.flush()
+    const rendered = mock.panel?.render(mock.view, { sessionId: "ses_gui", directory: badDir }) as GuiNode
+    const texts = textValues(rendered)
+    expect(texts).toContain("Valid task")
+    expect(texts).not.toContain("broken")
+    expect(collectNodes(rendered, "pill")).toHaveLength(1)
+  })
+
+  test("Team RPC failures without a message fall back to the Team-specific locale key", async () => {
+    const directory = path.join(ROOT, "work", "gui-team-key")
+    const mock = guiMock({ dictionary, directory })
+    loadGuiPlugin()(mock.ctx)
+    await mock.flush()
+    mock.failNextTeamEmpty()
+    mock.panel?.render(mock.view, { sessionId: "ses_gui", directory })
+    await mock.flush()
+    const rendered = mock.panel?.render(mock.view, { sessionId: "ses_gui", directory }) as GuiNode
+    const text = collectNodes(rendered, "text").find((node) => node.text === dictionary["error.teamUnavailable"])
+    expect(text?.props).toMatchObject({ color: "status-danger" })
+    expect(dictionary["error.teamUnavailable"]).not.toBe(dictionary["error.unavailable"])
   })
 })

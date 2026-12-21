@@ -95,7 +95,9 @@ runtime without reinstalling the plugin or restarting the server:
 - The server plugin exposes the same controller through the `orchestrator.uni`
   RPC (`getMode`, `setMode`, `resetMode`, `getTeam`) and emits
   `rpc.orchestrator.uni.changed` after each effective change and
-  `rpc.orchestrator.uni.teamChanged` after successful Team tool calls. The
+  `rpc.orchestrator.uni.teamChanged` after successful mutating Team tool calls
+  (task create/update, send_message, wait_agent and a `team_mode` write;
+  read-only tools and failed calls emit nothing). The
   Desktop GUI part (`./gui-experimental` → `gui/plugin.toml`, capability
   `server-rpc`) adds a `Uni · <mode>` composer pill, a "Plugin mode" row in
   Settings › Plugins and a read-only Team tasks panel; it reads the RPC per
@@ -1316,10 +1318,12 @@ fed by the `getTeam` RPC: up to the first 100 tasks plus the total, with status,
 owner, blockers, readiness, lease expiry, evidence, members and coordination
 telemetry. `available: false` means Team is not part of the active mode (for
 example `light`), while `enabled: false` means Team mode is off for the root
-(tasks and members are not read then; the panel shows the enable hint). The
-panel refreshes after successful Team tool calls through
-`rpc.orchestrator.uni.teamChanged` and on mode changes; it never mutates the
-ledger.
+(tasks and total are not read then; counts, telemetry and members stay from the
+snapshot and the panel shows the enable hint). An active Team layer without
+plugin storage answers `team_error` (`team service is unavailable: plugin
+storage is missing`) instead of a board. The panel refreshes after successful
+mutating Team tool calls through `rpc.orchestrator.uni.teamChanged` and on mode
+changes; it never mutates the ledger.
 
 ### Team tools
 

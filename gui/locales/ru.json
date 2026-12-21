@@ -22,7 +22,7 @@
   "team.description": "Read-only доска задач Team текущей сессии; обновляется вживую по активности Team-инструментов и смене режима.",
   "team.loading": "Загрузка задач Team…",
   "team.refresh": "Обновить",
-  "team.unavailable": "Team недоступен в этом режиме сервера (переключите /uni team или /uni full).",
+  "team.unavailable": "Team не активен в этом режиме сервера (переключите /uni team или /uni full).",
   "team.disabled": "Командный режим выключен для корневой сессии. Вызовите team_mode({ enabled: true }) из корня, чтобы включить его.",
   "team.counts": "{{pending}} ожидают · {{inProgress}} в работе · {{completed}} завершено",
   "team.members": "Участники: {{names}}",
@@ -43,5 +43,6 @@
   "team.status.deleted": "удалена",
   "error.offline": "Сервер OpenCode недоступен",
   "error.unavailable": "orchestrator.uni не ответил на mode RPC",
+  "error.teamUnavailable": "orchestrator.uni не ответил на Team RPC",
   "toast.failed": "Не удалось переключить режим orchestrator.uni"
 }

@@ -2,9 +2,11 @@
  * team/ui-board — read-only projection of the Team task board for the Desktop
  * `getTeam` RPC (`orchestrator.uni`).
  *
- * The board is derived from the Team service on every request: `mode` and
- * `teamStats` work even while Team mode is off (or unavailable), while tasks
- * and members are only listed when Team mode is enabled for the caller's root.
+ * The board is derived from one `TeamService.boardSnapshot` call on every
+ * request: one root/member resolution plus one ledger read, so mode, tasks,
+ * counts, telemetry and members come from the same state. `available: false`
+ * means Team is not part of the active mode layer (`light`); an active Team
+ * layer whose storage is missing throws and answers `team_error` instead.
  * Nothing here mutates the ledger; the RPC output shape is pinned by
  * `TEAM_BOARD_JSON_SCHEMA`.
  */
@@ -176,6 +178,18 @@ export function emptyTeamBoard(): TeamBoard {
   }
 }
 
+/** Longest accepted `getTeam` session id. */
+export const TEAM_SESSION_ID_MAX_LENGTH = 512
+
+/** Validation message for the `getTeam` session id, or `undefined` when valid. */
+export function teamSessionIDError(sessionID: unknown): string | undefined {
+  if (typeof sessionID !== "string" || sessionID.trim() === "") return "sessionID must be a non-empty string"
+  if (sessionID.length > TEAM_SESSION_ID_MAX_LENGTH) {
+    return `sessionID must be at most ${TEAM_SESSION_ID_MAX_LENGTH} characters`
+  }
+  return undefined
+}
+
 function countOf(tasks: Readonly<Record<string, number>>, status: TeamTaskStatus): number {
   const value = tasks[status]
   return typeof value === "number" && Number.isFinite(value) ? value : 0
@@ -183,64 +197,56 @@ function countOf(tasks: Readonly<Record<string, number>>, status: TeamTaskStatus
 
 /**
  * Build the read-only board for one session from the active Team service.
- * Throws on an invalid session id; a missing/unavailable service answers the
- * empty unavailable board. Never mutates the ledger or the Team mode.
+ * A missing service (`light`) answers the empty unavailable board; an invalid
+ * session id or an active service without storage throws. Never mutates the
+ * ledger or the Team mode.
  */
 export async function buildTeamBoard(
   service: TeamService | undefined,
   sessionID: string,
   signal?: AbortSignal,
 ): Promise<TeamBoard> {
-  if (service === undefined || !service.available) return emptyTeamBoard()
-  if (typeof sessionID !== "string" || sessionID.trim() === "") {
-    throw new Error("sessionID must be a non-empty string")
-  }
-  const mode = await service.mode(sessionID, {}, signal)
-  const stats = await service.teamStats(sessionID, {}, signal)
-  let tasks: TeamBoardTask[] = []
-  let total = 0
-  let members: TeamBoardMember[] = []
-  if (mode.enabled === true) {
-    const list = await service.listTasks(sessionID, { limit: 100 }, signal)
-    tasks = list.tasks.map((task) => ({
-      id: task.id,
-      subject: task.subject,
-      description: task.description,
-      status: task.status,
-      owner: task.owner ?? "",
-      revision: task.revision,
-      blockedBy: [...task.blockedBy],
-      writeScopes: [...task.writeScopes],
-      ready: task.ready,
-      leaseExpired: task.leaseExpired,
-      leaseUntil: task.leaseUntil ?? 0,
-      evidenceRequired: task.evidenceRequired,
-      evidence: [...task.evidence],
-      updatedAt: task.updatedAt,
-    }))
-    total = list.total
-    const agents = await service.listAgents(sessionID, signal)
-    members = agents.members.map((member) => ({
-      name: member.name,
-      sessionID: member.sessionID,
-      role: member.role,
-      agent: member.agent ?? "",
-      current: member.current,
-    }))
-  }
-  const telemetry = stats.telemetry
+  const invalid = teamSessionIDError(sessionID)
+  if (invalid !== undefined) throw new Error(invalid)
+  if (service === undefined) return emptyTeamBoard()
+  if (!service.available) throw new Error("team service is unavailable: plugin storage is missing")
+  const snapshot = await service.boardSnapshot(sessionID, 100, signal)
+  const tasks: TeamBoardTask[] = snapshot.tasks.map((task) => ({
+    id: task.id,
+    subject: task.subject,
+    description: task.description,
+    status: task.status,
+    owner: task.owner ?? "",
+    revision: task.revision,
+    blockedBy: [...task.blockedBy],
+    writeScopes: [...task.writeScopes],
+    ready: task.ready,
+    leaseExpired: task.leaseExpired,
+    leaseUntil: task.leaseUntil ?? 0,
+    evidenceRequired: task.evidenceRequired,
+    evidence: [...task.evidence],
+    updatedAt: task.updatedAt,
+  }))
+  const members: TeamBoardMember[] = snapshot.members.map((member) => ({
+    name: member.name,
+    sessionID: member.sessionID,
+    role: member.role,
+    agent: member.agent ?? "",
+    current: member.current,
+  }))
+  const telemetry = snapshot.telemetry
   return {
     available: true,
-    enabled: Boolean(mode.enabled),
-    root: mode.root,
+    enabled: snapshot.enabled,
+    root: snapshot.root,
     tasks,
-    total,
+    total: snapshot.total,
     members,
     counts: {
-      pending: countOf(stats.tasks, "pending"),
-      in_progress: countOf(stats.tasks, "in_progress"),
-      completed: countOf(stats.tasks, "completed"),
-      deleted: countOf(stats.tasks, "deleted"),
+      pending: countOf(snapshot.counts, "pending"),
+      in_progress: countOf(snapshot.counts, "in_progress"),
+      completed: countOf(snapshot.counts, "completed"),
+      deleted: countOf(snapshot.counts, "deleted"),
     },
     telemetry: {
       claimCollisions: telemetry.claimCollisions,

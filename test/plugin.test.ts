@@ -24,6 +24,7 @@ import plugin, {
 import { JOURNAL_KEY_PREFIX } from "../lib/event-journal"
 import { TEAM_TOOL_NAMES } from "../lib/team/tools"
 import { emptyTeamBoard } from "../lib/team/ui-board"
+import { SESSION_INDEX_KEY } from "../lib/tools"
 import { WRITE_GUARD_MESSAGE } from "../lib/write-guard"
 import { agentFiles, docFiles } from "./support/locales"
 
@@ -105,6 +106,7 @@ function createHarness(
     readonly noCommandApi?: boolean
     readonly failingPrompt?: boolean
     readonly failingToolTransform?: boolean
+    readonly hangingRpcEmit?: boolean
   } = {},
   directory: string = uniqueHarnessDirectory(),
   sharedStorage?: Map<string, unknown>,
@@ -365,6 +367,9 @@ function createHarness(
           },
           events: {
             emit: async (name: string, data: unknown) => {
+              if (faults.hangingRpcEmit === true && name === "teamChanged") {
+                await new Promise<never>(() => {})
+              }
               rpcEvents.push({ id: definition.id, name, data })
             },
           },
@@ -433,6 +438,7 @@ async function runSetup(
     failingDispose?: boolean
     noCommandApi?: boolean
     failingPrompt?: boolean
+    hangingRpcEmit?: boolean
   } = {},
 ) {
   const harness = createHarness(options, faults)
@@ -1756,6 +1762,7 @@ describe("runtime mode switching (/uni, RPC, persistence, Desktop bridge)", () =
       ...emptyTeamBoard(),
       available: true,
       root: "ses_board",
+      members: [{ name: "lead", sessionID: "ses_board", role: "lead", agent: "", current: true }],
     })
     expect(teamChangedEvents()).toHaveLength(0)
 
@@ -1818,6 +1825,121 @@ describe("runtime mode switching (/uni, RPC, persistence, Desktop bridge)", () =
     expect(await callRpc(harness, "getTeam", { sessionID: "" })).toMatchObject({
       type: "team_error",
       message: "sessionID must be a non-empty string",
+    })
+  })
+
+  test("teamChanged is emitted only after successful mutating Team tools", async () => {
+    const storage = new Map<string, unknown>()
+    storage.set(SESSION_INDEX_KEY, { version: 1, children: { ses_child: "ses_board" } })
+    const harness = createHarness(
+      { mode: "team", locale: "en", team: { defaultEnabled: true } },
+      {},
+      undefined,
+      storage,
+    )
+    const sessionApi = (harness.ctx as unknown as { session: Record<string, unknown> }).session
+    sessionApi.interrupt = async () => ({})
+    await trackSetup(harness.ctx)
+    const events = () => harness.rpcEvents.filter((event) => event.name === "teamChanged")
+
+    expect(
+      await invokeTeamTool(harness, "team_task_create", { subject: "One", description: "d" }, "ses_board"),
+    ).toMatchObject({ ok: true, task: { id: "task-1" } })
+    expect(events()).toHaveLength(1)
+
+    // Read-only / status tools emit nothing.
+    expect(await invokeTeamTool(harness, "team_mode", {}, "ses_board")).toMatchObject({ ok: true })
+    expect(await invokeTeamTool(harness, "team_task_list", {}, "ses_board")).toMatchObject({ ok: true })
+    expect(await invokeTeamTool(harness, "team_task_get", { task_id: "task-1" }, "ses_board")).toMatchObject({
+      ok: true,
+    })
+    expect(await invokeTeamTool(harness, "list_agents", {}, "ses_board")).toMatchObject({ ok: true })
+    expect(await invokeTeamTool(harness, "team_stats", {}, "ses_board")).toMatchObject({ ok: true })
+    expect(events()).toHaveLength(1)
+
+    // Mutating tools emit on ok:true.
+    expect(
+      await invokeTeamTool(
+        harness,
+        "team_task_update",
+        { task_id: "task-1", expected_revision: 1, action: "claim" },
+        "ses_board",
+      ),
+    ).toMatchObject({ ok: true })
+    expect(events()).toHaveLength(2)
+    expect(await invokeTeamTool(harness, "send_message", { to: "member", text: "hi" }, "ses_board")).toMatchObject({
+      ok: true,
+      delivered: true,
+    })
+    expect(events()).toHaveLength(3)
+    expect(await invokeTeamTool(harness, "wait_agent", { timeout_ms: 0 }, "ses_board")).toMatchObject({ ok: true })
+    expect(events()).toHaveLength(4)
+    expect(await invokeTeamTool(harness, "team_mode", { enabled: true }, "ses_board")).toMatchObject({ ok: true })
+    expect(events()).toHaveLength(5)
+
+    // interrupt_agent changes no ledger state.
+    expect(await invokeTeamTool(harness, "interrupt_agent", { agent: "member" }, "ses_board")).toMatchObject({
+      ok: true,
+      name: "member",
+    })
+    expect(events()).toHaveLength(5)
+
+    // Failed mutating calls emit nothing.
+    expect(
+      await invokeTeamTool(harness, "team_task_create", { subject: "", description: "" }, "ses_board"),
+    ).toMatchObject({ ok: false })
+    expect(
+      await invokeTeamTool(
+        harness,
+        "team_task_update",
+        { task_id: "task-1", expected_revision: 1, action: "claim" },
+        "ses_board",
+      ),
+    ).toMatchObject({ ok: false })
+    expect(events()).toHaveLength(5)
+  })
+
+  test("a hung teamChanged emit is bounded and does not break a Team tool result", async () => {
+    const harness = await runSetup(
+      { mode: "team", locale: "en", team: { defaultEnabled: true } },
+      { hangingRpcEmit: true },
+    )
+    const warnings: string[] = []
+    const original = console.warn
+    console.warn = (...args: unknown[]) => warnings.push(args.map(String).join(" "))
+    let created: Record<string, unknown>
+    const started = Date.now()
+    try {
+      created = await invokeTeamTool(harness, "team_task_create", { subject: "Bounded", description: "d" }, "ses_hang")
+    } finally {
+      console.warn = original
+    }
+    expect(created).toMatchObject({ ok: true, task: { id: "task-1" } })
+    expect(Date.now() - started).toBeLessThan(3000)
+    expect(warnings.some((line) => line.includes("teamChanged event timed out"))).toBe(true)
+    expect(harness.rpcEvents.filter((event) => event.name === "teamChanged")).toHaveLength(0)
+  })
+
+  test("team mode without plugin storage answers team_error from getTeam and TEAM_UNAVAILABLE from tools", async () => {
+    const harness = createHarness({ mode: "team", locale: "en" })
+    delete (harness.ctx as unknown as { storage?: unknown }).storage
+    const original = console.warn
+    const warnings: string[] = []
+    console.warn = (...args: unknown[]) => warnings.push(args.map(String).join(" "))
+    try {
+      await trackSetup(harness.ctx)
+    } finally {
+      console.warn = original
+    }
+    expect(warnings.some((line) => line.includes("ctx.storage is unavailable"))).toBe(true)
+    expect(await callRpc(harness, "getTeam", { sessionID: "ses_board" })).toMatchObject({
+      type: "team_error",
+      message: "team service is unavailable: plugin storage is missing",
+      data: { message: "team service is unavailable: plugin storage is missing" },
+    })
+    expect(await invokeTeamTool(harness, "team_task_list", {}, "ses_board")).toMatchObject({
+      ok: false,
+      code: "TEAM_UNAVAILABLE",
     })
   })
 })

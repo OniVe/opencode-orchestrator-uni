@@ -13,7 +13,7 @@
  */
 
 import type { Plugin } from "@opencode/plugin"
-import { boundedWait, DEFAULT_BOUNDED_WAIT_MS } from "./bounded"
+import { boundedWait, DEFAULT_BOUNDED_WAIT_MS, isTimeoutError } from "./bounded"
 import {
   type ModeSource,
   type ModeState,
@@ -42,6 +42,8 @@ export interface ModeControllerOptions {
   readonly warn?: (message: string) => void
   /** Bound for one storage call. */
   readonly timeoutMs?: number
+  /** Bound for one layer apply or cleanup call, ms. Default `max(timeoutMs, 5000)`. */
+  readonly layerTimeoutMs?: number
 }
 
 export interface ModeController {
@@ -62,6 +64,7 @@ export interface ModeController {
 export function createModeController(options: ModeControllerOptions): ModeController {
   const warn = options.warn ?? (() => {})
   const timeoutMs = options.timeoutMs ?? DEFAULT_BOUNDED_WAIT_MS
+  const layerTimeoutMs = options.layerTimeoutMs ?? Math.max(timeoutMs, 5_000)
   const storage = options.storage
   const key = modeStorageKey(options.directory)
   const configuredMode = options.configuredMode
@@ -89,35 +92,114 @@ export function createModeController(options: ModeControllerOptions): ModeContro
   }
 
   async function notify(next: ModeState): Promise<void> {
-    if (listener === undefined) return
+    const current = listener
+    if (current === undefined) return
     try {
-      await listener(next)
+      await boundedWait(
+        Promise.resolve().then(() => current(next)),
+        timeoutMs,
+        "plugin mode change listener",
+      )
     } catch (error) {
-      warn(`plugin mode: change listener failed (${errorMessage(error)})`)
+      if (isTimeoutError(error)) {
+        warn(`plugin mode: change listener timed out after ${timeoutMs} ms`)
+      } else {
+        warn(`plugin mode: change listener failed (${errorMessage(error)})`)
+      }
+    }
+  }
+
+  /** Run one storage mutation exactly as requested; `undefined` removes the key. */
+  function persistTarget(target: PluginMode | undefined): Promise<void> {
+    if (target === undefined) {
+      if (storage === undefined || typeof storage.remove !== "function") return Promise.resolve()
+      return Promise.resolve(storage.remove(key))
+    }
+    if (storage === undefined || typeof storage.set !== "function") {
+      return Promise.reject(new Error("plugin storage is unavailable"))
+    }
+    return Promise.resolve(storage.set(key, storedModeRecord(target)))
+  }
+
+  /**
+   * A timed-out storage call may still settle and mutate the key after the
+   * caller has seen the error. Once it settles, re-apply the logical persisted
+   * choice through the serialized queue so a late write cannot win.
+   */
+  function scheduleReconcile(): void {
+    void serialize(async () => {
+      try {
+        await boundedPersist("plugin mode reconcile", persistedMode)
+      } catch (error) {
+        warn(`plugin mode: cannot restore the stored mode (${errorMessage(error)})`)
+      }
+    })
+  }
+
+  async function boundedPersist(what: string, target: PluginMode | undefined): Promise<void> {
+    const raw = persistTarget(target)
+    try {
+      await boundedWait(raw, timeoutMs, what)
+    } catch (error) {
+      if (isTimeoutError(error)) {
+        const reconcile = (): void => scheduleReconcile()
+        raw.then(reconcile, reconcile)
+      }
+      throw error
     }
   }
 
   async function storageWrite(mode: PluginMode): Promise<void> {
     if (storage === undefined || typeof storage.set !== "function") throw new Error("plugin storage is unavailable")
-    await boundedWait(Promise.resolve(storage.set(key, storedModeRecord(mode))), timeoutMs, "plugin mode write")
+    await boundedPersist("plugin mode write", mode)
   }
 
   async function storageRemove(): Promise<void> {
     if (storage === undefined || typeof storage.remove !== "function") return
-    await boundedWait(Promise.resolve(storage.remove(key)), timeoutMs, "plugin mode clear")
+    await boundedPersist("plugin mode clear", undefined)
+  }
+
+  async function runCleanup(cleanup: Plugin.Cleanup, what: string): Promise<void> {
+    try {
+      await boundedWait(
+        Promise.resolve().then(() => cleanup()),
+        layerTimeoutMs,
+        `plugin mode ${what}`,
+      )
+    } catch (error) {
+      if (isTimeoutError(error)) {
+        warn(`plugin mode: ${what} timed out after ${layerTimeoutMs} ms`)
+      } else {
+        warn(`plugin mode: ${what} failed (${errorMessage(error)})`)
+      }
+    }
   }
 
   async function replaceLayer(mode: PluginMode): Promise<void> {
     const previous = layer
     layer = undefined
     if (previous !== undefined) {
-      try {
-        await previous()
-      } catch (error) {
-        warn(`plugin mode: previous layer cleanup failed (${errorMessage(error)})`)
-      }
+      await runCleanup(previous, "previous layer cleanup")
     }
-    layer = await options.apply(mode)
+    const applying = Promise.resolve().then(() => options.apply(mode))
+    try {
+      layer = await boundedWait(applying, layerTimeoutMs, "plugin mode layer apply")
+    } catch (error) {
+      if (isTimeoutError(error)) {
+        warn(`plugin mode: layer apply timed out after ${layerTimeoutMs} ms`)
+        // The late apply may still resolve with a cleanup; run it so a timed-out
+        // switch does not leak the layer it eventually created.
+        void applying.then(
+          (cleanup) => {
+            if (typeof cleanup === "function") void runCleanup(cleanup, "late layer cleanup")
+          },
+          (lateError) => {
+            warn(`plugin mode: late layer apply failed (${errorMessage(lateError)})`)
+          },
+        )
+      }
+      throw error
+    }
   }
 
   async function start(): Promise<void> {
@@ -207,11 +289,7 @@ export function createModeController(options: ModeControllerOptions): ModeContro
       const previous = layer
       layer = undefined
       if (previous !== undefined) {
-        try {
-          await previous()
-        } catch (error) {
-          warn(`plugin mode: layer cleanup failed (${errorMessage(error)})`)
-        }
+        await runCleanup(previous, "layer cleanup")
       }
     })
   }

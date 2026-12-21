@@ -2,12 +2,21 @@
  * mode-rpc — the typed RPC contract the server part exposes for the Desktop GUI
  * and other clients (`Server.RpcAsync("orchestrator.uni", "getMode" | "setMode" |
  * "resetMode" | "getTeam")`), the `changed` event emitted after every effective
- * switch and the `teamChanged` event emitted after Team tool mutations.
+ * switch and the `teamChanged` event emitted after successful mutating Team
+ * tool calls (`team_task_create`, `team_task_update`, `send_message`,
+ * `wait_agent`, and a `team_mode` write; read-only tools and failed calls
+ * emit nothing).
  */
 import type { Plugin, Rpc } from "@opencode/plugin"
 import type { ModeController } from "./mode-controller"
 import { type ModeState, PLUGIN_MODES, parsePluginMode } from "./plugin-mode"
-import { emptyTeamBoard, TEAM_BOARD_JSON_SCHEMA, type TeamBoard } from "./team/ui-board"
+import {
+  emptyTeamBoard,
+  TEAM_BOARD_JSON_SCHEMA,
+  TEAM_SESSION_ID_MAX_LENGTH,
+  type TeamBoard,
+  teamSessionIDError,
+} from "./team/ui-board"
 import { errorMessage } from "./util"
 
 /** RPC id used by Desktop and other clients; event types are `rpc.orchestrator.uni.changed`. */
@@ -34,7 +43,7 @@ const MODE_STATE_JSON_SCHEMA = {
 
 const TEAM_INPUT_JSON_SCHEMA = {
   type: "object",
-  properties: { sessionID: { type: "string" } },
+  properties: { sessionID: { type: "string", minLength: 1, maxLength: TEAM_SESSION_ID_MAX_LENGTH } },
   required: ["sessionID"],
   additionalProperties: false,
 } as const
@@ -164,8 +173,9 @@ export async function registerModeRpc(
       },
       getTeam: async (input, context) => {
         const sessionID = (input as { readonly sessionID?: unknown } | undefined)?.sessionID
-        if (typeof sessionID !== "string" || sessionID.trim() === "") {
-          const message = "sessionID must be a non-empty string"
+        const invalid = teamSessionIDError(sessionID)
+        if (invalid !== undefined || typeof sessionID !== "string") {
+          const message = invalid ?? "sessionID must be a non-empty string"
           return context.error("team_error", message, { message })
         }
         if (deps.getTeamBoard === undefined) return emptyTeamBoard()

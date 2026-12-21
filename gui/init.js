@@ -29,19 +29,21 @@ function isMode(value) {
 /**
  * Unwrap a RPC response payload: `Server.RpcAsync` returns the method output
  * directly in current builds, while older/raw envelopes wrap it in
- * `output`/`data`/`result`.
+ * `output`/`data`/`result`. Nesting is capped like `unwrapTeamBoard`.
  * @param {any} value
+ * @param {number} [depth]
  * @returns {any}
  */
-function unwrapModeState(value) {
-  if (!value || typeof value !== "object" || Array.isArray(value)) {
+function unwrapModeState(value, depth) {
+  const level = depth || 0
+  if (!value || typeof value !== "object" || Array.isArray(value) || level > 4) {
     return undefined
   }
   if (isMode(value.mode)) {
     return value
   }
   for (const key of ["output", "data", "result"]) {
-    const inner = unwrapModeState(value[key])
+    const inner = unwrapModeState(value[key], level + 1)
     if (inner) {
       return inner
     }
@@ -78,13 +80,65 @@ function unwrapTeamBoard(value, depth) {
     return undefined
   }
   if (typeof value.available === "boolean" && Array.isArray(value.tasks)) {
-    return value
+    return sanitizeTeamBoard(value)
   }
   for (const key of ["json", "output", "data"]) {
     const inner = unwrapTeamBoard(value[key], level + 1)
     if (inner) {
       return inner
     }
+  }
+  return undefined
+}
+
+/**
+ * Keep only well-formed tasks from a board payload and normalize the fields
+ * the panel renders, so a null or malformed entry never breaks the render.
+ * @param {any} task
+ * @returns {any}
+ */
+function sanitizeTask(task) {
+  if (!task || typeof task !== "object" || Array.isArray(task)) {
+    return undefined
+  }
+  if (typeof task.id !== "string" || task.id === "") {
+    return undefined
+  }
+  if (typeof task.subject !== "string" || typeof task.description !== "string") {
+    return undefined
+  }
+  if (typeof task.status !== "string" || !Object.hasOwn(TEAM_STATUS_TONES, task.status)) {
+    return undefined
+  }
+  return {
+    ...task,
+    owner: typeof task.owner === "string" ? task.owner : "",
+    revision: typeof task.revision === "number" ? task.revision : 0,
+    blockedBy: Array.isArray(task.blockedBy) ? task.blockedBy.filter((id) => typeof id === "string") : [],
+    evidence: Array.isArray(task.evidence) ? task.evidence.filter((item) => typeof item === "string") : [],
+    ready: task.ready === true,
+    leaseExpired: task.leaseExpired === true,
+    evidenceRequired: task.evidenceRequired === true,
+  }
+}
+
+/** @param {any} board @returns {any} */
+function sanitizeTeamBoard(board) {
+  const tasks = board.tasks.map(sanitizeTask).filter((task) => task !== undefined)
+  return { ...board, tasks }
+}
+
+/** Workspace directory of an event envelope: top-level `directory` or `location.directory`. */
+function eventDirectory(event) {
+  if (!event || typeof event !== "object") {
+    return undefined
+  }
+  if (typeof event.directory === "string" && event.directory !== "") {
+    return event.directory
+  }
+  const location = event.location
+  if (location && typeof location === "object" && typeof location.directory === "string" && location.directory !== "") {
+    return location.directory
   }
   return undefined
 }
@@ -133,6 +187,7 @@ module.exports = plugin.defineWindow((ctx) => {
    *   loaded: boolean;
    *   loading: boolean;
    *   busy: boolean;
+   *   pending: boolean;
    *   request: number;
    * }} DirectoryEntry
    */
@@ -146,6 +201,7 @@ module.exports = plugin.defineWindow((ctx) => {
    *   error: string | null;
    *   loaded: boolean;
    *   loading: boolean;
+   *   pending: boolean;
    *   request: number;
    * }} TeamBoardEntry
    */
@@ -164,7 +220,7 @@ module.exports = plugin.defineWindow((ctx) => {
   function entryFor(directory) {
     let entry = directories.get(directory)
     if (!entry) {
-      entry = { state: null, error: null, loaded: false, loading: false, busy: false, request: 0 }
+      entry = { state: null, error: null, loaded: false, loading: false, busy: false, pending: false, request: 0 }
       directories.set(directory, entry)
     }
     return entry
@@ -174,7 +230,7 @@ module.exports = plugin.defineWindow((ctx) => {
   function teamEntryFor(sessionId, directory) {
     let entry = teamBoards.get(sessionId)
     if (!entry) {
-      entry = { directory, board: null, error: null, loaded: false, loading: false, request: 0 }
+      entry = { directory, board: null, error: null, loaded: false, loading: false, pending: false, request: 0 }
       teamBoards.set(sessionId, entry)
     } else if (directory) {
       entry.directory = directory
@@ -209,10 +265,13 @@ module.exports = plugin.defineWindow((ctx) => {
    */
   function loadMode(directory, force) {
     const entry = entryFor(directory)
-    if (entry.loading) {
+    if (!force && entry.loaded) {
       return
     }
-    if (!force && entry.loaded) {
+    if (entry.busy || entry.loading) {
+      if (force) {
+        entry.pending = true
+      }
       return
     }
     if (!Server.IsLive()) {
@@ -245,6 +304,10 @@ module.exports = plugin.defineWindow((ctx) => {
           entry.loading = false
           entry.loaded = true
           changed.Fire()
+          if (entry.pending) {
+            entry.pending = false
+            loadMode(directory, true)
+          }
         }
       }
     })
@@ -261,10 +324,13 @@ module.exports = plugin.defineWindow((ctx) => {
       return
     }
     const entry = teamEntryFor(sessionId, directory)
-    if (entry.loading) {
+    if (!force && entry.loaded) {
       return
     }
-    if (!force && entry.loaded) {
+    if (entry.loading) {
+      if (force) {
+        entry.pending = true
+      }
       return
     }
     if (!Server.IsLive()) {
@@ -286,17 +352,21 @@ module.exports = plugin.defineWindow((ctx) => {
           entry.board = next
           entry.error = null
         } else {
-          entry.error = res && !res.ok && res.error ? res.error : t("error.unavailable")
+          entry.error = res && !res.ok && res.error ? res.error : t("error.teamUnavailable")
         }
       } catch (error) {
         if (attempt === entry.request) {
-          entry.error = errorMessage(error) || t("error.unavailable")
+          entry.error = errorMessage(error) || t("error.teamUnavailable")
         }
       } finally {
         if (attempt === entry.request) {
           entry.loading = false
           entry.loaded = true
           changed.Fire()
+          if (entry.pending) {
+            entry.pending = false
+            loadTeam(sessionId, directory, true)
+          }
         }
       }
     })
@@ -335,19 +405,18 @@ module.exports = plugin.defineWindow((ctx) => {
     spawn(async () => {
       try {
         const res = await Server.RpcAsync(RPC_ID, method, input, { directory })
-        if (attempt !== entry.request) {
-          return
-        }
         const next = res?.ok ? parseModeState(res.json) : undefined
-        if (next) {
-          entry.state = next
-          entry.error = null
-          entry.loaded = true
-        } else {
-          const failure = res && !res.ok && res.error ? res.error : t("error.unavailable")
-          entry.error = failure
-          if (Toast && typeof Toast.Error === "function") {
-            Toast.Error(t("toast.failed"), failure)
+        if (attempt === entry.request) {
+          if (next) {
+            entry.state = next
+            entry.error = null
+            entry.loaded = true
+          } else {
+            const failure = res && !res.ok && res.error ? res.error : t("error.unavailable")
+            entry.error = failure
+            if (Toast && typeof Toast.Error === "function") {
+              Toast.Error(t("toast.failed"), failure)
+            }
           }
         }
       } catch (error) {
@@ -359,10 +428,14 @@ module.exports = plugin.defineWindow((ctx) => {
           }
         }
       } finally {
+        entry.busy = false
         if (attempt === entry.request) {
-          entry.busy = false
           entry.loading = false
-          changed.Fire()
+        }
+        changed.Fire()
+        if (entry.pending && !entry.loading) {
+          entry.pending = false
+          loadMode(directory, true)
         }
       }
     })
@@ -376,7 +449,7 @@ module.exports = plugin.defineWindow((ctx) => {
       if (!event) {
         return
       }
-      const directory = typeof event.directory === "string" ? event.directory : undefined
+      const directory = eventDirectory(event)
       const next = parseModeState(event.data)
       if (next) {
         if (directory) {
@@ -409,7 +482,7 @@ module.exports = plugin.defineWindow((ctx) => {
       if (!event) {
         return
       }
-      const directory = typeof event.directory === "string" ? event.directory : undefined
+      const directory = eventDirectory(event)
       reloadTeamBoards(directory)
       changed.Fire()
     })
@@ -553,6 +626,9 @@ module.exports = plugin.defineWindow((ctx) => {
           )
         }
         controls.push(ui.text(sourceText(state), { color: "text-weak", size: 12 }))
+        if (entry.error) {
+          controls.push(ui.text(entry.error, { color: "status-danger", size: 12 }))
+        }
         return ui.row({ gap: 8 }, controls)
       })
     },
@@ -590,19 +666,22 @@ module.exports = plugin.defineWindow((ctx) => {
         }
         if (!entry.board) {
           return ui.col({ w: "full", gap: 8 }, [
-            ui.text(entry.error || t("error.unavailable"), { color: "status-danger", size: 12 }),
+            ui.text(entry.error || t("error.teamUnavailable"), { color: "status-danger", size: 12 }),
             refreshButton(),
           ])
         }
+        const cachedError = entry.error ? [ui.text(entry.error, { color: "status-danger", size: 12 })] : []
         const board = entry.board
         if (board.available === false) {
           return ui.col({ w: "full", gap: 8 }, [
+            ...cachedError,
             ui.text(t("team.unavailable"), { color: "text-weak", size: 12 }),
             refreshButton(),
           ])
         }
         if (board.enabled === false) {
           return ui.col({ w: "full", gap: 8 }, [
+            ...cachedError,
             ui.text(t("team.disabled"), { color: "text-weak", size: 12 }),
             refreshButton(),
           ])
@@ -610,7 +689,7 @@ module.exports = plugin.defineWindow((ctx) => {
         const counts = board.counts || {}
         const telemetry = board.telemetry || {}
         const members = Array.isArray(board.members) ? board.members : []
-        const tasks = Array.isArray(board.tasks) ? board.tasks : []
+        const tasks = Array.isArray(board.tasks) ? board.tasks.filter((task) => task && typeof task === "object") : []
         const children = [
           ui.row({ w: "full", gap: 8, align: "center" }, [
             ui.text(
@@ -625,6 +704,9 @@ module.exports = plugin.defineWindow((ctx) => {
             refreshButton(),
           ]),
         ]
+        if (entry.error) {
+          children.unshift(ui.text(entry.error, { color: "status-danger", size: 12 }))
+        }
         if (members.length > 0) {
           const names = members
             .map((member) => (member && typeof member.name === "string" ? member.name : ""))
