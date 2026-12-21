@@ -11,7 +11,10 @@
  */
 import { errorMessage } from "../util"
 import type { TeamService } from "./service"
+import type { TeamToolDefinition } from "./tool-types"
 import { TeamError } from "./types"
+
+export type { TeamToolContext, TeamToolDefinition } from "./tool-types"
 
 /** Names of the Team tools inside the `orch_uni` namespace. */
 export const TEAM_TOOL_NAMES = [
@@ -26,18 +29,6 @@ export const TEAM_TOOL_NAMES = [
   "interrupt_agent",
   "team_stats",
 ] as const
-
-export interface TeamToolContext {
-  readonly sessionID: string
-  readonly signal?: AbortSignal
-}
-
-export interface TeamToolDefinition {
-  readonly name: string
-  readonly description: string
-  readonly input: Record<string, unknown>
-  readonly execute: (input: unknown, context: TeamToolContext) => Promise<{ content: string }>
-}
 
 function json(value: unknown): { content: string } {
   return { content: JSON.stringify(value) }

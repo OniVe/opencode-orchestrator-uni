@@ -387,7 +387,7 @@ npm run eval -- --cases merge-intervals --gate --allow-stale-provenance --baseli
 npm run eval -- --cases merge-intervals --model empiric=deepseek/deepseek-v4-pro --model invariant=deepseek/deepseek-v4-pro --gate --allow-stale-provenance --baseline eval/baselines/merge-v4pro-2026-12-10.json
 ```
 
-- `npm test` сканирует только `./test/` и насчитывает **1092 теста в 38 файлах** — 1090 проходят, 2 пропущены. Голый `bun test` из корня красный по
+- `npm test` сканирует только `./test/` и насчитывает **1095 тестов в 39 файлах** — 1093 проходят, 2 пропущены. Голый `bun test` из корня красный по
   замыслу: он подхватывает и специально падающие фикстуры в `eval/cases/`, и
   черновики в `lab/`; используйте `npm test`.
 - `npm run verify:kit` прогоняет locale parity, release truth, тесты и их
@@ -405,8 +405,9 @@ npm run eval -- --cases merge-intervals --model empiric=deepseek/deepseek-v4-pro
   `file://`-плагин. Нужен авторизованный CLI (workflow передаёт секрет
   `DEEPSEEK_API_KEY`); rc=2 означает, что бинарь не найден и смоук пропущен, а
   не пройден. `--keep` оставляет временный проект.
-- `npm run smoke:team`, `smoke:team:peer`, `smoke:team:full` и
-  `smoke:team:lease` проверяют командное ядро вживую: первый прогоняет общую
+- `npm run smoke:team`, `smoke:team:peer`, `smoke:team:full`,
+  `smoke:team:lease` и `smoke:team:interrupt` проверяют командное ядро вживую:
+  первый прогоняет общую
   доску задач на небольшой файловой задаче и сверяет долговечный журнал в базе
   OpenCode; второй запускает настоящего субагента-тиммейта, который забирает
   задачу, пишет файл и шлёт сообщение лиду (`send_message` + `wait_agent`);
@@ -414,7 +415,10 @@ npm run eval -- --cases merge-intervals --model empiric=deepseek/deepseek-v4-pro
   `report:empiric/v1`; отказ path-root write guard на ссылке из артефактного
   корня); четвёртый запускает два реальных процесса CLI на одной сессии и
   проверяет перехват писателя (epoch 2) и reclaim просроченной аренды
-  (`staleLeaseReclaims = 1`). Те же правила бинаря, авторизации и
+  (`staleLeaseReclaims = 1`); пятый поднимает `opencode serve`, создаёт занятую
+  дочернюю сессию через HTTP API и проверяет, что `interrupt_agent` лида
+  останавливает её (`outcome=interrupted` раньше конца долгой команды). Те же
+  правила бинаря, авторизации и
   rc=2-пропуска, что у `smoke:live`. `npm run eval:team` — живая командная
   eval-ячейка (лид + тиммейт) со всеми пятью командными метриками и baseline
   (`eval/baselines/team-csv-split-line-2026-12-21.json`).
@@ -703,8 +707,12 @@ fix-коммитах.
 [`docs/planning/plan-improvements-2026-12-09.md`](https://github.com/OniVe/opencode-orchestrator-uni/blob/main/docs/planning/plan-improvements-2026-12-09.md);
 handoff среза пишется в `docs/planning/handoff-<YYYY-MM-DD>.md`.
 
-- **W8 — декомпозиция:** разбить крупные модули (`session-budget` и
-  protocol guards) на меньшие единицы без изменения поведения.
+- **W8 — декомпозиция (выполнено):** `session-budget` разбит на модули до
+  1.5k строк (W8b/W8c), а `protocol-guard` — на
+  `lib/protocol-guard/{options,state,artifacts,persist,writes,runtime}.ts`
+  за неизменным barrel-файлом (каждый модуль меньше 700 строк; граф импортов
+  `lib` ацикличен, это стережёт `test/import-graph.test.ts`). Вне рамок:
+  `context-lint.ts` и `tools.ts`.
 - **W6b — внешний oracle и multi-model eval:** независимый ключ, 5–10 реальных
   задач, 2–3 модели, повторные прогоны и provenance.
 - **W9 — benchmark и документация:** W9b выполнен (16 authored-задач, flash:

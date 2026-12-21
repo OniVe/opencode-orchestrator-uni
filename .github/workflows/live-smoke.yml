@@ -66,5 +66,7 @@ jobs:
         run: bun tools/live-team-full-smoke.ts
       - name: Live Team lease/fencing smoke (two processes, one session)
         run: bun tools/live-team-lease-smoke.ts
+      - name: Live Team interrupt smoke (serve API, busy child interrupted by the lead)
+        run: bun tools/live-team-interrupt-smoke.ts
       - name: Live compaction smoke against this checkout
         run: bun tools/live-compaction-smoke.ts

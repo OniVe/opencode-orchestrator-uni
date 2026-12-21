@@ -3,6 +3,8 @@
 
 ### Features
 
+* **refactor(protocol-guard):** W8 decomposition — `lib/protocol-guard.ts` split into `lib/protocol-guard/{options,state,artifacts,persist,writes,runtime}.ts` behind the unchanged barrel (every module under 700 lines, no behaviour change); the lib import graph is acyclic again (`lib/team/tool-types.ts` leaf breaks the team/tools cycle) and guarded by `test/import-graph.test.ts`
+* **smoke:** add `tools/live-team-interrupt-smoke.ts` (`smoke:team:interrupt`): boots `opencode serve`, creates a busy child session through the HTTP API and verifies the lead's `interrupt_agent` stops it (`outcome=interrupted` before the long command ends); wired into the live-smoke workflow
 * **team:** add the opt-in Team core (`team_mode`, `team_task_create`/`list`/`get`/`update`, `send_message`, `list_agents`, `wait_agent`, `interrupt_agent`) with a durable append-only ledger per root session, compare-and-set task revisions with a dependency DAG, leases with step-event heartbeats and liveness-checked terminal release, an evidence gate on completion, request-id idempotent peer messages and single-writer fencing; new `"team"` mode registers only the Team core, `"full"` keeps Team + audit kit
 * **protocol-guard:** read the loop metric back from the protocol journal log when the in-memory snapshot is gone after a reload
 * **eval:** add team gate metrics — lead cost share, cache-rewrite ratio, duplicate-wake rate, claim collisions, stale-lease reclaims

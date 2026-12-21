@@ -5,6 +5,8 @@
 - Основание: критический разбор проекта (сессия 2026-12-09)
 - Статус (2026-12-14): W1–W9b, W8a–W8b-4, audit-loop, token-plan W1a/W2a, live CI auth + macOS CI выполнены. PR #6/#7/#10/#13/#14/#15/#16; релизы 0.11.0–0.14.1. W9b 0.14.0: flash Δ recall +10.3 п.п. (CI 2.1–20.5) при **6.40×** cost; cost-цель не достигнута; token-план закрыт (W1b/W3 rejected). D1 — личный/нишевый kit; README/бенчмарк опубликованы. **W8c done:** `session-budget.ts` 673 (<1500), audit ready/0 findings. Residuals: hardlink fixed; pending fs.realpath accepted (risk register); RU/EN synced; temperature/seed wired + live eval; npm README via 0.14.2. Deferred: real-world PR benchmark (owner). См. `docs/planning/handoff-2026-12-14.md`, `risks-residuals-2026-12-14.md`
 
+- Статус (2026-12-21): **W8 protocol-guard done** — `lib/protocol-guard.ts` (1457 строк) разбит на barrel (45) + `lib/protocol-guard/{options,state,artifacts,persist,writes,runtime}.ts` (121/371/206/178/58/694, каждый < 700); поведение без изменений (1095 тестов, 39 файлов, kit-verify 6/6); граф импортов `lib` ацикличен (`test/import-graph.test.ts`, цикл `team/service ↔ tools` разорван листом `lib/team/tool-types.ts`). Live interrupt smoke (`tools/live-team-interrupt-smoke.ts`) зелёный: `outcome=interrupted` за 16 с при 60-секундной команде. Вне рамок W8: `context-lint.ts`, `tools.ts`.
+
 ## 1. Цель
 
 Привести проект в состояние, где:

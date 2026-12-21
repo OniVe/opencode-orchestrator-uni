@@ -376,7 +376,7 @@ npm run eval -- --cases merge-intervals --gate --allow-stale-provenance --baseli
 npm run eval -- --cases merge-intervals --model empiric=deepseek/deepseek-v4-pro --model invariant=deepseek/deepseek-v4-pro --gate --allow-stale-provenance --baseline eval/baselines/merge-v4pro-2026-12-10.json
 ```
 
-- `npm test` scans only `./test/` and runs **1092 tests in 38 files** — 1090 pass
+- `npm test` scans only `./test/` and runs **1095 tests in 39 files** — 1093 pass
   and 2 skip. A bare `bun test` from the root is red by design: it also picks up
   intentionally failing fixtures under `eval/cases/` and drafts under `lab/`;
   use `npm test`.
@@ -396,8 +396,9 @@ npm run eval -- --cases merge-intervals --model empiric=deepseek/deepseek-v4-pro
   `file://` plugin. It needs an authenticated CLI (the workflow supplies the
   `DEEPSEEK_API_KEY` secret); rc=2 means the binary was not found and the smoke
   was skipped, not passed. `--keep` keeps the temp project.
-- `npm run smoke:team`, `smoke:team:peer`, `smoke:team:full` and
-  `smoke:team:lease` exercise the Team core live: the first drives the shared
+- `npm run smoke:team`, `smoke:team:peer`, `smoke:team:full`,
+  `smoke:team:lease` and `smoke:team:interrupt` exercise the Team core live:
+  the first drives the shared
   task board on a small file task and checks the durable ledger in the OpenCode
   database; the second runs a real subagent teammate that claims the task,
   writes the file and messages the lead (`send_message` + `wait_agent`); the
@@ -405,7 +406,10 @@ npm run eval -- --cases merge-intervals --model empiric=deepseek/deepseek-v4-pro
   `report:empiric/v1`, path-root write guard refusal on a link out of the
   artifact root); the fourth runs two real CLI processes on one session and
   checks writer takeover (epoch 2) and the stale-lease reclaim
-  (`staleLeaseReclaims = 1`). Same binary, auth and rc=2-skip rules as
+  (`staleLeaseReclaims = 1`); the fifth boots `opencode serve`, creates a busy
+  child session through the HTTP API and checks that the lead's
+  `interrupt_agent` stops it (`outcome=interrupted` before its long command
+  ends). Same binary, auth and rc=2-skip rules as
   `smoke:live`. `npm run eval:team` is the live two-person team eval cell with
   all five team metrics and its baseline
   (`eval/baselines/team-csv-split-line-2026-12-21.json`).
@@ -691,8 +695,12 @@ working plan is
 [`docs/planning/plan-improvements-2026-12-09.md`](https://github.com/OniVe/opencode-orchestrator-uni/blob/main/docs/planning/plan-improvements-2026-12-09.md);
 slice handoffs are written to `docs/planning/handoff-<YYYY-MM-DD>.md`.
 
-- **W8 — decomposition:** split the large modules (`session-budget` and the
-  protocol guards) into smaller units without behaviour changes.
+- **W8 — decomposition (done):** `session-budget` is split into modules under
+  1.5k lines (W8b/W8c) and `protocol-guard` is split into
+  `lib/protocol-guard/{options,state,artifacts,persist,writes,runtime}.ts`
+  behind the unchanged barrel (every module under 700 lines; the lib import
+  graph is acyclic, guarded by `test/import-graph.test.ts`). Out of scope:
+  `context-lint.ts` and `tools.ts`.
 - **W6b — external oracle and multi-model eval:** an independent key, 5–10 real
   tasks, 2–3 models, repeated runs, and provenance.
 - **W9 — benchmark and docs:** W9b is done (16 authored tasks, flash: +10.3 pp

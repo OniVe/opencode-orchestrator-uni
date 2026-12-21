@@ -53,7 +53,7 @@ import {
 } from "./session-budget"
 import { DEFAULT_EXCLUDE, DEFAULT_LIMITS, isSnapshotFailure, snapshotTree } from "./snapshot"
 import { withStorageLock } from "./storage-lock"
-import type { TeamToolDefinition } from "./team/tools"
+import type { TeamToolDefinition } from "./team/tool-types"
 import { addSaturated, asRecord, errorMessage, isPathInside } from "./util"
 
 /** Tool namespace; canonical calls are `tools.orch_uni.<name>`. */
