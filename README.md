@@ -376,7 +376,7 @@ npm run eval -- --cases merge-intervals --gate --allow-stale-provenance --baseli
 npm run eval -- --cases merge-intervals --model empiric=deepseek/deepseek-v4-pro --model invariant=deepseek/deepseek-v4-pro --gate --allow-stale-provenance --baseline eval/baselines/merge-v4pro-2026-12-10.json
 ```
 
-- `npm test` scans only `./test/` and runs **1095 tests in 39 files** — 1093 pass
+- `npm test` scans only `./test/` and runs **1097 tests in 39 files** — 1095 pass
   and 2 skip. A bare `bun test` from the root is red by design: it also picks up
   intentionally failing fixtures under `eval/cases/` and drafts under `lab/`;
   use `npm test`.
@@ -696,11 +696,11 @@ working plan is
 slice handoffs are written to `docs/planning/handoff-<YYYY-MM-DD>.md`.
 
 - **W8 — decomposition (done):** `session-budget` is split into modules under
-  1.5k lines (W8b/W8c) and `protocol-guard` is split into
-  `lib/protocol-guard/{options,state,artifacts,persist,writes,runtime}.ts`
-  behind the unchanged barrel (every module under 700 lines; the lib import
-  graph is acyclic, guarded by `test/import-graph.test.ts`). Out of scope:
-  `context-lint.ts` and `tools.ts`.
+  1.5k lines (W8b/W8c), `protocol-guard` into
+  `lib/protocol-guard/{options,state,artifacts,persist,writes,runtime}.ts`,
+  `context-lint` into `lib/context-lint/*` and `tools` into `lib/tools/*`,
+  each behind an unchanged barrel and every module under 700 lines; the lib
+  import graph is acyclic, guarded by `test/import-graph.test.ts`.
 - **W6b — external oracle and multi-model eval:** an independent key, 5–10 real
   tasks, 2–3 models, repeated runs, and provenance.
 - **W9 — benchmark and docs:** W9b is done (16 authored tasks, flash: +10.3 pp

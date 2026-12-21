@@ -122,4 +122,53 @@ describe("W8 lib import graph and module budgets", () => {
       expect(lineCount(module), `${module} stays under 1500 lines`).toBeLessThan(1500)
     }
   })
+
+  test("context-lint is decomposed: thin barrel and modules under 700 lines, public surface kept", async () => {
+    const modules = [
+      "lib/context-lint.ts",
+      ...tsFiles(path.join(ROOT, "lib", "context-lint")).map((file) => path.relative(ROOT, file).replaceAll("\\", "/")),
+    ].sort()
+    expect(modules.length).toBeGreaterThanOrEqual(10)
+    for (const module of modules) {
+      expect(lineCount(module), `${module} stays under 700 lines`).toBeLessThan(700)
+    }
+    const barrel = await import("../lib/context-lint")
+    for (const symbol of ["lintContext", "readCappedFile"] as const) {
+      expect(typeof barrel[symbol], `barrel exports ${symbol}`).toBe("function")
+    }
+    const barrelText = readFileSync(path.join(ROOT, "lib/context-lint.ts"), "utf8")
+    expect(barrelText.length).toBeLessThan(4000)
+  })
+
+  test("tools is decomposed: barrel and modules under 700 lines, public surface kept", async () => {
+    const modules = [
+      "lib/tools.ts",
+      ...tsFiles(path.join(ROOT, "lib", "tools")).map((file) => path.relative(ROOT, file).replaceAll("\\", "/")),
+    ].sort()
+    expect(modules.length).toBeGreaterThanOrEqual(13)
+    for (const module of modules) {
+      expect(lineCount(module), `${module} stays under 700 lines`).toBeLessThan(700)
+    }
+    const barrel = await import("../lib/tools")
+    for (const symbol of [
+      "registerAuditTools",
+      "SessionIndex",
+      "loadSchemas",
+      "loadSchemaRegistry",
+      "SchemaIoError",
+      "startSessionIndexSubscription",
+      "resolveRoot",
+    ] as const) {
+      expect(typeof barrel[symbol], `barrel exports ${symbol}`).toBe("function")
+    }
+    for (const constant of [
+      "TOOL_NAMES",
+      "TOOL_IDS",
+      "TOOL_EFFECTIVE_IDS",
+      "SESSION_INDEX_KEY",
+      "SCHEMAS_DIRECTORY",
+    ] as const) {
+      expect(barrel[constant], `barrel exports ${constant}`).toBeDefined()
+    }
+  })
 })

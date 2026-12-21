@@ -387,7 +387,7 @@ npm run eval -- --cases merge-intervals --gate --allow-stale-provenance --baseli
 npm run eval -- --cases merge-intervals --model empiric=deepseek/deepseek-v4-pro --model invariant=deepseek/deepseek-v4-pro --gate --allow-stale-provenance --baseline eval/baselines/merge-v4pro-2026-12-10.json
 ```
 
-- `npm test` сканирует только `./test/` и насчитывает **1095 тестов в 39 файлах** — 1093 проходят, 2 пропущены. Голый `bun test` из корня красный по
+- `npm test` сканирует только `./test/` и насчитывает **1097 тестов в 39 файлах** — 1095 проходят, 2 пропущены. Голый `bun test` из корня красный по
   замыслу: он подхватывает и специально падающие фикстуры в `eval/cases/`, и
   черновики в `lab/`; используйте `npm test`.
 - `npm run verify:kit` прогоняет locale parity, release truth, тесты и их
@@ -708,11 +708,11 @@ fix-коммитах.
 handoff среза пишется в `docs/planning/handoff-<YYYY-MM-DD>.md`.
 
 - **W8 — декомпозиция (выполнено):** `session-budget` разбит на модули до
-  1.5k строк (W8b/W8c), а `protocol-guard` — на
-  `lib/protocol-guard/{options,state,artifacts,persist,writes,runtime}.ts`
-  за неизменным barrel-файлом (каждый модуль меньше 700 строк; граф импортов
-  `lib` ацикличен, это стережёт `test/import-graph.test.ts`). Вне рамок:
-  `context-lint.ts` и `tools.ts`.
+  1.5k строк (W8b/W8c), `protocol-guard` — на
+  `lib/protocol-guard/{options,state,artifacts,persist,writes,runtime}.ts`,
+  `context-lint` — на `lib/context-lint/*`, `tools` — на `lib/tools/*`, каждый
+  за неизменным barrel-файлом и каждый модуль меньше 700 строк; граф импортов
+  `lib` ацикличен, это стережёт `test/import-graph.test.ts`.
 - **W6b — внешний oracle и multi-model eval:** независимый ключ, 5–10 реальных
   задач, 2–3 модели, повторные прогоны и provenance.
 - **W9 — benchmark и документация:** W9b выполнен (16 authored-задач, flash:
