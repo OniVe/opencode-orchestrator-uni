@@ -293,7 +293,7 @@ export function startCompactionEvents(
                 state.pendingHardStop = false
                 // The note path and size come only from our own pending
                 // result; host-provided metadata is never injected into the
-                // system prompt.
+                // context note.
                 state.pendingHandoffNote = pendingHandoff
                 state.tentative = false
                 store.requestPersist(sessionID)

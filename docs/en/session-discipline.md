@@ -163,9 +163,12 @@ The guard is a set of plugin hooks plus a compaction-event subscription, not a
 set of bans:
 
 - `session.context` — estimates the prompt and adds one short reminder when it
-  crosses a budget level. The reminder is injected once at a level transition,
-  not on every request; within a level the text is stable, so the prefix cache is
-  not broken.
+  crosses a budget level. Notes are appended as one transient tail
+  `role:"system"` message on `messages` (one text part per note), leaving the
+  system prompt, tools and history untouched for prefix caching; only a legacy
+  host without `messages` falls back to a `system` part. The reminder is
+  injected once at a level transition, not on every request; within a level the
+  text is stable.
 - compaction events — the `session.compaction` hook is registered on every host:
   it counts attempts (`compactionAttempts`) and sends a tentative note to the
   nearest request when the terminal event is delayed; the note names no

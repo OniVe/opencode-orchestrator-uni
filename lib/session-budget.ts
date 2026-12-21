@@ -11,10 +11,13 @@
  * - `session.context`  — estimate the prompt (`system + messages + input.tools`
  *   when the tools record has the declared object shape), keep counters, and,
  *   when the estimate crosses a budget band or a compaction just happened,
- *   append one short reminder to the request's system parts. The reminder text is
- *   constant within a band, so prefix caching is not broken on every turn. At
- *   the first soft-band crossing it may request one host compaction
- *   (`ctx.session.compact`) — the plugin itself makes no LLM call;
+ *   append the short reminder(s) as one transient tail `role:"system"` message
+ *   on `messages` (one text part per note), leaving the `system` parts, tools
+ *   and history untouched for prefix caching; a legacy host without `messages`
+ *   falls back to `system` parts. The reminder text is constant within a band,
+ *   so prefix caching is not broken on every turn. At the first soft-band
+ *   crossing it may request one host compaction (`ctx.session.compact`) — the
+ *   plugin itself makes no LLM call;
  * - `tool.execute.before` — opt-in (`sessionGuard.hardStopMode: "block" |
  *   "handoff"`): after `budgetStop` or the cold-miss limit, refuse expensive
  *   calls (`shell`, `bash`, `read`, `execute`, `subagent`, MCP/browse, writes

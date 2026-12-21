@@ -10,6 +10,7 @@
  * leaves, so the dependency graph stays acyclic.
  */
 import path from "node:path"
+import { appendContextNotes } from "./context-notes"
 import type { SessionGuardEnv } from "./session-budget-contract"
 import {
   ADVISORY_TOOLS,
@@ -151,9 +152,12 @@ interface ExecuteAfterInput {
 
 /**
  * `session.context`: estimate the prompt, keep the counters, deliver the
- * one-shot notes/reminders and, on the first soft-band crossing, ask the host
- * for one compaction. The body is the pre-extraction hook verbatim; only the
- * captured closure variables are now read from `env`.
+ * one-shot notes/reminders as one transient tail `role:"system"` message on
+ * `messages` (the `system` parts stay untouched for prefix caching; a legacy
+ * host without `messages` falls back to a `system` part) and, on the first
+ * soft-band crossing, ask the host for one compaction. The body is the
+ * pre-extraction hook verbatim; only the captured closure variables are now
+ * read from `env`.
  */
 export function createContextHook(env: SessionGuardEnv): (input: ContextHookInput) => Promise<void> {
   const { config, locale, warn, store, flags, journal } = env
@@ -372,10 +376,13 @@ export function createContextHook(env: SessionGuardEnv): (input: ContextHookInpu
         if (persistNeeded) store.requestPersist(sessionID)
         return
       }
-      input.system.push(...parts.map((text) => ({ type: "text" as const, text })))
+      appendContextNotes(input, parts)
       // Marks move only after the reminder was actually delivered to the
-      // request: a host whose `system` array rejects the push (frozen/foreign
-      // array) must not lose the note for this level forever.
+      // request: a host whose `messages` (or legacy `system`) array rejects the
+      // push (frozen/foreign array) must not lose the note for this level
+      // forever. Notes ride as one transient tail `role:"system"` message on
+      // `messages`, so the system prompt prefix, tools and history stay
+      // cacheable.
       if (config.session.enabled) {
         state.band = level
         if (deliveredCompactions > 0) state.pendingConfirmed = 0

@@ -118,8 +118,24 @@ interface SessionHarness {
   readonly signals: AbortSignal[]
   readonly disposed: () => number
   push(event: unknown): Promise<void>
-  context(sessionID: string): Promise<string[]>
+  context(sessionID: string, payload?: ContextPayload): Promise<string[]>
   dispose(): Promise<void>
+}
+
+interface ContextPayload {
+  readonly system?: { type: "text"; text: string }[]
+  readonly messages?: unknown[]
+}
+
+/** Text parts of the transient tail `role:"system"` messages appended by the context hook. */
+function tailSystemTexts(messages: readonly unknown[]): string[] {
+  return messages.flatMap((message): string[] => {
+    const entry = message as { readonly role?: unknown; readonly content?: unknown } | null | undefined
+    if (entry?.role !== "system" || !Array.isArray(entry.content)) return []
+    return entry.content
+      .map((part) => (part as { readonly text?: unknown } | null | undefined)?.text)
+      .filter((text): text is string => typeof text === "string")
+  })
 }
 
 function created(
@@ -258,11 +274,12 @@ async function setup(options: HarnessOptions = {}): Promise<SessionHarness> {
       stream.push(event)
       await drain()
     },
-    context: async (sessionID) => {
+    context: async (sessionID, payload) => {
       contextInputs.push(sessionID)
-      const system: { type: "text"; text: string }[] = []
-      for (const hook of contextHooks) await hook({ sessionID, system, messages: [] })
-      return system.map((part) => part.text)
+      const system = payload?.system ?? []
+      const messages = payload?.messages ?? []
+      for (const hook of contextHooks) await hook({ sessionID, system, messages })
+      return tailSystemTexts(messages)
     },
     dispose: async () => {
       await guard.cleanup()
@@ -1173,5 +1190,58 @@ describe("protocol guard: incremental scans", () => {
     // their own delete events, but the loop index no longer points at them.
     expect(after.childLinks).toBe(0)
     expect(await harness.guard.snapshot(harness.sessionID)).toBeUndefined()
+  })
+})
+
+describe("protocol guard: tail system note delivery", () => {
+  async function withPendingLoopWarning(): Promise<SessionHarness> {
+    const harness = await setup({ config: { artifactWarnings: false } })
+    await harness.push(created(harness.sessionID))
+    harness.guard.recordWrite({
+      sessionID: harness.sessionID,
+      agent: "fix-runner",
+      action: "edit",
+      resources: ["src/x.ts"],
+      effect: "allow",
+    })
+    await harness.push(terminal(harness.sessionID))
+    return harness
+  }
+
+  test("a warning rides as one tail system message and leaves system untouched", async () => {
+    const harness = await withPendingLoopWarning()
+    const system: { type: "text"; text: string }[] = [{ type: "text", text: "BASE-SYSTEM" }]
+    const userMessage = { role: "user", content: [{ type: "text", text: "hello" }] }
+    const messages: unknown[] = [userMessage]
+
+    const delivered = await harness.context(harness.sessionID, { system, messages })
+    expect(delivered).toHaveLength(1)
+    expect(delivered[0]).toContain("Protocol:")
+    expect(system).toEqual([{ type: "text", text: "BASE-SYSTEM" }])
+    expect(messages).toHaveLength(2)
+    expect(messages[0]).toEqual(userMessage)
+    const tail = messages[1] as { role?: unknown; content?: { type?: unknown; text?: unknown }[] }
+    expect(tail.role).toBe("system")
+    expect(tail.content).toHaveLength(1)
+    expect(tail.content?.[0]?.type).toBe("text")
+    expect(tail.content?.[0]?.text).toContain("Protocol:")
+    expect((await harness.guard.snapshot(harness.sessionID))?.warnedLoop).toBe(true)
+    expect(await harness.context(harness.sessionID)).toEqual([])
+  })
+
+  test("frozen messages reject delivery, keep the warning pending and deliver it next context", async () => {
+    const harness = await withPendingLoopWarning()
+    const system: { type: "text"; text: string }[] = []
+    const frozen = Object.freeze([]) as unknown as unknown[]
+
+    expect(await harness.context(harness.sessionID, { system, messages: frozen })).toEqual([])
+    // No fallback to system when messages exists but rejects the push.
+    expect(system).toEqual([])
+    expect((await harness.guard.snapshot(harness.sessionID))?.warnedLoop).toBe(false)
+
+    const delivered = await harness.context(harness.sessionID)
+    expect(delivered).toHaveLength(1)
+    expect(delivered[0]).toContain("Protocol:")
+    expect((await harness.guard.snapshot(harness.sessionID))?.warnedLoop).toBe(true)
   })
 })

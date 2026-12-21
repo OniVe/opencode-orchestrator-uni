@@ -40,6 +40,8 @@
 4. Динамический кейс: бриф, ревизия, diff, evidence, ФАКТ-ЧЕК.
 5. Даты, ID, ветки и пути — в конце или в артефакте, не в первых строках.
 
+Runtime-заметки плагинных хуков (напоминания session-budget, предупреждения protocol-guard) добавляются как одно транзиентное хвостовое `role:"system"`-сообщение в `messages`, а не в system prompt: system prompt, tools и история остаются нетронутыми для prefix cache (legacy-хост без `messages` откатывается к части в `system`).
+
 Процессные документы читаются в фиксированном порядке `call-mechanics.md` → `process-ready-loop.md`; on-demand — только по триггеру (`root-runbook.md`: бриф, handoff, параллельные `fix-runner`, workspace; `instruction-other-session.md`: другой проект). Не вставляйте timestamp/random ID в начало промпта и не меняйте порядок блоков между вызовами: это ломает prefix cache.
 
 ## Diff-scoped контекст (PR/диапазон)

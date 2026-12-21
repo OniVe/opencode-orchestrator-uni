@@ -10,8 +10,9 @@ import { asRecord } from "./util"
 
 /**
  * How a reached hard slice budget is handled: `note` keeps the v0.9 behaviour
- * (one system note, tools stay usable); `block` also refuses expensive tool
- * calls until the slice is closed; `handoff` is `block` with a stronger note.
+ * (one tail system note on the next context, tools stay usable); `block` also
+ * refuses expensive tool calls until the slice is closed; `handoff` is `block`
+ * with a stronger note.
  * `block`/`handoff` are opt-in and degrade to `note` when the host has no
  * `tool.execute.before` hook.
  */
@@ -26,8 +27,9 @@ export type HardStopMode = "note" | "block" | "handoff"
 export type SessionGuardScope = "session" | "slice"
 
 /**
- * How a reached session output budget is handled: `note` queues one system note
- * and keeps every tool usable; `stop` additionally refuses expensive tools
+ * How a reached session output budget is handled: `note` queues one tail system
+ * note on the next context and keeps every tool usable; `stop` additionally
+ * refuses expensive tools
  * through the same `tool.execute.before` policy as the hard stop (`orch_uni.*`,
  * `question` and artifact writes stay available). `stop` is opt-in.
  */

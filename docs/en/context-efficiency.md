@@ -40,6 +40,8 @@ The block order is fixed; dynamic content goes last:
 4. The dynamic case: brief, revision, diff, evidence, FACT-CHECK.
 5. Dates, IDs, branches and paths — at the end or in the artifact, not in the first lines.
 
+Runtime notes from plugin hooks (session-budget reminders, protocol-guard warnings) are appended as one transient tail `role:"system"` message on `messages`, not as system-prompt parts: the system prompt, tools and history stay intact for prefix caching (a legacy host without `messages` falls back to a system part).
+
 Process documents are read in a fixed order `call-mechanics.md` → `process-ready-loop.md`; on-demand — only on a trigger (`root-runbook.md`: brief, handoff, parallel `fix-runner`, workspace; `instruction-other-session.md`: another project). Do not put a timestamp/random ID at the start of a prompt and do not change the block order between calls: it breaks the prefix cache.
 
 ## Diff-scoped context (PR/range)

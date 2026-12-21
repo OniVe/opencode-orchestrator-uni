@@ -838,9 +838,12 @@ Runtime-часть — четыре хука (`session.context`, `session.compac
 - `session.context` — оценивает промпт (`system + messages + input.tools`, если
   запись tools имеет объявленную объектную форму; неизвестная форма не входит в
   оценку и помечает `estimatePartial`) и при переходе на новый уровень бюджета
-  добавляет одно короткое напоминание. Напоминание инжектится **один раз при
-  переходе уровня**, а не в каждом запросе; внутри уровня текст стабилен, поэтому
-  префикс-кэш не рвётся. При достижении `hardPromptTokens` (по умолчанию 200k)
+  добавляет одно короткое напоминание. Динамические заметки добавляются как
+  **одно транзиентное хвостовое `role:"system"`-сообщение в `messages`** (одна
+  text-часть на заметку), `system`, tools и история не меняются — prefix cache
+  остаётся целым; только legacy-хост без массива `messages` откатывается к части
+  в `system`. Напоминание инжектится **один раз при переходе уровня**, а не в
+  каждом запросе; внутри уровня текст стабилен. При достижении `hardPromptTokens` (по умолчанию 200k)
   ставится `budgetStop=true` и один раз добавляется жёсткое напоминание:
   остановить сбор, записать handoff/state; при `compactionTransfer: "handoff"`
   следующая компакция перенесёт его в эту же сессию, иначе — lossy/новая
@@ -905,7 +908,8 @@ Runtime-часть — четыре хука (`session.context`, `session.compac
 **Жёсткий бюджет среза.** `sessionGuard.hardPromptTokens` (по умолчанию
 **200k**; `0` выключает) при
 `estimateTokens(system + messages + tools) >= порога` выставляет
-`counters.budgetStop=true` и один раз ставит system-note к следующему запросу.
+`counters.budgetStop=true` и один раз ставит транзиентную хвостовую
+system-заметку к следующему запросу.
 `sessionGuard.scope` (по умолчанию `"slice"`) решает, что измеряет порог:
 `"slice"` суммирует `promptTokensLast` по root-сессии и всем потомкам,
 известным session index (питается событиями `session.created`, не более 64
@@ -963,8 +967,9 @@ Runtime-часть — четыре хука (`session.context`, `session.compac
 
 Note one-shot на каждый stop: без reset не повторяется; после подтверждённой
 handoff-компакции (prompt-budget reset) новый рост контекста снова ставит note.
-Если push в `system` не удался, pending сохраняется и повторяется на следующем
-контексте, а `budgetStop` уже `true`. «До закрытия среза» для `block`/`handoff`
+Если push хвостового сообщения не удался (замороженный/чужой массив
+`messages`), pending сохраняется и повторяется на следующем контексте, а
+`budgetStop` уже `true`. «До закрытия среза» для `block`/`handoff`
 означает prompt-budget stop до подтверждённого handoff reset; cold-miss stop
 этим reset не снимается. `blockedTools`
 считает отклонённые вызовы. При `sessionGuard.enabled: false` жёсткий note и
@@ -982,8 +987,8 @@ blocked»), и режим не делает вид, что блокирует. �
 `toolOutputGuard.maxCharsPerSession` (по умолчанию **0**, выключен;
 рекомендуется 2–4 млн) считает каждый завершённый вывод инструмента — урезанный,
 protected или нет — и при достижении
-`toolOutputChars >= maxCharsPerSession` ставит один system-note к следующему
-запросу. `toolOutputGuard.sessionMode` (по умолчанию `"note"`) задаёт поведение:
+`toolOutputChars >= maxCharsPerSession` ставит одну транзиентную хвостовую
+system-заметку к следующему запросу. `toolOutputGuard.sessionMode` (по умолчанию `"note"`) задаёт поведение:
 `note` только напоминает; `stop` дополнительно включает ту же политику
 `tool.execute.before`, что и жёсткий стоп, поэтому `shell`, `read`, `execute`,
 `subagent`, MCP/browse и не-артефактные записи отклоняются, а `orch_uni.*`,
@@ -1161,7 +1166,8 @@ handoff и уйти в native.
 ```
 
 **Журнал событий** (`options.sessionJournal`) — отдельный fail-open персист
-протокольных фактов: `reminder` (после реального push в системный промпт),
+протокольных фактов: `reminder` (после реальной доставки заметки, а не
+изменения system prompt),
 `compaction` (подтверждённая или неудачная, после дедупликации),
 `command` (слэш-команда отработала), `validation` (валидатор вернул ответ) и
 `cost-note` (однократная подсказка о холодном кэше: `coldMisses`,
@@ -1200,7 +1206,7 @@ snapshot, ревизия и матрица заявок идут в оба пр�
 
 **Мягкий runtime-бюджет.** `options.auditBudget` считает события
 `tool.execute.after` для заданных агентов и на `softToolCalls` (по умолчанию
-**150**) ставит одно системное напоминание к следующему запросу контекста:
+**150**) ставит одно транзиентное хвостовое system-напоминание к следующему запросу контекста:
 «останови сбор, зафиксируй `not_verified`, сдай SGR». Оно доставляется один раз
 на сессию, не требует компакции и работает даже при
 `sessionGuard.enabled = false`; инструменты не блокируются, формат результата не
@@ -1216,8 +1222,8 @@ opt-in и никогда не блокировка. Пустой список о
 true, "coldMissInputTokens": 130000, "coldMissCacheTokens": 20000,
 "coldMissPromptTokens": 150000, "maxColdMisses": 3, "maxColdCostUsd": 0.05 }`)
 классифицирует холодный промах по правилу выше и при достижении
-`maxColdMisses` или `maxColdCostUsd` один раз на сессию ставит system-note к
-следующему `session.context`: «Холодный кэш на большом промпте. Закрой срез по
+`maxColdMisses` или `maxColdCostUsd` один раз на сессию ставит транзиентную
+хвостовую system-заметку к следующему `session.context`: «Холодный кэш на большом промпте. Закрой срез по
 handoff/state и начни новую сессию; не переигрывай всю историю». Перед доставкой
 триггер перепроверяется по текущим `coldMisses`: если промах стал тёплым
 (cold→warm), pending снимается без note, и one-shot не расходуется; при
@@ -1273,7 +1279,10 @@ requirePair: true, artifactWarnings: true, maxArtifactEntries: 500 }`.
 - Если ход root'а закончился правками в исходники без `audit+fix` (строго по
   умолчанию; `requirePair: false` принимает `audit`), одно предупреждение
   ставится в очередь и вставляется в **следующий контекст** root'а как
-  system-part, один раз на root. Условие, исчезнувшее до доставки, снимается.
+  одно транзиентное хвостовое `role:"system"`-сообщение в `messages`, один раз
+  на root (`system`-части, tools и история не меняются — prefix cache цел;
+  legacy-хост без `messages` откатывается к части в `system`). Условие,
+  исчезнувшее до доставки, снимается.
 - Артефактный гейт срабатывает на idle/terminal root'а, когда у root'а есть
   правки или аудит-активность: поверхностно проверяются `handoff-*.md`/`state.md`
   в корне location, `docs/planning/` и первых 20 каталогах `audit-*` (write-guard

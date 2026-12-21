@@ -841,9 +841,12 @@ plus a compaction-event subscription:
 - `session.context` — estimates the prompt (`system + messages + input.tools`,
   when the tools record has the declared object shape; an unknown shape is left
   out and marks `estimatePartial`) and, when it crosses a budget level, adds one
-  short reminder. The reminder is injected **once, when a new level is crossed**,
-  not on every request; within a level the text is stable, so the prefix cache is
-  not broken. Reaching `hardPromptTokens` (default 200k) sets `budgetStop=true`
+  short reminder. Dynamic notes are appended as **one transient tail
+  `role:"system"` message on `messages`** (one text part per note), leaving
+  `system`, tools and history untouched for prefix caching; only a legacy host
+  without a `messages` array falls back to a `system` part. The reminder is
+  injected **once, when a new level is crossed**, not on every request; within a
+  level the text is stable. Reaching `hardPromptTokens` (default 200k) sets `budgetStop=true`
   and adds one hard note: stop collecting, write handoff/state; with
   `compactionTransfer: "handoff"` the next compaction transfers it into this same
   session, otherwise lossy/new session. `budgetStop` stays sticky until a
@@ -908,8 +911,8 @@ plus a compaction-event subscription:
 
 **Hard slice budget.** `sessionGuard.hardPromptTokens` (default **200k**; `0`
 disables it) sets `counters.budgetStop=true` when
-`estimateTokens(system + messages + tools) >= threshold` and queues one system
-note for the next request. `sessionGuard.scope` (default `"slice"`) decides what
+`estimateTokens(system + messages + tools) >= threshold` and queues one
+transient tail system note for the next request. `sessionGuard.scope` (default `"slice"`) decides what
 the threshold measures: `"slice"` sums `promptTokensLast` over the root session
 and every descendant known to the session index (fed by `session.created`
 events, at most 64 members per aggregation), so the hard note and the
@@ -968,8 +971,9 @@ picks the behaviour:
 
 The note is one-shot per stop: without a reset it never repeats; after a
 confirmed handoff compaction (prompt-budget reset) a new context growth queues it
-again. If the `system` push fails, pending is kept and retried on
-the next context, while `budgetStop` is already `true`. "Until the slice is
+again. If the tail-message push fails (a frozen/foreign `messages` array),
+pending is kept and retried on the next context, while `budgetStop` is already
+`true`. "Until the slice is
 closed" for `block`/`handoff` means the prompt-budget stop until a confirmed
 handoff reset; the cold-miss stop is not cleared by that reset. `blockedTools` counts
 refused calls. With `sessionGuard.enabled: false` the hard note and `budgetStop`
@@ -985,7 +989,7 @@ stays fail-open on its own errors.
 **Session output budget, advisories and read-backs.**
 `toolOutputGuard.maxCharsPerSession` (default **0**, off; recommended 2–4 million)
 counts every completed tool result — capped, protected or untouched — and queues
-one system note on the next request when the cumulative
+one transient tail system note on the next request when the cumulative
 `toolOutputChars >= maxCharsPerSession`. `toolOutputGuard.sessionMode` (default
 `"note"`) picks the behaviour: `note` only reminds; `stop` also arms the same
 `tool.execute.before` policy as the hard stop, so `shell`, `read`, `execute`,
@@ -1167,7 +1171,8 @@ part can be disabled with its `enabled` flag:
 ```
 
 The **event journal** (`options.sessionJournal`) is a separate, fail-open
-persistence of protocol facts: `reminder` (after a real system-prompt push),
+persistence of protocol facts: `reminder` (after a real note delivery, not a
+system-prompt change),
 `compaction` (confirmed or failed, after deduplication), `command` (a slash command
 ran), `validation` (the validator returned) and `cost-note` (the one-shot
 cold-cache note: `coldMisses`, `coldMissInputTokens`, `coldMissCostMicroUsd`). It
@@ -1206,7 +1211,7 @@ prompts.
 
 **Soft runtime budget.** `options.auditBudget` counts `tool.execute.after` events
 for the configured agents and, at `softToolCalls` (default **150**), queues one
-system note for the next context request: "stop collecting, mark `not_verified`,
+transient tail system note for the next context request: "stop collecting, mark `not_verified`,
 submit the SGR". It is delivered once per session, needs no compaction and works
 even with `sessionGuard.enabled = false`; it never blocks a tool call and never
 changes the result shape. Configuration: `{ "enabled": true, "softToolCalls": 150,
@@ -1221,7 +1226,7 @@ back to the default with a warning.
 "coldMissInputTokens": 130000, "coldMissCacheTokens": 20000,
 "coldMissPromptTokens": 150000, "maxColdMisses": 3, "maxColdCostUsd": 0.05 }`)
 classifies a cold miss by the rule above and, on reaching `maxColdMisses` or
-`maxColdCostUsd`, queues one system note for the next `session.context`: "Cold
+`maxColdCostUsd`, queues one transient tail system note for the next `session.context`: "Cold
 cache on a large prompt. Close the slice via handoff/state and start a new
 session; do not replay the whole history." Before delivery the trigger is
 re-checked against the current `coldMisses`: a cold→warm transition drops the
@@ -1276,8 +1281,10 @@ maxArtifactEntries: 500 }`.
   `orchestrator.uni`; only counters and booleans are stored, never paths.
 - When a root turn ends with source writes but no `audit+fix` (strict by
   default; `requirePair: false` accepts `audit`), one warning is queued and
-  injected into the root's **next context** as a system part, once per root. A
-  condition that disappears before delivery is dropped.
+  injected into the root's **next context** as one transient tail
+  `role:"system"` message on `messages`, once per root (the `system` parts stay
+  untouched for prefix caching; a legacy host without `messages` falls back to a
+  `system` part). A condition that disappears before delivery is dropped.
 - The artifact gate runs on a root idle/terminal when the root has writes or
   audit activity: it shallowly checks `handoff-*.md`/`state.md` in the location
   root, `docs/planning/` and the first 20 `audit-*` directories (the write guard

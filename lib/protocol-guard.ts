@@ -24,7 +24,9 @@
  * (with `requirePair`), or — for a root terminal with writes/audit activity —
  * the artifact gate finds no `handoff-*.md`/`state.md` in the root or
  * `docs/planning/` and no top-level `reports/*.md`, a warning is queued. It is
- * injected **once per root on the next `context` hook**, as one system part; a
+ * injected **once per root on the next `context` hook**, as one transient tail
+ * `role:"system"` message on `messages` (the `system` parts stay untouched for
+ * prefix caching; a host without `messages` falls back to a `system` part); a
  * condition that disappears before delivery is dropped. File names, paths and
  * prompt text never enter the journal, metadata or the warning.
  *
