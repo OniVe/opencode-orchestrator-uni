@@ -46,7 +46,7 @@ light-слоя; `"full"` — явный opt-in для мультиагентно
 | Kit-агенты (`agents/<locale>/*.md`)                       | нет (`ctx.agent.transform` не вызывается)   | нет                                 | да                |
 | Reference `audit-kit`                                     | да                                          | да                                  | да                |
 | Read-only инструменты `orch_uni`                          | да                                          | да                                  | да                |
-| Командные инструменты (девять, пространство `orch_uni`)   | нет                                         | да (командный режим off на корне)   | да (командный режим off на корне) |
+| Командные инструменты (десять, пространство `orch_uni`)   | нет                                         | да (командный режим off на корне)   | да (командный режим off на корне) |
 | `/agents-md`, `/spec`, `/handoff`                         | да                                          | да                                  | да                |
 | Гигиена сессии (`sessionGuard`, handoff-компакция, `toolOutputGuard`, `costGuard`, `auditBudget`, `sessionJournal`) | да | да             | да                |
 | Переопределения `model` / `agents` / `costPolicy`         | игнорируются (`model`/`agents` — warning)   | игнорируются (`model`/`agents` — warning) | да          |
@@ -1300,6 +1300,10 @@ requirePair: true, artifactWarnings: true, maxArtifactEntries: 500 }`.
   только непрочитанный inbox вызывающего; изменения задач и режима никогда не
   завершают ожидание. `interrupt_agent` доступен только предку (сам агент,
   сиблинги и чужие сессии получают `TEAM_FORBIDDEN`).
+- `tools.orch_uni.team_stats` — read-only телеметрия координации корня
+  вызывающего из журнала: счётчики задач по статусам и
+  `{ claimCollisions, staleLeaseReclaims, wakes, duplicateWakes,
+  duplicateWakeRate }`. Работает и при выключенном командном режиме.
 
 Правила задач: каждая мутация требует `expected_revision` (устаревшее значение
 отвечает `TEAM_TASK_STALE_REVISION` с `currentRevision`); менять задачу может
@@ -1344,6 +1348,17 @@ requirePair: true, artifactWarnings: true, maxArtifactEntries: 500 }`.
   (возвращено `wait_agent`). Доставка использует host-API `session.synthetic`
   (запасной — `session.prompt`). Непрочитанные сообщения получателя ограничены
   `maxPendingMessagesPerMember`; хранимые снапшоты — `maxMessagesKept`.
+- Телеметрия: журнал пишет долговечные metric-события — `claim_collision`
+  (claim отклонён на живой аренде другого участника) и `stale_lease_reclaim`
+  (claim прошёл на просроченной аренде) — они проецируются в `counters`.
+  `wakes` считает доставленные сообщения (`accepted` или `read`);
+  `duplicateWakes` — доставленные сообщения, повторяющие того же отправителя,
+  получателя и текст, пока предыдущая копия ещё не прочитана (дубль, прошедший
+  мимо `request_id`). `duplicateWakeRate = duplicateWakes / wakes` (null без
+  пробуждений). После каждой зафиксированной мутации блок зеркалируется в
+  metadata корневой сессии под ключом `orchestrator.uni.team` (bounded,
+  fail-open, с сохранением существующей metadata); источник истины — журнал,
+  его читает `tools.orch_uni.team_stats`.
 - Опции командного ядра (`options.team`): `defaultEnabled`, `maxTasks`,
   `leaseMs`, `maxMessageBytes`, `maxPendingMessagesPerMember`,
   `maxMessagesKept`, `waitDefaultMs`, `waitMaxMs`, `requireEvidence`,

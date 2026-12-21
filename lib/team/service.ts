@@ -23,12 +23,15 @@ import {
   applyEvent,
   applyTaskAction,
   createTaskSnapshot,
+  deriveTeamTelemetry,
   EVIDENCE_REPORT,
   EVIDENCE_SNAPSHOT,
   inboxFor,
+  isLeaseExpired,
   planMessage,
   projectTaskView,
   type TeamLimits,
+  type TeamTelemetry,
   taskEvent,
   taskReady,
   transitionMessage,
@@ -36,9 +39,11 @@ import {
 import { TeamLedger } from "./ledger"
 import { DEFAULT_TEAM_CONFIG, type TeamConfig } from "./options"
 import {
+  TEAM_METADATA_KEY,
   TEAM_TASK_STATUSES,
   type TeamCaller,
   TeamError,
+  type TeamEvent,
   type TeamMember,
   type TeamMessageSnapshot,
   type TeamState,
@@ -100,6 +105,13 @@ export interface TeamInterruptReport {
   readonly name: string
 }
 
+export interface TeamStatsReport {
+  readonly root: string
+  readonly enabled: boolean
+  readonly tasks: Readonly<Record<string, number>>
+  readonly telemetry: TeamTelemetry
+}
+
 export interface TeamServiceOptions {
   readonly sessionIndex: SessionIndex
   readonly config?: Partial<TeamConfig>
@@ -131,6 +143,7 @@ export interface TeamService {
   listAgents(sessionID: string, signal?: AbortSignal): Promise<TeamAgentsReport>
   waitAgent(sessionID: string, args: unknown, signal?: AbortSignal): Promise<TeamWaitReport>
   interruptAgent(sessionID: string, args: unknown, signal?: AbortSignal): Promise<TeamInterruptReport>
+  teamStats(sessionID: string, args: unknown, signal?: AbortSignal): Promise<TeamStatsReport>
   /** Feed one host event (used by the live subscription and tests). */
   handleEvent(event: unknown): Promise<void>
   cleanup(): Promise<void>
@@ -260,6 +273,7 @@ export async function createTeamService(ctx: Plugin.Context, options: TeamServic
       listAgents: async () => unavailable(),
       waitAgent: async () => unavailable(),
       interruptAgent: async () => unavailable(),
+      teamStats: async () => unavailable(),
       handleEvent: async () => {},
       cleanup: async () => {},
     }
@@ -283,6 +297,42 @@ export async function createTeamService(ctx: Plugin.Context, options: TeamServic
     session !== undefined && typeof session.get === "function"
       ? (session.get as (input: { sessionID: string }) => Promise<unknown>).bind(session)
       : undefined
+  const sessionUpdate =
+    session !== undefined && typeof session.update === "function"
+      ? (session.update as (input: { sessionID: string; metadata: Record<string, unknown> }) => Promise<unknown>).bind(
+          session,
+        )
+      : undefined
+
+  /**
+   * Publish the root's telemetry block to the root session metadata
+   * (`orchestrator.uni.team`), merging with existing metadata like the
+   * protocol guard. Bounded and fail-open: a missing/failing session API never
+   * breaks a Team mutation; the ledger remains the source of truth.
+   */
+  const publishTelemetry = async (rootId: string, state: TeamState): Promise<void> => {
+    if (sessionGet === undefined || sessionUpdate === undefined) return
+    try {
+      const info = await boundedWait(Promise.resolve(sessionGet({ sessionID: rootId })), timeoutMs, "team metadata get")
+      const existing = asRecord(asRecord(info)?.metadata) ?? {}
+      const telemetry = deriveTeamTelemetry(state)
+      const value = {
+        v: 1,
+        claimCollisions: telemetry.claimCollisions,
+        staleLeaseReclaims: telemetry.staleLeaseReclaims,
+        wakes: telemetry.wakes,
+        duplicateWakes: telemetry.duplicateWakes,
+        duplicateWakeRate: telemetry.duplicateWakeRate,
+      }
+      await boundedWait(
+        Promise.resolve(sessionUpdate({ sessionID: rootId, metadata: { ...existing, [TEAM_METADATA_KEY]: value } })),
+        timeoutMs,
+        "team metadata update",
+      )
+    } catch {
+      // Fail-open: metadata is a telemetry mirror; the ledger stays authoritative.
+    }
+  }
 
   /** Bounded `session.get`; `undefined` when the host has no API or the call fails. */
   const sessionInfo = async (sessionID: string): Promise<Record<string, unknown> | undefined> => {
@@ -416,20 +466,25 @@ export async function createTeamService(ctx: Plugin.Context, options: TeamServic
     if (!caller.isLead) {
       throw new TeamError("TEAM_FORBIDDEN", "only the team lead session (the root) can change Team mode")
     }
-    return ledger.transact(
+    let committed: TeamState | undefined
+    const report = await ledger.transact(
       rootId,
       (tx) => {
         tx.append({ kind: "mode", enabled })
-        return modeReport(rootId, applyEvent(tx.state, { kind: "mode", enabled }, config.maxMessagesKept))
+        committed = applyEvent(tx.state, { kind: "mode", enabled }, config.maxMessagesKept)
+        return modeReport(rootId, committed)
       },
       signal,
     )
+    if (committed !== undefined) await publishTelemetry(rootId, committed)
+    return report
   }
 
   const createTask = async (sessionID: string, args: unknown, signal?: AbortSignal): Promise<TeamTaskView> => {
     const record = inputRecord(args)
     const { rootId } = await callerOf(sessionID)
-    return ledger.transact(
+    let committed: TeamState | undefined
+    const view = await ledger.transact(
       rootId,
       (tx) => {
         requireEnabled(tx.state)
@@ -447,10 +502,13 @@ export async function createTeamService(ctx: Plugin.Context, options: TeamServic
         )
         const event = taskEvent(snapshot)
         tx.append(event)
-        return projectTaskView(applyEvent(tx.state, event, config.maxMessagesKept), snapshot, tx.now)
+        committed = applyEvent(tx.state, event, config.maxMessagesKept)
+        return projectTaskView(committed, snapshot, tx.now)
       },
       signal,
     )
+    if (committed !== undefined) await publishTelemetry(rootId, committed)
+    return view
   }
 
   const getTask = async (sessionID: string, taskId: unknown, signal?: AbortSignal): Promise<TeamTaskView> => {
@@ -525,35 +583,79 @@ export async function createTeamService(ctx: Plugin.Context, options: TeamServic
         reassignTo = { id: target.sessionID, name: target.name }
       }
     }
-    return ledger.transact(
-      rootId,
-      (tx) => {
-        requireEnabled(tx.state)
-        const snapshot = applyTaskAction(
-          tx.state,
-          caller,
-          {
-            taskId: record.task_id,
-            expectedRevision: record.expected_revision,
-            action: record.action,
-            subject: record.subject,
-            description: record.description,
-            blockedBy: record.blocked_by,
-            writeScopes: record.write_scopes,
-            evidenceRequired: record.evidence_required,
-            evidence: record.evidence,
-            ...(reassignTo === undefined ? {} : { reassignTo }),
-          },
-          tx.now,
-          limits,
-          (evidence) => evidenceCheck(caller, evidence),
-        )
-        const event = taskEvent(snapshot)
-        tx.append(event)
-        return projectTaskView(applyEvent(tx.state, event, config.maxMessagesKept), snapshot, tx.now)
-      },
-      signal,
-    )
+    const requestedTaskId = typeof record.task_id === "string" ? record.task_id.trim() : undefined
+    let committed: TeamState | undefined
+    try {
+      const view = await ledger.transact(
+        rootId,
+        (tx) => {
+          requireEnabled(tx.state)
+          const before =
+            requestedTaskId === undefined ? undefined : tx.state.tasks.find((task) => task.id === requestedTaskId)
+          const snapshot = applyTaskAction(
+            tx.state,
+            caller,
+            {
+              taskId: record.task_id,
+              expectedRevision: record.expected_revision,
+              action: record.action,
+              subject: record.subject,
+              description: record.description,
+              blockedBy: record.blocked_by,
+              writeScopes: record.write_scopes,
+              evidenceRequired: record.evidence_required,
+              evidence: record.evidence,
+              ...(reassignTo === undefined ? {} : { reassignTo }),
+            },
+            tx.now,
+            limits,
+            (evidence) => evidenceCheck(caller, evidence),
+          )
+          const event = taskEvent(snapshot)
+          tx.append(event)
+          let next = applyEvent(tx.state, event, config.maxMessagesKept)
+          // A claim that succeeded on an expired lease is a stale-lease reclaim:
+          // record the durable counter next to the committed snapshot.
+          if (
+            record.action === "claim" &&
+            before !== undefined &&
+            before.status === "in_progress" &&
+            isLeaseExpired(before, tx.now)
+          ) {
+            const metric: TeamEvent = { kind: "metric", name: "stale_lease_reclaim" }
+            tx.append(metric)
+            next = applyEvent(next, metric, config.maxMessagesKept)
+          }
+          committed = next
+          return projectTaskView(next, snapshot, tx.now)
+        },
+        signal,
+      )
+      if (committed !== undefined) await publishTelemetry(rootId, committed)
+      return view
+    } catch (error) {
+      // A claim rejected on another member's live lease is a coordination
+      // collision: record the durable counter in its own serialized write
+      // (the failed claim wrote nothing) and rethrow the typed error.
+      if (
+        error instanceof TeamError &&
+        error.code === "TEAM_TASK_BLOCKED" &&
+        error.details?.reason === "lease_active"
+      ) {
+        try {
+          let after: TeamState | undefined
+          await ledger.transact(rootId, (tx) => {
+            const metric: TeamEvent = { kind: "metric", name: "claim_collision" }
+            tx.append(metric)
+            after = applyEvent(tx.state, metric, config.maxMessagesKept)
+          })
+          if (after !== undefined) await publishTelemetry(rootId, after)
+        } catch {
+          // best-effort counter; the collision error is still reported
+        }
+      }
+      throw error
+    }
   }
 
   /** Send the message text to one session via the host session API. */
@@ -644,19 +746,26 @@ export async function createTeamService(ctx: Plugin.Context, options: TeamServic
     }
     const snapshot = planned.snapshot as TeamMessageSnapshot
     const delivery = await deliverMessage(recipient.sessionID, snapshot.text, caller.name, snapshot.id)
+    let finalState: TeamState | undefined
     const final = await ledger.transact(
       rootId,
       (tx) => {
         const current = tx.state.messages.find((message) => message.id === snapshot.id)
-        if (current === undefined) return snapshot
+        if (current === undefined) {
+          finalState = tx.state
+          return snapshot
+        }
         const next = delivery.ok
           ? transitionMessage(current, "accepted", tx.now)
           : transitionMessage(current, "failed", tx.now, delivery.error)
         if (next !== current) tx.append({ kind: "message", message: next })
+        finalState =
+          next !== current ? applyEvent(tx.state, { kind: "message", message: next }, config.maxMessagesKept) : tx.state
         return next
       },
       signal,
     )
+    if (finalState !== undefined) await publishTelemetry(rootId, finalState)
     return { message: final, deduplicated: false, delivered: delivery.ok }
   }
 
@@ -681,21 +790,28 @@ export async function createTeamService(ctx: Plugin.Context, options: TeamServic
       requireEnabled(state)
       const unread = inboxFor(state, sessionID, 50)
       if (unread.length > 0) {
+        let readState: TeamState | undefined
         const read = await ledger.transact(
           rootId,
           (tx) => {
             const results: TeamMessageSnapshot[] = []
+            let nextState = tx.state
             for (const queued of unread) {
               const current = tx.state.messages.find((message) => message.id === queued.id)
               if (current === undefined) continue
               const next = transitionMessage(current, "read", tx.now)
-              if (next !== current) tx.append({ kind: "message", message: next })
+              if (next !== current) {
+                tx.append({ kind: "message", message: next })
+                nextState = applyEvent(nextState, { kind: "message", message: next }, config.maxMessagesKept)
+              }
               results.push(next)
             }
+            readState = nextState
             return results
           },
           signal,
         )
+        if (readState !== undefined) await publishTelemetry(rootId, readState)
         return { timedOut: false, messages: read }
       }
       const remaining = deadline - now()
@@ -761,6 +877,20 @@ export async function createTeamService(ctx: Plugin.Context, options: TeamServic
     return { sessionID: target.sessionID, name: target.name }
   }
 
+  /**
+   * Team telemetry of the caller's root: coordination counters, wakes and
+   * duplicate wakes derived from the durable ledger, plus task counts. Read-only;
+   * works even while Team mode is off (the ledger may still hold state).
+   */
+  const teamStats = async (sessionID: string, args: unknown, signal?: AbortSignal): Promise<TeamStatsReport> => {
+    inputRecord(args)
+    const { rootId } = await callerOf(sessionID)
+    const state = await ledger.read(rootId, signal)
+    const tasks: Record<string, number> = { pending: 0, in_progress: 0, completed: 0, deleted: 0 }
+    for (const task of state.tasks) tasks[task.status] = (tasks[task.status] ?? 0) + 1
+    return { root: rootId, enabled: isEnabled(state), tasks, telemetry: deriveTeamTelemetry(state) }
+  }
+
   /** Renew leases of in-progress tasks owned by `sessionID` when less than half the lease remains. */
   const handleActivity = async (sessionID: string): Promise<void> => {
     const rootId = await rootOf(sessionID)
@@ -776,17 +906,23 @@ export async function createTeamService(ctx: Plugin.Context, options: TeamServic
         task.leaseUntil - at < half,
     )
     if (expiring.length === 0) return
+    let renewed: TeamState | undefined
     await ledger.transact(rootId, (tx) => {
       if (!isEnabled(tx.state)) return
+      let nextState = tx.state
       for (const task of tx.state.tasks) {
         if (task.status !== "in_progress" || task.ownerId !== sessionID || task.leaseUntil === undefined) continue
         if (task.leaseUntil - tx.now >= half) continue
-        tx.append({
+        const event: TeamEvent = {
           kind: "task",
           task: { ...task, leaseUntil: tx.now + config.leaseMs, revision: task.revision + 1, updatedAt: tx.now },
-        })
+        }
+        tx.append(event)
+        nextState = applyEvent(nextState, event, config.maxMessagesKept)
       }
+      renewed = nextState
     })
+    if (renewed !== undefined) await publishTelemetry(rootId, renewed)
   }
 
   /** Release owned in-progress tasks when the owner is dead or ended in a terminal failure. */
@@ -807,12 +943,18 @@ export async function createTeamService(ctx: Plugin.Context, options: TeamServic
       }
     }
     if (!release) return
+    let released: TeamState | undefined
     await ledger.transact(rootId, (tx) => {
+      let nextState = tx.state
       for (const task of tx.state.tasks) {
         if (task.status !== "in_progress" || task.ownerId !== sessionID) continue
-        tx.append({ kind: "task", task: releasedTask(task, tx.now) })
+        const event: TeamEvent = { kind: "task", task: releasedTask(task, tx.now) }
+        tx.append(event)
+        nextState = applyEvent(nextState, event, config.maxMessagesKept)
       }
+      released = nextState
     })
+    if (released !== undefined) await publishTelemetry(rootId, released)
   }
 
   const handleEvent = async (event: unknown): Promise<void> => {
@@ -892,6 +1034,7 @@ export async function createTeamService(ctx: Plugin.Context, options: TeamServic
     listAgents,
     waitAgent,
     interruptAgent,
+    teamStats,
     handleEvent,
     cleanup,
   }

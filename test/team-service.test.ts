@@ -7,7 +7,7 @@ import { describe, expect, test } from "bun:test"
 import type { Plugin } from "@opencode/plugin"
 import type { TeamConfig } from "../lib/team/options"
 import { createTeamService, type TeamService } from "../lib/team/service"
-import { TEAM_LEDGER_KEY_PREFIX, TeamError, type TeamTaskView } from "../lib/team/types"
+import { TEAM_LEDGER_KEY_PREFIX, TEAM_METADATA_KEY, TeamError, type TeamTaskView } from "../lib/team/types"
 import { SESSION_INDEX_KEY, SessionIndex } from "../lib/tools"
 import { memoryStorage } from "./support/harness"
 
@@ -29,6 +29,7 @@ interface HostOptions {
   readonly failSynthetic?: boolean
   readonly failSet?: boolean
   readonly hangGet?: boolean
+  readonly metadata?: Record<string, Record<string, unknown>>
 }
 
 async function host(options: HostOptions = {}) {
@@ -39,7 +40,10 @@ async function host(options: HostOptions = {}) {
   const sessions = new Map<string, SessionInfo>(Object.entries(options.sessions ?? {}))
   const synthetic: unknown[] = []
   const interrupted: string[] = []
+  const metadata = new Map<string, Record<string, unknown>>(Object.entries(options.metadata ?? {}))
+  const metadataUpdates: Array<{ sessionID: string; metadata: Record<string, unknown> }> = []
   let failSet = options.failSet === true
+  let failUpdate = false
   const store = memoryStorage(storage)
   const wrappedStorage = {
     ...store,
@@ -61,7 +65,14 @@ async function host(options: HostOptions = {}) {
         const info = sessions.get(input.sessionID)
         if (info === undefined)
           throw Object.assign(new Error(`session ${input.sessionID} not found`), { _tag: "Session.NotFoundError" })
-        return info
+        const stored = metadata.get(input.sessionID)
+        return stored === undefined ? info : { ...info, metadata: stored }
+      },
+      update: async (input: { sessionID: string; metadata: Record<string, unknown> }) => {
+        if (failUpdate) throw new Error("metadata store offline")
+        metadataUpdates.push({ sessionID: input.sessionID, metadata: input.metadata })
+        metadata.set(input.sessionID, input.metadata)
+        return {}
       },
       synthetic: async (input: unknown) => {
         if (options.failSynthetic === true) throw new Error("delivery down")
@@ -91,10 +102,15 @@ async function host(options: HostOptions = {}) {
     sessions,
     synthetic,
     interrupted,
+    metadata,
+    metadataUpdates,
     index,
     ctx,
     setFailWrite: (value: boolean) => {
       failSet = value
+    },
+    setFailUpdate: (value: boolean) => {
+      failUpdate = value
     },
   }
 }
@@ -601,5 +617,133 @@ describe("team service: inbox, wait and interrupt", () => {
     expect((await errorOf(service.interruptAgent("ses_a", { agent: "empiric-es_a" })))?.code).toBe("TEAM_FORBIDDEN")
     expect((await errorOf(service.interruptAgent("ses_root", { agent: "ghost" })))?.code).toBe("TEAM_NOT_FOUND")
     expect((await errorOf(service.interruptAgent("ses_root", { agent: "" })))?.code).toBe("TEAM_INVALID_ARGUMENT")
+  })
+})
+
+describe("team service: coordination telemetry", () => {
+  test("a live-lease claim collision and a stale-lease reclaim are durable counters published to session metadata", async () => {
+    let clock = 5_000
+    const { service, metadata, metadataUpdates } = await host({
+      sessions: TREE,
+      index: INDEX,
+      config: { defaultEnabled: true, leaseMs: 1_000 },
+      now: () => clock,
+      metadata: { ses_root: { keep: "me" } },
+    })
+    await service.createTask("ses_root", { subject: "one", description: "d" })
+    await service.updateTask("ses_a", { task_id: "task-1", expected_revision: 1, action: "claim" })
+    // A second member's claim on the live lease is refused and counted as a collision.
+    clock = 5_500
+    const collision = await errorOf(
+      service.updateTask("ses_b", { task_id: "task-1", expected_revision: 2, action: "claim" }),
+    )
+    expect(collision?.code).toBe("TEAM_TASK_BLOCKED")
+    expect(collision?.details).toMatchObject({ reason: "lease_active", ownerId: "ses_a" })
+    expect((await service.teamStats("ses_root", {})).telemetry).toMatchObject({
+      claimCollisions: 1,
+      staleLeaseReclaims: 0,
+      wakes: 0,
+      duplicateWakeRate: null,
+    })
+    // The published metadata keeps existing keys and mirrors the counters.
+    expect(metadata.get("ses_root")).toEqual({
+      keep: "me",
+      [TEAM_METADATA_KEY]: {
+        v: 1,
+        claimCollisions: 1,
+        staleLeaseReclaims: 0,
+        wakes: 0,
+        duplicateWakes: 0,
+        duplicateWakeRate: null,
+      },
+    })
+    const updateCountAfterCollision = metadataUpdates.length
+    expect(updateCountAfterCollision).toBeGreaterThan(0)
+
+    // After the lease expires the same claim succeeds and is counted as a stale reclaim.
+    clock = 6_001
+    const reclaimed = await service.updateTask("ses_b", { task_id: "task-1", expected_revision: 2, action: "claim" })
+    expect(reclaimed).toMatchObject({ status: "in_progress", ownerId: "ses_b", generation: 2 })
+    expect(await service.teamStats("ses_a", {})).toMatchObject({
+      root: "ses_root",
+      enabled: true,
+      tasks: { pending: 0, in_progress: 1, completed: 0, deleted: 0 },
+      telemetry: { claimCollisions: 1, staleLeaseReclaims: 1 },
+    })
+    expect(metadata.get("ses_root")?.[TEAM_METADATA_KEY]).toMatchObject({
+      claimCollisions: 1,
+      staleLeaseReclaims: 1,
+    })
+    // Completing the task and trying to claim it again is not a lease collision.
+    const completed = await service.updateTask("ses_b", {
+      task_id: "task-1",
+      expected_revision: 3,
+      action: "complete",
+      evidence: ["report:empiric/v1"],
+    })
+    expect(completed.status).toBe("completed")
+    const finishedClaim = await errorOf(
+      service.updateTask("ses_a", { task_id: "task-1", expected_revision: 4, action: "claim" }),
+    )
+    expect(finishedClaim?.code).toBe("TEAM_TASK_BLOCKED")
+    expect((await service.teamStats("ses_root", {})).telemetry.claimCollisions).toBe(1)
+  })
+
+  test("duplicate wakes are derived from the ledger and published; metadata failures are fail-open", async () => {
+    let clock = 1_000
+    const { service, metadata, setFailUpdate, synthetic } = await host({
+      sessions: TREE,
+      index: INDEX,
+      config: { defaultEnabled: true },
+      now: () => clock,
+    })
+    await service.sendMessage("ses_root", { to: "empiric-es_a", text: "ping" })
+    clock = 1_010
+    // The same text without request_id is delivered again while the first copy is unread: a duplicate wake.
+    await service.sendMessage("ses_root", { to: "empiric-es_a", text: "ping" })
+    expect(synthetic).toHaveLength(2)
+    expect((await service.teamStats("ses_root", {})).telemetry).toEqual({
+      claimCollisions: 0,
+      staleLeaseReclaims: 0,
+      wakes: 2,
+      duplicateWakes: 1,
+      duplicateWakeRate: 0.5,
+    })
+    expect(metadata.get("ses_root")?.[TEAM_METADATA_KEY]).toMatchObject({
+      wakes: 2,
+      duplicateWakes: 1,
+      duplicateWakeRate: 0.5,
+    })
+    clock = 1_020
+    const read = await service.waitAgent("ses_a", { timeout_ms: 0 })
+    expect(read.messages).toHaveLength(2)
+    // Late read does not erase the historical duplicate; the mirror still reports it.
+    expect((await service.teamStats("ses_root", {})).telemetry).toMatchObject({ wakes: 2, duplicateWakes: 1 })
+    // A request_id retry is deduplicated (no second wake) and is not a duplicate.
+    clock = 1_030
+    await service.sendMessage("ses_root", { to: "empiric-es_a", text: "solo", request_id: "req-solo" })
+    await service.sendMessage("ses_root", { to: "empiric-es_a", text: "solo", request_id: "req-solo" })
+    expect((await service.teamStats("ses_root", {})).telemetry).toMatchObject({
+      wakes: 3,
+      duplicateWakes: 1,
+      duplicateWakeRate: 1 / 3,
+    })
+
+    // Metadata store failure never breaks a Team mutation (fail-open, ledger authoritative).
+    setFailUpdate(true)
+    const created = await service.createTask("ses_root", { subject: "still works", description: "d" })
+    expect(created.id).toBe("task-1")
+    expect((await service.teamStats("ses_root", {})).tasks.pending).toBe(1)
+  })
+
+  test("team_stats works while Team mode is off and reports the saved ledger state", async () => {
+    const { service } = await host({ sessions: TREE, index: INDEX })
+    expect(await service.teamStats("ses_root", {})).toEqual({
+      root: "ses_root",
+      enabled: false,
+      tasks: { pending: 0, in_progress: 0, completed: 0, deleted: 0 },
+      telemetry: { claimCollisions: 0, staleLeaseReclaims: 0, wakes: 0, duplicateWakes: 0, duplicateWakeRate: null },
+    })
+    expect((await errorOf(service.teamStats("ses_root", "nope")))?.code).toBe("TEAM_INVALID_ARGUMENT")
   })
 })

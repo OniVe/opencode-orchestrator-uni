@@ -11,6 +11,9 @@
 /** Storage key prefix of one root's Team ledger (`<prefix><encoded rootId>`). */
 export const TEAM_LEDGER_KEY_PREFIX = "orchestrator.uni/team-ledger/v1/"
 
+/** Session metadata key of the published Team telemetry block (`orchestrator.uni.team`). */
+export const TEAM_METADATA_KEY = "orchestrator.uni.team"
+
 /** Current ledger document version. */
 export const TEAM_LEDGER_VERSION = 1
 
@@ -152,6 +155,20 @@ export type TeamEvent =
   | { readonly kind: "mode"; readonly enabled: boolean }
   | { readonly kind: "task"; readonly task: TeamTaskSnapshot }
   | { readonly kind: "message"; readonly message: TeamMessageSnapshot }
+  | { readonly kind: "metric"; readonly name: TeamMetricName }
+
+/** Durable coordination counters recorded as ledger metric events. */
+export type TeamMetricName = "claim_collision" | "stale_lease_reclaim"
+
+export const TEAM_METRIC_NAMES: readonly TeamMetricName[] = ["claim_collision", "stale_lease_reclaim"]
+
+/** Durable coordination counters kept in the projected Team state. */
+export interface TeamCounters {
+  /** Claim attempts rejected because another member held a live lease. */
+  readonly claimCollisions: number
+  /** Expired-lease tasks reclaimed by a claim on CAS. */
+  readonly staleLeaseReclaims: number
+}
 
 /** One ledger event with its monotonic per-root sequence number. */
 export interface TeamLogEvent {
@@ -169,6 +186,7 @@ export interface TeamState {
   readonly nextMessageNumber: number
   readonly tasks: readonly TeamTaskSnapshot[]
   readonly messages: readonly TeamMessageSnapshot[]
+  readonly counters: TeamCounters
 }
 
 /** Compaction checkpoint: full state at `seq`; events after it are the suffix. */

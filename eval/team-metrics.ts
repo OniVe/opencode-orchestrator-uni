@@ -97,3 +97,32 @@ export function readTeamMetrics(value: unknown): TeamMetrics | undefined {
   }
   return Object.keys(metrics).length === 0 ? undefined : metrics
 }
+
+/**
+ * Decode the Team core's published telemetry block (`metadata["orchestrator.uni.team"]`).
+ * Accepts the raw object or its JSON string (as read from `session_v2.metadata`).
+ * Only the four raw coordination counters are carried over; anything missing is
+ * dropped so the derivation in `deriveTeamMetrics` stays honest.
+ */
+export function readTeamTelemetry(value: unknown): TeamTelemetry | undefined {
+  let record: Record<string, unknown> | undefined
+  if (typeof value === "string") {
+    try {
+      const parsed: unknown = JSON.parse(value)
+      if (typeof parsed === "object" && parsed !== null && !Array.isArray(parsed)) {
+        record = parsed as Record<string, unknown>
+      }
+    } catch {
+      return undefined
+    }
+  } else if (typeof value === "object" && value !== null && !Array.isArray(value)) {
+    record = value as Record<string, unknown>
+  }
+  if (record === undefined) return undefined
+  const telemetry: { -readonly [K in keyof TeamTelemetry]: TeamTelemetry[K] } = {}
+  for (const key of ["wakes", "duplicateWakes", "claimCollisions", "staleLeaseReclaims"] as const) {
+    const number = nonNegative(record[key])
+    if (number !== undefined) telemetry[key] = number
+  }
+  return Object.keys(telemetry).length === 0 ? undefined : telemetry
+}

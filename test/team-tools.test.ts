@@ -51,6 +51,12 @@ function stubService(overrides: Partial<TeamService> = {}): TeamService {
     listAgents: async () => ({ teamRoot: "ses_root", members: [] }),
     waitAgent: async () => ({ timedOut: true, messages: [] }),
     interruptAgent: async () => ({ sessionID: "ses_a", name: "empiric" }),
+    teamStats: async () => ({
+      root: "ses_root",
+      enabled: true,
+      tasks: { pending: 1, in_progress: 0, completed: 2, deleted: 0 },
+      telemetry: { claimCollisions: 1, staleLeaseReclaims: 2, wakes: 4, duplicateWakes: 1, duplicateWakeRate: 0.25 },
+    }),
     handleEvent: async () => {},
     cleanup: async () => {},
     ...overrides,
@@ -67,10 +73,10 @@ async function call(service: TeamService, name: string, input: unknown = {}) {
 }
 
 describe("team tools", () => {
-  test("nine tools are defined in the orch_uni namespace, each naming its canonical call and an object input", () => {
+  test("ten tools are defined in the orch_uni namespace, each naming its canonical call and an object input", () => {
     const tools = teamToolDefinitions(stubService())
     expect(tools.map((tool) => tool.name)).toEqual([...TEAM_TOOL_NAMES])
-    expect(tools).toHaveLength(9)
+    expect(tools).toHaveLength(10)
     for (const tool of tools) {
       expect(tool.description, tool.name).toContain(`Canonical call: tools.orch_uni.${tool.name}({`)
       expect(tool.description.length, tool.name).toBeGreaterThan(120)
@@ -126,6 +132,13 @@ describe("team tools", () => {
       ok: true,
       sessionID: "ses_a",
       name: "empiric",
+    })
+    expect(await call(service, "team_stats", {})).toEqual({
+      ok: true,
+      root: "ses_root",
+      enabled: true,
+      tasks: { pending: 1, in_progress: 0, completed: 2, deleted: 0 },
+      telemetry: { claimCollisions: 1, staleLeaseReclaims: 2, wakes: 4, duplicateWakes: 1, duplicateWakeRate: 0.25 },
     })
   })
 

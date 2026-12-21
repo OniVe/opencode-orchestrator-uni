@@ -24,6 +24,7 @@ import { cp, mkdir, readdir, readFile, rm, writeFile } from "node:fs/promises"
 import { homedir } from "node:os"
 import path from "node:path"
 import type { JsonSchemaNode } from "../lib/report-schema"
+import { TEAM_METADATA_KEY } from "../lib/team/types"
 import { loadSchemas } from "../lib/tools"
 import { resolveOpencodeBin } from "../tools/opencode-bin"
 import { deriveMetrics } from "./derive"
@@ -48,7 +49,13 @@ import {
   sandboxEnvironment,
   writeSandboxConfig,
 } from "./sandbox"
-import { deriveTeamMetrics, readTeamMetrics, type TeamMetrics } from "./team-metrics"
+import {
+  deriveTeamMetrics,
+  readTeamMetrics,
+  readTeamTelemetry,
+  type TeamMetrics,
+  type TeamTelemetry,
+} from "./team-metrics"
 
 const EVAL_DIR = import.meta.dir
 const CASES_DIR = path.join(EVAL_DIR, "cases")
@@ -600,6 +607,20 @@ interface SessionStats {
   tokensCacheRead: number
   tokensCacheWrite: number
   childCostUsd: number
+  /** Raw coordination counters published by the Team core in session metadata. */
+  teamTelemetry?: TeamTelemetry
+}
+
+/** Team telemetry block of a `session_v2.metadata` JSON text (`orchestrator.uni.team`). */
+function readTeamTelemetryFromMetadata(raw: unknown): TeamTelemetry | undefined {
+  if (raw === undefined || raw === null) return undefined
+  try {
+    const metadata: unknown = typeof raw === "string" ? JSON.parse(raw) : raw
+    if (typeof metadata !== "object" || metadata === null || Array.isArray(metadata)) return undefined
+    return readTeamTelemetry((metadata as Record<string, unknown>)[TEAM_METADATA_KEY])
+  } catch {
+    return undefined
+  }
 }
 
 function readSessionStats(db: Database, sessionID: string): SessionStats | null {
@@ -613,10 +634,11 @@ function readSessionStats(db: Database, sessionID: string): SessionStats | null 
             tokens_output: number
             tokens_cache_read: number
             tokens_cache_write: number
+            metadata: string | null
           },
           [string]
         >(
-          "SELECT cost, tokens_input, tokens_output, tokens_cache_read, tokens_cache_write FROM session_v2 WHERE id = ?",
+          "SELECT cost, tokens_input, tokens_output, tokens_cache_read, tokens_cache_write, metadata FROM session_v2 WHERE id = ?",
         )
         .get(sessionID)
       if (row && (row.cost > 0 || row.tokens_input > 0 || row.tokens_output > 0)) {
@@ -629,6 +651,7 @@ function readSessionStats(db: Database, sessionID: string): SessionStats | null 
         } catch {
           childCostUsd = 0
         }
+        const teamTelemetry = readTeamTelemetryFromMetadata(row.metadata)
         return {
           costUsd: row.cost,
           tokensInput: row.tokens_input,
@@ -636,6 +659,7 @@ function readSessionStats(db: Database, sessionID: string): SessionStats | null 
           tokensCacheRead: row.tokens_cache_read,
           tokensCacheWrite: row.tokens_cache_write ?? 0,
           childCostUsd,
+          ...(teamTelemetry === undefined ? {} : { teamTelemetry }),
         }
       }
     } catch {
@@ -936,6 +960,7 @@ async function main(): Promise<void> {
             totalCostUsd: stats.costUsd + stats.childCostUsd,
             cacheWriteTokens: stats.tokensCacheWrite,
             promptTokens: stats.tokensInput + stats.tokensCacheRead + stats.tokensCacheWrite,
+            ...(stats.teamTelemetry ?? {}),
           })
           totals.costUsd += stats.costUsd
           totals.tokensInput += stats.tokensInput

@@ -504,12 +504,16 @@ bun eval/pr-world.ts --prepare-only --cases all
 | `claimCollisions` | отказы claim из-за живой аренды другого участника | +0 |
 | `staleLeaseReclaims` | перехваты задач с истёкшей арендой | +0 |
 
-`eval/run.ts` уже заполняет `cacheRewriteRatio` и `leadCostShare` из статистики
-сессий (`session_v2`); остальные три метрики принимаются из `team`-блока записи,
-когда его пишет командная ячейка/телеметрия журнала. Для исторических baseline
-без `team`-блока правила пропускаются; если baseline метрику записал, а текущий
-прогон — нет, gate падает (fail-closed). Повторы агрегируются средним только
-когда метрику измерил каждый повтор. Пороги настраиваются опциями
+`eval/run.ts` заполняет все пять метрик из статистики сессии (`session_v2`):
+`leadCostShare` — стоимость сессии / стоимость её дерева, `cacheRewriteRatio` —
+из токенов `input`/`cache_read`/`cache_write`, а `duplicateWakeRate`,
+`claimCollisions` и `staleLeaseReclaims` — из телеметрии Team-ядра, которую оно
+публикует в metadata корневой сессии (`orchestrator.uni.team`: `wakes`,
+`duplicateWakes`, `claimCollisions`, `staleLeaseReclaims`); при отсутствии блока
+эти три метрики остаются `undefined` и правило пропускается. Для исторических
+baseline без `team`-блока правила пропускаются; если baseline метрику записал, а
+текущий прогон — нет, gate падает (fail-closed). Повторы агрегируются средним
+только когда метрику измерил каждый повтор. Пороги настраиваются опциями
 `leadCostShareSlack`, `cacheRewriteRatioSlack`, `duplicateWakeRateSlack`,
 `claimCollisionsSlack`, `staleLeaseReclaimsSlack`.
 

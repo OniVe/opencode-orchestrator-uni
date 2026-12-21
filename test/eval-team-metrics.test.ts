@@ -5,7 +5,7 @@
  */
 import { describe, expect, test } from "bun:test"
 import { aggregateRuns, type GateRun, gateFailures } from "../eval/gate"
-import { deriveTeamMetrics, readTeamMetrics, TEAM_METRIC_KEYS } from "../eval/team-metrics"
+import { deriveTeamMetrics, readTeamMetrics, readTeamTelemetry, TEAM_METRIC_KEYS } from "../eval/team-metrics"
 
 const cell = (overrides: Partial<GateRun> = {}): GateRun => ({
   case: "csv-split-line",
@@ -64,6 +64,37 @@ describe("team metrics: derivation", () => {
     expect(readTeamMetrics("nope")).toBeUndefined()
     expect(readTeamMetrics({})).toBeUndefined()
     expect(readTeamMetrics({ leadCostShare: 0.5, cacheRewriteRatio: "x", extra: 1 })).toEqual({ leadCostShare: 0.5 })
+  })
+
+  test("readTeamTelemetry decodes the Team core metadata block and feeds all five gate metrics", () => {
+    const block = {
+      v: 1,
+      claimCollisions: 2,
+      staleLeaseReclaims: 1,
+      wakes: 4,
+      duplicateWakes: 1,
+      duplicateWakeRate: 0.25,
+    }
+    expect(readTeamTelemetry(block)).toEqual({ wakes: 4, duplicateWakes: 1, claimCollisions: 2, staleLeaseReclaims: 1 })
+    expect(readTeamTelemetry(JSON.stringify({ wakes: 3, duplicateWakes: 0 }))).toEqual({ wakes: 3, duplicateWakes: 0 })
+    expect(readTeamTelemetry('{"x":1}')).toBeUndefined()
+    expect(readTeamTelemetry("not json")).toBeUndefined()
+    expect(readTeamTelemetry({ wakes: -1, duplicateWakes: "x" })).toBeUndefined()
+    const telemetry = readTeamTelemetry(block)
+    const metrics = deriveTeamMetrics({
+      leadCostUsd: 0.3,
+      totalCostUsd: 1,
+      cacheWriteTokens: 100,
+      promptTokens: 1_000,
+      ...telemetry,
+    })
+    expect(metrics).toEqual({
+      leadCostShare: 0.3,
+      cacheRewriteRatio: 0.1,
+      duplicateWakeRate: 0.25,
+      claimCollisions: 2,
+      staleLeaseReclaims: 1,
+    })
   })
 })
 

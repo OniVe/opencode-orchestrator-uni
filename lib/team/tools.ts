@@ -1,10 +1,11 @@
 /**
  * team/tools — model-facing Team tools over the `orch_uni` namespace.
  *
- * Nine tools: `team_mode`, the four task-board tools (`team_task_create`,
+ * Ten tools: `team_mode`, the four task-board tools (`team_task_create`,
  * `team_task_list`, `team_task_get`, `team_task_update`) and the four peer
  * inbox/control tools (`send_message`, `list_agents`, `wait_agent`,
- * `interrupt_agent`). Every answer is compact JSON: `{ ok: true, ... }` on
+ * `interrupt_agent`), plus `team_stats` (coordination telemetry). Every answer
+ * is compact JSON: `{ ok: true, ... }` on
  * success, `{ ok: false, code, message, details? }` on a typed `TeamError`.
  * The tools add no system-prompt text, so the prefix cache stays stable.
  */
@@ -23,6 +24,7 @@ export const TEAM_TOOL_NAMES = [
   "list_agents",
   "wait_agent",
   "interrupt_agent",
+  "team_stats",
 ] as const
 
 export interface TeamToolContext {
@@ -206,6 +208,8 @@ const INTERRUPT_AGENT_INPUT = {
   additionalProperties: false,
 } as const
 
+const TEAM_STATS_INPUT = { type: "object", properties: {}, additionalProperties: false } as const
+
 /**
  * Tool definitions of the Team layer. `registerAuditTools` adds them to the
  * same `orch_uni` namespace after the read-only audit tools.
@@ -352,6 +356,24 @@ export function teamToolDefinitions(service: TeamService): TeamToolDefinition[] 
         run(async () => {
           const report = await service.interruptAgent(context.sessionID, input, context.signal)
           return { sessionID: report.sessionID, name: report.name }
+        }),
+    },
+    {
+      name: "team_stats",
+      description:
+        "Canonical call: tools.orch_uni.team_stats({}). " +
+        "Read-only coordination telemetry of the caller's team root derived from the durable ledger: task counts by " +
+        "status and {claimCollisions, staleLeaseReclaims, wakes, duplicateWakes, duplicateWakeRate}. claimCollisions " +
+        "counts claim attempts rejected on another member's live lease; staleLeaseReclaims counts expired-lease tasks " +
+        "reclaimed on CAS; wakes counts delivered peer messages (accepted|read); duplicateWakes counts delivered " +
+        "messages repeating the same sender, recipient and text while an earlier copy was still unread. Works while " +
+        "Team mode is off. Returns JSON {ok, root, enabled, tasks, telemetry} or a typed code " +
+        "(TEAM_INVALID_ARGUMENT|TEAM_UNAVAILABLE|TEAM_TIMEOUT|TEAM_ABORTED).",
+      input: TEAM_STATS_INPUT,
+      execute: (input, context) =>
+        run(async () => {
+          const report = await service.teamStats(context.sessionID, input, context.signal)
+          return { root: report.root, enabled: report.enabled, tasks: report.tasks, telemetry: report.telemetry }
         }),
     },
   ]

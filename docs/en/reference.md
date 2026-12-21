@@ -46,7 +46,7 @@ case-insensitive; an invalid value warns and falls back to `"light"`.
 | Kit agents (`agents/<locale>/*.md`)                       | no (`ctx.agent.transform` unused)           | no                                  | yes               |
 | `audit-kit` reference                                     | yes                                         | yes                                 | yes               |
 | Read-only `orch_uni` tools                                | yes                                         | yes                                 | yes               |
-| Team tools (nine, `orch_uni` namespace)                   | no                                          | yes (Team mode off per root)        | yes (Team mode off per root) |
+| Team tools (ten, `orch_uni` namespace)                    | no                                          | yes (Team mode off per root)        | yes (Team mode off per root) |
 | `/agents-md`, `/spec`, `/handoff`                         | yes                                         | yes                                 | yes               |
 | Session hygiene (`sessionGuard`, handoff compaction, `toolOutputGuard`, `costGuard`, `auditBudget`, `sessionJournal`) | yes | yes               | yes               |
 | `model` / `agents` / `costPolicy` option overrides        | ignored (`model`/`agents` warn)             | ignored (`model`/`agents` warn)     | yes               |
@@ -1306,6 +1306,10 @@ stable; dynamic facts arrive only in tool results and peer messages.
   caller's unread inbox; task and mode changes never end a wait.
   `interrupt_agent` is ancestor-only (self, siblings and unrelated sessions
   answer `TEAM_FORBIDDEN`).
+- `tools.orch_uni.team_stats` — read-only coordination telemetry of the
+  caller's root derived from the ledger: task counts by status and
+  `{ claimCollisions, staleLeaseReclaims, wakes, duplicateWakes,
+  duplicateWakeRate }`. Works while Team mode is off.
 
 Task rules: every mutation requires `expected_revision` (a stale value answers
 `TEAM_TASK_STALE_REVISION` with `currentRevision`); only the owner or the lead
@@ -1348,6 +1352,16 @@ otherwise it answers `TEAM_EVIDENCE_REQUIRED`.
   (returned by `wait_agent`). Delivery uses the host `session.synthetic` API
   (fallback `session.prompt`). Per-recipient unread messages are capped by
   `maxPendingMessagesPerMember`; retained snapshots by `maxMessagesKept`.
+- Telemetry: the ledger records durable metric events — `claim_collision` (a
+  claim rejected on another member's live lease) and `stale_lease_reclaim` (a
+  claim that succeeded on an expired lease) — projected into `counters`.
+  `wakes` counts delivered messages (`accepted` or `read`); `duplicateWakes`
+  counts delivered messages repeating the same sender, recipient and text while
+  an earlier copy was still unread (a nudge that slipped past `request_id`).
+  `duplicateWakeRate = duplicateWakes / wakes` (null without wakes). After each
+  committed mutation the block is mirrored into root session metadata under
+  `orchestrator.uni.team` (bounded, fail-open, merged with existing metadata);
+  the ledger stays authoritative and `tools.orch_uni.team_stats` reads it.
 - Team options (`options.team`): `defaultEnabled`, `maxTasks`, `leaseMs`,
   `maxMessageBytes`, `maxPendingMessagesPerMember`, `maxMessagesKept`,
   `waitDefaultMs`, `waitMaxMs`, `requireEvidence`, `writerTtlMs`, `maxLogEvents`.

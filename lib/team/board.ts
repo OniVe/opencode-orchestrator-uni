@@ -9,16 +9,19 @@
  */
 import {
   TEAM_LEDGER_VERSION,
+  TEAM_METRIC_NAMES,
   TEAM_TASK_ACTIONS,
   TEAM_TASK_STATUSES,
   type TeamCaller,
   type TeamCheckpoint,
+  type TeamCounters,
   TeamError,
   type TeamEvent,
   type TeamLogDocument,
   type TeamLogEvent,
   type TeamMessageSnapshot,
   type TeamMessageState,
+  type TeamMetricName,
   type TeamState,
   type TeamTaskAction,
   type TeamTaskSnapshot,
@@ -60,8 +63,18 @@ export const DEFAULT_TEAM_LIMITS: TeamLimits = {
 }
 
 export function emptyState(rootId: string): TeamState {
-  return { rootId, enabled: undefined, nextTaskNumber: 1, nextMessageNumber: 1, tasks: [], messages: [] }
+  return {
+    rootId,
+    enabled: undefined,
+    nextTaskNumber: 1,
+    nextMessageNumber: 1,
+    tasks: [],
+    messages: [],
+    counters: { claimCollisions: 0, staleLeaseReclaims: 0 },
+  }
 }
+
+const EMPTY_COUNTERS: TeamCounters = { claimCollisions: 0, staleLeaseReclaims: 0 }
 
 /** Apply one ledger event; returns a new state, never mutates the input. */
 export function applyEvent(
@@ -70,6 +83,13 @@ export function applyEvent(
   maxMessagesKept = DEFAULT_TEAM_LIMITS.maxMessagesKept,
 ): TeamState {
   if (event.kind === "mode") return { ...state, enabled: event.enabled }
+  if (event.kind === "metric") {
+    const counters = state.counters ?? EMPTY_COUNTERS
+    if (event.name === "claim_collision") {
+      return { ...state, counters: { ...counters, claimCollisions: counters.claimCollisions + 1 } }
+    }
+    return { ...state, counters: { ...counters, staleLeaseReclaims: counters.staleLeaseReclaims + 1 } }
+  }
   if (event.kind === "task") {
     const task = event.task
     const existing = state.tasks.findIndex((candidate) => candidate.id === task.id)
@@ -116,6 +136,8 @@ export function rebuildState(
   maxMessagesKept = DEFAULT_TEAM_LIMITS.maxMessagesKept,
 ): TeamState {
   let state = checkpoint?.state ?? emptyState(rootId)
+  // Checkpoints written before coordination counters existed decode with zeros.
+  if (state.counters === undefined) state = { ...state, counters: { ...EMPTY_COUNTERS } }
   for (const entry of events) state = applyEvent(state, entry.event, maxMessagesKept)
   return state
 }
@@ -364,6 +386,61 @@ export function pendingMessageCount(state: TeamState, toId: string): number {
   return count
 }
 
+/** Coordination counters and inbox telemetry derived from the projected state. */
+export interface TeamTelemetry {
+  /** Claim attempts rejected because another member held a live lease. */
+  readonly claimCollisions: number
+  /** Expired-lease tasks reclaimed by a claim on CAS. */
+  readonly staleLeaseReclaims: number
+  /** Delivered messages (`accepted` or `read`). */
+  readonly wakes: number
+  /**
+   * Delivered messages that repeated the same sender → recipient text while an
+   * earlier copy was still unread (a duplicate nudge that slipped past
+   * `request_id` deduplication).
+   */
+  readonly duplicateWakes: number
+  /** `duplicateWakes / wakes`, or `null` when no wake was recorded. */
+  readonly duplicateWakeRate: number | null
+}
+
+/**
+ * Pure telemetry derivation from one projected Team state (the durable
+ * ledger). Counters live in `state.counters`; wakes and duplicate wakes are
+ * derived from the retained message snapshots: a delivered message is a
+ * duplicate wake when an earlier delivered message with the same sender,
+ * recipient and text was still unread at the moment of delivery (its state is
+ * not `read`, or its read timestamp `updatedAt` is later than this delivery).
+ */
+export function deriveTeamTelemetry(state: TeamState): TeamTelemetry {
+  const delivered = state.messages
+    .filter((message) => message.state === "accepted" || message.state === "read")
+    .slice()
+    .sort((a, b) => a.createdAt - b.createdAt || (messageNumber(a.id) ?? 0) - (messageNumber(b.id) ?? 0))
+  let duplicateWakes = 0
+  for (let index = 0; index < delivered.length; index += 1) {
+    const current = delivered[index] as TeamMessageSnapshot
+    const duplicate = delivered
+      .slice(0, index)
+      .some(
+        (previous) =>
+          previous.fromId === current.fromId &&
+          previous.toId === current.toId &&
+          previous.text === current.text &&
+          (previous.state !== "read" || previous.updatedAt > current.createdAt),
+      )
+    if (duplicate) duplicateWakes += 1
+  }
+  const counters = state.counters ?? EMPTY_COUNTERS
+  return {
+    claimCollisions: counters.claimCollisions,
+    staleLeaseReclaims: counters.staleLeaseReclaims,
+    wakes: delivered.length,
+    duplicateWakes,
+    duplicateWakeRate: delivered.length > 0 ? duplicateWakes / delivered.length : null,
+  }
+}
+
 // ---------------------------------------------------------------------------
 // Task commands
 // ---------------------------------------------------------------------------
@@ -498,6 +575,7 @@ export function applyTaskAction(
         {
           taskId,
           status: current.status,
+          ...(current.status === "in_progress" ? { reason: "lease_active" } : {}),
           ...(current.ownerId === undefined ? {} : { ownerId: current.ownerId }),
           ...(current.leaseUntil === undefined ? {} : { leaseUntil: current.leaseUntil }),
         },
@@ -834,6 +912,16 @@ function decodeState(value: unknown, rootId: string): TeamState | undefined {
     if (message === undefined) return undefined
     messages.push(message)
   }
+  let counters: TeamCounters = EMPTY_COUNTERS
+  if (record.counters !== undefined) {
+    if (typeof record.counters !== "object" || record.counters === null || Array.isArray(record.counters)) {
+      return undefined
+    }
+    const raw = record.counters as Record<string, unknown>
+    if (!isFiniteNumber(raw.claimCollisions) || raw.claimCollisions < 0) return undefined
+    if (!isFiniteNumber(raw.staleLeaseReclaims) || raw.staleLeaseReclaims < 0) return undefined
+    counters = { claimCollisions: raw.claimCollisions, staleLeaseReclaims: raw.staleLeaseReclaims }
+  }
   return {
     rootId,
     enabled: record.enabled as boolean | undefined,
@@ -841,6 +929,7 @@ function decodeState(value: unknown, rootId: string): TeamState | undefined {
     nextMessageNumber: record.nextMessageNumber,
     tasks,
     messages,
+    counters,
   }
 }
 
@@ -856,6 +945,11 @@ function decodeEvent(value: unknown): TeamEvent | undefined {
   if (record.kind === "message") {
     const message = decodeMessage(record.message)
     return message === undefined ? undefined : { kind: "message", message }
+  }
+  if (record.kind === "metric") {
+    return typeof record.name === "string" && (TEAM_METRIC_NAMES as readonly string[]).includes(record.name)
+      ? { kind: "metric", name: record.name as TeamMetricName }
+      : undefined
   }
   return undefined
 }

@@ -1249,7 +1249,7 @@ describe("team mode: the Team core inside the plugin", () => {
     expect(warnings.some((line) => line.includes('expected "full"|"team"|"light"'))).toBe(true)
   })
 
-  test("team mode registers the nine team tools in the orch_uni namespace and no kit agents or guards", async () => {
+  test("team mode registers the ten team tools in the orch_uni namespace and no kit agents or guards", async () => {
     const { tools, agents, registrations, warnings } = await runSetup({ mode: "team" })
     expect(warnings).toEqual([])
     expect(agents.size).toBe(0)
@@ -1306,7 +1306,7 @@ describe("team mode: the Team core inside the plugin", () => {
     })
   })
 
-  test("full mode = team + audit kit: sixteen tools, nine agents, the write guard, and evidence gated on by default", async () => {
+  test("full mode = team + audit kit: seventeen tools, nine agents, the write guard, and evidence gated on by default", async () => {
     const { tools, agents, registrations, warnings } = await runSetup({ mode: "full", locale: "en" })
     expect(warnings).toEqual([])
     expect(agents.size).toBe(9)

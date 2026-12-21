@@ -8,6 +8,7 @@ import {
   applyTaskAction,
   createTaskSnapshot,
   DEFAULT_TEAM_LIMITS,
+  deriveTeamTelemetry,
   emptyState,
   inboxFor,
   normalizeWriteScopes,
@@ -24,6 +25,7 @@ import {
   type TeamCaller,
   TeamError,
   type TeamLogEvent,
+  type TeamMessageSnapshot,
   type TeamState,
   type TeamTaskSnapshot,
   type TeamTaskView,
@@ -495,6 +497,94 @@ describe("team board: log replay", () => {
     expect(replayed.enabled).toBe(true)
     expect(replayed.tasks[0]?.status).toBe("in_progress")
     expect(replayed.messages[0]?.text).toBe("done")
+  })
+
+  test("metric events increment durable counters, survive replay and default to zero for older checkpoints", () => {
+    const base = emptyState("r")
+    expect(base.counters).toEqual({ claimCollisions: 0, staleLeaseReclaims: 0 })
+    const events: TeamLogEvent[] = [
+      { seq: 1, at: 1, event: { kind: "metric", name: "claim_collision" } },
+      { seq: 2, at: 2, event: { kind: "metric", name: "claim_collision" } },
+      { seq: 3, at: 3, event: { kind: "metric", name: "stale_lease_reclaim" } },
+    ]
+    const replayed = rebuildState("r", undefined, events)
+    expect(replayed.counters).toEqual({ claimCollisions: 2, staleLeaseReclaims: 1 })
+    expect(deriveTeamTelemetry(replayed)).toMatchObject({
+      claimCollisions: 2,
+      staleLeaseReclaims: 1,
+      wakes: 0,
+      duplicateWakeRate: null,
+    })
+    // A checkpoint written before counters existed stays decodable (zeros).
+    const legacy = { ...base, counters: undefined }
+    const decoded = rebuildState("r", { seq: 0, state: legacy as unknown as TeamState }, [])
+    expect(decoded.counters).toEqual({ claimCollisions: 0, staleLeaseReclaims: 0 })
+  })
+})
+
+describe("team board: coordination telemetry", () => {
+  test("deriveTeamTelemetry counts wakes and duplicate deliveries that slipped past request_id while unread", () => {
+    const target = { id: "ses_a", name: "empiric" }
+    let state = emptyState("ses_root")
+    const send = (text: string, at: number, requestId?: string, from: TeamCaller = lead, to = target) => {
+      const planned = planMessage(state, { from, to, text, requestId }, at, limits).snapshot as TeamMessageSnapshot
+      state = applyEvent(state, { kind: "message", message: planned })
+      const accepted = transitionMessage(planned, "accepted", at + 1)
+      state = applyEvent(state, { kind: "message", message: accepted })
+      return accepted
+    }
+    const read = (current: TeamMessageSnapshot, at: number) => {
+      const next = transitionMessage(current, "read", at)
+      state = applyEvent(state, { kind: "message", message: next })
+      return next
+    }
+    // m1 "ping" delivered, then read before anything else.
+    const first = send("ping", 10)
+    read(first, 15)
+    // m2 "ping" delivered after m1 was read: not a duplicate.
+    const second = send("ping", 20)
+    // m3 "ping" delivered while m2 is still unread: duplicate wake.
+    send("ping", 25)
+    // A different text, a different sender and a different recipient are not duplicates.
+    const other = send("pong", 26)
+    send("ping", 27, undefined, worker)
+    send("ping", 28, undefined, lead, { id: "ses_b", name: "invariant" })
+    expect(deriveTeamTelemetry(state)).toEqual({
+      claimCollisions: 0,
+      staleLeaseReclaims: 0,
+      wakes: 6,
+      duplicateWakes: 1,
+      duplicateWakeRate: 1 / 6,
+    })
+    // Reading the pending copies late does not erase the fact: m3's earlier copy
+    // (m2) is read at t=40, after m3 was delivered at t=25 — still a duplicate.
+    read(second, 40)
+    state = applyEvent(state, { kind: "message", message: transitionMessage(other, "read", 41) })
+    expect(deriveTeamTelemetry(state)).toMatchObject({ wakes: 6, duplicateWakes: 1 })
+
+    // A retried send with request_id never creates a second message (dedup), so it is not a duplicate wake.
+    const before = state.messages.length
+    const withRequest = send("final", 50, "req-final")
+    read(withRequest, 55)
+    const duplicateRetry = planMessage(
+      state,
+      { from: lead, to: target, text: "final", requestId: "req-final" },
+      56,
+      limits,
+    )
+    expect(duplicateRetry.existing?.id).toBe(withRequest.id)
+    expect(state.messages.length).toBe(before + 1)
+    expect(deriveTeamTelemetry(state)).toMatchObject({ wakes: 7, duplicateWakes: 1 })
+
+    // Failed deliveries and queued (not yet delivered) messages are not wakes.
+    const queued = planMessage(state, { from: lead, to: target, text: "queued", requestId: undefined }, 60, limits)
+      .snapshot as TeamMessageSnapshot
+    state = applyEvent(state, { kind: "message", message: queued })
+    const failed = planMessage(state, { from: lead, to: target, text: "fails", requestId: undefined }, 61, limits)
+      .snapshot as TeamMessageSnapshot
+    state = applyEvent(state, { kind: "message", message: failed })
+    state = applyEvent(state, { kind: "message", message: transitionMessage(failed, "failed", 62, "boom") })
+    expect(deriveTeamTelemetry(state)).toMatchObject({ wakes: 7, duplicateWakes: 1 })
   })
 })
 
