@@ -7,7 +7,7 @@ session protocol, model and locale configuration, and precedence rules.
 [Back to the README](../../README.md)
 
 The kit registers on setup via `ctx.agent.transform` / `ctx.reference.transform`
-(`ctx.agent.transform` only in `"full"` mode; see [Mode](#mode)).
+(in every mode; see [Mode](#mode)).
 Both registrations, the tool transform and the event subscriptions are kept for
 the instance lifetime and disposed on plugin cleanup in reverse registration
 order; a setup that fails after a registration rolls the earlier ones back, so a
@@ -33,23 +33,24 @@ directory; OpenCode lists it as an additional local directory, so agents read
 
 ## Mode
 
-`options.mode` selects how much of the kit is registered: `"light"` (default)
-keeps only the process/hygiene layer for a normal host agent (`build`, `plan`,
-…) and leaves existing host agents untouched; `"team"` adds the Team core (the
-durable shared task board and peer inbox) on top of the light layer; `"full"`
-is explicit opt-in for the multi-agent audit loop (Team core plus the
-`orchestrator` agent and the audit subagents). Values are trimmed and
+`options.mode` selects the profile of the kit. Every mode registers the
+orchestrator kit (`orchestrator`, the audit subagents and `fix-runner`), the
+reference, the read-only tools, the commands, session hygiene and the
+`model`/`agents`/`costPolicy` options. `"light"` (default) is the orchestrator
+without the Team core or guards; `"team"` adds the Team core (the durable
+shared task board and peer inbox); `"full"` adds the write guard, the protocol
+guard and the evidence gate on task completion. Values are trimmed and
 case-insensitive; an invalid value warns and falls back to `"light"`.
 
 | Registration                                              | `"light"` (default)                         | `"team"`                            | `"full"` (opt-in) |
 | --------------------------------------------------------- | ------------------------------------------- | ----------------------------------- | ----------------- |
-| Kit agents (`agents/<locale>/*.md`)                       | no (`ctx.agent.transform` unused)           | no                                  | yes               |
+| Kit agents (`agents/<locale>/*.md`)                       | yes                                         | yes                                 | yes               |
 | `audit-kit` reference                                     | yes                                         | yes                                 | yes               |
 | Read-only `orch_uni` tools                                | yes                                         | yes                                 | yes               |
 | Team tools (ten, `orch_uni` namespace)                    | no                                          | yes (Team mode off per root)        | yes (Team mode off per root) |
 | `/agents-md`, `/spec`, `/handoff`, `/uni`                 | yes                                         | yes                                 | yes               |
 | Session hygiene (`sessionGuard`, handoff compaction, `toolOutputGuard`, `costGuard`, `auditBudget`, `sessionJournal`) | yes | yes               | yes               |
-| `model` / `agents` / `costPolicy` option overrides        | ignored (`model`/`agents` warn)             | ignored (`model`/`agents` warn)     | yes               |
+| `model` / `agents` / `costPolicy` option overrides        | yes                                         | yes                                 | yes               |
 | Write guard (`permission.hook("evaluate")`)               | no                                          | no                                  | yes               |
 | Protocol guard (loop metric, artifact gate, events)       | no (`session_stats.protocol` null)          | no (`session_stats.protocol` null)  | yes               |
 | Evidence gate on task completion                          | —                                           | `options.team.requireEvidence` (default false) | `options.team.requireEvidence` (default true) |
@@ -64,8 +65,8 @@ Default (`"light"`) configuration:
 }
 ```
 
-To register the kit agents and enable the audit loop, write guard and protocol
-guard, opt in explicitly (omitting `mode` stays `"light"`):
+To add the Team core, write guard, protocol guard and the evidence gate, opt in
+explicitly (omitting `mode` stays `"light"`):
 
 ```jsonc
 {
@@ -75,9 +76,9 @@ guard, opt in explicitly (omitting `mode` stays `"light"`):
 }
 ```
 
-In light mode `tools.orch_uni.session_stats` reports `protocol: null` and
-`limits.costPolicy` is omitted; the session guard runs without the kit cost
-policy.
+In `"light"` and `"team"` modes `tools.orch_uni.session_stats` reports
+`protocol: null`; `limits.costPolicy` is present in every mode because the kit
+agents are active everywhere.
 
 Team mode (`"team"` or `"full"`) is still off for a concrete root session
 until its lead calls `tools.orch_uni.team_mode({ enabled: true })`; every
@@ -99,11 +100,11 @@ runtime without reinstalling the plugin or restarting the server:
   it reads the RPC per workspace directory and follows the event.
 - Precedence: stored `/uni`/RPC choice (per normalized location directory, under
   `orchestrator.uni/plugin-mode/v1/<encoded directory>`) → `options.mode` →
-  `"light"`. Switching between `full` and another mode disposes and recreates
-  the mode layer (kit agents, write guard, protocol guard, team service,
-  session budget with its cost policy and the tools); the event journal and
-  the session index stay alive. The in-flight turn finishes with the old
-  registrations and the next request uses the new mode. Team mode per root
+  `"light"`. Switching any mode disposes and recreates the mode layer (Team
+  service, write and protocol guards, session budget with its cost policy and
+  the tools); the reference, the kit agents, the event journal and the session
+  index stay live. The in-flight turn finishes with the old registrations and
+  the next request uses the new mode. Team mode per root
   (`tools.orch_uni.team_mode`) remains a separate switch.
 
 ## Write Guard
@@ -1409,8 +1410,8 @@ otherwise it answers `TEAM_EVIDENCE_REQUIRED`.
 ## Models
 
 Agent definitions carry no `model`; models are configured on the plugin entry in
-`opencode.json(c)` in `"full"` mode (the default `"light"` mode registers no kit
-agents and ignores `model`, `agents` and `costPolicy`):
+`opencode.json(c)` in every mode (the kit agents are registered in `light`,
+`team` and `full`):
 
 ```jsonc
 {
@@ -1435,8 +1436,8 @@ agents and ignores `model`, `agents` and `costPolicy`):
 
 - `model` — default model for every kit agent; `agents.<id>` — per-agent override.
   Both accept `"provider/model[#variant]"` or `{ providerID, model, variant }`.
-- In `"full"` mode without model options, kit agents keep no model, so subagents
-  inherit the session's model; `"light"` mode registers no kit agents.
+- Without model options, kit agents keep no model, so subagents inherit the
+  session's model.
 - Invalid values are ignored with a warning (`[orchestrator.uni] …`).
 - Subagents run on their configured model; the primary `orchestrator` runs on the
   session's model, so a model set for `orchestrator` is informational for clients
@@ -1477,11 +1478,9 @@ translation of the Russian originals). The kit picks one locale in this order:
 ```
 
 A requested locale that ships no content falls back to the default locale and is
-reported with a warning in the plugin log. In `"full"` mode both locales
-register the same agents under the same ids — switching the locale only changes
-the language of the prompts, the process documents and the reference
-description (in `"light"` mode locale controls the reference description and
-the command prompts; no kit agents are registered).
+reported with a warning in the plugin log. In every mode both locales register
+the same agents under the same ids — switching the locale only changes the
+language of the prompts, the process documents and the reference description.
 
 ## Precedence
 

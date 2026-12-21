@@ -6,10 +6,11 @@
  * Boots `opencode serve` with the plugin in `"mode": "light"`, warms the
  * project location once, then verifies without reinstalling or restarting:
  * - `/api/command` exposes `/uni` (plus `/agents-md`, `/spec`, `/handoff`);
- * - RPC `orchestrator.uni.getMode` reports light/config;
+ * - RPC `orchestrator.uni.getMode` reports light/config, and `light` already
+ *   registers the orchestrator + audit subagents (9 kit agents);
  * - `/uni team` (via the session command API) and RPC `setMode` switch the
- *   server plugin layer: `/api/agent` gains the 9 kit agents in `full` and
- *   drops them again after `resetMode`;
+ *   server plugin layer without dropping the orchestrator; `resetMode` returns
+ *   to `light/config` and keeps the kit agents live;
  * - RPC `setMode`/`resetMode` answer the documented state shape and events.
  *
  * Exit codes: 0 = OK, 1 = FAIL, 2 = SKIP (no `opencode` binary found).
@@ -302,7 +303,11 @@ async function main(): Promise<number> {
       throw new Error(`unexpected initial mode state: ${JSON.stringify(initial)}`)
     }
     const lightAgents = await agentNames()
-    if (lightAgents.includes("orchestrator")) throw new Error("orchestrator is registered in light mode")
+    for (const agent of KIT_AGENTS) {
+      if (!lightAgents.includes(agent)) {
+        throw new Error(`light mode is missing kit agent ${agent}: ${lightAgents.join(", ")}`)
+      }
+    }
 
     // `/uni team` through the real session command API: no reinstall, no restart.
     await api.post(`/api/session/${sessionID}/command`, { name: "uni", text: "team" })
@@ -310,12 +315,13 @@ async function main(): Promise<number> {
     if (team.mode !== "team" || team.source !== "stored") {
       throw new Error(`/uni team did not persist the team mode: ${JSON.stringify(team)}`)
     }
-    if ((await agentNames()).some((name) => KIT_AGENTS.includes(name))) {
-      throw new Error("kit agents appeared in team mode")
+    const teamAgents = await agentNames()
+    for (const agent of KIT_AGENTS) {
+      if (!teamAgents.includes(agent)) throw new Error(`team mode dropped kit agent ${agent}`)
     }
     console.log("live-mode-smoke: /uni team OK")
 
-    // RPC full switch must register the nine kit agents live.
+    // RPC full switch keeps the nine kit agents live and adds Team + guards.
     const full = await rpc("setMode", { mode: "full" })
     if (full.mode !== "full" || full.source !== "stored") {
       throw new Error(`RPC setMode full failed: ${JSON.stringify(full)}`)
@@ -326,14 +332,16 @@ async function main(): Promise<number> {
     }
     console.log(`live-mode-smoke: setMode full OK (${KIT_AGENTS.length} kit agents live)`)
 
-    // RPC reset returns to options.mode and removes the kit agents again.
+    // RPC reset returns to options.mode; the orchestrator kit stays registered.
     const reset = await rpc("resetMode")
     if (reset.mode !== "light" || reset.source !== "config") {
       throw new Error(`RPC resetMode failed: ${JSON.stringify(reset)}`)
     }
     const resetAgents = await agentNames()
-    if (resetAgents.some((name) => KIT_AGENTS.includes(name))) {
-      throw new Error(`reset mode left kit agents behind: ${resetAgents.join(", ")}`)
+    for (const agent of KIT_AGENTS) {
+      if (!resetAgents.includes(agent)) {
+        throw new Error(`light mode lost kit agent ${agent} after reset: ${resetAgents.join(", ")}`)
+      }
     }
     if (!(await commandNames()).includes("uni")) throw new Error("/uni disappeared after a mode switch")
 

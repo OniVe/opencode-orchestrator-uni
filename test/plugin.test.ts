@@ -661,33 +661,37 @@ describe("opencode-orchestrator-uni", () => {
     }
   })
 
-  test("default mode (no options) is light: no kit agents or guards, hygiene stays", async () => {
+  test("default mode (no options) is light: the orchestrator kit is active, Team and guards stay off", async () => {
     for (const options of [undefined, {}]) {
       const { agents, references, tools, commands, registrations, warnings } = await runSetup(options)
       expect(warnings).toEqual([])
-      expect(agents.size).toBe(0)
-      expect(registrations.agent).toBe(0)
+      expect(agents.size).toBe(9)
+      expect(agents.has("orchestrator")).toBe(true)
+      expect(registrations.agent).toBe(1)
       expect(registrations.reference).toBe(1)
       expect(references.has(REFERENCE_NAME)).toBe(true)
       expect(registrations.tool).toBe(1)
       expect(tools.has("orch_uni.session_stats")).toBe(true)
+      expect(tools.has("orch_uni.team_mode")).toBe(false)
       expect([...commands.keys()].sort()).toEqual(["agents-md", "handoff", "spec", "uni"])
       expect(registrations.permissionHooks).toBe(0)
       expect(registrations.sessionHooks).toBeGreaterThan(0)
       expect(registrations.toolHooks).toBeGreaterThan(0)
     }
-    // `"full"` is explicit opt-in for the kit agents and guards.
+    // `"full"` adds Team, the write/protocol guards and the evidence gate.
     const full = await runSetup({ mode: "full" })
     expect(full.warnings).toEqual([])
     expect(full.agents.size).toBe(9)
     expect(full.registrations.agent).toBe(1)
   })
 
-  test("light mode keeps the reference, tools, commands and hygiene hooks without kit agents or guards", async () => {
+  test("light mode keeps the orchestrator kit and read-only tools without Team tools or guards", async () => {
     const { agents, references, tools, commands, registrations, warnings } = await runSetup({ mode: "light" })
     expect(warnings).toEqual([])
-    expect(agents.size).toBe(0)
-    expect(registrations.agent).toBe(0)
+    expect(agents.size).toBe(9)
+    expect(agents.has("orchestrator")).toBe(true)
+    expect(agents.has("fix-runner")).toBe(true)
+    expect(registrations.agent).toBe(1)
     expect(registrations.reference).toBe(1)
     expect(references.has(REFERENCE_NAME)).toBe(true)
     expect(registrations.tool).toBe(1)
@@ -712,13 +716,15 @@ describe("opencode-orchestrator-uni", () => {
     const response = await stats?.execute({}, { sessionID: "ses_light", signal: new AbortController().signal })
     const body = JSON.parse(String(response?.content)) as Record<string, unknown>
     expect(body.protocol).toBeNull()
+    expect((body.limits as Record<string, unknown>).costPolicy).toBeDefined()
   })
 
   test("an invalid options.mode warns and falls back to light; mode is case-insensitive and trimmed", async () => {
     const invalid = await runSetup({ mode: "turbo" })
     expect(invalid.warnings.some((line) => line.includes("options.mode"))).toBe(true)
-    expect(invalid.agents.size).toBe(0)
-    expect(invalid.registrations.agent).toBe(0)
+    expect(invalid.agents.size).toBe(9)
+    expect(invalid.agents.has("orchestrator")).toBe(true)
+    expect(invalid.registrations.agent).toBe(1)
 
     const full = await runSetup({ mode: "  FuLl  " })
     expect(full.warnings).toEqual([])
@@ -727,21 +733,23 @@ describe("opencode-orchestrator-uni", () => {
 
     const light = await runSetup({ mode: "  LiGhT  " })
     expect(light.warnings).toEqual([])
-    expect(light.agents.size).toBe(0)
+    expect(light.agents.size).toBe(9)
+    expect(light.agents.has("orchestrator")).toBe(true)
   })
 
-  test("light mode warns once and ignores options.model and options.agents", async () => {
+  test("light mode applies options.model, options.agents and costPolicy warnings", async () => {
     const { agents, warnings } = await runSetup({
       mode: "light",
-      model: "deepseek/deepseek-flash#max",
+      model: "deepseek/deepseek-flash",
       agents: { meta: "deepseek/deepseek-reasoner" },
     })
-    expect(agents.size).toBe(0)
-    expect(warnings).toHaveLength(1)
-    expect(warnings[0]).toContain(
-      `options.mode: "light" — kit agents are not registered; options.model/options.agents are ignored`,
-    )
-    expect(warnings.filter((line) => line.includes("uses variant"))).toEqual([])
+    expect(agents.size).toBe(9)
+    expect(warnings).toEqual([])
+    expect(agents.get("orchestrator")!.model).toEqual({ providerID: "deepseek", id: "deepseek-flash" })
+    expect(agents.get("meta")!.model).toEqual({ providerID: "deepseek", id: "deepseek-reasoner" })
+
+    const maxed = await runSetup({ mode: "light", model: "deepseek/deepseek-flash#max" })
+    expect(maxed.warnings.filter((line) => line.includes("uses variant"))).toHaveLength(6)
   })
 
   test("agents carry no model without options (subagents inherit the session model)", async () => {
@@ -1354,11 +1362,12 @@ describe("team mode: the Team core inside the plugin", () => {
     expect(warnings.some((line) => line.includes('expected "full"|"team"|"light"'))).toBe(true)
   })
 
-  test("team mode registers the ten team tools in the orch_uni namespace and no kit agents or guards", async () => {
+  test("team mode registers the ten team tools, keeps the orchestrator kit and registers no guards", async () => {
     const { tools, agents, registrations, warnings } = await runSetup({ mode: "team" })
     expect(warnings).toEqual([])
-    expect(agents.size).toBe(0)
-    expect(registrations.agent).toBe(0)
+    expect(agents.size).toBe(9)
+    expect(agents.has("orchestrator")).toBe(true)
+    expect(registrations.agent).toBe(1)
     expect(registrations.reference).toBe(1)
     expect(registrations.tool).toBe(1)
     expect(registrations.permissionHooks).toBe(0)
@@ -1500,14 +1509,19 @@ describe("runtime mode switching (/uni, RPC, persistence, Desktop bridge)", () =
   test("/uni switches light -> team -> full -> light with clean layer disposal and a silent notice", async () => {
     const harness = await runSetup({ mode: "light", locale: "en" })
     expect([...harness.tools.keys()].sort()).toEqual([...CORE_TOOL_IDS].sort())
-    expect(harness.agents.size).toBe(0)
+    expect(harness.agents.size).toBe(9)
+    expect(harness.agents.has("orchestrator")).toBe(true)
+    expect(harness.registrations.agent).toBe(1)
     expect(harness.registrations.permissionHooks).toBe(0)
     expect(activeSubscriptions(harness)).toBe(2)
     const lightHooks = harness.registrations.sessionHooks
 
     await executeUni(harness, "/uni team")
     expect([...harness.tools.keys()].sort()).toEqual([...CORE_TOOL_IDS, ...TEAM_TOOL_IDS].sort())
-    expect(harness.agents.size).toBe(0)
+    expect(harness.agents.size).toBe(9)
+    expect(harness.agents.has("orchestrator")).toBe(true)
+    expect(harness.registrations.agent).toBe(1)
+    expect(harness.agentTransformDisposals).toBe(0)
     expect(harness.registrations.permissionHooks).toBe(0)
     expect(activeSubscriptions(harness)).toBe(3)
     expect(harness.registrations.sessionHooks).toBe(lightHooks)
@@ -1531,8 +1545,10 @@ describe("runtime mode switching (/uni, RPC, persistence, Desktop bridge)", () =
 
     await executeUni(harness, "/uni light")
     expect([...harness.tools.keys()].sort()).toEqual([...CORE_TOOL_IDS].sort())
-    expect(harness.agents.size).toBe(0)
-    expect(harness.agentTransformDisposals).toBe(1)
+    expect(harness.agents.size).toBe(9)
+    expect(harness.agents.has("orchestrator")).toBe(true)
+    expect(harness.registrations.agent).toBe(1)
+    expect(harness.agentTransformDisposals).toBe(0)
     expect(harness.registrations.permissionHooks).toBe(0)
     expect(harness.permissionDisposals).toBe(1)
     expect(activeSubscriptions(harness)).toBe(2)
@@ -1569,7 +1585,8 @@ describe("runtime mode switching (/uni, RPC, persistence, Desktop bridge)", () =
       const modeKeys = [...harness.storage.keys()].filter((key) => key.startsWith("orchestrator.uni/plugin-mode/v1/"))
       expect(modeKeys).toHaveLength(1)
       await executeUni(harness, "/uni reset")
-      expect(harness.agents.size).toBe(0)
+      expect(harness.agents.size).toBe(9)
+      expect(harness.agents.has("orchestrator")).toBe(true)
       expect([...harness.tools.keys()].sort()).toEqual([...CORE_TOOL_IDS, ...TEAM_TOOL_IDS].sort())
       expect([...harness.storage.keys()].filter((key) => key.startsWith("orchestrator.uni/plugin-mode/v1/"))).toEqual(
         [],
@@ -1645,7 +1662,9 @@ describe("runtime mode switching (/uni, RPC, persistence, Desktop bridge)", () =
       const failed = (await handlers().setMode!({ mode: "full" }, rpcContext)) as RpcError
       expect(failed.type).toBe("mode_error")
       expect(failed.message).toContain("storage offline")
-      expect(harness.agents.size).toBe(0)
+      expect(harness.agents.size).toBe(9)
+      expect(harness.agents.has("orchestrator")).toBe(true)
+      expect(harness.tools.has("orch_uni.team_mode")).toBe(false)
       ;(harness.ctx as unknown as { storage: { set: (key: string, value: unknown) => Promise<void> } }).storage.set =
         originalSet
     } finally {
@@ -1679,7 +1698,8 @@ describe("runtime mode switching (/uni, RPC, persistence, Desktop bridge)", () =
     const other = createHarness({ mode: "light", locale: "en" }, {}, undefined, sharedStorage)
     const cleanupOther = await plugin.setup(other.ctx)
     try {
-      expect(other.agents.size).toBe(0)
+      expect(other.agents.size).toBe(9)
+      expect(other.agents.has("orchestrator")).toBe(true)
       expect(await callRpc(other, "getMode")).toEqual({
         mode: "light",
         source: "config",

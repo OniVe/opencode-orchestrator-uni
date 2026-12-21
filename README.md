@@ -129,9 +129,10 @@ the shipped entry point.
 
 All agents ship without a model; definitions live in
 [`agents/`](https://github.com/OniVe/opencode-orchestrator-uni/tree/main/agents)
-and are parsed at setup in `"full"` mode (the default `"light"` mode registers
-no kit agents). "Read-only" means `edit` is denied and the prompt forbids
-writes; `shell` stays allowed for verification (accepted risk I-M15).
+and are parsed at setup in every mode (`"light"` already registers the
+orchestrator and its audit subagents; `"team"` and `"full"` add the Team core
+and guards). "Read-only" means `edit` is denied and the prompt forbids writes;
+`shell` stays allowed for verification (accepted risk I-M15).
 
 ### Tools
 
@@ -187,8 +188,8 @@ The GUI part requests only the `server-rpc` capability and calls the server
 plugin's RPC for the session's workspace directory; the mode itself lives in
 the server plugin's storage per location, so the Desktop pill, Settings, `/uni`
 in the CLI and multiple windows stay in sync. Switching modes never restarts
-the server or reinstalls the plugin — the next request picks up the new tool
-and agent set, while an in-flight turn finishes with the previous one. Desktop
+the server or reinstalls the plugin — the next request picks up the new mode
+layer, while an in-flight turn finishes with the previous one. Desktop
 GUI plugins are experimental (contract `1.22` in OpenCode Desktop 2.6.6), and
 Desktop asks once to enable the plugin and confirm its capability.
 
@@ -235,8 +236,10 @@ Or add it to the `plugins` array in `~/.config/opencode/opencode.json(c)`:
 }
 ```
 
-A plain install runs in the default `"light"` mode; to use `orchestrator` and
-the audit subagents, set `"mode": "full"` (see [Configuration](#configuration)).
+A plain install runs in the default `"light"` mode with the `orchestrator` and
+the audit subagents; set `"mode": "team"` to add the Team core or
+`"mode": "full"` to add the write/protocol guards and the evidence gate (see
+[Configuration](#configuration)).
 Pin the exact version you tested (`opencode-orchestrator-uni@<version>`);
 published versions are on [npm][npm-url] and
 [GitHub Releases][releases-url]. For model options, use the object form — see
@@ -249,8 +252,8 @@ registers the hooks, tools and subscriptions once.
 ### Configuration
 
 All options are optional and live on the plugin entry. The default `"light"`
-mode is the process/hygiene layer; to use the `orchestrator` agent and the
-audit subagents with the audit loop, opt in with `"mode": "full"`:
+mode registers the `orchestrator` kit and the hygiene layer; `"team"` adds the
+Team core, and `"full"` adds the write/protocol guards and the evidence gate:
 
 ```jsonc
 {
@@ -270,17 +273,17 @@ The default (`"light"`) entry looks like this:
 }
 ```
 
-- `mode` — `"light"` (default), `"team"` or `"full"`. `"light"` is the process/hygiene
-  layer for a normal host agent: it keeps
-  `sessionGuard`/compaction handoff/`toolOutputGuard`/`costGuard`/
-  `sessionJournal`, the `orch_uni` tools, `/agents-md` `/spec` `/handoff` and
-  the `audit-kit` reference, and skips kit agents, the write guard, the
-  protocol guard, the team layer and `model`/`agents`/`costPolicy` overrides.
-  `"team"` adds the Team core on top of the light layer (the ten Team tools,
-  the per-root ledger, lease and inbox subscriptions) and nothing of the audit
-  kit. `"full"` is explicit opt-in for the multi-agent audit loop: Team core
-  plus the kit agents (`orchestrator`, the audit subagents, `fix-runner`), the
-  write guard, the protocol guard and the evidence gate on task completion.
+- `mode` — `"light"` (default), `"team"` or `"full"`. Every mode registers the
+  orchestrator kit (`orchestrator`, the audit subagents and `fix-runner`), the
+  `audit-kit` reference, the read-only `orch_uni` tools, `/agents-md` `/spec`
+  `/handoff` `/uni`, session hygiene
+  (`sessionGuard`/compaction handoff/`toolOutputGuard`/`costGuard`/
+  `sessionJournal`) and the `model`/`agents`/`costPolicy` options. `"light"`
+  skips the Team core, the write guard and the protocol guard. `"team"` adds
+  the Team core (the ten Team tools, the per-root ledger, lease and inbox
+  subscriptions); Team mode stays off per root until `team_mode`. `"full"`
+  adds the write guard, the protocol guard and the evidence gate on task
+  completion (default `true`).
   All three modes can be switched at runtime with `/uni` or the Desktop UI
   without reinstalling the plugin: the explicit choice is stored per workspace
   directory and overrides `options.mode` until `/uni reset`.
@@ -349,12 +352,10 @@ and
 
 ## Quick Start
 
-**Quick Start uses the audit loop.** Set `"mode": "full"` in the plugin options
-(see [Configuration](#configuration)); without it the plugin runs in the
-default `"light"` mode, which keeps the host agents (`build`, `plan`, …),
-session hygiene, the `orch_uni` tools, `/agents-md` `/spec` `/handoff` and the
-`audit-kit` reference, but registers no kit agents (`orchestrator`, audit
-subagents, `fix-runner`).
+**Quick Start uses the audit loop.** The default `"light"` mode already
+registers `orchestrator` and the audit subagents (`fix-runner` included); set
+`"mode": "full"` in the plugin options (see [Configuration](#configuration))
+to add the Team core, the write/protocol guards and the evidence gate.
 
 1. Install the plugin, restart OpenCode, and open a session in the project
    directory.
@@ -443,9 +444,10 @@ npm run eval -- --cases merge-intervals --model empiric=deepseek/deepseek-v4-pro
   all five team metrics and its baseline
   (`eval/baselines/team-csv-split-line-2026-12-21.json`).
 - `npm run smoke:mode` boots `opencode serve` with the plugin in `"light"` and
-  verifies runtime mode switching without restart: `/uni` is listed, `/uni team`
-  and RPC `setMode full` switch the live server layer (the nine kit agents
-  appear in `/api/agent`), and `resetMode` returns to `light` and removes them.
+  verifies runtime mode switching without restart: `/uni` is listed, `light`
+  already exposes the nine kit agents (orchestrator included), `/uni team` and
+  RPC `setMode full` switch the live mode while keeping them, and `resetMode`
+  returns to `light` with the orchestrator still registered.
 - `npm run eval -- --gate --baseline <path>` fails with rc=1 on a regression
   against the baseline (thresholds in
   [`eval/README.md`](https://github.com/OniVe/opencode-orchestrator-uni/blob/main/eval/README.md)).

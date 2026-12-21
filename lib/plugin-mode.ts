@@ -13,13 +13,13 @@ import { safeJson } from "./session-budget-options"
 import { encodeStorageKeySegment } from "./storage-keys"
 import { asRecord, errorMessage } from "./util"
 
-/** Plugin operating mode: `light` keeps process hygiene; `team` adds the Team core; `full` adds the audit kit. */
+/** Plugin operating mode: `light` = orchestrator kit; `team` = +Team core; `full` = +guards and evidence gate. */
 export type PluginMode = "full" | "light" | "team"
 
 /** Every mode in display order (light → team → full). */
 export const PLUGIN_MODES = ["light", "team", "full"] as const
 
-/** Default mode: process/hygiene layer only; `"full"` is explicit opt-in for the audit loop. */
+/** Default mode: orchestrator kit without Team/guards; `"team"` adds Team, `"full"` adds guards/evidence. */
 export const DEFAULT_PLUGIN_MODE: PluginMode = "light"
 
 /** Where the effective mode came from: the plugin options or a persisted explicit choice. */

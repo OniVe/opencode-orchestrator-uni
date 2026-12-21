@@ -70,8 +70,8 @@ function uniSwitchText(locale: CommandLocale, state: ModeState, previous: Plugin
       : `orchestrator.uni mode is already "${state.mode}".`
   }
   return locale === "ru"
-    ? `Режим orchestrator.uni переключён: ${previous} → ${state.mode}. Новый набор инструментов и агентов применяется со следующего запроса.`
-    : `orchestrator.uni mode switched: ${previous} → ${state.mode}. The new tool and agent set applies from the next request.`
+    ? `Режим orchestrator.uni переключён: ${previous} → ${state.mode}. Новый слой режима (инструменты, Team, guard'ы) применяется со следующего запроса.`
+    : `orchestrator.uni mode switched: ${previous} → ${state.mode}. The new mode layer (tools, Team, guards) applies from the next request.`
 }
 
 function uniResetText(locale: CommandLocale, state: ModeState, previous: PluginMode): string {
