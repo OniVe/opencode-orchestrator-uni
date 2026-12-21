@@ -1,6 +1,6 @@
 # Risks / accepted coverage gaps — release 0.19.0 candidate
 
-- Candidate: HEAD `15e685b48288e28305f03e1938f1728ac4ba1639` (tree `51228955c2f40663548beb4403c71d0fc610f755`), code commit `84c73d62158da2f72a984aa86e246f6e449ee99b` (tree `36db7d463f8ba7df2f406dade89495451dcef2b0`), branch `fix/release-mode-5`, base `b11234b4578f63f5b6bfb40f2344e4daafb61225` (`v0.18.0`, `origin/main`); not pushed; untracked audit reports in `reports/` not in commits.
+- Candidate at audit: HEAD `15e685b48288e28305f03e1938f1728ac4ba1639` (tree `51228955c2f40663548beb4403c71d0fc610f755`), code commit `84c73d62158da2f72a984aa86e246f6e449ee99b` (tree `36db7d463f8ba7df2f406dade89495451dcef2b0`), branch `fix/release-mode-5`, base `b11234b4578f63f5b6bfb40f2344e4daafb61225` (`v0.18.0`, `origin/main`); not pushed at audit time; audit reports committed in `423fb8a`, merged to `main` and released as `72c27b7` (`chore(release): 0.19.0 [skip ci]`, tag `v0.19.0`).
 - Clean git archive HEAD snapshot: `6ba2918356a69635752510aabd6e898cc58be31e3985d7cd50a84ce2f2177117` (503 files; excludes gitignored `eval/results`; earlier worktree snapshots included 10 ignored `eval/results/*`, 513 files — R3 disclosure).
 - Status: rounds 1–5 completed. Final gates: `factcheck` X5 ok; `empiric` X5 ready (0 findings); `invariant` X5 ready (only M18 NIT trade-off + contract gaps); `redteam` X5 ready, `closing_list: []`; first `meta` failed only on report/acceptance hygiene; all violations fixed and `meta` re-run **pass** (`gate=pass`, `closing_list: []`; see `reports/meta-release-mode.md`).
 
@@ -22,6 +22,7 @@
 5. **Actual semantic-release publish is post-SHIP** (tag `v0.19.0`, npm, GitHub Release, post-release truth not executed at audit time); pre-SHIP checks verified `release.config.cjs` breaking→minor policy, release workflow, release-truth on HEAD, and commits.
 6. **Meta limits:** meta did not rerun live-mode-smoke (opencode not in PATH; relies on root/redteam/empiric evidence) and did not verify real Desktop window or actual publish. X5 delta was re-audited by redteam, factcheck, and (after meta feedback) resumed empiric and invariant — both ready on `15e685b`/`84c73d6`.
 7. **Audit artifacts are untracked before the report commit:** final reports/docs plan are committed after audit gates as a reports/docs commit; code candidate is `84c73d6`/HEAD `15e685b`; clean archive snapshot `6ba2918…`/503.
+8. **Post-release CI/Commitlint state:** CI run `50776468656` on 423fb8a had `windows` and `check` success, `macos` still queued in GitHub runner queue at verification time; Commitlint run `50776468412` failed on 3 historical pre-release commits (line-length rules: `footer-max-line-length`/body lines >100 in `feat(mode)` commits and `fix(release-mode-2)`). The commits are published and history was not rewritten; `main` otherwise has the release commit `72c27b7` with tag `v0.19.0`. Risk: Commitlint check red for this push range; future pushes lint only their own range; not a release blocker (no functional impact, no code change). Accepted as post-release hygiene residual.
 
 ## Accepted by owner
 

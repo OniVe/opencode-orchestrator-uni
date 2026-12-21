@@ -57,4 +57,11 @@ All coverage gaps and residual risks are enumerated and **accepted** in `reports
 
 - Redteam: **ready**, `closing_list: []`.
 - Meta: **pass** on re-run (`gate: pass`, `closing_list: []`); first run failed only on report/acceptance hygiene (`closing_list: []`) — all violations fixed in reports, and factcheck/empiric/invariant reports re-audited on X5; all 9 SGR + summary/case/risks pass in meta `reports/meta-release-mode.md`.
-- SHIP condition: `meta.gate=pass` ∧ `closing_list` empty/closed ∧ `coverage_gaps` accepted in `reports/risks-release-mode.md` (accepted list complete). SHIP condition satisfied; release procedure: merge `fix/release-mode-5` into `main`, commit audit reports, push, verify Release workflow (tag `v0.19.0`, npm, GitHub Release, CI).
+- SHIP condition: `meta.gate=pass` ∧ `closing_list` empty/closed ∧ `coverage_gaps` accepted in `reports/risks-release-mode.md` (accepted list complete). SHIP condition satisfied; release procedure executed — see Post-release verification.
+
+## Post-release verification (0.19.0)
+
+- Audit reports commit `423fb8abe212a0540ab3e4f761e92e7f20d35519` (`docs(audit): record 0.19.0 release audit reports`); merged fast-forward into `main` and pushed (`origin/main` b11234b → 423fb8a); Release workflow run `50776468480` **success** (1m15s).
+- semantic-release published **0.19.0**: release commit `72c27b7f26e194316f0e29a9d6dec4fcfb81cb35` (`chore(release): 0.19.0 [skip ci]`, CHANGELOG + package.json + package-lock), tag `v0.19.0` → `72c27b7`; GitHub Release `https://github.com/OniVe/opencode-orchestrator-uni/releases/tag/v0.19.0` (published 2026-12-21T10:06:23Z, not draft/prerelease); post-release `release-truth` in workflow: `OK (v0.19.0, release)`.
+- npm registry: `opencode-orchestrator-uni@0.19.0` published to dist-tag `latest` with provenance; verified `npm view` → version `0.19.0`, dist-tags `latest: 0.19.0`, `gitHead` `72c27b7f26e194316f0e29a9d6dec4fcfb81cb35`, integrity `sha512-WYg9oYpuPYUzcgw8xV9we+MvhH5SI0J7GnmAqKVTho8U573vdUduYcOJOwpN+pjyTwy3AxKgeDSFhiDlkXYYwg==`. (Registry was still "processing" at 10:06:23Z; confirmed present at ~10:14Z.)
+- CI run `50776468656` on 423fb8a: `windows` success, `check` success, `macos` queued at verification time (GitHub runner queue delay, >10 min); Commitlint run `50776468412` **failure** on historical pre-release commits (commitlint line-length rules, 3 commits; pre-existing push range b11234b..423fb8a) — history not rewritten after publication; follow-up reports commit lints its own range. See risks.
