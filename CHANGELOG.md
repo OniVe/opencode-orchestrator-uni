@@ -1,3 +1,17 @@
+# [0.18.0](https://github.com/OniVe/opencode-orchestrator-uni/compare/v0.17.0...v0.18.0) (2026-12-21)
+
+
+### Bug Fixes
+
+* **team:** keep the CAS revision on lease heartbeats; add full-mode and lease live smokes ([1e08624](https://github.com/OniVe/opencode-orchestrator-uni/commit/1e08624c292ea24527d391a7d802e748cea55c7a))
+
+
+### Features
+
+* **eval:** add the live team eval cell with all five team metrics and its baseline ([e644289](https://github.com/OniVe/opencode-orchestrator-uni/commit/e64428940e055ea0922fc9fece986cba15a02c01))
+* **team:** add durable coordination telemetry, team_stats tool and metadata publication ([95499cf](https://github.com/OniVe/opencode-orchestrator-uni/commit/95499cf469e7cf97738db6f314e85a1e62768a0c))
+* **team:** add opt-in Team core with durable task board and peer inbox ([6cd8aee](https://github.com/OniVe/opencode-orchestrator-uni/commit/6cd8aee51eaed9860f1fac267d1649b6eb3013ad))
+
 # Unreleased
 
 
