@@ -9,7 +9,7 @@
 `subagent({agent, prompt, background?, sessionID?, model?})`
 
 - **foreground** — short dependent steps (fact-check, arbiter, meta); **background** — long ones (the pair, the red team); two calls in one block = a parallel launch.
-- **sessionID** — only for resume (re-audit, verification); a call without a saved sessionID = a step defect (a new session).
+- **sessionID** — resume ANY existing subagent session: re-audit, verifier, fix-runner continuation round, arbiter follow-up; a new session is only for a new independent role/slice and re-sends the static kit/tool prefix cold (cache cost); a follow-up call without the saved sessionID = a step defect.
 - **model** — only by the owner's decision (heterogeneity is a deliberate choice, not a default).
 
 ## 3. Phases

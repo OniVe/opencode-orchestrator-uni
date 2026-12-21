@@ -329,10 +329,66 @@ describe("agent prompt caps match the tool", () => {
   })
 })
 
+// SR1: follow-up calls resume the existing subagent session; a fresh session
+// re-sends the static kit/tool prefix cold. Wording may change, the reuse and
+// cold-prefix semantics may not disappear from either locale.
+describe("subagent session reuse rule", () => {
+  test("call-mechanics and orchestrator prompts pin sessionID reuse for follow-ups", async () => {
+    const markers = {
+      en: {
+        callMechanicsReuse: /sessionID[^\n]*\b(?:resume|reuse|re-use|continue)\b/i,
+        callMechanicsRoles: /\b(?:fix-runner|arbiter)\b/i,
+        callMechanicsCold:
+          /\b(?:cold|static)\b[^\n]*\b(?:prefix|kit|tool)\b|\b(?:prefix|kit|tool)\b[^\n]*\b(?:cold|static)\b/i,
+        orchestratorReuse: /\bsaved\s+sessionID\b/i,
+        orchestratorFollowUp: /\b(?:follow-?ups?|continuation|fix-runner|arbiter)\b/i,
+        orchestratorCold: /\bcold\b[^\n]*\bprefix\b|\bprefix\b[^\n]*\bcold\b/i,
+      },
+      ru: {
+        callMechanicsReuse: /sessionID[^\n]*(?:resume|переиспольз|продолж)/i,
+        callMechanicsRoles: /(?:fix-runner|арбитр)/i,
+        callMechanicsCold:
+          /(?:холодн|cold|статическ)[^\n]*(?:префикс|кит|инструмент)|(?:префикс|кит|инструмент)[^\n]*(?:холодн|cold|статическ)/i,
+        orchestratorReuse: /сохранённ\S*\s+sessionID/i,
+        orchestratorFollowUp: /(?:продолж|fix-runner|арбитр)/i,
+        orchestratorCold: /холодн[^\n]*префикс|префикс[^\n]*холодн/i,
+      },
+    } as const
+    for (const locale of SUPPORTED_LOCALES) {
+      const expected = markers[locale]
+      const callMechanics = await readFile(path.join(DOCS_DIRECTORY, locale, "call-mechanics.md"), "utf8")
+      const callLine = callMechanics
+        .split(/\r?\n/)
+        .find(
+          (line) =>
+            line.includes("sessionID") &&
+            (expected.callMechanicsReuse.test(line) || /sessionID[^\n]*(?:resume|переиспольз|продолж)/i.test(line)),
+        )
+      expect(callLine, `${locale}/call-mechanics.md has a sessionID reuse bullet`).toBeDefined()
+      expect(callLine ?? "", `${locale}/call-mechanics.md names follow-up roles`).toMatch(expected.callMechanicsRoles)
+      expect(callLine ?? "", `${locale}/call-mechanics.md names the cold static prefix`).toMatch(
+        expected.callMechanicsCold,
+      )
+
+      const orchestrator = await readFile(path.join(AGENTS_DIRECTORY, locale, "orchestrator.md"), "utf8")
+      const orchestratorLine = orchestrator
+        .split(/\r?\n/)
+        .find((line) => line.includes("sessionID") && expected.orchestratorReuse.test(line))
+      expect(orchestratorLine, `${locale}/orchestrator.md reuses the saved sessionID`).toBeDefined()
+      expect(orchestratorLine ?? "", `${locale}/orchestrator.md names follow-up reuse`).toMatch(
+        expected.orchestratorFollowUp,
+      )
+      expect(orchestratorLine ?? "", `${locale}/orchestrator.md names the cold static prefix`).toMatch(
+        expected.orchestratorCold,
+      )
+    }
+  })
+})
+
 // R6-5/R7-7: both READMEs state the same shipped test count and the same file
 // count, and the English count equals the pinned constant, so a round that adds
 // tests cannot leave both locales stale at the same old number.
-const SHIPPED_TEST_COUNT = 1188
+const SHIPPED_TEST_COUNT = 1190
 describe("README test count", () => {
   test("both READMEs agree on the shipped test count and 40 files", async () => {
     const guards = [

@@ -1849,6 +1849,156 @@ describe("runtime mode switching (/uni, RPC, persistence, Desktop bridge)", () =
     expect(harness.registrations.sessionHooks).toBe(lightHooks)
   })
 
+  test("CS1: prompt-cache surface stays identical across requests, same-mode mode calls and real switches", async () => {
+    const harness = await runSetup({
+      mode: "team",
+      locale: "en",
+      model: "deepseek/deepseek-flash",
+      agents: { meta: "deepseek/deepseek-reasoner" },
+    })
+    type ToolSnapshot = { readonly description: unknown; readonly input: unknown; readonly options: unknown }
+    type SurfaceSnapshot = {
+      readonly agents: readonly (readonly [string, AgentDraft])[]
+      readonly models: readonly (readonly [string, unknown])[]
+      readonly references: readonly (readonly [string, unknown])[]
+      readonly toolOrder: readonly string[]
+      readonly tools: Readonly<Record<string, ToolSnapshot>>
+    }
+    const snapshot = (target: ReturnType<typeof createHarness>): SurfaceSnapshot => {
+      const agents = [...target.agents.entries()]
+        .sort(([left], [right]) => (left < right ? -1 : left > right ? 1 : 0))
+        .map(([id, draft]) => [id, structuredClone(draft)] as const)
+      const models = agents.map(([id, draft]) => [id, structuredClone(draft.model)] as const)
+      const references = [...target.references.entries()]
+        .sort(([left], [right]) => (left < right ? -1 : left > right ? 1 : 0))
+        .map(([name, source]) => [name, structuredClone(source)] as const)
+      const toolOrder = [...target.tools.keys()]
+      const tools: Record<string, ToolSnapshot> = {}
+      for (const id of toolOrder) {
+        const tool = target.tools.get(id) as ToolSnapshot
+        tools[id] = {
+          description: tool.description,
+          input: structuredClone(tool.input),
+          options: structuredClone(tool.options),
+        }
+      }
+      return { agents, models, references, toolOrder, tools }
+    }
+    const coreToolPart = (surface: SurfaceSnapshot) => {
+      const toolOrder = surface.toolOrder.filter((id) => CORE_TOOL_IDS.includes(id))
+      return {
+        toolOrder,
+        tools: Object.fromEntries(toolOrder.map((id) => [id, surface.tools[id]])),
+      }
+    }
+    const invokeContext = async (target: ReturnType<typeof createHarness>): Promise<void> => {
+      const hooks = target.sessionHooks.get("context") ?? []
+      expect(hooks.length).toBeGreaterThan(0)
+      for (let round = 0; round < 3; round += 1) {
+        const payload = {
+          sessionID: "ses_surface",
+          system: [] as { readonly type: "text"; readonly text: string }[],
+          messages: [] as unknown[],
+          tools: {} as Record<string, unknown>,
+        }
+        for (const hook of hooks) await (hook as (input: unknown) => Promise<void> | void)(payload)
+        expect(payload.system).toEqual([])
+      }
+    }
+
+    const initial = snapshot(harness)
+    const initialRegistrations = { ...harness.registrations }
+    expect(harness.tools.size).toBe(17)
+    expect(harness.tools.size).toBe(CORE_TOOL_IDS.length + TEAM_TOOL_IDS.length)
+    expect([...harness.tools.keys()].sort()).toEqual([...CORE_TOOL_IDS, ...TEAM_TOOL_IDS].sort())
+    expect(initial.toolOrder.filter((id) => CORE_TOOL_IDS.includes(id))).toEqual(
+      initial.toolOrder.slice(0, CORE_TOOL_IDS.length),
+    )
+    expect(harness.references.has(REFERENCE_NAME)).toBe(true)
+    expect(harness.agents.size).toBe(9)
+    expect(harness.agents.get("meta")?.model).toEqual({ providerID: "deepseek", id: "deepseek-reasoner" })
+    expect(harness.agents.get("empiric")?.model).toEqual({ providerID: "deepseek", id: "deepseek-flash" })
+    expect(initialRegistrations.agent).toBe(1)
+    expect(initialRegistrations.reference).toBe(1)
+    expect(initialRegistrations.tool).toBe(1)
+
+    // Repeated requests run the context hooks but must not mutate the cached surface.
+    await invokeContext(harness)
+    expect(snapshot(harness)).toEqual(initial)
+    expect({ ...harness.registrations }).toEqual(initialRegistrations)
+    expect(harness.agentTransformDisposals).toBe(0)
+    expect(harness.referenceTransformDisposals).toBe(0)
+
+    // Same-mode /uni and RPC setMode keep the source/config store in sync without rebuilding the layer.
+    await executeUni(harness, "/uni team")
+    expect(snapshot(harness)).toEqual(initial)
+    expect({ ...harness.registrations }).toEqual(initialRegistrations)
+    expect(harness.toolTransformDisposals).toBe(0)
+    expect(await callRpc(harness, "setMode", { mode: "team" })).toEqual({
+      mode: "team",
+      source: "stored",
+      configuredMode: "team",
+    })
+    expect(snapshot(harness)).toEqual(initial)
+    expect({ ...harness.registrations }).toEqual(initialRegistrations)
+    expect(harness.toolTransformDisposals).toBe(0)
+
+    // A real switch replaces only the mode layer: the light tool map is the core subset of team's.
+    await executeUni(harness, "/uni light")
+    const light = snapshot(harness)
+    expect(harness.tools.size).toBe(CORE_TOOL_IDS.length)
+    expect([...harness.tools.keys()].sort()).toEqual([...CORE_TOOL_IDS].sort())
+    expect(light.agents).toEqual(initial.agents)
+    expect(light.models).toEqual(initial.models)
+    expect(light.references).toEqual(initial.references)
+    expect(light.toolOrder).toEqual(coreToolPart(initial).toolOrder)
+    expect(light.tools).toEqual(coreToolPart(initial).tools)
+    expect(harness.registrations.agent).toBe(1)
+    expect(harness.registrations.reference).toBe(1)
+    expect(harness.agentTransformDisposals).toBe(0)
+    expect(harness.referenceTransformDisposals).toBe(0)
+
+    await executeUni(harness, "/uni team")
+    const teamAgain = snapshot(harness)
+    expect(teamAgain.agents).toEqual(initial.agents)
+    expect(teamAgain.models).toEqual(initial.models)
+    expect(teamAgain.references).toEqual(initial.references)
+    expect(teamAgain.toolOrder).toEqual(initial.toolOrder)
+    expect(teamAgain.tools).toEqual(initial.tools)
+    expect(harness.registrations.agent).toBe(1)
+    expect(harness.registrations.reference).toBe(1)
+    expect(harness.agentTransformDisposals).toBe(0)
+    expect(harness.referenceTransformDisposals).toBe(0)
+
+    // Full adds guards/hooks but keeps the same kit agents, reference, models and tool definitions.
+    await executeUni(harness, "/uni full")
+    const full = snapshot(harness)
+    expect(full.agents).toEqual(initial.agents)
+    expect(full.models).toEqual(initial.models)
+    expect(full.references).toEqual(initial.references)
+    expect(full.toolOrder).toEqual(initial.toolOrder)
+    expect(full.tools).toEqual(initial.tools)
+    expect(harness.registrations.permissionHooks).toBeGreaterThan(0)
+    await invokeContext(harness)
+    expect(snapshot(harness)).toEqual(full)
+    expect(harness.registrations.agent).toBe(1)
+    expect(harness.registrations.reference).toBe(1)
+    expect(harness.agentTransformDisposals).toBe(0)
+    expect(harness.referenceTransformDisposals).toBe(0)
+
+    await executeUni(harness, "/uni light")
+    const lightAgain = snapshot(harness)
+    expect(lightAgain.agents).toEqual(initial.agents)
+    expect(lightAgain.models).toEqual(initial.models)
+    expect(lightAgain.references).toEqual(initial.references)
+    expect(lightAgain.toolOrder).toEqual(light.toolOrder)
+    expect(lightAgain.tools).toEqual(light.tools)
+    expect(harness.registrations.agent).toBe(1)
+    expect(harness.registrations.reference).toBe(1)
+    expect(harness.agentTransformDisposals).toBe(0)
+    expect(harness.referenceTransformDisposals).toBe(0)
+  })
+
   test("/uni with no argument reports status; invalid arguments reject and change nothing", async () => {
     const harness = await runSetup({ mode: "light", locale: "en" })
     await executeUni(harness, "/uni")

@@ -128,6 +128,15 @@ runtime without reinstalling the plugin or restarting the server:
   index stay live. The in-flight turn finishes with the old registrations and
   the next request uses the new mode. Team mode per root
   (`tools.orch_uni.team_mode`) remains a separate switch.
+- Prompt-cache surface: between requests in one mode the prompt-cache surface
+  is invariant — tool definitions, registration order, descriptions and input
+  schemas, kit-agent prompts, permissions, descriptions and configured models,
+  and the `audit-kit` reference are registered once and never mutated by a
+  request. The same-mode `/uni` or RPC `setMode` does not rebuild the mode
+  layer; a real mode switch replaces only the mode layer (Team service, guards,
+  tools) while the kit agents, reference and models survive identical. Dynamic
+  runtime notes are transient tail `role:"system"` messages, not part of the
+  cached prefix.
 
 ## Write Guard
 
