@@ -30,6 +30,7 @@ import {
 import { tmpdir } from "node:os"
 import path from "node:path"
 import type { Plugin } from "@opencode/plugin"
+import { appendContextNotes } from "../lib/context-notes"
 import { EventJournal } from "../lib/event-journal"
 import {
   AUDIT_HOST_AGENTS,
@@ -2124,6 +2125,27 @@ describe("cost telemetry", () => {
   })
 })
 
+describe("appendContextNotes", () => {
+  test("empty notes are a no-op; non-empty notes validate input and keep order", () => {
+    expect(() => appendContextNotes(null, [])).not.toThrow()
+    expect(() => appendContextNotes(null, ["x"])).toThrow(TypeError)
+
+    const system: { type: "text"; text: string }[] = []
+    expect(() => appendContextNotes({ messages: Object.freeze([]), system }, ["x"])).toThrow(TypeError)
+    expect(system).toEqual([])
+
+    appendContextNotes({ system }, ["a", "b"])
+    expect(system).toEqual([
+      { type: "text", text: "a" },
+      { type: "text", text: "b" },
+    ])
+
+    const messages: unknown[] = []
+    appendContextNotes({ messages }, ["a"])
+    expect(messages).toEqual([{ role: "system", content: [{ type: "text", text: "a" }] }])
+  })
+})
+
 describe("hooks", () => {
   test("one reminder per budget band, none below the budget", async () => {
     const harness = createBudgetHarness()
@@ -2389,14 +2411,22 @@ describe("hooks", () => {
     const hook = harness.hooks.get("session.context") as HookCallback
     const s = sessionFor("tail_note")
     const baseSystem = [{ type: "text" as const, text: "BASE-SYSTEM" }]
-    const userMessage = { role: "user", content: [{ type: "text", text: "x".repeat(600_000) }] }
+    const history = [
+      { role: "user", content: [{ type: "text", text: "x".repeat(600_000) }] },
+      { role: "assistant", content: [{ type: "text", text: "prior reply" }] },
+    ]
+    const tools = { read: { description: "read", input: { type: "object" } } }
+    const systemSnapshot = structuredClone(baseSystem)
+    const historySnapshot = structuredClone(history)
+    const toolsSnapshot = structuredClone(tools)
 
-    const first = { sessionID: s, system: [...baseSystem], messages: [userMessage] }
+    const first = { sessionID: s, system: [...baseSystem], messages: [...history], tools }
     await hook(first)
-    expect(first.system).toEqual(baseSystem)
-    expect(first.messages).toHaveLength(2)
-    expect(first.messages[0]).toEqual(userMessage)
-    const tail = first.messages[1] as { role?: unknown; content?: { type?: unknown; text?: unknown }[] }
+    expect(first.system).toEqual(systemSnapshot)
+    expect(first.messages).toHaveLength(3)
+    expect(first.messages.slice(0, 2)).toEqual(historySnapshot)
+    expect(first.tools).toEqual(toolsSnapshot)
+    const tail = first.messages[2] as { role?: unknown; content?: { type?: unknown; text?: unknown }[] }
     expect(tail.role).toBe("system")
     expect(tail.content).toHaveLength(1)
     expect(tail.content?.[0]?.type).toBe("text")
@@ -2404,10 +2434,12 @@ describe("hooks", () => {
     expect(contextNotes(first)).toHaveLength(1)
 
     // Same band: the next request adds nothing and leaves the base prefix alone.
-    const second = { sessionID: s, system: [...baseSystem], messages: [userMessage] }
+    const secondTools = structuredClone(tools)
+    const second = { sessionID: s, system: [...baseSystem], messages: [...history], tools: secondTools }
     await hook(second)
-    expect(second.system).toEqual(baseSystem)
-    expect(second.messages).toEqual([userMessage])
+    expect(second.system).toEqual(systemSnapshot)
+    expect(second.messages).toEqual(historySnapshot)
+    expect(second.tools).toEqual(toolsSnapshot)
     expect(contextNotes(second)).toHaveLength(0)
     await budget.cleanup()
   })
@@ -2431,6 +2463,41 @@ describe("hooks", () => {
     expect(legacy.system).toHaveLength(3)
     expect(legacy.system[0]).toEqual(base)
     expect(legacy.system[2]?.text).toContain("уровень 1×150k")
+    await budget.cleanup()
+  })
+
+  test("a frozen legacy system keeps the pending audit note for a mutable legacy retry", async () => {
+    const harness = createBudgetHarness()
+    const budget = await createSessionBudget(
+      harness.ctx,
+      config({ auditBudget: { ...DEFAULT_AUDIT_BUDGET, enabled: true } }),
+      "en",
+    )
+    const context = harness.hooks.get("session.context") as HookCallback
+    const tool = harness.hooks.get("tool.execute.after") as HookCallback
+    const s = sessionFor("legacy_frozen_audit")
+    await callAuditTools(tool, s, "empiric", 150)
+
+    const frozen: { sessionID: string; system: readonly { type: "text"; text: string }[] } = {
+      sessionID: s,
+      system: Object.freeze([{ type: "text", text: "BASE" }]),
+    }
+    await context(frozen)
+    expect(budget.stats(s)).toMatchObject({ errors: 1, reminders: 0 })
+    expect((frozen as { messages?: unknown }).messages).toBeUndefined()
+
+    const legacy = { sessionID: s, system: [{ type: "text", text: "BASE" }] }
+    await context(legacy)
+    expect(legacy.system).toHaveLength(2)
+    expect(legacy.system[0]).toEqual({ type: "text", text: "BASE" })
+    expect(legacy.system[1]?.text).toContain("[Audit budget]")
+    expect(legacy.system[1]?.text).toContain("not_verified")
+    expect(budget.stats(s).reminders).toBe(1)
+
+    const third = { sessionID: s, system: [{ type: "text", text: "BASE" }] }
+    await context(third)
+    expect(third.system).toHaveLength(1)
+    expect(budget.stats(s).reminders).toBe(1)
     await budget.cleanup()
   })
 

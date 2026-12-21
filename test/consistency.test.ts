@@ -340,18 +340,26 @@ describe("subagent session reuse rule", () => {
         callMechanicsRoles: /\b(?:fix-runner|arbiter)\b/i,
         callMechanicsCold:
           /\b(?:cold|static)\b[^\n]*\b(?:prefix|kit|tool)\b|\b(?:prefix|kit|tool)\b[^\n]*\b(?:cold|static)\b/i,
+        callMechanicsStepDefect: /without the saved sessionID[^\n]*step defect/i,
+        callMechanicsNewSession: /new session[^\n]*(?:only|independent role|slice)/i,
         orchestratorReuse: /\bsaved\s+sessionID\b/i,
         orchestratorFollowUp: /\b(?:follow-?ups?|continuation|fix-runner|arbiter)\b/i,
         orchestratorCold: /\bcold\b[^\n]*\bprefix\b|\bprefix\b[^\n]*\bcold\b/i,
+        orchestratorStepDefect: /otherwise[^\n]*step defect/i,
+        orchestratorNewSession: /new session[^\n]*re-?sends[^\n]*prefix[^\n]*cold/i,
       },
       ru: {
         callMechanicsReuse: /sessionID[^\n]*(?:resume|переиспольз|продолж)/i,
         callMechanicsRoles: /(?:fix-runner|арбитр)/i,
         callMechanicsCold:
           /(?:холодн|cold|статическ)[^\n]*(?:префикс|кит|инструмент)|(?:префикс|кит|инструмент)[^\n]*(?:холодн|cold|статическ)/i,
+        callMechanicsStepDefect: /без сохранённого[^\n]*дефект/i,
+        callMechanicsNewSession: /новая[^\n]*иную роль\/срез/i,
         orchestratorReuse: /сохранённ\S*\s+sessionID/i,
         orchestratorFollowUp: /(?:продолж|fix-runner|арбитр)/i,
         orchestratorCold: /холодн[^\n]*префикс|префикс[^\n]*холодн/i,
+        orchestratorStepDefect: /иначе[^\n]*дефект/i,
+        orchestratorNewSession: /новая[^\n]*префикс[^\n]*холодно/i,
       },
     } as const
     for (const locale of SUPPORTED_LOCALES) {
@@ -369,6 +377,12 @@ describe("subagent session reuse rule", () => {
       expect(callLine ?? "", `${locale}/call-mechanics.md names the cold static prefix`).toMatch(
         expected.callMechanicsCold,
       )
+      expect(callLine ?? "", `${locale}/call-mechanics.md marks a missing saved sessionID a step defect`).toMatch(
+        expected.callMechanicsStepDefect,
+      )
+      expect(callLine ?? "", `${locale}/call-mechanics.md restricts a new session to a new role/slice`).toMatch(
+        expected.callMechanicsNewSession,
+      )
 
       const orchestrator = await readFile(path.join(AGENTS_DIRECTORY, locale, "orchestrator.md"), "utf8")
       const orchestratorLine = orchestrator
@@ -381,6 +395,12 @@ describe("subagent session reuse rule", () => {
       expect(orchestratorLine ?? "", `${locale}/orchestrator.md names the cold static prefix`).toMatch(
         expected.orchestratorCold,
       )
+      expect(orchestratorLine ?? "", `${locale}/orchestrator.md marks a missing saved sessionID a step defect`).toMatch(
+        expected.orchestratorStepDefect,
+      )
+      expect(orchestratorLine ?? "", `${locale}/orchestrator.md names the cold new-session cost`).toMatch(
+        expected.orchestratorNewSession,
+      )
     }
   })
 })
@@ -388,7 +408,7 @@ describe("subagent session reuse rule", () => {
 // R6-5/R7-7: both READMEs state the same shipped test count and the same file
 // count, and the English count equals the pinned constant, so a round that adds
 // tests cannot leave both locales stale at the same old number.
-const SHIPPED_TEST_COUNT = 1190
+const SHIPPED_TEST_COUNT = 1193
 describe("README test count", () => {
   test("both READMEs agree on the shipped test count and 40 files", async () => {
     const guards = [

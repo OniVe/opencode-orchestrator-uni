@@ -15,8 +15,10 @@
 
 /**
  * Append dynamic notes to the request as one tail `role:"system"` message with
- * one text part per note (order preserved). Falls back to `system` parts only
- * when `messages` is not an array; throws `TypeError` when neither exists.
+ * one text part per note (order preserved). Empty `notes` is a no-op and does
+ * not validate `input`. For non-empty notes, falls back to `system` parts only
+ * when `messages` is not an array; throws `TypeError` when `input` is
+ * null/undefined or has neither a `messages` nor a `system` array.
  */
 export function appendContextNotes(input: unknown, notes: readonly string[]): void {
   if (notes.length === 0) return

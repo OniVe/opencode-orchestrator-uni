@@ -125,6 +125,9 @@ interface SessionHarness {
 interface ContextPayload {
   readonly system?: { type: "text"; text: string }[]
   readonly messages?: unknown[]
+  readonly tools?: Record<string, unknown>
+  /** Call the hook as a legacy host: `{ sessionID, system }` with no `messages` key. */
+  readonly legacy?: boolean
 }
 
 /** Text parts of the transient tail `role:"system"` messages appended by the context hook. */
@@ -278,7 +281,20 @@ async function setup(options: HarnessOptions = {}): Promise<SessionHarness> {
       contextInputs.push(sessionID)
       const system = payload?.system ?? []
       const messages = payload?.messages ?? []
-      for (const hook of contextHooks) await hook({ sessionID, system, messages })
+      const tools = payload?.tools
+      if (payload?.legacy === true) {
+        const before = system.length
+        for (const hook of contextHooks) {
+          await hook({ sessionID, system, ...(tools === undefined ? {} : { tools }) })
+        }
+        return system
+          .slice(before)
+          .map((part) => part.text)
+          .filter((text): text is string => typeof text === "string")
+      }
+      for (const hook of contextHooks) {
+        await hook({ sessionID, system, messages, ...(tools === undefined ? {} : { tools }) })
+      }
       return tailSystemTexts(messages)
     },
     dispose: async () => {
@@ -1211,16 +1227,24 @@ describe("protocol guard: tail system note delivery", () => {
   test("a warning rides as one tail system message and leaves system untouched", async () => {
     const harness = await withPendingLoopWarning()
     const system: { type: "text"; text: string }[] = [{ type: "text", text: "BASE-SYSTEM" }]
-    const userMessage = { role: "user", content: [{ type: "text", text: "hello" }] }
-    const messages: unknown[] = [userMessage]
+    const history = [
+      { role: "user", content: [{ type: "text", text: "hello" }] },
+      { role: "assistant", content: [{ type: "text", text: "earlier reply" }] },
+    ]
+    const messages: unknown[] = [...history]
+    const tools = { read: { description: "read", input: { type: "object" } } }
+    const systemSnapshot = structuredClone(system)
+    const historySnapshot = structuredClone(history)
+    const toolsSnapshot = structuredClone(tools)
 
-    const delivered = await harness.context(harness.sessionID, { system, messages })
+    const delivered = await harness.context(harness.sessionID, { system, messages, tools })
     expect(delivered).toHaveLength(1)
     expect(delivered[0]).toContain("Protocol:")
-    expect(system).toEqual([{ type: "text", text: "BASE-SYSTEM" }])
-    expect(messages).toHaveLength(2)
-    expect(messages[0]).toEqual(userMessage)
-    const tail = messages[1] as { role?: unknown; content?: { type?: unknown; text?: unknown }[] }
+    expect(system).toEqual(systemSnapshot)
+    expect(messages).toHaveLength(3)
+    expect(messages.slice(0, 2)).toEqual(historySnapshot)
+    expect(tools).toEqual(toolsSnapshot)
+    const tail = messages[2] as { role?: unknown; content?: { type?: unknown; text?: unknown }[] }
     expect(tail.role).toBe("system")
     expect(tail.content).toHaveLength(1)
     expect(tail.content?.[0]?.type).toBe("text")
@@ -1242,6 +1266,24 @@ describe("protocol guard: tail system note delivery", () => {
     const delivered = await harness.context(harness.sessionID)
     expect(delivered).toHaveLength(1)
     expect(delivered[0]).toContain("Protocol:")
+    expect((await harness.guard.snapshot(harness.sessionID))?.warnedLoop).toBe(true)
+  })
+
+  test("a frozen legacy system rejects delivery, keeps the warning pending and delivers it next context", async () => {
+    const harness = await withPendingLoopWarning()
+    const frozen = Object.freeze([]) as unknown as { type: "text"; text: string }[]
+
+    expect(await harness.context(harness.sessionID, { system: frozen, legacy: true })).toEqual([])
+    expect(frozen).toEqual([])
+    expect((await harness.guard.snapshot(harness.sessionID))?.warnedLoop).toBe(false)
+
+    const system: { type: "text"; text: string }[] = []
+    const delivered = await harness.context(harness.sessionID, { system, legacy: true })
+    expect(delivered).toHaveLength(1)
+    expect(delivered[0]).toContain("Protocol:")
+    expect(system).toHaveLength(1)
+    expect(system[0]?.type).toBe("text")
+    expect(system[0]?.text).toContain("Protocol:")
     expect((await harness.guard.snapshot(harness.sessionID))?.warnedLoop).toBe(true)
   })
 })
