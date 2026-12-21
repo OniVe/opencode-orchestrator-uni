@@ -10,7 +10,7 @@
  */
 import type { Plugin } from "@opencode/plugin"
 import { boundedWait, DEFAULT_BOUNDED_WAIT_MS, isTimeoutError } from "./bounded"
-import type { EventJournal } from "./event-journal"
+import type { EventJournal, JournalEventInput } from "./event-journal"
 import { type ModeState, type PluginMode, parsePluginMode } from "./plugin-mode"
 
 type CommandLocale = "ru" | "en"
@@ -94,13 +94,20 @@ function uniInvalidText(locale: CommandLocale, argument: string): string {
 /**
  * Best-effort transcript notice for `/uni`: a synthetic inbox item with
  * `resume: false` so switching the mode never wakes the model or consumes a
- * turn. Hosts without `session.synthetic` still switch silently.
+ * turn. Hosts without `session.synthetic` still switch silently; a hung
+ * `session.synthetic` call is bounded and warns instead of holding `/uni`.
  */
-async function notifyMode(ctx: Plugin.Context, sessionID: string, text: string, mode: PluginMode): Promise<void> {
+async function notifyMode(
+  ctx: Plugin.Context,
+  sessionID: string,
+  text: string,
+  mode: PluginMode,
+  timeoutMs: number = DEFAULT_BOUNDED_WAIT_MS,
+): Promise<void> {
   const session = (ctx as { session?: { synthetic?: unknown } }).session
   if (session === undefined || typeof session.synthetic !== "function") return
   try {
-    await Promise.resolve(
+    const pending = Promise.resolve(
       (session.synthetic as (input: unknown) => Promise<unknown>).call(session, {
         sessionID,
         text,
@@ -110,8 +117,39 @@ async function notifyMode(ctx: Plugin.Context, sessionID: string, text: string, 
         resume: false,
       }),
     )
-  } catch {
+    await boundedWait(pending, timeoutMs, "mode notice")
+  } catch (error) {
+    if (isTimeoutError(error)) {
+      console.warn(`orch-uni: mode notice timed out after ${timeoutMs} ms`)
+    }
     // The mode switch already happened; a notice failure must not fail `/uni`.
+  }
+}
+
+/**
+ * Journal one command fact without letting a hung host storage hold the
+ * command's answer: a timeout warns and is swallowed, while a non-timeout
+ * failure keeps the journal's existing contract.
+ */
+async function appendCommandFact(
+  journal: EventJournal | undefined,
+  sessionID: string,
+  event: JournalEventInput,
+  timeoutMs: number,
+): Promise<void> {
+  if (journal === undefined) return
+  try {
+    await boundedWait(
+      Promise.resolve().then(() => journal.append(sessionID, event)),
+      timeoutMs,
+      "command journal append",
+    )
+  } catch (error) {
+    if (isTimeoutError(error)) {
+      console.warn(`orch-uni: command journal append timed out after ${timeoutMs} ms`)
+      return
+    }
+    throw error
   }
 }
 
@@ -202,9 +240,12 @@ function handoffPrompt(locale: CommandLocale, goal: string): string {
   ].join("\n")
 }
 
-/** Registration options; `timeoutMs` is a test seam for the bounded `command.list` probe. */
+/** Registration options; `timeoutMs` is a test seam for the bounded command host calls. */
 export interface KitCommandsOptions {
-  /** Bound on `command.list()`; defaults to `DEFAULT_BOUNDED_WAIT_MS`. */
+  /**
+   * Bound on `command.list()`, command transform/cleanup, the `/uni` notice and
+   * command journal appends; defaults to `DEFAULT_BOUNDED_WAIT_MS`.
+   */
   readonly timeoutMs?: number
   /** Runtime mode controller used by `/uni`; `/uni` is registered only when present. */
   readonly modeController?: CommandModeController
@@ -265,10 +306,15 @@ export async function registerKitCommands(
                 delivery: input.delivery,
               })
             } catch (error) {
-              await journal?.append(input.sessionID, { kind: "command", command: "agents-md", skipped: true })
+              await appendCommandFact(
+                journal,
+                input.sessionID,
+                { kind: "command", command: "agents-md", skipped: true },
+                timeoutMs,
+              )
               throw error
             }
-            await journal?.append(input.sessionID, { kind: "command", command: "agents-md" })
+            await appendCommandFact(journal, input.sessionID, { kind: "command", command: "agents-md" }, timeoutMs)
           },
         })
       }
@@ -291,10 +337,15 @@ export async function registerKitCommands(
                 delivery: input.delivery,
               })
             } catch (error) {
-              await journal?.append(input.sessionID, { kind: "command", command: "spec", skipped: true })
+              await appendCommandFact(
+                journal,
+                input.sessionID,
+                { kind: "command", command: "spec", skipped: true },
+                timeoutMs,
+              )
               throw error
             }
-            await journal?.append(input.sessionID, { kind: "command", command: "spec" })
+            await appendCommandFact(journal, input.sessionID, { kind: "command", command: "spec" }, timeoutMs)
           },
         })
       }
@@ -319,10 +370,15 @@ export async function registerKitCommands(
                 delivery: input.delivery,
               })
             } catch (error) {
-              await journal?.append(input.sessionID, { kind: "command", command: "handoff", skipped: true })
+              await appendCommandFact(
+                journal,
+                input.sessionID,
+                { kind: "command", command: "handoff", skipped: true },
+                timeoutMs,
+              )
               throw error
             }
-            await journal?.append(input.sessionID, { kind: "command", command: "handoff" })
+            await appendCommandFact(journal, input.sessionID, { kind: "command", command: "handoff" }, timeoutMs)
           },
         })
       }
@@ -349,12 +405,17 @@ export async function registerKitCommands(
                 next = await modeController.setMode(mode)
                 text = uniSwitchText(locale, next, previous)
               }
-              await notifyMode(ctx, input.sessionID, text, next.mode)
+              await notifyMode(ctx, input.sessionID, text, next.mode, timeoutMs)
             } catch (error) {
-              await journal?.append(input.sessionID, { kind: "command", command: "uni", skipped: true })
+              await appendCommandFact(
+                journal,
+                input.sessionID,
+                { kind: "command", command: "uni", skipped: true },
+                timeoutMs,
+              )
               throw error
             }
-            await journal?.append(input.sessionID, { kind: "command", command: "uni" })
+            await appendCommandFact(journal, input.sessionID, { kind: "command", command: "uni" }, timeoutMs)
           },
         })
       }

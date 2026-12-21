@@ -548,8 +548,8 @@ module.exports = plugin.defineWindow((ctx) => {
   if (Composer?.Submitted && typeof Composer.Submitted.Connect === "function") {
     Composer.Submitted.Connect(() => {
       spawn(async () => {
-        if (typeof task !== "undefined" && task && typeof task.delay === "function") {
-          await task.delay(500)
+        if (typeof task !== "undefined" && task && typeof task.wait === "function") {
+          await task.wait(0.5)
         } else {
           await new Promise((resolve) => setTimeout(resolve, 500))
         }

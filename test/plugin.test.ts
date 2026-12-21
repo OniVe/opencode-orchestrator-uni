@@ -11,6 +11,7 @@ import { readFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import path from "node:path"
 import { fileURLToPath } from "node:url"
+import type { Plugin } from "@opencode/plugin"
 import plugin, {
   DEFAULT_COST_POLICY,
   DOCS_DIRECTORY,
@@ -21,7 +22,9 @@ import plugin, {
   readCostPolicyOptions,
   readModeOptions,
 } from "../index"
-import { JOURNAL_KEY_PREFIX } from "../lib/event-journal"
+import { type CommandModeController, registerKitCommands } from "../lib/commands"
+import { EventJournal, JOURNAL_KEY_PREFIX } from "../lib/event-journal"
+import type { ModeState, PluginMode } from "../lib/plugin-mode"
 import { TEAM_TOOL_NAMES } from "../lib/team/tools"
 import { emptyTeamBoard } from "../lib/team/ui-board"
 import { SESSION_INDEX_KEY } from "../lib/tools"
@@ -2213,5 +2216,225 @@ describe("runtime mode switching (/uni, RPC, persistence, Desktop bridge)", () =
       ok: false,
       code: "TEAM_UNAVAILABLE",
     })
+  })
+})
+
+// ---------------------------------------------------------------------------
+// R2: `/uni` and command journaling bound hung host awaits (session.synthetic,
+// journal storage) so a switched mode is never held hostage by a dead host.
+// ---------------------------------------------------------------------------
+
+describe("R2 bounded command host awaits", () => {
+  const never = () => new Promise<never>(() => {})
+
+  function captureWarnings(): { readonly warnings: string[]; restore: () => void } {
+    const warnings: string[] = []
+    const original = console.warn
+    console.warn = (...args: unknown[]) => warnings.push(args.map(String).join(" "))
+    return {
+      warnings,
+      restore: () => {
+        console.warn = original
+      },
+    }
+  }
+
+  function journalWithHungStorage(hung: "get" | "set"): EventJournal {
+    const storage = {
+      get: async (_key: string) => {
+        if (hung === "get") await never()
+        return undefined
+      },
+      set: async (_key: string, _value: unknown) => {
+        if (hung === "set") await never()
+      },
+      remove: async () => {},
+    }
+    return new EventJournal(storage as unknown as Plugin.Context["storage"])
+  }
+
+  function fakeModeController(
+    initial: PluginMode = "light",
+    failSet?: Error,
+  ): CommandModeController & { current: () => ModeState } {
+    let state: ModeState = { mode: initial, source: "config", configuredMode: "light" }
+    return {
+      current: () => state,
+      state: () => state,
+      setMode: async (mode: PluginMode) => {
+        if (failSet !== undefined) throw failSet
+        state = { mode, source: "stored", configuredMode: "light" }
+        return state
+      },
+      resetMode: async () => {
+        state = { mode: "light", source: "config", configuredMode: "light" }
+        return state
+      },
+    }
+  }
+
+  async function boundedCommands(
+    options: {
+      readonly timeoutMs?: number
+      readonly journal?: EventJournal
+      readonly modeController?: CommandModeController
+      readonly synthetic?: (input: unknown) => Promise<unknown>
+      readonly prompt?: (input: unknown) => Promise<unknown>
+    } = {},
+  ): Promise<Map<string, CommandDraft>> {
+    const commands = new Map<string, CommandDraft>()
+    const ctx = {
+      command: {
+        list: async () => ({ data: [] }),
+        transform: async (callback: (editor: { add: (command: CommandDraft) => void }) => void) => {
+          callback({ add: (command) => commands.set(command.name, command) })
+          return { dispose: async () => {} }
+        },
+      },
+      session: {
+        prompt: options.prompt ?? (async () => ({ id: "msg_prompt" })),
+        synthetic: options.synthetic ?? (async () => ({ id: "msg_synthetic" })),
+      },
+    } as unknown as Plugin.Context
+    await registerKitCommands(ctx, "en", options.journal, {
+      timeoutMs: options.timeoutMs ?? 25,
+      ...(options.modeController === undefined ? {} : { modeController: options.modeController }),
+    })
+    return commands
+  }
+
+  async function runUni(
+    commands: Map<string, CommandDraft>,
+    text: string,
+    sessionID: string,
+  ): Promise<{ readonly ok: true } | { readonly ok: false; readonly message: string }> {
+    const command = commands.get("uni")
+    if (command === undefined) throw new Error("/uni is not registered")
+    try {
+      await command.execute({ sessionID, prompt: { text }, delivery: "queue" })
+      return { ok: true }
+    } catch (error) {
+      return { ok: false, message: error instanceof Error ? error.message : String(error) }
+    }
+  }
+
+  test("a hung session.synthetic does not hang /uni and the mode stays switched", async () => {
+    const controller = fakeModeController()
+    const commands = await boundedCommands({ modeController: controller, synthetic: () => never() })
+    const capture = captureWarnings()
+    const started = Date.now()
+    try {
+      const outcome = await outcomeWithin(runUni(commands, "/uni team", "ses_uni_synthetic"), 500)
+      expect(outcome.timedOut).toBe(false)
+      if (!outcome.timedOut) expect(outcome.value).toEqual({ ok: true })
+      expect(Date.now() - started).toBeLessThan(500)
+      expect(controller.current().mode).toBe("team")
+      expect(capture.warnings.some((line) => line.includes("mode notice") && line.includes("timed out"))).toBe(true)
+    } finally {
+      capture.restore()
+    }
+  })
+
+  for (const hung of ["get", "set"] as const) {
+    test(`a hung journal storage.${hung} does not hang a successful /uni switch`, async () => {
+      const controller = fakeModeController()
+      const journal = journalWithHungStorage(hung)
+      const commands = await boundedCommands({ modeController: controller, journal })
+      const capture = captureWarnings()
+      const started = Date.now()
+      try {
+        const outcome = await outcomeWithin(runUni(commands, "/uni team", `ses_uni_${hung}_ok`), 500)
+        expect(outcome.timedOut).toBe(false)
+        if (!outcome.timedOut) expect(outcome.value).toEqual({ ok: true })
+        expect(Date.now() - started).toBeLessThan(500)
+        expect(controller.current().mode).toBe("team")
+        expect(capture.warnings.some((line) => line.includes("journal append") && line.includes("timed out"))).toBe(
+          true,
+        )
+      } finally {
+        capture.restore()
+      }
+    })
+
+    test(`a hung journal storage.${hung} does not hang a fail-closed /uni rejection`, async () => {
+      const failClosed = new Error("plugin storage is unavailable; the mode cannot be persisted")
+      const controller = fakeModeController("light", failClosed)
+      const journal = journalWithHungStorage(hung)
+      const commands = await boundedCommands({ modeController: controller, journal })
+      const capture = captureWarnings()
+      const started = Date.now()
+      try {
+        const outcome = await outcomeWithin(runUni(commands, "/uni team", `ses_uni_${hung}_fail`), 500)
+        expect(outcome.timedOut).toBe(false)
+        if (!outcome.timedOut) expect(outcome.value).toEqual({ ok: false, message: failClosed.message })
+        expect(Date.now() - started).toBeLessThan(500)
+        expect(controller.current().mode).toBe("light")
+        expect(capture.warnings.some((line) => line.includes("journal append") && line.includes("timed out"))).toBe(
+          true,
+        )
+      } finally {
+        capture.restore()
+      }
+    })
+  }
+
+  test("a hung journal append does not hang /handoff and the prompt is still sent", async () => {
+    const prompts: unknown[] = []
+    const journal = journalWithHungStorage("set")
+    const commands = await boundedCommands({
+      journal,
+      prompt: async (input) => {
+        prompts.push(input)
+        return { id: "msg_prompt" }
+      },
+    })
+    const capture = captureWarnings()
+    const started = Date.now()
+    try {
+      const outcome = await outcomeWithin(
+        commands.get("handoff")!.execute({
+          sessionID: "ses_handoff_hung",
+          prompt: { text: "/handoff audit round" },
+          delivery: "queue",
+        }),
+        500,
+      )
+      expect(outcome.timedOut).toBe(false)
+      expect(Date.now() - started).toBeLessThan(500)
+      expect(prompts).toHaveLength(1)
+      expect(capture.warnings.some((line) => line.includes("journal append") && line.includes("timed out"))).toBe(true)
+    } finally {
+      capture.restore()
+    }
+  })
+
+  test("a hung journal append does not mask a failing prompt error or hang /spec", async () => {
+    const journal = journalWithHungStorage("get")
+    const commands = await boundedCommands({
+      journal,
+      prompt: async () => {
+        throw new Error("prompt failed")
+      },
+    })
+    const capture = captureWarnings()
+    const started = Date.now()
+    try {
+      const outcome = await outcomeWithin(
+        commands
+          .get("spec")!
+          .execute({ sessionID: "ses_spec_hung", prompt: { text: "export orders" }, delivery: "queue" })
+          .then(
+            () => "resolved",
+            (error: unknown) => (error instanceof Error ? error.message : String(error)),
+          ),
+        500,
+      )
+      expect(outcome.timedOut).toBe(false)
+      if (!outcome.timedOut) expect(outcome.value).toBe("prompt failed")
+      expect(Date.now() - started).toBeLessThan(500)
+      expect(capture.warnings.some((line) => line.includes("journal append") && line.includes("timed out"))).toBe(true)
+    } finally {
+      capture.restore()
+    }
   })
 })

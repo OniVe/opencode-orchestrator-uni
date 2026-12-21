@@ -1464,6 +1464,7 @@ function guiMock(options: {
   const events: { prefix: string; callback: (event: unknown) => void }[] = []
   const routedCallbacks: ((session: { id: string; directory: string } | undefined) => void)[] = []
   const connectedCallbacks: ((connected: boolean) => void)[] = []
+  const submittedCallbacks: (() => void)[] = []
   const signals: { version: number }[] = []
   const deferred: Record<string, { promise: Promise<void>; release: () => void }[]> = {}
   const deferNext = (method: string) => {
@@ -1625,7 +1626,14 @@ function guiMock(options: {
   const services: Record<string, unknown> = {
     Server,
     Sessions,
-    Composer: { Directory: () => options.directory },
+    Composer: {
+      Directory: () => options.directory,
+      Submitted: {
+        Connect: (callback: () => void) => {
+          submittedCallbacks.push(callback)
+        },
+      },
+    },
     I18n,
     Toast: {
       Error: (...args: unknown[]) => {
@@ -1681,6 +1689,9 @@ function guiMock(options: {
     deferNext,
     triggerConnected: () => {
       for (const callback of connectedCallbacks) callback(true)
+    },
+    triggerSubmitted: () => {
+      for (const callback of submittedCallbacks) callback()
     },
     get pill() {
       return pill
@@ -2384,5 +2395,98 @@ describe("Desktop GUI part", () => {
       const loaded = mock.panel?.render(mock.view, { sessionId: "ses_gui", directory }) as GuiNode
       expect(textValues(loaded)).toContain("Audit the parser")
     })
+  })
+
+  test("Composer.Submitted defers the mode reload through task.wait(0.5), not task.delay(500)", async () => {
+    const directory = path.join(ROOT, "work", "gui-composer-wait")
+    const waits: number[] = []
+    const delays: number[] = []
+    const pendingWaits: (() => void)[] = []
+    const originalTask = (globalThis as { task?: unknown }).task
+    ;(globalThis as { task?: unknown }).task = {
+      spawn: (callback: () => Promise<void>) => {
+        void Promise.resolve()
+          .then(callback)
+          .catch(() => undefined)
+      },
+      wait: (seconds: number) => {
+        waits.push(seconds)
+        return new Promise<void>((resolve) => {
+          pendingWaits.push(resolve)
+        })
+      },
+      delay: (seconds: number) => {
+        delays.push(seconds)
+        return { id: "task-handle" }
+      },
+    }
+    try {
+      const mock = guiMock({ dictionary, directory })
+      loadGuiPlugin()(mock.ctx)
+      await mock.flush()
+      expect(mock.pill?.show({ sessionId: "ses_gui", directory })?.label).toBe("Uni · light")
+      const initialGets = mock.calls.filter((call) => call.method === "getMode").length
+      mock.state[directory] = { mode: "team", source: "stored", configuredMode: "light" }
+      mock.triggerSubmitted()
+      await mock.flush()
+      expect(waits).toEqual([0.5])
+      expect(delays).toEqual([])
+      expect(pendingWaits).toHaveLength(1)
+      expect(mock.calls.filter((call) => call.method === "getMode")).toHaveLength(initialGets)
+      pendingWaits.shift()?.()
+      await mock.flush()
+      expect(mock.calls.filter((call) => call.method === "getMode")).toHaveLength(initialGets + 1)
+      expect(mock.pill?.show({ sessionId: "ses_gui", directory })?.label).toBe("Uni · team")
+
+      // A reload that fails after the wait shows the RPC error over the cached state.
+      mock.state[directory] = { mode: "full", source: "stored", configuredMode: "light" }
+      mock.failNextGet()
+      mock.triggerSubmitted()
+      await mock.flush()
+      expect(waits).toEqual([0.5, 0.5])
+      expect(pendingWaits).toHaveLength(1)
+      pendingWaits.shift()?.()
+      await mock.flush()
+      expect(mock.pill?.show({ sessionId: "ses_gui", directory })?.label).toBe("Uni · team")
+      const settings = mock.setting?.render(mock.view) as GuiNode
+      const errorText = collectNodes(settings, "text").find((node) => node.text === "RPC unavailable")
+      expect(errorText?.props).toMatchObject({ color: "status-danger" })
+    } finally {
+      if (originalTask === undefined) delete (globalThis as { task?: unknown }).task
+      else (globalThis as { task?: unknown }).task = originalTask
+    }
+  })
+
+  test("Composer.Submitted without a host task falls back to the 500 ms setTimeout reload", async () => {
+    const directory = path.join(ROOT, "work", "gui-composer-fallback")
+    const mock = guiMock({ dictionary, directory })
+    const originalTask = (globalThis as { task?: unknown }).task
+    delete (globalThis as { task?: unknown }).task
+    const originalSetTimeout = globalThis.setTimeout
+    const scheduled: number[] = []
+    globalThis.setTimeout = ((handler: (...args: unknown[]) => void, timeout?: number, ...args: unknown[]) => {
+      scheduled.push(timeout ?? 0)
+      // Keep the test fast while recording the delay the GUI requested.
+      const delay = timeout === 500 ? 20 : timeout
+      return originalSetTimeout(handler, delay, ...args)
+    }) as typeof setTimeout
+    try {
+      loadGuiPlugin()(mock.ctx)
+      await mock.flush()
+      const initialGets = mock.calls.filter((call) => call.method === "getMode").length
+      mock.state[directory] = { mode: "full", source: "stored", configuredMode: "light" }
+      mock.triggerSubmitted()
+      await mock.flush()
+      expect(scheduled).toContain(500)
+      expect(mock.calls.filter((call) => call.method === "getMode")).toHaveLength(initialGets)
+      await sleep(40)
+      await mock.flush()
+      expect(mock.calls.filter((call) => call.method === "getMode")).toHaveLength(initialGets + 1)
+      expect(mock.pill?.show({ sessionId: "ses_gui", directory })?.label).toBe("Uni · full")
+    } finally {
+      globalThis.setTimeout = originalSetTimeout
+      if (originalTask === undefined) delete (globalThis as { task?: unknown }).task
+      else (globalThis as { task?: unknown }).task = originalTask
+    }
   })
 })
