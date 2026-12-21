@@ -198,7 +198,8 @@ The GUI part requests only the `server-rpc` capability and calls the server
 plugin's RPC for the session's workspace directory; the mode itself lives in
 the server plugin's storage per location, so the Desktop pill, Settings, `/uni`
 in the CLI and multiple windows stay in sync. Switching modes never restarts
-the server or reinstalls the plugin — the next request picks up the new mode
+the server or reinstalls the plugin (a hung mode/Team RPC times out after 10 s
+and shows an error instead of leaving the controls loading) — the next request picks up the new mode
 layer, while an in-flight turn finishes with the previous one. Desktop
 GUI plugins are experimental (contract `1.22` in OpenCode Desktop 2.6.6), and
 Desktop asks once to enable the plugin and confirm its capability.
@@ -416,7 +417,7 @@ npm run eval -- --cases merge-intervals --gate --allow-stale-provenance --baseli
 npm run eval -- --cases merge-intervals --model empiric=deepseek/deepseek-v4-pro --model invariant=deepseek/deepseek-v4-pro --gate --allow-stale-provenance --baseline eval/baselines/merge-v4pro-2026-12-10.json
 ```
 
-- `npm test` scans only `./test/` and runs **1155 tests in 40 files** — 1153 pass
+- `npm test` scans only `./test/` and runs **1168 tests in 40 files** — 1166 pass
   and 2 skip. A bare `bun test` from the root is red by design: it also picks up
   intentionally failing fixtures under `eval/cases/` and drafts under `lab/`;
   use `npm test`.

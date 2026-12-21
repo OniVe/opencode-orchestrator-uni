@@ -646,24 +646,49 @@ async function createInstance(ctx: Plugin.Context): Promise<Plugin.Cleanup> {
    */
   let referenceRegistration: TransformRegistration | undefined
   let agentRegistration: TransformRegistration | undefined
+  const disposeTransform = async (
+    name: "agent" | "reference",
+    transform: TransformRegistration | undefined,
+  ): Promise<void> => {
+    if (transform === undefined) return
+    try {
+      await boundedWait(
+        Promise.resolve().then(() => transform.dispose()),
+        DEFAULT_BOUNDED_WAIT_MS,
+        `${name} transform dispose`,
+      )
+    } catch (error) {
+      if (isTimeoutError(error)) {
+        warn(`cannot dispose the ${name} transform: timed out after ${DEFAULT_BOUNDED_WAIT_MS} ms`)
+      } else {
+        warn(`cannot dispose the ${name} transform: ${error instanceof Error ? error.message : String(error)}`)
+      }
+    }
+  }
   const disposeStaticTransforms = async (): Promise<void> => {
     const agent = agentRegistration
     agentRegistration = undefined
-    if (agent !== undefined) {
-      try {
-        await agent.dispose()
-      } catch (error) {
-        warn(`cannot dispose the agent transform: ${error instanceof Error ? error.message : String(error)}`)
-      }
-    }
+    await disposeTransform("agent", agent)
     const reference = referenceRegistration
     referenceRegistration = undefined
-    if (reference !== undefined) {
-      try {
-        await reference.dispose()
-      } catch (error) {
-        warn(`cannot dispose the reference transform: ${error instanceof Error ? error.message : String(error)}`)
+    await disposeTransform("reference", reference)
+  }
+  const boundedCleanup = async (what: string, run: () => Promise<void> | void): Promise<void> => {
+    try {
+      await boundedWait(Promise.resolve().then(run), DEFAULT_BOUNDED_WAIT_MS, what)
+    } catch (error) {
+      if (isTimeoutError(error)) {
+        warn(`${what} timed out after ${DEFAULT_BOUNDED_WAIT_MS} ms`)
+        return
       }
+      throw error
+    }
+  }
+  const cleanupWithWarn = async (what: string, run: () => Promise<void> | void): Promise<void> => {
+    try {
+      await boundedCleanup(what, run)
+    } catch (error) {
+      warn(`cannot dispose ${what}: ${error instanceof Error ? error.message : String(error)}`)
     }
   }
   try {
@@ -877,32 +902,33 @@ async function createInstance(ctx: Plugin.Context): Promise<Plugin.Cleanup> {
         warn(`plugin mode: cannot emit the changed event (${error instanceof Error ? error.message : String(error)})`)
       }
     })
-    if (rpcHandle !== undefined) {
+    const initialRpc = rpcHandle
+    if (initialRpc !== undefined) {
       // Announce the initial state once the plugin instance is loaded (the
       // Desktop window may already be open with the composer pill waiting).
       try {
-        await rpcHandle.emitChanged(controller.state())
-      } catch (error) {
-        warn(
-          `plugin mode: cannot emit the initial mode event (${error instanceof Error ? error.message : String(error)})`,
+        await boundedWait(
+          Promise.resolve().then(() => initialRpc.emitChanged(controller.state())),
+          DEFAULT_BOUNDED_WAIT_MS,
+          "initial mode event",
         )
+      } catch (error) {
+        if (isTimeoutError(error)) {
+          warn(`plugin mode: initial mode event timed out after ${DEFAULT_BOUNDED_WAIT_MS} ms`)
+        } else {
+          warn(
+            `plugin mode: cannot emit the initial mode event (${error instanceof Error ? error.message : String(error)})`,
+          )
+        }
       }
     }
     commandsCleanup = await registerKitCommands(ctx, locale, journal, { modeController: controller })
   } catch (error) {
     if (commandsCleanup !== undefined) {
-      try {
-        await commandsCleanup()
-      } catch {
-        // best effort rollback; the original setup error is reported
-      }
+      await cleanupWithWarn("commands cleanup", commandsCleanup)
     }
     if (rpcHandle !== undefined) {
-      try {
-        await rpcHandle.cleanup()
-      } catch {
-        // best effort rollback
-      }
+      await cleanupWithWarn("mode RPC cleanup", rpcHandle.cleanup)
     }
     try {
       await controller.dispose()
@@ -930,10 +956,10 @@ async function createInstance(ctx: Plugin.Context): Promise<Plugin.Cleanup> {
     // session guard, write/protocol guards), static transforms (agent, reference),
     // then the journal.
     await attempt(async () => {
-      if (commandsCleanup !== undefined) await commandsCleanup()
+      if (commandsCleanup !== undefined) await boundedCleanup("commands cleanup", commandsCleanup)
     })
     await attempt(async () => {
-      if (rpcHandle !== undefined) await rpcHandle.cleanup()
+      if (rpcHandle !== undefined) await cleanupWithWarn("mode RPC cleanup", rpcHandle.cleanup)
     })
     await attempt(async () => {
       await controller.dispose()

@@ -559,6 +559,134 @@ describe("mode controller", () => {
     await controller.dispose()
   })
 
+  test("a persistently slow storage reconciles at most once and stops writing storage after dispose", async () => {
+    const directory = path.join(ROOT, "work", "slow-storage")
+    const key = modeStorageKey(directory)
+    const map = new Map<string, unknown>()
+    let operations = 0
+    const delayed = <T>(run: () => T): Promise<T> =>
+      new Promise<T>((resolve) => {
+        operations += 1
+        const delay = operations <= 8 ? 30 : 0
+        setTimeout(() => resolve(run()), delay)
+      })
+    const calls = { get: 0, set: 0, remove: 0 }
+    const storage: ModeStorage = {
+      get: (storageKey) => {
+        calls.get += 1
+        return delayed(() => map.get(storageKey))
+      },
+      set: (storageKey, value) => {
+        calls.set += 1
+        return delayed<void>(() => {
+          map.set(storageKey, value)
+        })
+      },
+      remove: (storageKey) => {
+        calls.remove += 1
+        return delayed<void>(() => {
+          map.delete(storageKey)
+        })
+      },
+    }
+    const rec = recorder()
+    const { controller, warnings } = controllerWith(storage, rec, {
+      directory,
+      timeoutMs: 20,
+      layerTimeoutMs: 100,
+    })
+    await controller.start()
+    try {
+      await expect(controller.setMode("team")).rejects.toThrow("timed out")
+      await sleep(160)
+      expect(controller.state()).toEqual({ mode: "light", source: "config", configuredMode: "light" })
+      expect(rec.applied).toEqual(["light"])
+      expect(calls.set).toBe(1)
+      expect(calls.remove).toBeLessThanOrEqual(1)
+      expect(calls.get).toBe(0)
+      expect(warnings.filter((line) => line.includes("cannot restore the stored mode")).length).toBeLessThanOrEqual(2)
+      const beforeDispose = { ...calls }
+      await controller.dispose()
+      await sleep(80)
+      expect(calls).toEqual(beforeDispose)
+      expect(map.has(key)).toBe(false)
+    } finally {
+      await controller.dispose()
+    }
+  })
+
+  test("a late storage settle after dispose does not schedule a reconcile write", async () => {
+    const directory = path.join(ROOT, "work", "late-after-dispose")
+    const key = modeStorageKey(directory)
+    const map = new Map<string, unknown>()
+    let settle: (() => void) | undefined
+    let removals = 0
+    const storage: ModeStorage = {
+      get: async (storageKey) => map.get(storageKey),
+      set: (storageKey, value) =>
+        new Promise<void>((resolve) => {
+          settle = () => {
+            map.set(storageKey, value)
+            resolve()
+          }
+        }),
+      remove: async (storageKey) => {
+        removals += 1
+        map.delete(storageKey)
+      },
+    }
+    const rec = recorder()
+    const controller = createModeController({
+      directory,
+      storage,
+      configuredMode: "light",
+      initialMode: "light",
+      initialSource: "config",
+      apply: rec.apply as (mode: "light" | "team" | "full") => Promise<() => Promise<void> | void>,
+      timeoutMs: 20,
+    })
+    await controller.start()
+    await expect(controller.setMode("team")).rejects.toThrow("timed out")
+    await controller.dispose()
+    settle?.()
+    await sleep(30)
+    expect(removals).toBe(0)
+    expect(map.get(key)).toEqual({ version: 1, mode: "team" })
+    await controller.dispose()
+    expect(removals).toBe(0)
+  })
+
+  test("resetMode fails closed on partial storage without remove and keeps the stored override", async () => {
+    const directory = path.join(ROOT, "work", "partial-reset")
+    const key = modeStorageKey(directory)
+    const map = new Map<string, unknown>()
+    const rec = recorder()
+    const { controller, events } = controllerWith(
+      {
+        get: async (storageKey) => map.get(storageKey),
+        set: async (storageKey, value) => {
+          map.set(storageKey, value)
+        },
+      },
+      rec,
+      { directory },
+    )
+    await controller.start()
+    expect(await controller.setMode("team")).toEqual({ mode: "team", source: "stored", configuredMode: "light" })
+    expect(map.get(key)).toEqual({ version: 1, mode: "team" })
+    events.length = 0
+    const applied = [...rec.applied]
+    const disposed = [...rec.disposed]
+    await expect(controller.resetMode()).rejects.toThrow("cannot be reset")
+    expect(controller.state()).toEqual({ mode: "team", source: "stored", configuredMode: "light" })
+    expect(map.get(key)).toEqual({ version: 1, mode: "team" })
+    expect(rec.applied).toEqual(applied)
+    expect(rec.disposed).toEqual(disposed)
+    expect(rec.active).toEqual(new Set(["team"]))
+    expect(events).toEqual([])
+    await controller.dispose()
+  })
+
   test("a never-resolving change listener is bounded and does not block setMode/resetMode/dispose", async () => {
     const store = memoryStorage()
     const rec = recorder()
@@ -658,6 +786,18 @@ describe("mode controller", () => {
     expect(warnings.some((line) => line.includes("layer cleanup timed out"))).toBe(true)
   })
 })
+
+function modeRpcStub(): ModeController {
+  const state = { mode: "light", source: "config", configuredMode: "light" } as const
+  return {
+    state: () => state,
+    start: async () => {},
+    setMode: async (mode) => ({ mode: mode as "light" | "team" | "full", source: "stored", configuredMode: "light" }),
+    resetMode: async () => ({ mode: "light", source: "config", configuredMode: "light" }),
+    setOnChange: () => {},
+    dispose: async () => {},
+  }
+}
 
 describe("mode RPC", () => {
   test("the contract exposes getMode/getTeam/setMode/resetMode and the changed/teamChanged events", () => {
@@ -838,6 +978,48 @@ describe("mode RPC", () => {
     warnings.length = 0
     expect(await registerModeRpc(brokenCtx, stub, (message) => warnings.push(message))).toBeUndefined()
     expect(warnings[0]).toContain("mode RPC registration failed")
+  })
+
+  test("a hung mode RPC registration is bounded, warns and stays fail-open", async () => {
+    const warnings: string[] = []
+    const ctx = {
+      rpc: {
+        register: () => new Promise<never>(() => {}),
+      },
+    } as unknown as Plugin.Context
+    const outcome = await Promise.race([
+      registerModeRpc(ctx, modeRpcStub(), (message) => warnings.push(message), {}, 25).then((handle) =>
+        handle === undefined ? "undefined" : "handle",
+      ),
+      sleep(1000).then(() => "timeout"),
+    ])
+    expect(outcome).toBe("undefined")
+    expect(warnings.some((line) => line.includes("mode RPC registration timed out"))).toBe(true)
+  })
+
+  test("a hung mode RPC cleanup is bounded and warns instead of hanging unload", async () => {
+    const warnings: string[] = []
+    let disposals = 0
+    const ctx = {
+      rpc: {
+        register: async () => ({
+          dispose: async () => {
+            disposals += 1
+            await new Promise<never>(() => {})
+          },
+          events: { emit: async () => {} },
+        }),
+      },
+    } as unknown as Plugin.Context
+    const handle = await registerModeRpc(ctx, modeRpcStub(), (message) => warnings.push(message), {}, 25)
+    expect(handle).toBeDefined()
+    const outcome = await Promise.race([
+      handle?.cleanup().then(() => "done" as const),
+      sleep(1000).then(() => "timeout" as const),
+    ])
+    expect(outcome).toBe("done")
+    expect(disposals).toBe(1)
+    expect(warnings.some((line) => line.includes("mode RPC cleanup timed out"))).toBe(true)
   })
 })
 
@@ -1204,6 +1386,21 @@ function loadGuiPlugin() {
   new Function("require", "module", "exports", source)(fakeRequire, module, module.exports)
   if (definition === undefined) throw new Error("gui/init.js did not call plugin.defineWindow")
   return definition
+}
+
+const GUI_RPC_TIMEOUT_MS = 10_000
+
+async function withFastGuiRpcTimeout(run: () => Promise<void>): Promise<void> {
+  const original = globalThis.setTimeout
+  globalThis.setTimeout = ((handler: (...args: unknown[]) => void, timeout?: number, ...args: unknown[]) => {
+    const delay = timeout === GUI_RPC_TIMEOUT_MS ? 20 : timeout
+    return original(handler, delay, ...args)
+  }) as typeof setTimeout
+  try {
+    await run()
+  } finally {
+    globalThis.setTimeout = original
+  }
 }
 
 function guiMock(options: {
@@ -2058,5 +2255,84 @@ describe("Desktop GUI part", () => {
     const text = collectNodes(rendered, "text").find((node) => node.text === dictionary["error.teamUnavailable"])
     expect(text?.props).toMatchObject({ color: "status-danger" })
     expect(dictionary["error.teamUnavailable"]).not.toBe(dictionary["error.unavailable"])
+  })
+
+  test("a hung getMode RPC times out: loading resets, the error shows and a forced reload works", async () => {
+    const directory = path.join(ROOT, "work", "gui-hung-get")
+    const mock = guiMock({ dictionary, directory })
+    mock.deferNext("getMode")
+    await withFastGuiRpcTimeout(async () => {
+      loadGuiPlugin()(mock.ctx)
+      await sleep(40)
+      await mock.flush()
+      expect(mock.calls.filter((call) => call.method === "getMode")).toHaveLength(1)
+      expect(mock.calls[0]?.options).toMatchObject({ directory, timeout: GUI_RPC_TIMEOUT_MS })
+      expect(mock.pill?.show({ sessionId: "ses_gui", directory })).toBeNull()
+      const rendered = mock.setting?.render(mock.view) as GuiNode
+      const errorText = collectNodes(rendered, "text").find((node) => node.text === dictionary["error.unavailable"])
+      expect(errorText?.props).toMatchObject({ color: "status-danger" })
+      mock.triggerConnected()
+      await mock.flush()
+      expect(mock.calls.filter((call) => call.method === "getMode")).toHaveLength(2)
+      expect(mock.pill?.show({ sessionId: "ses_gui", directory })?.label).toBe("Uni · light")
+    })
+  })
+
+  test("a hung setMode RPC times out: busy resets, the error toast shows and the next switch works", async () => {
+    const directory = path.join(ROOT, "work", "gui-hung-set")
+    const mock = guiMock({ dictionary, directory })
+    await withFastGuiRpcTimeout(async () => {
+      loadGuiPlugin()(mock.ctx)
+      await mock.flush()
+      const initial = mock.pill?.show({ sessionId: "ses_gui", directory })
+      const rows = initial?.rows as { id: string; run: () => void }[]
+      mock.deferNext("setMode")
+      rows.find((row) => row.id === "team")?.run()
+      await mock.flush()
+      await sleep(40)
+      await mock.flush()
+      expect(mock.calls.filter((call) => call.method === "setMode")).toHaveLength(1)
+      expect(mock.toasts.at(-1)).toEqual([dictionary["toast.failed"], dictionary["error.unavailable"]])
+      expect(mock.pill?.show({ sessionId: "ses_gui", directory })?.label).toBe("Uni · light")
+      const rendered = mock.setting?.render(mock.view) as GuiNode
+      const errorText = collectNodes(rendered, "text").find((node) => node.text === dictionary["error.unavailable"])
+      expect(errorText?.props).toMatchObject({ color: "status-danger" })
+      const storedRows = mock.pill?.show({ sessionId: "ses_gui", directory })?.rows as { id: string; run: () => void }[]
+      storedRows.find((row) => row.id === "team")?.run()
+      await mock.flush()
+      expect(mock.calls.filter((call) => call.method === "setMode")).toHaveLength(2)
+      expect(mock.pill?.show({ sessionId: "ses_gui", directory })?.label).toBe("Uni · team")
+    })
+  })
+
+  test("a hung getTeam RPC times out: loading resets, the error and Refresh show, refresh reloads", async () => {
+    const directory = path.join(ROOT, "work", "gui-hung-team")
+    const mock = guiMock({ dictionary, directory, teamBoards: { ses_gui: activeBoard } })
+    await withFastGuiRpcTimeout(async () => {
+      loadGuiPlugin()(mock.ctx)
+      await mock.flush()
+      mock.deferNext("getTeam")
+      mock.panel?.render(mock.view, { sessionId: "ses_gui", directory })
+      await mock.flush()
+      expect(mock.calls.filter((call) => call.method === "getTeam")).toHaveLength(1)
+      expect(mock.calls.find((call) => call.method === "getTeam")?.options).toMatchObject({
+        directory,
+        timeout: GUI_RPC_TIMEOUT_MS,
+      })
+      await sleep(40)
+      await mock.flush()
+      const failed = mock.panel?.render(mock.view, { sessionId: "ses_gui", directory }) as GuiNode
+      const errorText = collectNodes(failed, "text").find((node) => node.text === dictionary["error.teamUnavailable"])
+      expect(errorText?.props).toMatchObject({ color: "status-danger" })
+      const refresh = findNode(failed, "button")
+      expect(refresh?.props).toMatchObject({ text: "Refresh" })
+      const onRefresh = refresh?.props?.onPress
+      expect(typeof onRefresh).toBe("function")
+      if (typeof onRefresh === "function") onRefresh()
+      await mock.flush()
+      expect(mock.calls.filter((call) => call.method === "getTeam")).toHaveLength(2)
+      const loaded = mock.panel?.render(mock.view, { sessionId: "ses_gui", directory }) as GuiNode
+      expect(textValues(loaded)).toContain("Audit the parser")
+    })
   })
 })

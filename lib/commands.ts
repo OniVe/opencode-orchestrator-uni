@@ -358,6 +358,18 @@ export async function registerKitCommands(
     }
   })
   return async () => {
-    await registration.dispose()
+    try {
+      await boundedWait(
+        Promise.resolve().then(() => registration.dispose()),
+        timeoutMs,
+        "command cleanup",
+      )
+    } catch (error) {
+      if (isTimeoutError(error)) {
+        console.warn(`orch-uni: command dispose timed out after ${timeoutMs} ms`)
+        return
+      }
+      throw error
+    }
   }
 }

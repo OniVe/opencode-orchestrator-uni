@@ -41,7 +41,11 @@ export interface StoredModeRecord {
   readonly mode: PluginMode
 }
 
-/** Minimal storage surface needed to read/write the persisted mode choice. */
+/**
+ * Minimal storage surface needed to read/write/clear the persisted mode choice.
+ * Reads fail open without `get`; `setMode` requires `set` and clearing an
+ * existing override (`resetMode`) requires `remove`, both fail-closed.
+ */
 export interface ModeStorage {
   readonly get?: (key: string) => Promise<unknown> | unknown
   readonly set?: (key: string, value: StoredModeRecord) => Promise<void> | void

@@ -36,6 +36,25 @@ import { agentFiles, docFiles } from "./support/locales"
  */
 const pendingCleanups: (() => Promise<void> | void)[] = []
 
+const sleep = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms))
+
+async function outcomeWithin<T>(
+  promise: Promise<T>,
+  ms: number,
+): Promise<{ readonly timedOut: true } | { readonly timedOut: false; readonly value: T }> {
+  let timer: ReturnType<typeof setTimeout> | undefined
+  try {
+    return await Promise.race([
+      promise.then((value) => ({ timedOut: false as const, value })),
+      new Promise<{ readonly timedOut: true }>((resolve) => {
+        timer = setTimeout(() => resolve({ timedOut: true }), ms)
+      }),
+    ])
+  } finally {
+    if (timer !== undefined) clearTimeout(timer)
+  }
+}
+
 function trackSetup(ctx: Parameters<typeof plugin.setup>[0]) {
   const pending = plugin.setup(ctx)
   pending.then(
@@ -103,10 +122,15 @@ function createHarness(
   faults: {
     readonly failingCommands?: boolean
     readonly failingDispose?: boolean
+    readonly hangingDispose?: boolean
+    readonly hangingAgentDispose?: boolean
+    readonly hangingReferenceDispose?: boolean
+    readonly hangingRpcDispose?: boolean
     readonly noCommandApi?: boolean
     readonly failingPrompt?: boolean
     readonly failingToolTransform?: boolean
     readonly hangingRpcEmit?: boolean
+    readonly hangingChangedEmit?: boolean
   } = {},
   directory: string = uniqueHarnessDirectory(),
   sharedStorage?: Map<string, unknown>,
@@ -192,6 +216,7 @@ function createHarness(
           if (original === undefined) agents.delete(id)
           else agents.set(id, original)
         }
+        if (faults.hangingAgentDispose === true) await new Promise<never>(() => {})
       },
     }
   }
@@ -230,6 +255,7 @@ function createHarness(
           if (original.present) references.set(name, original.value)
           else references.delete(name)
         }
+        if (faults.hangingReferenceDispose === true) await new Promise<never>(() => {})
       },
     }
   }
@@ -303,6 +329,7 @@ function createHarness(
               if (previous === undefined) commands.delete(name)
               else commands.set(name, previous)
             }
+            if (faults.hangingDispose === true) await new Promise<never>(() => {})
             if (faults.failingDispose) throw new Error("dispose failed")
           },
         }
@@ -364,10 +391,14 @@ function createHarness(
             rpcDisposals += 1
             rpcDefinitions.delete(definition.id)
             if (rpcHandlers.get(definition.id) === handlers) rpcHandlers.delete(definition.id)
+            if (faults.hangingRpcDispose === true) await new Promise<never>(() => {})
           },
           events: {
             emit: async (name: string, data: unknown) => {
               if (faults.hangingRpcEmit === true && name === "teamChanged") {
+                await new Promise<never>(() => {})
+              }
+              if (faults.hangingChangedEmit === true && name === "changed") {
                 await new Promise<never>(() => {})
               }
               rpcEvents.push({ id: definition.id, name, data })
@@ -436,9 +467,14 @@ async function runSetup(
   faults: {
     failingCommands?: boolean
     failingDispose?: boolean
+    hangingDispose?: boolean
+    hangingAgentDispose?: boolean
+    hangingReferenceDispose?: boolean
+    hangingRpcDispose?: boolean
     noCommandApi?: boolean
     failingPrompt?: boolean
     hangingRpcEmit?: boolean
+    hangingChangedEmit?: boolean
   } = {},
 ) {
   const harness = createHarness(options, faults)
@@ -1334,6 +1370,107 @@ describe("opencode-orchestrator-uni", () => {
     if (cleanup === undefined) throw new Error("setup returned no cleanup")
     await expect(cleanup()).rejects.toThrow("dispose failed")
     expect(harness.permissionDisposals).toBe(1)
+  })
+
+  test("a hung initial mode changed event is bounded and setup still completes", async () => {
+    const harness = createHarness({ locale: "en" }, { hangingChangedEmit: true })
+    const warnings: string[] = []
+    const original = console.warn
+    console.warn = (...args: unknown[]) => warnings.push(args.map(String).join(" "))
+    const started = Date.now()
+    let timedOut = false
+    try {
+      const outcome = await outcomeWithin(trackSetup(harness.ctx), 2500)
+      timedOut = outcome.timedOut
+    } finally {
+      console.warn = original
+    }
+    expect(timedOut).toBe(false)
+    expect(Date.now() - started).toBeLessThan(2500)
+    expect(warnings.some((line) => line.includes("initial mode event timed out"))).toBe(true)
+    expect([...harness.commands.keys()].sort()).toEqual(["agents-md", "handoff", "spec", "uni"])
+  })
+
+  test("a hung mode RPC dispose is bounded and cleanup still finishes", async () => {
+    const harness = createHarness({ locale: "en" }, { hangingRpcDispose: true })
+    const cleanup = await trackSetup(harness.ctx)
+    if (cleanup === undefined) throw new Error("setup returned no cleanup")
+    const warnings: string[] = []
+    const original = console.warn
+    console.warn = (...args: unknown[]) => warnings.push(args.map(String).join(" "))
+    const started = Date.now()
+    let timedOut = false
+    try {
+      const outcome = await outcomeWithin(
+        Promise.resolve().then(() => cleanup()),
+        2500,
+      )
+      timedOut = outcome.timedOut
+      await sleep(20)
+    } finally {
+      console.warn = original
+    }
+    expect(timedOut).toBe(false)
+    expect(Date.now() - started).toBeLessThan(2500)
+    expect(harness.rpcDisposals).toBe(1)
+    expect(harness.aborted).toBe(true)
+    expect(harness.agentTransformDisposals).toBe(1)
+    expect(warnings.some((line) => line.includes("mode RPC cleanup timed out"))).toBe(true)
+  })
+
+  test("a hung command cleanup is bounded and cleanup still finishes", async () => {
+    const harness = createHarness({ mode: "full", locale: "en" }, { hangingDispose: true })
+    const cleanup = await trackSetup(harness.ctx)
+    if (cleanup === undefined) throw new Error("setup returned no cleanup")
+    const warnings: string[] = []
+    const original = console.warn
+    console.warn = (...args: unknown[]) => warnings.push(args.map(String).join(" "))
+    const started = Date.now()
+    let timedOut = false
+    try {
+      const outcome = await outcomeWithin(
+        Promise.resolve().then(() => cleanup()),
+        2500,
+      )
+      timedOut = outcome.timedOut
+      await sleep(20)
+    } finally {
+      console.warn = original
+    }
+    expect(timedOut).toBe(false)
+    expect(Date.now() - started).toBeLessThan(2500)
+    expect(harness.aborted).toBe(true)
+    expect(harness.permissionDisposals).toBe(1)
+    expect(harness.agentTransformDisposals).toBe(1)
+    expect(harness.referenceTransformDisposals).toBe(1)
+    expect(warnings.some((line) => line.includes("timed out") && line.includes("command"))).toBe(true)
+  })
+
+  test("hung agent and reference transform disposals are bounded and cleanup still finishes", async () => {
+    const harness = createHarness({ locale: "en" }, { hangingAgentDispose: true, hangingReferenceDispose: true })
+    const cleanup = await trackSetup(harness.ctx)
+    if (cleanup === undefined) throw new Error("setup returned no cleanup")
+    const warnings: string[] = []
+    const original = console.warn
+    console.warn = (...args: unknown[]) => warnings.push(args.map(String).join(" "))
+    const started = Date.now()
+    let timedOut = false
+    try {
+      const outcome = await outcomeWithin(
+        Promise.resolve().then(() => cleanup()),
+        3500,
+      )
+      timedOut = outcome.timedOut
+      await sleep(20)
+    } finally {
+      console.warn = original
+    }
+    expect(timedOut).toBe(false)
+    expect(Date.now() - started).toBeLessThan(3500)
+    expect(harness.agentTransformDisposals).toBe(1)
+    expect(harness.referenceTransformDisposals).toBe(1)
+    expect(warnings.some((line) => line.includes("agent transform") && line.includes("timed out"))).toBe(true)
+    expect(warnings.some((line) => line.includes("reference transform") && line.includes("timed out"))).toBe(true)
   })
 })
 

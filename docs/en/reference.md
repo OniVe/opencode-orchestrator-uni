@@ -13,7 +13,11 @@ the instance lifetime and disposed on plugin cleanup in reverse registration
 order; a setup that fails after a registration rolls the earlier ones back, so a
 half-registered plugin leaves no listeners or callbacks behind. Guard cleanup
 aborts its event stream and waits (bounded) for an in-flight handler, and the
-journal flush is bounded too: unload cannot hang on a dead storage.
+journal flush is bounded too: unload cannot hang on a dead storage. Setup
+announces the initial mode event and cleanup disposes the commands, the mode
+RPC and the agent/reference transforms with bounded waits too: a hung host
+call warns instead of hanging setup or unload (a failing command dispose is
+still reported as a cleanup error).
 Setup is a **singleton per location directory and plugin id**: a second setup of
 the same `ctx.location.directory` shares the first instance's registrations and
 increments a refcount instead of registering a second set of hooks, transforms,
@@ -90,8 +94,10 @@ runtime without reinstalling the plugin or restarting the server:
 - `/uni` shows the current mode; `/uni light`, `/uni team` and `/uni full` persist
   an explicit choice for the current workspace directory and replace the mode
   layer, while `/uni reset` removes the choice and returns to `options.mode`. A
-  failed switch keeps the previous mode and stored choice. The `/uni` notice is
-  a synthetic inbox item with `resume: false`, so it does not wake the model.
+  failed switch keeps the previous mode and stored choice; if the host storage
+  has no `remove`, reset fails closed before changing the layer or state
+  instead of reporting success while the override stays. The `/uni` notice is a
+  synthetic inbox item with `resume: false`, so it does not wake the model.
 - The server plugin exposes the same controller through the `orchestrator.uni`
   RPC (`getMode`, `setMode`, `resetMode`, `getTeam`) and emits
   `rpc.orchestrator.uni.changed` after each effective change and
@@ -101,7 +107,13 @@ runtime without reinstalling the plugin or restarting the server:
   Desktop GUI part (`./gui-experimental` → `gui/plugin.toml`, capability
   `server-rpc`) adds a `Uni · <mode>` composer pill, a "Plugin mode" row in
   Settings › Plugins and a read-only Team tasks panel; it reads the RPC per
-  workspace directory and follows both events.
+  workspace directory and follows both events. GUI `Server.RpcAsync` calls are
+  bounded (10 s locally and as the request `timeout`), so a hung mode/Team RPC
+  resets `loading`/`busy`, shows the unavailable error and keeps later reloads
+  and clicks working.
+- A storage write/remove that exceeds its timeout is reconciled once after the
+  late host call settles; the reconcile is one-shot (a persistently slow
+  storage cannot loop) and stops writing once the controller is disposed.
 - Precedence: stored `/uni`/RPC choice (per normalized location directory, under
   `orchestrator.uni/plugin-mode/v1/<encoded directory>`) → `options.mode` →
   `"light"`. Switching any mode disposes and recreates the mode layer (Team

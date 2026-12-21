@@ -14,6 +14,8 @@ const ui = require("@opencode/ui")
 
 const RPC_ID = "orchestrator.uni"
 const MODES = ["light", "team", "full"]
+/** Bound for one `Server.RpcAsync` call; a hung host RPC must not wedge loading/busy. */
+const RPC_TIMEOUT_MS = 10000
 const TEAM_STATUS_TONES = {
   pending: "warning",
   in_progress: "accent",
@@ -181,6 +183,32 @@ module.exports = plugin.defineWindow((ctx) => {
   const changed = ctx.CreateSignal()
 
   /**
+   * Call `Server.RpcAsync` with a local bound so a hung host RPC cannot leave
+   * `loading`/`busy` set forever; the request also carries `timeout` for hosts
+   * that honor it. A timeout rejects with an empty-message Error so callers
+   * fall back to their locale-specific unavailable message.
+   * @param {string} method
+   * @param {unknown} input
+   * @param {string} directory
+   * @returns {Promise<any>}
+   */
+  function rpcCall(method, input, directory) {
+    const pending = Promise.resolve(Server.RpcAsync(RPC_ID, method, input, { directory, timeout: RPC_TIMEOUT_MS }))
+    let timer
+    const timeout = new Promise((_, reject) => {
+      timer = setTimeout(() => reject(new Error("")), RPC_TIMEOUT_MS)
+      if (timer && typeof timer.unref === "function") {
+        timer.unref()
+      }
+    })
+    return Promise.race([pending, timeout]).finally(() => {
+      if (timer !== undefined) {
+        clearTimeout(timer)
+      }
+    })
+  }
+
+  /**
    * @typedef {{
    *   state: { mode: "light" | "team" | "full"; source: "config" | "stored"; configuredMode: "light" | "team" | "full" } | null;
    *   error: string | null;
@@ -284,7 +312,7 @@ module.exports = plugin.defineWindow((ctx) => {
     const attempt = ++entry.request
     spawn(async () => {
       try {
-        const res = await Server.RpcAsync(RPC_ID, "getMode", {}, { directory })
+        const res = await rpcCall("getMode", {}, directory)
         if (attempt !== entry.request) {
           return
         }
@@ -343,7 +371,7 @@ module.exports = plugin.defineWindow((ctx) => {
     const attempt = ++entry.request
     spawn(async () => {
       try {
-        const res = await Server.RpcAsync(RPC_ID, "getTeam", { sessionID: sessionId }, { directory })
+        const res = await rpcCall("getTeam", { sessionID: sessionId }, directory)
         if (attempt !== entry.request) {
           return
         }
@@ -404,7 +432,7 @@ module.exports = plugin.defineWindow((ctx) => {
     changed.Fire()
     spawn(async () => {
       try {
-        const res = await Server.RpcAsync(RPC_ID, method, input, { directory })
+        const res = await rpcCall(method, input, directory)
         const next = res?.ok ? parseModeState(res.json) : undefined
         if (attempt === entry.request) {
           if (next) {

@@ -706,6 +706,33 @@ describe("R1-5 bounded setup and tool waits", () => {
     ])
     expect(outcome).toBe("ok")
   })
+
+  test("registerKitCommands cleanup is bounded when registration.dispose hangs", async () => {
+    const context = {
+      command: {
+        list: async () => ({ data: [] }),
+        transform: async (callback: (editor: { add: (command: unknown) => void }) => void) => {
+          callback({ add: () => {} })
+          return { dispose: () => never() }
+        },
+      },
+      session: { prompt: async () => {} },
+    } as unknown as Plugin.Context
+    const warnings: string[] = []
+    const original = console.warn
+    console.warn = (...args: unknown[]) => warnings.push(args.map(String).join(" "))
+    try {
+      const cleanup = await registerKitCommands(context, "en", undefined, { timeoutMs: 25 })
+      const outcome = await Promise.race([
+        Promise.resolve(cleanup()).then(() => "done" as const),
+        sleep(1000).then(() => "timeout" as const),
+      ])
+      expect(outcome).toBe("done")
+      expect(warnings.some((line) => line.includes("command") && line.includes("timed out"))).toBe(true)
+    } finally {
+      console.warn = original
+    }
+  })
 })
 
 // ---------------------------------------------------------------------------

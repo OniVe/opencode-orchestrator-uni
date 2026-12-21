@@ -28,7 +28,11 @@ import { errorMessage } from "./util"
 export interface ModeControllerOptions {
   /** Workspace directory whose persisted choice this instance owns. */
   readonly directory: string
-  /** Plugin storage (`ctx.storage`); missing/partial storage keeps reads fail-open and makes writes fail. */
+  /**
+   * Plugin storage (`ctx.storage`); missing/partial storage keeps reads fail-open.
+   * `setMode` requires `set` and resetting an existing override requires
+   * `remove`; both fail closed when the method is missing.
+   */
   readonly storage?: ModeStorage | undefined
   /** `options.mode` resolved at setup time. */
   readonly configuredMode: PluginMode
@@ -125,23 +129,33 @@ export function createModeController(options: ModeControllerOptions): ModeContro
    * A timed-out storage call may still settle and mutate the key after the
    * caller has seen the error. Once it settles, re-apply the logical persisted
    * choice through the serialized queue so a late write cannot win.
+   *
+   * The reconcile is one-shot: its own timed write never schedules another
+   * reconcile (a persistently slow storage would loop forever), and nothing is
+   * written once the controller is disposed.
    */
   function scheduleReconcile(): void {
+    if (disposed) return
     void serialize(async () => {
+      if (disposed) return
       try {
-        await boundedPersist("plugin mode reconcile", persistedMode)
+        await boundedPersist("plugin mode reconcile", persistedMode, false)
       } catch (error) {
         warn(`plugin mode: cannot restore the stored mode (${errorMessage(error)})`)
       }
     })
   }
 
-  async function boundedPersist(what: string, target: PluginMode | undefined): Promise<void> {
+  async function boundedPersist(
+    what: string,
+    target: PluginMode | undefined,
+    reconcileOnTimeout = true,
+  ): Promise<void> {
     const raw = persistTarget(target)
     try {
       await boundedWait(raw, timeoutMs, what)
     } catch (error) {
-      if (isTimeoutError(error)) {
+      if (reconcileOnTimeout && isTimeoutError(error)) {
         const reconcile = (): void => scheduleReconcile()
         raw.then(reconcile, reconcile)
       }
@@ -255,6 +269,9 @@ export function createModeController(options: ModeControllerOptions): ModeContro
       const previousState = state
       const previousPersisted = persistedMode
       if (previousPersisted === undefined) return state
+      if (storage === undefined || typeof storage.remove !== "function") {
+        throw new Error("plugin storage is unavailable; the mode cannot be reset")
+      }
       await storageRemove()
       if (configuredMode !== state.mode) {
         try {

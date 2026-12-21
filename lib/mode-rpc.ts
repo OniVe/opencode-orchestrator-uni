@@ -8,6 +8,7 @@
  * emit nothing).
  */
 import type { Plugin, Rpc } from "@opencode/plugin"
+import { boundedWait, DEFAULT_BOUNDED_WAIT_MS, isTimeoutError } from "./bounded"
 import type { ModeController } from "./mode-controller"
 import { type ModeState, PLUGIN_MODES, parsePluginMode } from "./plugin-mode"
 import {
@@ -136,12 +137,14 @@ export async function registerModeRpc(
   controller: ModeController,
   warn: (message: string) => void = () => {},
   deps: ModeRpcDeps = {},
+  timeoutMs: number = DEFAULT_BOUNDED_WAIT_MS,
 ): Promise<ModeRpcHandle | undefined> {
   const rpc = (ctx as { rpc?: Partial<Plugin.Context["rpc"]> }).rpc
   if (rpc === undefined || typeof rpc.register !== "function") {
     warn("this host has no RPC API; Desktop mode switching (/uni stays available) is not registered")
     return undefined
   }
+  const registerRpc = rpc.register
   let registration: RpcRegistrationLike
   try {
     const fail = (
@@ -151,49 +154,89 @@ export async function registerModeRpc(
       const message = errorMessage(error)
       return context.error("mode_error", message, { message })
     }
-    registration = (await rpc.register(PluginModeRpc, {
-      getMode: async () => controller.state(),
-      setMode: async (input, context) => {
-        const mode = parsePluginMode((input as { readonly mode?: unknown }).mode)
-        if (mode === undefined) {
-          return fail(context, new Error("mode must be one of light, team, full")) as never
-        }
-        try {
-          return await controller.setMode(mode)
-        } catch (error) {
-          return fail(context, error) as never
-        }
-      },
-      resetMode: async (_input, context) => {
-        try {
-          return await controller.resetMode()
-        } catch (error) {
-          return fail(context, error) as never
-        }
-      },
-      getTeam: async (input, context) => {
-        const sessionID = (input as { readonly sessionID?: unknown } | undefined)?.sessionID
-        const invalid = teamSessionIDError(sessionID)
-        if (invalid !== undefined || typeof sessionID !== "string") {
-          const message = invalid ?? "sessionID must be a non-empty string"
-          return context.error("team_error", message, { message })
-        }
-        if (deps.getTeamBoard === undefined) return emptyTeamBoard()
-        try {
-          return await deps.getTeamBoard(sessionID, context.signal)
-        } catch (error) {
-          const message = errorMessage(error)
-          return context.error("team_error", message, { message })
-        }
-      },
-    })) as unknown as RpcRegistrationLike
+    const pending = Promise.resolve().then(
+      () =>
+        registerRpc(PluginModeRpc, {
+          getMode: async () => controller.state(),
+          setMode: async (input, context) => {
+            const mode = parsePluginMode((input as { readonly mode?: unknown }).mode)
+            if (mode === undefined) {
+              return fail(context, new Error("mode must be one of light, team, full")) as never
+            }
+            try {
+              return await controller.setMode(mode)
+            } catch (error) {
+              return fail(context, error) as never
+            }
+          },
+          resetMode: async (_input, context) => {
+            try {
+              return await controller.resetMode()
+            } catch (error) {
+              return fail(context, error) as never
+            }
+          },
+          getTeam: async (input, context) => {
+            const sessionID = (input as { readonly sessionID?: unknown } | undefined)?.sessionID
+            const invalid = teamSessionIDError(sessionID)
+            if (invalid !== undefined || typeof sessionID !== "string") {
+              const message = invalid ?? "sessionID must be a non-empty string"
+              return context.error("team_error", message, { message })
+            }
+            if (deps.getTeamBoard === undefined) return emptyTeamBoard()
+            try {
+              return await deps.getTeamBoard(sessionID, context.signal)
+            } catch (error) {
+              const message = errorMessage(error)
+              return context.error("team_error", message, { message })
+            }
+          },
+        }) as unknown as RpcRegistrationLike | Promise<RpcRegistrationLike>,
+    )
+    try {
+      registration = await boundedWait(pending, timeoutMs, "mode RPC registration")
+    } catch (error) {
+      if (!isTimeoutError(error)) throw error
+      warn(`mode RPC registration timed out after ${timeoutMs} ms; Desktop mode switching is unavailable`)
+      // Dispose a late registration so a timed-out host call leaks nothing.
+      void pending.then(
+        (late) => {
+          if (late === undefined || late === null || typeof late.dispose !== "function") return
+          void boundedWait(
+            Promise.resolve().then(() => late.dispose()),
+            timeoutMs,
+            "late mode RPC dispose",
+          ).catch((lateError) => {
+            if (isTimeoutError(lateError)) {
+              warn(`late mode RPC dispose timed out after ${timeoutMs} ms`)
+            } else {
+              warn(`late mode RPC dispose failed (${errorMessage(lateError)})`)
+            }
+          })
+        },
+        () => undefined,
+      )
+      return undefined
+    }
   } catch (error) {
     warn(`mode RPC registration failed (${errorMessage(error)}); Desktop mode switching is unavailable`)
     return undefined
   }
   return {
     cleanup: async () => {
-      await registration.dispose()
+      try {
+        await boundedWait(
+          Promise.resolve().then(() => registration.dispose()),
+          timeoutMs,
+          "mode RPC cleanup",
+        )
+      } catch (error) {
+        if (isTimeoutError(error)) {
+          warn(`mode RPC cleanup timed out after ${timeoutMs} ms`)
+        } else {
+          warn(`mode RPC cleanup failed (${errorMessage(error)})`)
+        }
+      }
     },
     emitChanged: async (state: ModeState) => {
       await registration.events.emit("changed", state)
