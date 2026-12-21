@@ -1,3 +1,19 @@
+# [0.19.0](https://github.com/OniVe/opencode-orchestrator-uni/compare/v0.18.0...v0.19.0) (2026-12-21)
+
+
+### Bug Fixes
+
+* **release-mode-2:** close round-2 audit findings ([60dc475](https://github.com/OniVe/opencode-orchestrator-uni/commit/60dc475811eeb54d23d7c26ba6721f14fe59f624))
+* **release-mode-3:** close round-3 audit findings ([46e5b07](https://github.com/OniVe/opencode-orchestrator-uni/commit/46e5b07c2d7e60b59a6a04fc059f3abafc012b92))
+* **release-mode-4:** close round-4 audit remnants ([6f28159](https://github.com/OniVe/opencode-orchestrator-uni/commit/6f28159ff294b3d5132606a60f36d44abbacd06a))
+* **release-mode-5:** close round-5 redteam findings R1, R2, R4 ([84c73d6](https://github.com/OniVe/opencode-orchestrator-uni/commit/84c73d62158da2f72a984aa86e246f6e449ee99b))
+
+
+### Features
+
+* **desktop:** add Team tasks panel and getTeam RPC ([a098066](https://github.com/OniVe/opencode-orchestrator-uni/commit/a0980662b6a1e5cf3cfc0a003df4f744e86e3131))
+* **mode:** switch light/team/full at runtime via /uni, RPC and Desktop UI ([9656157](https://github.com/OniVe/opencode-orchestrator-uni/commit/96561578f46266eba9530fca2763768576cf21b0))
+
 # [0.18.0](https://github.com/OniVe/opencode-orchestrator-uni/compare/v0.17.0...v0.18.0) (2026-12-21)
 
 
