@@ -95,6 +95,7 @@ export interface TeamCaller {
 /** Whole durable task snapshot; every mutation increments `revision`. */
 export interface TeamTaskSnapshot {
   readonly id: string
+  /** CAS revision: incremented by every logical mutation; lease-only extensions keep it. */
   readonly revision: number
   readonly subject: string
   readonly description: string

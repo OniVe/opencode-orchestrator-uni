@@ -517,6 +517,29 @@ baseline без `team`-блока правила пропускаются; ес�
 `leadCostShareSlack`, `cacheRewriteRatioSlack`, `duplicateWakeRateSlack`,
 `claimCollisionsSlack`, `staleLeaseReclaimsSlack`.
 
+### Командная ячейка (`eval/team-run.ts`)
+
+Отдельный живой прогон реальной команды (лид + один субагент `general`) на
+кейсе стенда в режиме `"mode": "team"`: лид включает Team mode, создаёт задачу с
+`write_scopes`, тиммейт забирает её, пишет `reports/team-report.md`, закрывает с
+evidence `diff:reports/team-report.md` и шлёт сообщение лиду
+(`send_message` + `request_id`), лид читает его через `wait_agent` и отвечает
+`TEAM-CELL-OK`. Скрипт проверяет файл результата, дерево сессий, durable-журнал
+Team в БД OpenCode, metadata-телеметрию и считает все пять метрик `team`-блока;
+`run.json` пишется в `eval/results/<ts>-team-<кейс>/run.json`.
+
+```bash
+# снять baseline (если файла ещё нет) или сравнить с ним при --gate
+bun eval/team-run.ts --case csv-split-line --model deepseek/deepseek-flash \
+  --baseline eval/baselines/team-csv-split-line-2026-12-21.json
+bun eval/team-run.ts --case csv-split-line --model deepseek/deepseek-flash \
+  --gate --baseline eval/baselines/team-csv-split-line-2026-12-21.json
+```
+
+Baseline командной ячейки — `eval/baselines/team-csv-split-line-2026-12-21.json`
+(`cell.team`: все пять метрик). Gate сравнивает `cell` правилами `eval/gate.ts`
+включая fail-closed правило «baseline метрику записал, а текущий прогон — нет».
+
 `reportPath`/`stdoutPath` — исторические имена артефактов: их локальное
 существование не требуется и сеткой не проверяется (файлы остались под исходными
 метками в локальных `eval/results/`, в поставку не входят).

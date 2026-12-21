@@ -903,6 +903,9 @@ export async function createTeamService(ctx: Plugin.Context, options: TeamServic
         task.status === "in_progress" &&
         task.ownerId === sessionID &&
         task.leaseUntil !== undefined &&
+        // Only a still-live lease is renewed: a heartbeat never resurrects an
+        // expired lease (that task stays reclaimable on CAS).
+        task.leaseUntil > at &&
         task.leaseUntil - at < half,
     )
     if (expiring.length === 0) return
@@ -912,10 +915,12 @@ export async function createTeamService(ctx: Plugin.Context, options: TeamServic
       let nextState = tx.state
       for (const task of tx.state.tasks) {
         if (task.status !== "in_progress" || task.ownerId !== sessionID || task.leaseUntil === undefined) continue
+        if (task.leaseUntil <= tx.now) continue
         if (task.leaseUntil - tx.now >= half) continue
         const event: TeamEvent = {
           kind: "task",
-          task: { ...task, leaseUntil: tx.now + config.leaseMs, revision: task.revision + 1, updatedAt: tx.now },
+          // Lease heartbeats keep the CAS revision: only logical mutations bump it.
+          task: { ...task, leaseUntil: tx.now + config.leaseMs, updatedAt: tx.now },
         }
         tx.append(event)
         nextState = applyEvent(nextState, event, config.maxMessagesKept)

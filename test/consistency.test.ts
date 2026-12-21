@@ -225,8 +225,28 @@ describe("eval baselines agree with the agent roles", () => {
     expect(files.length).toBeGreaterThan(0)
     for (const file of files) {
       const baseline = JSON.parse(await readFile(path.join(BASELINES_DIRECTORY, file), "utf8")) as {
+        v?: unknown
+        case?: unknown
         provenance?: unknown
         runs?: { role?: unknown; reportSchema?: unknown }[]
+        cell?: { case?: unknown; role?: unknown; reportValid?: unknown; team?: Record<string, unknown> }
+      }
+      // Team-cell baselines (eval/team-run.ts) carry one cell with the five team metrics.
+      if (baseline.cell !== undefined && baseline.runs === undefined) {
+        expect(baseline.v, `${file}: team baseline v is 1`).toBe(1)
+        expect(baseline.cell.case, `${file}: team cell case`).toBe(`team:${String(baseline.case)}`)
+        expect(baseline.cell.role, `${file}: team cell role`).toBe("team-lead")
+        expect(typeof baseline.cell.reportValid, `${file}: team cell reportValid`).toBe("boolean")
+        for (const key of [
+          "leadCostShare",
+          "cacheRewriteRatio",
+          "duplicateWakeRate",
+          "claimCollisions",
+          "staleLeaseReclaims",
+        ]) {
+          expect(typeof baseline.cell.team?.[key], `${file}: team.${key} is a number`).toBe("number")
+        }
+        continue
       }
       const provenance = baseline.provenance
       // Content contract of a baseline: the top-level `provenance` marker (origin of a

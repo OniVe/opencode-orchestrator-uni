@@ -62,5 +62,9 @@ jobs:
         run: bun tools/live-team-smoke.ts
       - name: Live Team peer smoke against this checkout (subagent + inbox)
         run: bun tools/live-team-peer-smoke.ts
+      - name: Live Team full-mode smoke (evidence gate + write guard)
+        run: bun tools/live-team-full-smoke.ts
+      - name: Live Team lease/fencing smoke (two processes, one session)
+        run: bun tools/live-team-lease-smoke.ts
       - name: Live compaction smoke against this checkout
         run: bun tools/live-compaction-smoke.ts

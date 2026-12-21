@@ -1341,7 +1341,10 @@ otherwise it answers `TEAM_EVIDENCE_REQUIRED`.
   call is bounded (`TEAM_TIMEOUT`, `TEAM_ABORTED`).
 - Leases: `claim`, `reassign` and `renew` grant `leaseMs`; a step event
   (`session.step.*`, `session.execution.started`) renews an owned lease when
-  less than half remains; after expiry another member may claim the task on CAS.
+  less than half remains — only while the lease is still live (a heartbeat never
+  resurrects an expired lease) and without incrementing `revision`, so a
+  background heartbeat never invalidates the owner's next compare-and-set
+  action. After expiry another member may claim the task on CAS.
   On terminal events the liveness check decides: a missing session (`session.get`
   says not found) or an outcome `failed`/`interrupted` releases the owned
   `in_progress` tasks back to `pending` (owner and lease cleared, generation

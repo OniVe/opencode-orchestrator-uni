@@ -256,7 +256,9 @@ describe("team board: ownership, leases and reclaim", () => {
 
     // The owner renews before expiry.
     const renewed = update(claimedState, worker, claimed, "renew", {}, 2_000 + 60_000)
-    expect(renewed.revision).toBe(claimed.revision + 1)
+    // Lease extension keeps the CAS revision: a heartbeat must not invalidate
+    // the owner's next compare-and-set action on the task.
+    expect(renewed.revision).toBe(claimed.revision)
     expect(renewed.leaseUntil).toBe(2_000 + 60_000 + limits.leaseMs)
     expect(renewed.generation).toBe(1)
     const renewedState = withTask(claimedState, renewed)

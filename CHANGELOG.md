@@ -8,6 +8,9 @@
 * **eval:** add team gate metrics — lead cost share, cache-rewrite ratio, duplicate-wake rate, claim collisions, stale-lease reclaims
 * **team:** record durable coordination counters (claim collisions, stale-lease reclaims) as ledger metric events, derive wakes and duplicate wakes from the message log, publish the telemetry block into root session metadata (`orchestrator.uni.team`) and expose `tools.orch_uni.team_stats`; `eval/run.ts` fills all five `team` gate metrics from session stats and metadata
 * **smoke:** add live Team smokes (`tools/live-team-smoke.ts`, `tools/live-team-peer-smoke.ts`; scripts `smoke:team` / `smoke:team:peer`) that drive the task board and a real subagent peer message flow on the OpenCode CLI and verify the durable ledger in the OpenCode database
+* **eval:** add the live team eval cell `eval/team-run.ts` (`npm run eval:team`): a real lead + teammate run on a stand case that verifies the report file, session tree, ledger and metadata telemetry, derives all five `team` gate metrics, writes `run.json` and captures/compares the baseline `eval/baselines/team-csv-split-line-2026-12-21.json`
+* **smoke:** add `tools/live-team-full-smoke.ts` (`smoke:team:full`: full profile, evidence gate refusal and completion with `report:empiric/v1`, write guard refusal on a link out of the artifact root) and `tools/live-team-lease-smoke.ts` (`smoke:team:lease`: two real CLI processes on one session, writer takeover epoch 2, stale-lease reclaim generation 2 with `staleLeaseReclaims = 1`); both wired into the manual-first live-smoke workflow
+* **team:** lease heartbeats keep the task CAS revision and never renew an expired lease, so background renewals cannot invalidate the owner's next compare-and-set action (found by live lease testing); `claim_collision`/`stale_lease_reclaim` counters stay durable
 
 # [0.17.0](https://github.com/OniVe/opencode-orchestrator-uni/compare/v0.16.0...v0.17.0) (2026-12-15)
 

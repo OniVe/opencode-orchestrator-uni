@@ -591,7 +591,10 @@ export function applyTaskAction(
       if (current.ownerId !== caller.id) {
         throw new TeamError("TEAM_FORBIDDEN", `only the owner may renew the lease of task "${taskId}"`, { taskId })
       }
-      return next({ leaseUntil: now + limits.leaseMs })
+      // Lease extension is a liveness signal, not a logical mutation: the CAS
+      // revision stays unchanged so a background heartbeat never invalidates
+      // the owner's next compare-and-set action on the task.
+      return { ...current, leaseUntil: now + limits.leaseMs, updatedAt: now }
     }
     case "release": {
       if (current.status !== "in_progress") {

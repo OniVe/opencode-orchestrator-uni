@@ -52,6 +52,8 @@
     "smoke:live": "bun tools/live-smoke.ts",
     "smoke:team": "bun tools/live-team-smoke.ts",
     "smoke:team:peer": "bun tools/live-team-peer-smoke.ts",
+    "smoke:team:full": "bun tools/live-team-full-smoke.ts",
+    "smoke:team:lease": "bun tools/live-team-lease-smoke.ts",
     "eval": "bun eval/run.ts",
     "eval:team": "bun eval/team-run.ts",
     "eval:selfcheck": "bun eval/selfcheck.ts",

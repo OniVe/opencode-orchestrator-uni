@@ -396,12 +396,19 @@ npm run eval -- --cases merge-intervals --model empiric=deepseek/deepseek-v4-pro
   `file://` plugin. It needs an authenticated CLI (the workflow supplies the
   `DEEPSEEK_API_KEY` secret); rc=2 means the binary was not found and the smoke
   was skipped, not passed. `--keep` keeps the temp project.
-- `npm run smoke:team` and `npm run smoke:team:peer` exercise the Team core
-  live in `"mode": "team"`: the first drives the shared task board on a small
-  file task and checks the durable ledger in the OpenCode database; the second
-  runs a real subagent teammate that claims the task, writes the file and
-  messages the lead (`send_message` + `wait_agent`). Same binary, auth and
-  rc=2-skip rules as `smoke:live`.
+- `npm run smoke:team`, `smoke:team:peer`, `smoke:team:full` and
+  `smoke:team:lease` exercise the Team core live: the first drives the shared
+  task board on a small file task and checks the durable ledger in the OpenCode
+  database; the second runs a real subagent teammate that claims the task,
+  writes the file and messages the lead (`send_message` + `wait_agent`); the
+  third checks the `"full"` profile (evidence gate refusal then completion with
+  `report:empiric/v1`, path-root write guard refusal on a link out of the
+  artifact root); the fourth runs two real CLI processes on one session and
+  checks writer takeover (epoch 2) and the stale-lease reclaim
+  (`staleLeaseReclaims = 1`). Same binary, auth and rc=2-skip rules as
+  `smoke:live`. `npm run eval:team` is the live two-person team eval cell with
+  all five team metrics and its baseline
+  (`eval/baselines/team-csv-split-line-2026-12-21.json`).
 - `npm run eval -- --gate --baseline <path>` fails with rc=1 on a regression
   against the baseline (thresholds in
   [`eval/README.md`](https://github.com/OniVe/opencode-orchestrator-uni/blob/main/eval/README.md)).

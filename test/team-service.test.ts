@@ -269,7 +269,8 @@ describe("team service: durable ledger", () => {
     clock += 1
     await first.service.updateTask("ses_a", { task_id: task.id, expected_revision: 2, action: "renew" })
     clock += 1
-    await first.service.updateTask("ses_a", { task_id: task.id, expected_revision: 3, action: "renew" })
+    // Lease renewals keep the CAS revision, so the same revision stays valid.
+    await first.service.updateTask("ses_a", { task_id: task.id, expected_revision: 2, action: "renew" })
     const doc = storage.get(`${TEAM_LEDGER_KEY_PREFIX}ses_root`) as {
       seq: number
       checkpoint?: { seq: number; state: { tasks: Array<{ status: string; revision: number }>; enabled: boolean } }
@@ -281,12 +282,12 @@ describe("team service: durable ledger", () => {
     expect((doc.checkpoint?.seq ?? 0) + doc.events.length).toBe(doc.seq)
     expect(doc.events.length).toBeLessThanOrEqual(3)
     expect(doc.checkpoint?.state.enabled).toBe(true)
-    expect(doc.checkpoint?.state.tasks[0]).toMatchObject({ status: "in_progress", revision: 3 })
+    expect(doc.checkpoint?.state.tasks[0]).toMatchObject({ status: "in_progress", revision: 2 })
     // A fresh instance replays the checkpoint and keeps numbering later tasks.
     clock += 30_001
     const second = await host({ storage, sessions: TREE, index: INDEX, now: () => clock, config: { maxLogEvents: 3 } })
     const view = await second.service.getTask("ses_root", "task-1")
-    expect(view).toMatchObject({ status: "in_progress", owner: "empiric-es_a", revision: 4, generation: 1 })
+    expect(view).toMatchObject({ status: "in_progress", owner: "empiric-es_a", revision: 2, generation: 1 })
     expect((await second.service.createTask("ses_root", { subject: "two", description: "d" })).id).toBe("task-2")
   })
 })
@@ -452,11 +453,19 @@ describe("team service: leases, heartbeats and terminal release", () => {
     clock = 5_700
     await service.handleEvent({ type: "session.step.started", data: { sessionID: "ses_a" } })
     const renewed = await service.getTask("ses_root", "task-1")
-    expect(renewed).toMatchObject({ revision: 3, leaseUntil: 6_700, owner: "empiric-es_a", generation: 1 })
+    // The heartbeat extends the lease without bumping the CAS revision.
+    expect(renewed).toMatchObject({ revision: 2, leaseUntil: 6_700, owner: "empiric-es_a", generation: 1 })
     // A step event of a session that owns nothing changes nothing.
     const seqAfter = (storage.get(`${TEAM_LEDGER_KEY_PREFIX}ses_root`) as { seq: number }).seq
     await service.handleEvent({ type: "session.step.ended", data: { sessionID: "ses_b" } })
     expect((storage.get(`${TEAM_LEDGER_KEY_PREFIX}ses_root`) as { seq: number }).seq).toBe(seqAfter)
+    // A heartbeat never resurrects an expired lease: after 6_700 the step event
+    // leaves the task expired and reclaimable on CAS.
+    clock = 6_701
+    await service.handleEvent({ type: "session.step.started", data: { sessionID: "ses_a" } })
+    expect((storage.get(`${TEAM_LEDGER_KEY_PREFIX}ses_root`) as { seq: number }).seq).toBe(seqAfter)
+    const stillExpired = await service.getTask("ses_root", "task-1")
+    expect(stillExpired).toMatchObject({ revision: 2, leaseUntil: 6_700, leaseExpired: true })
   })
 
   test("after the lease expires another member reclaims on CAS; generation increments", async () => {
