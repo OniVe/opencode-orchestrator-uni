@@ -53,6 +53,7 @@
     "smoke:team": "bun tools/live-team-smoke.ts",
     "smoke:team:peer": "bun tools/live-team-peer-smoke.ts",
     "eval": "bun eval/run.ts",
+    "eval:team": "bun eval/team-run.ts",
     "eval:selfcheck": "bun eval/selfcheck.ts",
     "eval:recompute": "bun eval/recompute.ts"
   },

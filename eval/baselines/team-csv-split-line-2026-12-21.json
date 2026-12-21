@@ -1,0 +1,21 @@
+{
+  "v": 1,
+  "generatedAt": "2026-12-21T06:17:37.256Z",
+  "case": "csv-split-line",
+  "model": "deepseek/deepseek-flash",
+  "cell": {
+    "case": "team:csv-split-line",
+    "role": "team-lead",
+    "reportValid": true,
+    "recall": 1,
+    "recallMajor": 1,
+    "costUsd": 0.0047102640000000005,
+    "team": {
+      "leadCostShare": 0.6256604725340236,
+      "cacheRewriteRatio": 0,
+      "duplicateWakeRate": 0,
+      "claimCollisions": 0,
+      "staleLeaseReclaims": 0
+    }
+  }
+}
