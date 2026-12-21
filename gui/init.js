@@ -184,16 +184,19 @@ module.exports = plugin.defineWindow((ctx) => {
 
   /**
    * Call `Server.RpcAsync` with a local bound so a hung host RPC cannot leave
-   * `loading`/`busy` set forever; the request also carries `timeout` for hosts
-   * that honor it. A timeout rejects with an empty-message Error so callers
-   * fall back to their locale-specific unavailable message.
+   * `loading`/`busy` set forever; the request also carries `timeout` in seconds
+   * (the host contract clamps it to 1..300 s) for hosts that honor it. A timeout
+   * rejects with an empty-message Error so callers fall back to their
+   * locale-specific unavailable message.
    * @param {string} method
    * @param {unknown} input
    * @param {string} directory
    * @returns {Promise<any>}
    */
   function rpcCall(method, input, directory) {
-    const pending = Promise.resolve(Server.RpcAsync(RPC_ID, method, input, { directory, timeout: RPC_TIMEOUT_MS }))
+    const pending = Promise.resolve(
+      Server.RpcAsync(RPC_ID, method, input, { directory, timeout: RPC_TIMEOUT_MS / 1000 }),
+    )
     let timer
     const timeout = new Promise((_, reject) => {
       timer = setTimeout(() => reject(new Error("")), RPC_TIMEOUT_MS)

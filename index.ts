@@ -691,6 +691,36 @@ async function createInstance(ctx: Plugin.Context): Promise<Plugin.Cleanup> {
       warn(`cannot dispose ${what}: ${error instanceof Error ? error.message : String(error)}`)
     }
   }
+  /**
+   * Register one static transform with a bounded wait: a hung host transform
+   * must not hang setup. On timeout setup stays up fail-open without the
+   * registration (a late registration is disposed bounded and silently); any
+   * other error still fails setup and rolls back the earlier registrations.
+   */
+  const registerTransform = async (
+    name: "agent" | "reference",
+    run: () => Promise<TransformRegistration>,
+  ): Promise<TransformRegistration | undefined> => {
+    const pending = Promise.resolve().then(run)
+    try {
+      return await boundedWait(pending, DEFAULT_BOUNDED_WAIT_MS, `${name} transform registration`)
+    } catch (error) {
+      if (!isTimeoutError(error)) throw error
+      warn(`${name} transform registration timed out after ${DEFAULT_BOUNDED_WAIT_MS} ms; ${name} is not registered`)
+      void pending.then(
+        (late) => {
+          if (late === undefined || late === null || typeof late.dispose !== "function") return
+          void boundedWait(
+            Promise.resolve().then(() => late.dispose()),
+            DEFAULT_BOUNDED_WAIT_MS,
+            `late ${name} transform dispose`,
+          ).catch(() => undefined)
+        },
+        () => undefined,
+      )
+      return undefined
+    }
+  }
   try {
     // `description` is part of the runtime schema (`Reference.LocalSource`) and is
     // rendered for models in session context. The promise editor's parameter type uses
@@ -703,31 +733,35 @@ async function createInstance(ctx: Plugin.Context): Promise<Plugin.Cleanup> {
       path: docs.directory as Reference.LocalSource["path"],
       description: REFERENCE_DESCRIPTIONS[locale],
     }
-    referenceRegistration = await ctx.reference.transform((editor) => {
-      if (editor.get(REFERENCE_NAME)) return
-      editor.add(REFERENCE_NAME, docsReference)
-    })
+    referenceRegistration = await registerTransform("reference", () =>
+      ctx.reference.transform((editor) => {
+        if (editor.get(REFERENCE_NAME)) return
+        editor.add(REFERENCE_NAME, docsReference)
+      }),
+    )
     if (agents.length > 0) {
       const defaultModel = models.defaultModel
-      agentRegistration = await ctx.agent.transform((editor) => {
-        for (const agent of agents) {
-          const exists = editor.get(agent.id) !== undefined
-          const model = overrides.get(agent.id) ?? defaultModel
-          // Definitions provided by another source stay untouched; a configured
-          // model still applies, so the kit follows config models even when the
-          // agent is defined locally.
-          if (exists && model === undefined) continue
-          editor.update(agent.id, (target) => {
-            if (!exists) {
-              if (agent.description !== undefined) target.description = agent.description
-              target.mode = agent.mode
-              if (agent.system) target.system = agent.system
-              for (const rule of agent.permissions) target.permissions.push(rule)
-            }
-            if (model !== undefined) target.model = model
-          })
-        }
-      })
+      agentRegistration = await registerTransform("agent", () =>
+        ctx.agent.transform((editor) => {
+          for (const agent of agents) {
+            const exists = editor.get(agent.id) !== undefined
+            const model = overrides.get(agent.id) ?? defaultModel
+            // Definitions provided by another source stay untouched; a configured
+            // model still applies, so the kit follows config models even when the
+            // agent is defined locally.
+            if (exists && model === undefined) continue
+            editor.update(agent.id, (target) => {
+              if (!exists) {
+                if (agent.description !== undefined) target.description = agent.description
+                target.mode = agent.mode
+                if (agent.system) target.system = agent.system
+                for (const rule of agent.permissions) target.permissions.push(rule)
+              }
+              if (model !== undefined) target.model = model
+            })
+          }
+        }),
+      )
     }
   } catch (error) {
     await disposeStaticTransforms()

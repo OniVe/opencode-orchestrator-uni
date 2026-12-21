@@ -314,7 +314,11 @@ describe("mode controller", () => {
       apply: rec.apply as (mode: "light" | "team" | "full") => Promise<() => Promise<void> | void>,
     })
     await controller.start()
-    await expect(controller.setMode("team")).rejects.toThrow("storage is unavailable")
+    await expect(controller.setMode("team")).rejects.toThrow(
+      "plugin storage is unavailable; the mode cannot be persisted",
+    )
+    expect(rec.applied).toEqual(["light"])
+    expect(controller.state()).toEqual({ mode: "light", source: "config", configuredMode: "light" })
     expect(await controller.resetMode()).toEqual({ mode: "light", source: "config", configuredMode: "light" })
     await controller.dispose()
   })
@@ -336,6 +340,21 @@ describe("mode controller", () => {
     expect(store.map.get(modeStorageKey(directory))).toEqual({ version: 1, mode: "team" })
     expect(rec.active).toEqual(new Set(["team"]))
     expect(rec.applied).toEqual(["team"])
+    expect(events).toEqual([])
+    await controller.dispose()
+  })
+
+  test("a failing apply with no previous override removes the written override", async () => {
+    const store = memoryStorage()
+    const rec = recorder({ failOn: (mode) => mode === "full" })
+    const directory = path.join(ROOT, "work", "rollback-remove")
+    const key = modeStorageKey(directory)
+    const { controller, events } = controllerWith(store, rec, { directory })
+    await controller.start()
+    await expect(controller.setMode("full")).rejects.toThrow("cannot activate full")
+    expect(controller.state()).toEqual({ mode: "light", source: "config", configuredMode: "light" })
+    expect(store.map.has(key)).toBe(false)
+    expect(rec.active).toEqual(new Set(["light"]))
     expect(events).toEqual([])
     await controller.dispose()
   })
@@ -656,10 +675,42 @@ describe("mode controller", () => {
     expect(removals).toBe(0)
   })
 
+  test("setMode fails closed on partial storage without remove before any write, layer or state change", async () => {
+    const directory = path.join(ROOT, "work", "partial-set")
+    const key = modeStorageKey(directory)
+    const map = new Map<string, unknown>()
+    let setCalls = 0
+    const rec = recorder()
+    const { controller, events } = controllerWith(
+      {
+        get: async (storageKey) => map.get(storageKey),
+        set: async (storageKey, value) => {
+          setCalls += 1
+          map.set(storageKey, value)
+        },
+      },
+      rec,
+      { directory },
+    )
+    await controller.start()
+    await expect(controller.setMode("team")).rejects.toThrow(
+      "plugin storage is unavailable; the mode cannot be persisted",
+    )
+    expect(setCalls).toBe(0)
+    expect(map.has(key)).toBe(false)
+    expect(controller.state()).toEqual({ mode: "light", source: "config", configuredMode: "light" })
+    expect(rec.applied).toEqual(["light"])
+    expect(rec.disposed).toEqual([])
+    expect(rec.active).toEqual(new Set(["light"]))
+    expect(events).toEqual([])
+    await controller.dispose()
+  })
+
   test("resetMode fails closed on partial storage without remove and keeps the stored override", async () => {
     const directory = path.join(ROOT, "work", "partial-reset")
     const key = modeStorageKey(directory)
     const map = new Map<string, unknown>()
+    map.set(key, storedModeRecord("team"))
     const rec = recorder()
     const { controller, events } = controllerWith(
       {
@@ -669,10 +720,9 @@ describe("mode controller", () => {
         },
       },
       rec,
-      { directory },
+      { directory, configuredMode: "light", initialMode: "team", initialSource: "stored" },
     )
     await controller.start()
-    expect(await controller.setMode("team")).toEqual({ mode: "team", source: "stored", configuredMode: "light" })
     expect(map.get(key)).toEqual({ version: 1, mode: "team" })
     events.length = 0
     const applied = [...rec.applied]
@@ -2266,7 +2316,7 @@ describe("Desktop GUI part", () => {
       await sleep(40)
       await mock.flush()
       expect(mock.calls.filter((call) => call.method === "getMode")).toHaveLength(1)
-      expect(mock.calls[0]?.options).toMatchObject({ directory, timeout: GUI_RPC_TIMEOUT_MS })
+      expect(mock.calls[0]?.options).toEqual({ directory, timeout: 10 })
       expect(mock.pill?.show({ sessionId: "ses_gui", directory })).toBeNull()
       const rendered = mock.setting?.render(mock.view) as GuiNode
       const errorText = collectNodes(rendered, "text").find((node) => node.text === dictionary["error.unavailable"])
@@ -2315,9 +2365,9 @@ describe("Desktop GUI part", () => {
       mock.panel?.render(mock.view, { sessionId: "ses_gui", directory })
       await mock.flush()
       expect(mock.calls.filter((call) => call.method === "getTeam")).toHaveLength(1)
-      expect(mock.calls.find((call) => call.method === "getTeam")?.options).toMatchObject({
+      expect(mock.calls.find((call) => call.method === "getTeam")?.options).toEqual({
         directory,
-        timeout: GUI_RPC_TIMEOUT_MS,
+        timeout: 10,
       })
       await sleep(40)
       await mock.flush()

@@ -121,11 +121,16 @@ function createHarness(
   options?: unknown,
   faults: {
     readonly failingCommands?: boolean
+    readonly failingAgentTransform?: boolean
+    readonly failingReferenceTransform?: boolean
     readonly failingDispose?: boolean
+    readonly hangingAgentTransform?: boolean
+    readonly hangingCommandTransform?: boolean
     readonly hangingDispose?: boolean
     readonly hangingAgentDispose?: boolean
     readonly hangingReferenceDispose?: boolean
     readonly hangingRpcDispose?: boolean
+    readonly hangingReferenceTransform?: boolean
     readonly noCommandApi?: boolean
     readonly failingPrompt?: boolean
     readonly failingToolTransform?: boolean
@@ -151,6 +156,9 @@ function createHarness(
   const rpcHandlers = new Map<string, Record<string, (...args: unknown[]) => Promise<unknown>>>()
   const rpcEvents: { readonly id: string; readonly name: string; readonly data: unknown }[] = []
   let subscriptionSignal: AbortSignal | undefined
+  let resolveAgentTransform: (() => void) | undefined
+  let resolveReferenceTransform: (() => void) | undefined
+  let resolveCommandTransform: (() => void) | undefined
   let permissionDisposals = 0
   let rpcDisposals = 0
   let agentTransformDisposals = 0
@@ -179,6 +187,12 @@ function createHarness(
   }
 
   const agentTransform = async (callback: (editor: unknown) => void) => {
+    if (faults.failingAgentTransform === true) throw new Error("agent transform failed")
+    if (faults.hangingAgentTransform === true) {
+      await new Promise<void>((resolve) => {
+        resolveAgentTransform = resolve
+      })
+    }
     agentTransformRegistrations += 1
     const before = new Map<string, AgentDraft | undefined>()
     const editor = {
@@ -222,6 +236,12 @@ function createHarness(
   }
 
   const referenceTransform = async (callback: (editor: unknown) => void) => {
+    if (faults.failingReferenceTransform === true) throw new Error("reference transform failed")
+    if (faults.hangingReferenceTransform === true) {
+      await new Promise<void>((resolve) => {
+        resolveReferenceTransform = resolve
+      })
+    }
     referenceTransformRegistrations += 1
     const before = new Map<string, { readonly present: boolean; readonly value: unknown }>()
     const remember = (name: string): void => {
@@ -311,6 +331,11 @@ function createHarness(
     command: {
       transform: async (callback: (editor: typeof commandEditor) => void) => {
         if (faults.failingCommands) throw new Error("command transform failed")
+        if (faults.hangingCommandTransform === true) {
+          await new Promise<void>((resolve) => {
+            resolveCommandTransform = resolve
+          })
+        }
         commandTransformRegistrations += 1
         const added = new Map<string, CommandDraft | undefined>()
         callback({
@@ -458,6 +483,18 @@ function createHarness(
     },
     get disposalOrder() {
       return disposalOrder
+    },
+    releaseAgentTransform() {
+      resolveAgentTransform?.()
+      resolveAgentTransform = undefined
+    },
+    releaseCommandTransform() {
+      resolveCommandTransform?.()
+      resolveCommandTransform = undefined
+    },
+    releaseReferenceTransform() {
+      resolveReferenceTransform?.()
+      resolveReferenceTransform = undefined
     },
   }
 }
@@ -1471,6 +1508,104 @@ describe("opencode-orchestrator-uni", () => {
     expect(harness.referenceTransformDisposals).toBe(1)
     expect(warnings.some((line) => line.includes("agent transform") && line.includes("timed out"))).toBe(true)
     expect(warnings.some((line) => line.includes("reference transform") && line.includes("timed out"))).toBe(true)
+  })
+
+  test("a hung reference transform registration is bounded, setup continues fail-open and late settle is disposed", async () => {
+    const harness = createHarness({ locale: "en" }, { hangingReferenceTransform: true })
+    const warnings: string[] = []
+    const original = console.warn
+    console.warn = (...args: unknown[]) => warnings.push(args.map(String).join(" "))
+    const started = Date.now()
+    let timedOut = false
+    try {
+      const outcome = await outcomeWithin(trackSetup(harness.ctx), 3500)
+      timedOut = outcome.timedOut
+    } finally {
+      console.warn = original
+    }
+    expect(timedOut).toBe(false)
+    expect(Date.now() - started).toBeLessThan(3500)
+    expect(warnings.some((line) => line.includes("reference transform registration timed out"))).toBe(true)
+    expect(harness.registrations.reference).toBe(0)
+    expect(harness.references.has(REFERENCE_NAME)).toBe(false)
+    expect(harness.agents.size).toBe(9)
+    expect(harness.commands.has("uni")).toBe(true)
+
+    harness.releaseReferenceTransform()
+    await sleep(30)
+    expect(harness.registrations.reference).toBe(1)
+    expect(harness.referenceTransformDisposals).toBe(1)
+    expect(harness.references.has(REFERENCE_NAME)).toBe(false)
+  })
+
+  test("a hung agent transform registration is bounded, setup continues fail-open and late settle is disposed", async () => {
+    const harness = createHarness({ locale: "en" }, { hangingAgentTransform: true })
+    const warnings: string[] = []
+    const original = console.warn
+    console.warn = (...args: unknown[]) => warnings.push(args.map(String).join(" "))
+    const started = Date.now()
+    let timedOut = false
+    try {
+      const outcome = await outcomeWithin(trackSetup(harness.ctx), 3500)
+      timedOut = outcome.timedOut
+    } finally {
+      console.warn = original
+    }
+    expect(timedOut).toBe(false)
+    expect(Date.now() - started).toBeLessThan(3500)
+    expect(warnings.some((line) => line.includes("agent transform registration timed out"))).toBe(true)
+    expect(harness.registrations.agent).toBe(0)
+    expect(harness.agents.size).toBe(0)
+    expect(harness.references.has(REFERENCE_NAME)).toBe(true)
+    expect(harness.commands.has("uni")).toBe(true)
+
+    harness.releaseAgentTransform()
+    await sleep(30)
+    expect(harness.registrations.agent).toBe(1)
+    expect(harness.agentTransformDisposals).toBe(1)
+    expect(harness.agents.size).toBe(0)
+  })
+
+  test("a hung command transform registration is bounded, setup continues fail-open and late settle is disposed", async () => {
+    const harness = createHarness({ locale: "en" }, { hangingCommandTransform: true })
+    const warnings: string[] = []
+    const original = console.warn
+    console.warn = (...args: unknown[]) => warnings.push(args.map(String).join(" "))
+    const started = Date.now()
+    let timedOut = false
+    try {
+      const outcome = await outcomeWithin(trackSetup(harness.ctx), 3500)
+      timedOut = outcome.timedOut
+    } finally {
+      console.warn = original
+    }
+    expect(timedOut).toBe(false)
+    expect(Date.now() - started).toBeLessThan(3500)
+    expect(warnings.some((line) => line.includes("command transform timed out"))).toBe(true)
+    expect(harness.registrations.command).toBe(0)
+    expect(harness.commands.size).toBe(0)
+    expect(harness.tools.has("orch_uni.context_lint")).toBe(true)
+    expect(harness.agents.size).toBe(9)
+
+    harness.releaseCommandTransform()
+    await sleep(30)
+    expect(harness.registrations.command).toBe(1)
+    expect(harness.commands.size).toBe(0)
+  })
+
+  test("a failing reference transform still fails setup", async () => {
+    const harness = createHarness({ mode: "full", locale: "en" }, { failingReferenceTransform: true })
+    await expect(trackSetup(harness.ctx)).rejects.toThrow("reference transform failed")
+    expect(harness.registrations.reference).toBe(0)
+    expect(harness.references.has(REFERENCE_NAME)).toBe(false)
+  })
+
+  test("a failing agent transform still fails setup and rolls back the reference", async () => {
+    const harness = createHarness({ mode: "full", locale: "en" }, { failingAgentTransform: true })
+    await expect(trackSetup(harness.ctx)).rejects.toThrow("agent transform failed")
+    expect(harness.registrations.agent).toBe(0)
+    expect(harness.referenceTransformDisposals).toBe(1)
+    expect(harness.references.has(REFERENCE_NAME)).toBe(false)
   })
 })
 

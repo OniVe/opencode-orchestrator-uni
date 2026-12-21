@@ -30,8 +30,9 @@ export interface ModeControllerOptions {
   readonly directory: string
   /**
    * Plugin storage (`ctx.storage`); missing/partial storage keeps reads fail-open.
-   * `setMode` requires `set` and resetting an existing override requires
-   * `remove`; both fail closed when the method is missing.
+   * `setMode` requires both `set` and `remove`, and resetting an existing
+   * override requires `remove`; both fail closed on partial storage. Resetting
+   * without an override is a no-op.
    */
   readonly storage?: ModeStorage | undefined
   /** `options.mode` resolved at setup time. */
@@ -227,7 +228,7 @@ export function createModeController(options: ModeControllerOptions): ModeContro
       if (disposed) throw new Error("plugin mode controller is disposed")
       const nextMode = parsePluginMode(rawMode)
       if (nextMode === undefined) throw new Error(`unknown plugin mode: ${JSON.stringify(rawMode)}`)
-      if (options.storage === undefined || typeof options.storage.set !== "function") {
+      if (storage === undefined || typeof storage.set !== "function" || typeof storage.remove !== "function") {
         throw new Error("plugin storage is unavailable; the mode cannot be persisted")
       }
       const previousState = state

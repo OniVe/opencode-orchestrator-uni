@@ -14,10 +14,14 @@ order; a setup that fails after a registration rolls the earlier ones back, so a
 half-registered plugin leaves no listeners or callbacks behind. Guard cleanup
 aborts its event stream and waits (bounded) for an in-flight handler, and the
 journal flush is bounded too: unload cannot hang on a dead storage. Setup
-announces the initial mode event and cleanup disposes the commands, the mode
-RPC and the agent/reference transforms with bounded waits too: a hung host
-call warns instead of hanging setup or unload (a failing command dispose is
-still reported as a cleanup error).
+announces the initial mode event, registers the agent/reference and command
+transforms, and cleanup disposes the commands, the mode RPC and the
+agent/reference transforms with bounded waits too: a hung host call warns and
+setup continues fail-open (the timed-out registration is absent, and a late
+settle is disposed bounded) instead of hanging setup or unload; a transform
+error that is not a timeout still fails setup and rolls back earlier
+registrations, and a failing command dispose is still reported as a cleanup
+error.
 Setup is a **singleton per location directory and plugin id**: a second setup of
 the same `ctx.location.directory` shares the first instance's registrations and
 increments a refcount instead of registering a second set of hooks, transforms,
@@ -94,10 +98,12 @@ runtime without reinstalling the plugin or restarting the server:
 - `/uni` shows the current mode; `/uni light`, `/uni team` and `/uni full` persist
   an explicit choice for the current workspace directory and replace the mode
   layer, while `/uni reset` removes the choice and returns to `options.mode`. A
-  failed switch keeps the previous mode and stored choice; if the host storage
-  has no `remove`, reset fails closed before changing the layer or state
-  instead of reporting success while the override stays. The `/uni` notice is a
-  synthetic inbox item with `resume: false`, so it does not wake the model.
+  failed switch keeps the previous mode and stored choice; `setMode` fails
+  closed before writing, changing the layer or state when host storage lacks
+  `set` or `remove`, and resetting an existing override fails closed the same
+  way when storage lacks `remove`; `resetMode` with no override is a no-op. The
+  `/uni` notice is a synthetic inbox item with `resume: false`, so it does not
+  wake the model.
 - The server plugin exposes the same controller through the `orchestrator.uni`
   RPC (`getMode`, `setMode`, `resetMode`, `getTeam`) and emits
   `rpc.orchestrator.uni.changed` after each effective change and
@@ -108,9 +114,9 @@ runtime without reinstalling the plugin or restarting the server:
   `server-rpc`) adds a `Uni · <mode>` composer pill, a "Plugin mode" row in
   Settings › Plugins and a read-only Team tasks panel; it reads the RPC per
   workspace directory and follows both events. GUI `Server.RpcAsync` calls are
-  bounded (10 s locally and as the request `timeout`), so a hung mode/Team RPC
-  resets `loading`/`busy`, shows the unavailable error and keeps later reloads
-  and clicks working.
+  bounded (10 s locally and a 10 s request `timeout`, in seconds), so a hung
+  mode/Team RPC resets `loading`/`busy`, shows the unavailable error and keeps
+  later reloads and clicks working.
 - A storage write/remove that exceeds its timeout is reconciled once after the
   late host call settles; the reconcile is one-shot (a persistently slow
   storage cannot loop) and stops writing once the controller is disposed.

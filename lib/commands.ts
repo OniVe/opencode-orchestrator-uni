@@ -244,119 +244,143 @@ export async function registerKitCommands(
     }
     // No listing API: register; the host resolves a collision on its side.
   }
-  const registration = await command.transform((editor) => {
-    if (!existing.has("agents-md")) {
-      editor.add({
-        name: "agents-md",
-        description: DESCRIPTIONS[locale].agentsMd,
-        execute: async (input) => {
-          try {
-            await ctx.session.prompt({
-              sessionID: input.sessionID,
-              text: agentsMdPrompt(
-                locale,
-                commandArgs(input.prompt.text) || (locale === "ru" ? "текущий репозиторий" : "the current repository"),
-              ),
-              ...(input.prompt.files === undefined ? {} : { files: input.prompt.files }),
-              ...(input.prompt.agents === undefined ? {} : { agents: input.prompt.agents }),
-              ...(input.prompt.skills === undefined ? {} : { skills: input.prompt.skills }),
-              delivery: input.delivery,
-            })
-          } catch (error) {
-            await journal?.append(input.sessionID, { kind: "command", command: "agents-md", skipped: true })
-            throw error
-          }
-          await journal?.append(input.sessionID, { kind: "command", command: "agents-md" })
-        },
-      })
-    }
-    if (!existing.has("spec")) {
-      editor.add({
-        name: "spec",
-        description: DESCRIPTIONS[locale].spec,
-        execute: async (input) => {
-          try {
-            await ctx.session.prompt({
-              sessionID: input.sessionID,
-              text: specPrompt(
-                locale,
-                commandArgs(input.prompt.text) ||
-                  (locale === "ru" ? "описание фичи не задано — спроси" : "no feature brief — ask for one"),
-              ),
-              ...(input.prompt.files === undefined ? {} : { files: input.prompt.files }),
-              ...(input.prompt.agents === undefined ? {} : { agents: input.prompt.agents }),
-              ...(input.prompt.skills === undefined ? {} : { skills: input.prompt.skills }),
-              delivery: input.delivery,
-            })
-          } catch (error) {
-            await journal?.append(input.sessionID, { kind: "command", command: "spec", skipped: true })
-            throw error
-          }
-          await journal?.append(input.sessionID, { kind: "command", command: "spec" })
-        },
-      })
-    }
-    if (!existing.has("handoff")) {
-      editor.add({
-        name: "handoff",
-        description: DESCRIPTIONS[locale].handoff,
-        execute: async (input) => {
-          try {
-            await ctx.session.prompt({
-              sessionID: input.sessionID,
-              text: handoffPrompt(
-                locale,
-                commandArgs(input.prompt.text) ||
-                  (locale === "ru"
-                    ? "текущая сессия — опиши срез по фактам"
-                    : "the current session — describe the slice from facts"),
-              ),
-              ...(input.prompt.files === undefined ? {} : { files: input.prompt.files }),
-              ...(input.prompt.agents === undefined ? {} : { agents: input.prompt.agents }),
-              ...(input.prompt.skills === undefined ? {} : { skills: input.prompt.skills }),
-              delivery: input.delivery,
-            })
-          } catch (error) {
-            await journal?.append(input.sessionID, { kind: "command", command: "handoff", skipped: true })
-            throw error
-          }
-          await journal?.append(input.sessionID, { kind: "command", command: "handoff" })
-        },
-      })
-    }
-    if (options.modeController !== undefined && !existing.has("uni")) {
-      const modeController = options.modeController
-      editor.add({
-        name: "uni",
-        description: DESCRIPTIONS[locale].uni,
-        execute: async (input) => {
-          try {
-            const argument = commandArgs(input.prompt.text).trim().toLowerCase()
-            const previous = modeController.state().mode
-            let next: ModeState
-            let text: string
-            if (argument === "") {
-              next = modeController.state()
-              text = uniStatusText(locale, next)
-            } else if (argument === "reset") {
-              next = await modeController.resetMode()
-              text = uniResetText(locale, next, previous)
-            } else {
-              const mode = parsePluginMode(argument)
-              if (mode === undefined) throw new Error(uniInvalidText(locale, argument))
-              next = await modeController.setMode(mode)
-              text = uniSwitchText(locale, next, previous)
+  const pending = Promise.resolve().then(() =>
+    command.transform((editor) => {
+      if (!existing.has("agents-md")) {
+        editor.add({
+          name: "agents-md",
+          description: DESCRIPTIONS[locale].agentsMd,
+          execute: async (input) => {
+            try {
+              await ctx.session.prompt({
+                sessionID: input.sessionID,
+                text: agentsMdPrompt(
+                  locale,
+                  commandArgs(input.prompt.text) ||
+                    (locale === "ru" ? "текущий репозиторий" : "the current repository"),
+                ),
+                ...(input.prompt.files === undefined ? {} : { files: input.prompt.files }),
+                ...(input.prompt.agents === undefined ? {} : { agents: input.prompt.agents }),
+                ...(input.prompt.skills === undefined ? {} : { skills: input.prompt.skills }),
+                delivery: input.delivery,
+              })
+            } catch (error) {
+              await journal?.append(input.sessionID, { kind: "command", command: "agents-md", skipped: true })
+              throw error
             }
-            await notifyMode(ctx, input.sessionID, text, next.mode)
-          } catch (error) {
-            await journal?.append(input.sessionID, { kind: "command", command: "uni", skipped: true })
-            throw error
-          }
-          await journal?.append(input.sessionID, { kind: "command", command: "uni" })
-        },
-      })
-    }
-  })
+            await journal?.append(input.sessionID, { kind: "command", command: "agents-md" })
+          },
+        })
+      }
+      if (!existing.has("spec")) {
+        editor.add({
+          name: "spec",
+          description: DESCRIPTIONS[locale].spec,
+          execute: async (input) => {
+            try {
+              await ctx.session.prompt({
+                sessionID: input.sessionID,
+                text: specPrompt(
+                  locale,
+                  commandArgs(input.prompt.text) ||
+                    (locale === "ru" ? "описание фичи не задано — спроси" : "no feature brief — ask for one"),
+                ),
+                ...(input.prompt.files === undefined ? {} : { files: input.prompt.files }),
+                ...(input.prompt.agents === undefined ? {} : { agents: input.prompt.agents }),
+                ...(input.prompt.skills === undefined ? {} : { skills: input.prompt.skills }),
+                delivery: input.delivery,
+              })
+            } catch (error) {
+              await journal?.append(input.sessionID, { kind: "command", command: "spec", skipped: true })
+              throw error
+            }
+            await journal?.append(input.sessionID, { kind: "command", command: "spec" })
+          },
+        })
+      }
+      if (!existing.has("handoff")) {
+        editor.add({
+          name: "handoff",
+          description: DESCRIPTIONS[locale].handoff,
+          execute: async (input) => {
+            try {
+              await ctx.session.prompt({
+                sessionID: input.sessionID,
+                text: handoffPrompt(
+                  locale,
+                  commandArgs(input.prompt.text) ||
+                    (locale === "ru"
+                      ? "текущая сессия — опиши срез по фактам"
+                      : "the current session — describe the slice from facts"),
+                ),
+                ...(input.prompt.files === undefined ? {} : { files: input.prompt.files }),
+                ...(input.prompt.agents === undefined ? {} : { agents: input.prompt.agents }),
+                ...(input.prompt.skills === undefined ? {} : { skills: input.prompt.skills }),
+                delivery: input.delivery,
+              })
+            } catch (error) {
+              await journal?.append(input.sessionID, { kind: "command", command: "handoff", skipped: true })
+              throw error
+            }
+            await journal?.append(input.sessionID, { kind: "command", command: "handoff" })
+          },
+        })
+      }
+      if (options.modeController !== undefined && !existing.has("uni")) {
+        const modeController = options.modeController
+        editor.add({
+          name: "uni",
+          description: DESCRIPTIONS[locale].uni,
+          execute: async (input) => {
+            try {
+              const argument = commandArgs(input.prompt.text).trim().toLowerCase()
+              const previous = modeController.state().mode
+              let next: ModeState
+              let text: string
+              if (argument === "") {
+                next = modeController.state()
+                text = uniStatusText(locale, next)
+              } else if (argument === "reset") {
+                next = await modeController.resetMode()
+                text = uniResetText(locale, next, previous)
+              } else {
+                const mode = parsePluginMode(argument)
+                if (mode === undefined) throw new Error(uniInvalidText(locale, argument))
+                next = await modeController.setMode(mode)
+                text = uniSwitchText(locale, next, previous)
+              }
+              await notifyMode(ctx, input.sessionID, text, next.mode)
+            } catch (error) {
+              await journal?.append(input.sessionID, { kind: "command", command: "uni", skipped: true })
+              throw error
+            }
+            await journal?.append(input.sessionID, { kind: "command", command: "uni" })
+          },
+        })
+      }
+    }),
+  )
+  let registration: { dispose: () => Promise<void> | void }
+  try {
+    registration = await boundedWait(pending, timeoutMs, "command transform")
+  } catch (error) {
+    if (!isTimeoutError(error)) throw error
+    console.warn(`orch-uni: command transform timed out after ${timeoutMs} ms; commands are not registered`)
+    // A late registration must not leak commands; dispose it bounded and a
+    // failed late transform is swallowed (no log spam).
+    void pending.then(
+      (late) => {
+        if (late === undefined || late === null || typeof late.dispose !== "function") return
+        void boundedWait(
+          Promise.resolve().then(() => late.dispose()),
+          timeoutMs,
+          "late command dispose",
+        ).catch(() => undefined)
+      },
+      () => undefined,
+    )
+    return async () => {}
+  }
   return async () => {
     try {
       await boundedWait(

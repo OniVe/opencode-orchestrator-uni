@@ -43,8 +43,10 @@ export interface StoredModeRecord {
 
 /**
  * Minimal storage surface needed to read/write/clear the persisted mode choice.
- * Reads fail open without `get`; `setMode` requires `set` and clearing an
- * existing override (`resetMode`) requires `remove`, both fail-closed.
+ * Reads fail open without `get`; `setMode` requires both `set` and `remove`
+ * (fail-closed on partial storage) and clearing an existing override
+ * (`resetMode`) requires `remove` (fail-closed too); `resetMode` without an
+ * override is a no-op even without `remove`.
  */
 export interface ModeStorage {
   readonly get?: (key: string) => Promise<unknown> | unknown
