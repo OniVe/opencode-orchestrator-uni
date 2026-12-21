@@ -491,6 +491,28 @@ bun eval/pr-world.ts --prepare-only --cases all
 `test/eval-gate.test.ts` без живых моделей. `--gate --dry` отклоняется: сравнивать
 нечего.
 
+### Командные метрики (`team`-блок ячейки)
+
+Запись прогона и baseline могут нести необязательный блок `team` из пяти метрик
+(`eval/team-metrics.ts`); gate сравнивает его по правилу «не выше baseline + допуск»:
+
+| метрика | формула | допуск по умолчанию |
+| --- | --- | --- |
+| `leadCostShare` | стоимость корневой сессии / стоимость всего дерева сессий | +0.10 |
+| `cacheRewriteRatio` | `cache_write` / (`input` + `cache_read` + `cache_write`), доля свежих cache write в токенах промпта | +0.05 |
+| `duplicateWakeRate` | дублирующие пробуждения / все пробуждения команды | +0.05 |
+| `claimCollisions` | отказы claim из-за живой аренды другого участника | +0 |
+| `staleLeaseReclaims` | перехваты задач с истёкшей арендой | +0 |
+
+`eval/run.ts` уже заполняет `cacheRewriteRatio` и `leadCostShare` из статистики
+сессий (`session_v2`); остальные три метрики принимаются из `team`-блока записи,
+когда его пишет командная ячейка/телеметрия журнала. Для исторических baseline
+без `team`-блока правила пропускаются; если baseline метрику записал, а текущий
+прогон — нет, gate падает (fail-closed). Повторы агрегируются средним только
+когда метрику измерил каждый повтор. Пороги настраиваются опциями
+`leadCostShareSlack`, `cacheRewriteRatioSlack`, `duplicateWakeRateSlack`,
+`claimCollisionsSlack`, `staleLeaseReclaimsSlack`.
+
 `reportPath`/`stdoutPath` — исторические имена артефактов: их локальное
 существование не требуется и сеткой не проверяется (файлы остались под исходными
 метками в локальных `eval/results/`, в поставку не входят).

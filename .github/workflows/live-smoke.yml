@@ -28,7 +28,7 @@ jobs:
   live-smoke:
     if: vars.OPENCODE_LIVE_SMOKE == 'true' || github.event_name == 'workflow_dispatch'
     runs-on: ${{ vars.LIVE_SMOKE_RUNNER || 'ubuntu-latest' }}
-    timeout-minutes: 20
+    timeout-minutes: 35
     env:
       OPENCODE_LIVE_SMOKE: "true"
       OPENCODE_SMOKE_MODEL: ${{ vars.OPENCODE_SMOKE_MODEL || 'deepseek/deepseek-flash' }}
@@ -58,5 +58,9 @@ jobs:
         run: npm i -g @opencode/cli@2.5.1
       - name: Live smoke against this checkout
         run: bun tools/live-smoke.ts
+      - name: Live Team smoke against this checkout (task board + ledger)
+        run: bun tools/live-team-smoke.ts
+      - name: Live Team peer smoke against this checkout (subagent + inbox)
+        run: bun tools/live-team-peer-smoke.ts
       - name: Live compaction smoke against this checkout
         run: bun tools/live-compaction-smoke.ts
