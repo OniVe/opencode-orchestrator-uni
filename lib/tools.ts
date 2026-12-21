@@ -53,6 +53,7 @@ import {
 } from "./session-budget"
 import { DEFAULT_EXCLUDE, DEFAULT_LIMITS, isSnapshotFailure, snapshotTree } from "./snapshot"
 import { withStorageLock } from "./storage-lock"
+import type { TeamToolDefinition } from "./team/tools"
 import { addSaturated, asRecord, errorMessage, isPathInside } from "./util"
 
 /** Tool namespace; canonical calls are `tools.orch_uni.<name>`. */
@@ -1125,6 +1126,8 @@ export interface RegisterAuditToolsOptions {
   readonly sessionIndex?: SessionIndex
   /** Bound for one tool-side storage/session call; defaults to `DEFAULT_AUDIT_TOOL_TIMEOUT_MS`. */
   readonly timeoutMs?: number
+  /** Team tools (task board, inbox, agents) added to the same namespace in team/full modes. */
+  readonly teamTools?: readonly TeamToolDefinition[]
 }
 
 /**
@@ -1947,6 +1950,18 @@ export async function registerAuditTools(
           `compatibility flat alias ${COMPATIBILITY_VALIDATE_REPORT} skipped: the host rejected a namespace-less ` +
             `tool registration (${errorMessage(error)}); use tools.orch_uni.validate_report`,
         )
+      }
+      // Team layer tools share the `orch_uni` namespace: the same transform, so
+      // the namespace is declared once and cleanup stays one disposer.
+      for (const definition of options.teamTools ?? []) {
+        editor.add({
+          name: definition.name,
+          description: definition.description,
+          input: definition.input,
+          options: { namespace: TOOL_NAMESPACE, codemode: true },
+          execute: (input: unknown, toolContext: { readonly signal: AbortSignal; readonly sessionID: string }) =>
+            definition.execute(input, { sessionID: toolContext.sessionID, signal: toolContext.signal }),
+        })
       }
     })
   } catch (error) {

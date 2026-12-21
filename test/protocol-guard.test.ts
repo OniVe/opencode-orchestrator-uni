@@ -92,6 +92,8 @@ interface HarnessOptions {
   readonly updateThrows?: boolean
   readonly updateHangs?: boolean
   readonly journal?: boolean
+  /** Shared journal instance (for reload tests over one persisted log). */
+  readonly journalInstance?: EventJournal
   readonly existingMetadata?: Record<string, unknown>
   /** Override the setup location and the location returned by `session.get`. */
   readonly locationDirectory?: string
@@ -167,7 +169,8 @@ async function setup(options: HarnessOptions = {}): Promise<SessionHarness> {
   if (options.existingMetadata !== undefined) {
     store.set("ses_root", { metadata: options.existingMetadata })
   }
-  const journal = options.journal === true ? new EventJournal(memoryStorage(new Map())) : undefined
+  const journal =
+    options.journalInstance ?? (options.journal === true ? new EventJournal(memoryStorage(new Map())) : undefined)
 
   const session: Record<string, unknown> = {}
   if (options.contextHook !== false) {
@@ -307,6 +310,46 @@ describe("protocol guard: loop metric", () => {
     const lastLoop = events.filter((event) => event.kind === "loop").at(-1)
     expect(lastLoop).toMatchObject({ loop: "none", writes: 1, warning: true })
     expect(await harness.context(harness.sessionID)).toEqual([])
+  })
+
+  test("after a reload the loop metric is read back from the protocol journal log", async () => {
+    const shared = new EventJournal(memoryStorage(new Map()))
+    const before = await setup({ config: { artifactWarnings: false }, journalInstance: shared })
+    await before.push(created(before.sessionID))
+    await before.push(
+      created(`${before.sessionID}_empiric`, { parentID: before.sessionID, agent: "empiric", created: 200 }),
+    )
+    before.guard.recordWrite({
+      sessionID: before.sessionID,
+      agent: "orchestrator",
+      action: "edit",
+      resources: ["src/x.ts"],
+      effect: "allow",
+    })
+    await before.push(terminal(before.sessionID))
+    const live = await before.guard.snapshot(before.sessionID)
+    expect(live).toMatchObject({ loop: "audit", writes: 1, audits: 1, warnedLoop: false })
+    expect(live?.source).toBeUndefined()
+    // The next context warns and journals the warned loop fact.
+    expect(await before.context(before.sessionID)).toHaveLength(1)
+    expect((await before.guard.snapshot(before.sessionID))?.warnedLoop).toBe(true)
+    await before.dispose()
+
+    // A fresh guard instance has empty memory; the metric comes from the log.
+    const after = await setup({ config: { artifactWarnings: false }, journalInstance: shared })
+    const restored = await after.guard.snapshot(after.sessionID)
+    expect(restored).toMatchObject({
+      loop: "audit",
+      writes: 1,
+      audits: 1,
+      pair: false,
+      fix: false,
+      warnedLoop: true,
+      source: "log",
+    })
+    expect(restored?.at).toBeGreaterThan(0)
+    // Without any journal fact for a session there is no fabricated snapshot.
+    expect(await after.guard.snapshot("ses_unknown")).toBeUndefined()
   })
 
   test("pair + fix-runner produced after the first audit is audit+fix (no warning)", async () => {

@@ -42,7 +42,7 @@ import type { Dirent } from "node:fs"
 import { readdir, stat } from "node:fs/promises"
 import path from "node:path"
 import type { Plugin } from "@opencode/plugin"
-import type { EventJournal } from "./event-journal"
+import type { EventJournal, JournalEvent } from "./event-journal"
 import { asyncIteratorOf, closeIteratorQuietly, safeJson } from "./session-budget"
 import { asRecord, errorMessage } from "./util"
 import { decideEdit } from "./write-guard"
@@ -100,6 +100,8 @@ export interface ProtocolSnapshot {
   readonly warnedLoop: boolean
   readonly warnedArtifacts: boolean
   readonly at: number
+  /** Where the snapshot came from: live memory, or the persisted protocol journal (after a reload). */
+  readonly source?: "memory" | "log"
 }
 
 /** Read-only view handed to the tools; keeps the hook state private. */
@@ -1350,14 +1352,56 @@ export async function createProtocolGuard(
     }
   }
 
+  /**
+   * Latest persisted loop/artifact metric of one root, rebuilt from the
+   * protocol journal (the append-only log of protocol facts). Used after a
+   * reload when the live in-memory snapshot is gone; a dead or empty journal
+   * answers `undefined`, never a fabricated zero.
+   */
+  const snapshotFromJournal = async (rootID: string): Promise<ProtocolSnapshot | undefined> => {
+    if (journal === undefined) return undefined
+    try {
+      const stored = await journal.read(rootID, 1000)
+      if (!stored.available || stored.events.length === 0) return undefined
+      let loop: Extract<JournalEvent, { kind: "loop" }> | undefined
+      let artifact: Extract<JournalEvent, { kind: "artifact" }> | undefined
+      for (const event of stored.events) {
+        if (event.kind === "loop") loop = event
+        else if (event.kind === "artifact") artifact = event
+      }
+      if (loop === undefined && artifact === undefined) return undefined
+      return {
+        loop: loop?.loop ?? "none",
+        writes: loop?.writes ?? 0,
+        audits: loop?.audits ?? 0,
+        pair: loop?.pair ?? false,
+        fix: loop?.fix ?? false,
+        handoff: artifact?.handoff ?? false,
+        state: artifact?.state ?? false,
+        reports: artifact?.reports ?? 0,
+        truncated: false,
+        warnedLoop: loop?.warning ?? false,
+        warnedArtifacts: artifact?.warning ?? false,
+        at: Math.max(loop?.at ?? 0, artifact?.at ?? 0),
+        source: "log",
+      }
+    } catch {
+      return undefined
+    }
+  }
+
   return {
     available: true,
     config,
     recordWrite,
     snapshot: async (sessionID: string): Promise<ProtocolSnapshot | undefined> => {
       if (disposed) return undefined
-      const state = roots.get(rootOf(sessionID))
-      return state === undefined ? undefined : snapshotOf(state)
+      const rootID = rootOf(sessionID)
+      const state = roots.get(rootID)
+      if (state !== undefined) return snapshotOf(state)
+      // The in-memory snapshot is lost on reload; the journal is the durable
+      // log of loop/artifact facts, so read the latest metric back from it.
+      return snapshotFromJournal(rootID)
     },
     diagnostics: () => {
       let childLinks = 0

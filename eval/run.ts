@@ -48,6 +48,7 @@ import {
   sandboxEnvironment,
   writeSandboxConfig,
 } from "./sandbox"
+import { deriveTeamMetrics, readTeamMetrics, type TeamMetrics } from "./team-metrics"
 
 const EVAL_DIR = import.meta.dir
 const CASES_DIR = path.join(EVAL_DIR, "cases")
@@ -449,6 +450,7 @@ interface RunRecord {
   exitCode: number | null
   costUsd: number | null
   tokens: { input: number; output: number; cacheRead: number } | null
+  team?: TeamMetrics | null
   reportValid: boolean
   reportSchema: string | null
   validationCode: string | null
@@ -486,9 +488,11 @@ interface GateRunSource {
   readonly recall?: unknown
   readonly recallMajor?: unknown
   readonly costUsd?: unknown
+  readonly team?: unknown
 }
 
 function toGateRun(run: GateRunSource): GateRun {
+  const team = readTeamMetrics(run.team)
   return {
     case: String(run.case),
     role: String(run.role),
@@ -496,6 +500,7 @@ function toGateRun(run: GateRunSource): GateRun {
     recall: typeof run.recall === "number" ? run.recall : 0,
     recallMajor: typeof run.recallMajor === "number" ? run.recallMajor : 0,
     costUsd: typeof run.costUsd === "number" ? run.costUsd : undefined,
+    ...(team === undefined ? {} : { team }),
   }
 }
 
@@ -593,22 +598,44 @@ interface SessionStats {
   tokensInput: number
   tokensOutput: number
   tokensCacheRead: number
+  tokensCacheWrite: number
+  childCostUsd: number
 }
 
 function readSessionStats(db: Database, sessionID: string): SessionStats | null {
   for (let attempt = 0; attempt < 5; attempt += 1) {
     try {
       const row = db
-        .query<{ cost: number; tokens_input: number; tokens_output: number; tokens_cache_read: number }, [string]>(
-          "SELECT cost, tokens_input, tokens_output, tokens_cache_read FROM session_v2 WHERE id = ?",
+        .query<
+          {
+            cost: number
+            tokens_input: number
+            tokens_output: number
+            tokens_cache_read: number
+            tokens_cache_write: number
+          },
+          [string]
+        >(
+          "SELECT cost, tokens_input, tokens_output, tokens_cache_read, tokens_cache_write FROM session_v2 WHERE id = ?",
         )
         .get(sessionID)
       if (row && (row.cost > 0 || row.tokens_input > 0 || row.tokens_output > 0)) {
+        let childCostUsd = 0
+        try {
+          const children = db
+            .query<{ cost: number | null }, [string]>("SELECT SUM(cost) AS cost FROM session_v2 WHERE parent_id = ?")
+            .get(sessionID)
+          childCostUsd = children?.cost ?? 0
+        } catch {
+          childCostUsd = 0
+        }
         return {
           costUsd: row.cost,
           tokensInput: row.tokens_input,
           tokensOutput: row.tokens_output,
           tokensCacheRead: row.tokens_cache_read,
+          tokensCacheWrite: row.tokens_cache_write ?? 0,
+          childCostUsd,
         }
       }
     } catch {
@@ -840,6 +867,7 @@ async function main(): Promise<void> {
       exitCode: null,
       costUsd: null,
       tokens: null,
+      team: null,
       reportValid: false,
       reportSchema: null,
       validationCode: null,
@@ -903,6 +931,12 @@ async function main(): Promise<void> {
         if (stats) {
           record.costUsd = stats.costUsd
           record.tokens = { input: stats.tokensInput, output: stats.tokensOutput, cacheRead: stats.tokensCacheRead }
+          record.team = deriveTeamMetrics({
+            leadCostUsd: stats.costUsd,
+            totalCostUsd: stats.costUsd + stats.childCostUsd,
+            cacheWriteTokens: stats.tokensCacheWrite,
+            promptTokens: stats.tokensInput + stats.tokensCacheRead + stats.tokensCacheWrite,
+          })
           totals.costUsd += stats.costUsd
           totals.tokensInput += stats.tokensInput
           totals.tokensOutput += stats.tokensOutput

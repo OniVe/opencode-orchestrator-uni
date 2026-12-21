@@ -34,21 +34,25 @@ Setup — **singleton на каталог локации и id плагина**:
 
 `options.mode` выбирает, какая часть комплекта регистрируется: `"light"` (по
 умолчанию) оставляет только слой процесса и гигиены для обычного host-агента
-(`build`, `plan`, …) и не трогает существующих host-агентов; `"full"` — явный
-opt-in для мультиагентного аудиторского цикла (агент `orchestrator` плюс
-аудиторские субагенты). Значения обрезаются по пробелам и регистронезависимы;
-неверное значение даёт warning и откатывается к `"light"`.
+(`build`, `plan`, …) и не трогает существующих host-агентов; `"team"`
+добавляет командное ядро (долговечная общая доска задач и peer-inbox) поверх
+light-слоя; `"full"` — явный opt-in для мультиагентного аудиторского цикла
+(командное ядро плюс агент `orchestrator` и аудиторские субагенты). Значения
+обрезаются по пробелам и регистронезависимы; неверное значение даёт warning и
+откатывается к `"light"`.
 
-| Регистрация                                               | `"light"` (по умолчанию)                    | `"full"` (opt-in) |
-| --------------------------------------------------------- | ------------------------------------------- | ----------------- |
-| Kit-агенты (`agents/<locale>/*.md`)                       | нет (`ctx.agent.transform` не вызывается)   | да                |
-| Reference `audit-kit`                                     | да                                          | да                |
-| Инструменты `orch_uni`                                    | да                                          | да                |
-| `/agents-md`, `/spec`, `/handoff`                         | да                                          | да                |
-| Гигиена сессии (`sessionGuard`, handoff-компакция, `toolOutputGuard`, `costGuard`, `auditBudget`, `sessionJournal`) | да | да             |
-| Переопределения `model` / `agents` / `costPolicy`         | игнорируются (`model`/`agents` — warning)   | да                |
-| Write guard (`permission.hook("evaluate")`)               | нет                                         | да                |
-| Protocol guard (метрика цикла, артефактный гейт, события) | нет (`session_stats.protocol` — null)       | да                |
+| Регистрация                                               | `"light"` (по умолчанию)                    | `"team"`                            | `"full"` (opt-in) |
+| --------------------------------------------------------- | ------------------------------------------- | ----------------------------------- | ----------------- |
+| Kit-агенты (`agents/<locale>/*.md`)                       | нет (`ctx.agent.transform` не вызывается)   | нет                                 | да                |
+| Reference `audit-kit`                                     | да                                          | да                                  | да                |
+| Read-only инструменты `orch_uni`                          | да                                          | да                                  | да                |
+| Командные инструменты (девять, пространство `orch_uni`)   | нет                                         | да (командный режим off на корне)   | да (командный режим off на корне) |
+| `/agents-md`, `/spec`, `/handoff`                         | да                                          | да                                  | да                |
+| Гигиена сессии (`sessionGuard`, handoff-компакция, `toolOutputGuard`, `costGuard`, `auditBudget`, `sessionJournal`) | да | да             | да                |
+| Переопределения `model` / `agents` / `costPolicy`         | игнорируются (`model`/`agents` — warning)   | игнорируются (`model`/`agents` — warning) | да          |
+| Write guard (`permission.hook("evaluate")`)               | нет                                         | нет                                 | да                |
+| Protocol guard (метрика цикла, артефактный гейт, события) | нет (`session_stats.protocol` — null)       | нет (`session_stats.protocol` — null) | да              |
+| Гейт доказательств при завершении задачи                  | —                                           | `options.team.requireEvidence` (по умолчанию false) | `options.team.requireEvidence` (по умолчанию true) |
 
 Конфигурация по умолчанию (`"light"`):
 
@@ -74,6 +78,11 @@ protocol guard, включите режим явно (если `mode` не за�
 В light-режиме `tools.orch_uni.session_stats` возвращает `protocol: null`, а
 `limits.costPolicy` отсутствует; session guard работает без kit-политики
 стоимости.
+
+Командный режим (`"team"` или `"full"`) всё равно выключен для конкретной
+корневой сессии, пока её лид не вызовет
+`tools.orch_uni.team_mode({ enabled: true })`; до этого остальные командные
+инструменты отвечают `TEAM_DISABLED`.
 
 ## Защита записи
 
@@ -1258,6 +1267,102 @@ requirePair: true, artifactWarnings: true, maxArtifactEntries: 500 }`.
   `session.get`/`session.update` при сбое или таймауте дают один warning, журнал
   остаётся); несколько `context`-hook на одном живом хосте — **not_verified**
   (API возвращает отдельную регистрацию на каждый вызов).
+
+## Командное ядро
+
+Командное ядро работает в режимах `"team"` и `"full"`. Команда — это живое
+дерево сессий её корневой сессии: корень — лид, каждый проиндексированный
+потомок — участник (`tools.orch_uni.list_agents`). Командный режим включается
+отдельно на корне и хранится в журнале (`tools.orch_uni.team_mode`, только
+лид); потомки следуют за живым корнем; пока режим выключен, остальные
+командные инструменты отвечают `TEAM_DISABLED`. Ядро не добавляет текста в
+системный промпт, поэтому префиксный кэш остаётся стабильным; динамика
+приходит только в результатах инструментов и сообщениях.
+
+### Командные инструменты
+
+- `tools.orch_uni.team_mode` — прочитать или задать выбор режима на корне
+  (`{ enabled }`, только лид; `options.team.defaultEnabled` покрывает новые
+  корни без сохранённого выбора).
+- `tools.orch_uni.team_task_create`, `tools.orch_uni.team_task_list`,
+  `tools.orch_uni.team_task_get`, `tools.orch_uni.team_task_update` — общая
+  доска задач с compare-and-set. Задача — целый снапшот с монотонной
+  `revision` (`task-<n>`), статусом `pending | in_progress | completed |
+  deleted`, `ownerId` + неизменяемым `ownerName`, `blockedBy` (DAG), советными
+  нормализованными `writeScopes`, `evidenceRequired`, `evidence`, `leaseUntil`
+  и `generation`. Действия обновления: `claim`, `release`, `renew`, `complete`,
+  `reopen`, `edit`, `set_dependencies`, `reassign` (только лид), `delete`.
+- `tools.orch_uni.send_message`, `tools.orch_uni.list_agents`,
+  `tools.orch_uni.wait_agent`, `tools.orch_uni.interrupt_agent` — peer-inbox и
+  управление деревом. `send_message` идемпотентен по `request_id` (тот же
+  текст → существующее сообщение, `deduplicated: true`; другой текст →
+  `TEAM_REQUEST_CONFLICT`). `wait_agent` возвращает и помечает прочитанным
+  только непрочитанный inbox вызывающего; изменения задач и режима никогда не
+  завершают ожидание. `interrupt_agent` доступен только предку (сам агент,
+  сиблинги и чужие сессии получают `TEAM_FORBIDDEN`).
+
+Правила задач: каждая мутация требует `expected_revision` (устаревшее значение
+отвечает `TEAM_TASK_STALE_REVISION` с `currentRevision`); менять задачу может
+только владелец или лид, переназначать — только лид, а забрать готовую
+`pending`-задачу или перехватить `in_progress`-задачу с истёкшей арендой (CAS,
+`generation + 1`) может любой участник. Заблокированный claim отвечает
+`TEAM_TASK_BLOCKED` с незакрытыми блокерами; цикл — `TEAM_TASK_DEPENDENCY_CYCLE`;
+исчерпание `maxTasks` — `TEAM_TASK_LIMIT` (удалённые tombstones не считаются).
+Пересекающиеся `writeScopes` дают только советные `writeScopeWarnings` — они
+никогда не блокируют claim и не являются блокировкой или песочницей. Когда
+задача или политика (`options.team.requireEvidence`, по умолчанию `true` в
+`"full"`, `false` в `"team"`) требует доказательств, `complete` нуждается хотя
+бы в одной ссылке вида `snapshot:<sha256>`, `report:<schema>/v1`,
+`test:<name>` или `diff:<ref>`; иначе — `TEAM_EVIDENCE_REQUIRED`.
+
+### Состояние и долговечность
+
+- Один append-only журнал на корень в хранилище плагина, ключ
+  `orchestrator.uni/team-ledger/v1/<path-safe rootId>`; документ несёт `seq`,
+  claim писателя (`writerId`, `writerSeenAt`, `epoch`), необязательный
+  compaction-`checkpoint` и суффикс событий (снапшоты `mode`, `task`,
+  `message`). Состояние — проекция, пересобираемая из checkpoint и суффикса при
+  каждом чтении, поэтому перезагрузка ничего не теряет.
+- Один писатель на корень: чужой токен писателя, виденный в пределах
+  `writerTtlMs`, отклоняет мутации кодом `TEAM_FENCED`; когда claim устарел,
+  следующий писатель забирает корень и поднимает `epoch`. Запись, не
+  подтверждённая как сохранённая, отвечает `TEAM_UNCONFIRMED` («перечитайте
+  доску перед повтором»); испорченный или неподдерживаемый документ —
+  `TEAM_STATE_CORRUPT`; каждый вызов хранилища и сессии ограничен по времени
+  (`TEAM_TIMEOUT`, `TEAM_ABORTED`).
+- Аренды: `claim`, `reassign` и `renew` выдают `leaseMs`; шаговое событие
+  (`session.step.*`, `session.execution.started`) продлевает аренду владельца,
+  когда осталось меньше половины; после истечения другой участник может
+  забрать задачу по CAS. На терминальных событиях решает проверка живости:
+  пропавшая сессия (`session.get` говорит «не найдена») или исход
+  `failed`/`interrupted` освобождают принадлежащие ей `in_progress`-задачи
+  обратно в `pending` (владелец и аренда очищаются, generation сохраняется);
+  `session.deleted` освобождает напрямую. Задачи живой, просто бездействующей
+  сессии не освобождаются — запасной механизм — TTL аренды.
+- Сообщения: `queued` (зафиксировано до доставки) → `accepted` (доставлено
+  целевой сессии через steer) или `failed` (с ошибкой, не теряется) → `read`
+  (возвращено `wait_agent`). Доставка использует host-API `session.synthetic`
+  (запасной — `session.prompt`). Непрочитанные сообщения получателя ограничены
+  `maxPendingMessagesPerMember`; хранимые снапшоты — `maxMessagesKept`.
+- Опции командного ядра (`options.team`): `defaultEnabled`, `maxTasks`,
+  `leaseMs`, `maxMessageBytes`, `maxPendingMessagesPerMember`,
+  `maxMessagesKept`, `waitDefaultMs`, `waitMaxMs`, `requireEvidence`,
+  `writerTtlMs`, `maxLogEvents`. Неверные значения дают warning с путём опции и
+  откатываются к значению по умолчанию.
+
+### Ограничения командного ядра
+
+- Один живой писатель на корень: второй инстанс плагина ограничен, пока не
+  истечёт окно claim `writerTtlMs`; кросс-процессной блокировки сверх этого
+  fencing-токена нет.
+- Общий checkout: `writeScopes` советные; нет менеджера worktree, авто-merge и
+  файловой блокировки.
+- Состав участников выводится из общего индекса сессий (плюс ограниченный
+  подъём по родителям через `session.get` для корня вызывающего): потомок,
+  созданный до загрузки плагина, не попадёт в `list_agents`, пока не будет
+  проиндексирован.
+- Удалённые задачи остаются tombstones; журнал сворачивается в checkpoint выше
+  `maxLogEvents` событий. Автоматически ничего не удаляется.
 
 ## Модели
 

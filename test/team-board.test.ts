@@ -1,0 +1,503 @@
+/**
+ * Pure Team state machine: task CAS, dependency DAG, leases, evidence gate,
+ * advisory write scopes, tombstones, inbox idempotency and log replay.
+ */
+import { describe, expect, test } from "bun:test"
+import {
+  applyEvent,
+  applyTaskAction,
+  createTaskSnapshot,
+  DEFAULT_TEAM_LIMITS,
+  emptyState,
+  inboxFor,
+  normalizeWriteScopes,
+  planMessage,
+  projectTaskView,
+  rebuildState,
+  type TeamLimits,
+  taskEvent,
+  taskReady,
+  transitionMessage,
+} from "../lib/team/board"
+import { defaultEvidenceCheck } from "../lib/team/service"
+import {
+  type TeamCaller,
+  TeamError,
+  type TeamLogEvent,
+  type TeamState,
+  type TeamTaskSnapshot,
+  type TeamTaskView,
+} from "../lib/team/types"
+
+const lead: TeamCaller = { id: "ses_root", name: "lead", isLead: true }
+const worker: TeamCaller = { id: "ses_a", name: "empiric", isLead: false }
+const workerB: TeamCaller = { id: "ses_b", name: "invariant", isLead: false }
+const limits: TeamLimits = { ...DEFAULT_TEAM_LIMITS }
+const snapshotRef = `snapshot:${"a".repeat(64)}`
+
+function codeOf(fn: () => unknown): string | undefined {
+  try {
+    fn()
+    return undefined
+  } catch (error) {
+    return error instanceof TeamError ? error.code : `non-team:${String(error)}`
+  }
+}
+
+function withTask(state: TeamState, task: TeamTaskSnapshot): TeamState {
+  return applyEvent(state, taskEvent(task))
+}
+
+function create(
+  state: TeamState,
+  overrides: Partial<{
+    subject: string
+    description: string
+    blockedBy: string[]
+    writeScopes: string[]
+    evidenceRequired: boolean
+  }> = {},
+) {
+  const task = createTaskSnapshot(
+    state,
+    {
+      subject: overrides.subject ?? "Map the checkout flow",
+      description: overrides.description ?? "Reproduce the bug and collect evidence.",
+      blockedBy: overrides.blockedBy,
+      writeScopes: overrides.writeScopes,
+      evidenceRequired: overrides.evidenceRequired,
+    },
+    1_000,
+    limits,
+  )
+  return { task, state: withTask(state, task) }
+}
+
+function update(
+  state: TeamState,
+  caller: TeamCaller,
+  task: TeamTaskSnapshot,
+  action: string,
+  extra: Record<string, unknown> = {},
+  now = 2_000,
+) {
+  return applyTaskAction(
+    state,
+    caller,
+    { taskId: task.id, expectedRevision: task.revision, action, ...extra },
+    now,
+    limits,
+    (evidence) => defaultEvidenceCheck(caller, evidence),
+  )
+}
+
+describe("team board: task create", () => {
+  test("creates task-1 at revision 1, pending, unowned, ready", () => {
+    const { task, state } = create(emptyState("ses_root"))
+    expect(task.id).toBe("task-1")
+    expect(task.revision).toBe(1)
+    expect(task.status).toBe("pending")
+    expect(task.ownerId).toBeUndefined()
+    expect(task.generation).toBe(0)
+    expect(taskReady(state, task)).toBe(true)
+    expect(state.nextTaskNumber).toBe(2)
+    const view = projectTaskView(state, task, 5_000)
+    expect(view.owner).toBeUndefined()
+    expect(view.ready).toBe(true)
+    expect(view.leaseExpired).toBe(false)
+    expect(view.writeScopeWarnings).toEqual([])
+  })
+
+  test("validates subject/description and enforces maxTasks over non-deleted tasks", () => {
+    const { state } = create(emptyState("ses_root"))
+    expect(codeOf(() => createTaskSnapshot(state, { subject: "  ", description: "x" }, 1, limits))).toBe(
+      "TEAM_INVALID_ARGUMENT",
+    )
+    expect(codeOf(() => createTaskSnapshot(state, { subject: "a".repeat(201), description: "x" }, 1, limits))).toBe(
+      "TEAM_INVALID_ARGUMENT",
+    )
+    expect(codeOf(() => createTaskSnapshot(state, { subject: "ok", description: "d".repeat(16_385) }, 1, limits))).toBe(
+      "TEAM_INVALID_ARGUMENT",
+    )
+    const small: TeamLimits = { ...limits, maxTasks: 1 }
+    const base = emptyState("ses_root")
+    const firstSmall = createTaskSnapshot(base, { subject: "first", description: "x" }, 1, small)
+    expect(
+      codeOf(() => createTaskSnapshot(withTask(base, firstSmall), { subject: "second", description: "x" }, 1, small)),
+    ).toBe("TEAM_TASK_LIMIT")
+  })
+
+  test("deleted tombstones stop consuming the maxTasks budget", () => {
+    const small: TeamLimits = { ...limits, maxTasks: 1 }
+    const first = createTaskSnapshot(emptyState("ses_root"), { subject: "one", description: "x" }, 1, small)
+    let state = withTask(emptyState("ses_root"), first)
+    const deleted = applyTaskAction(state, lead, { taskId: "task-1", expectedRevision: 1, action: "delete" }, 2, small)
+    state = withTask(state, deleted)
+    expect(deleted.status).toBe("deleted")
+    expect(codeOf(() => createTaskSnapshot(state, { subject: "two", description: "x" }, 3, small))).toBeUndefined()
+    expect(createTaskSnapshot(state, { subject: "two", description: "x" }, 3, small).id).toBe("task-2")
+  })
+
+  test("evidence_required defaults to the policy flag and can be set per task", () => {
+    const plain = createTaskSnapshot(emptyState("r"), { subject: "s", description: "d" }, 1, limits)
+    expect(plain.evidenceRequired).toBe(false)
+    const gated = createTaskSnapshot(emptyState("r"), { subject: "s", description: "d" }, 1, limits)
+    expect(
+      createTaskSnapshot(emptyState("r"), { subject: "s", description: "d", evidenceRequired: true }, 1, limits)
+        .evidenceRequired,
+    ).toBe(true)
+    expect(
+      createTaskSnapshot(emptyState("r"), { subject: "s", description: "d" }, 1, { ...limits, requireEvidence: true })
+        .evidenceRequired,
+    ).toBe(true)
+    void gated
+  })
+})
+
+describe("team board: compare-and-set", () => {
+  test("a stale expected_revision answers TEAM_TASK_STALE_REVISION without touching the task", () => {
+    const { task, state } = create(emptyState("ses_root"))
+    const claimed = update(state, worker, task, "claim")
+    expect(claimed.revision).toBe(2)
+    const afterClaim = withTask(state, claimed)
+    const error = (() => {
+      try {
+        applyTaskAction(
+          afterClaim,
+          worker,
+          { taskId: "task-1", expectedRevision: 1, action: "complete", evidence: [snapshotRef] },
+          3_000,
+          limits,
+        )
+      } catch (caught) {
+        return caught as TeamError
+      }
+      return undefined
+    })()
+    expect(error?.code).toBe("TEAM_TASK_STALE_REVISION")
+    expect(error?.details).toMatchObject({ taskId: "task-1", currentRevision: 2, expectedRevision: 1 })
+    expect(afterClaim.tasks[0]?.revision).toBe(2)
+  })
+
+  test("unknown and deleted tasks are TEAM_TASK_NOT_FOUND", () => {
+    const { task, state } = create(emptyState("ses_root"))
+    expect(codeOf(() => update(state, worker, task, "claim", { taskId: "task-9" }))).toBe("TEAM_TASK_NOT_FOUND")
+    const deleted = update(state, lead, task, "delete")
+    expect(codeOf(() => update(withTask(state, deleted), worker, deleted, "claim"))).toBe("TEAM_TASK_NOT_FOUND")
+  })
+})
+
+describe("team board: dependencies and readiness", () => {
+  test("a blocked task is not ready and claim answers TEAM_TASK_BLOCKED with the unfinished blockers", () => {
+    const first = create(emptyState("ses_root"))
+    const second = create(first.state, { blockedBy: ["task-1"] })
+    expect(taskReady(second.state, second.task)).toBe(false)
+    expect(projectTaskView(second.state, second.task, 2_000).ready).toBe(false)
+    const error = (() => {
+      try {
+        update(second.state, worker, second.task, "claim")
+      } catch (caught) {
+        return caught as TeamError
+      }
+      return undefined
+    })()
+    expect(error?.code).toBe("TEAM_TASK_BLOCKED")
+    expect(error?.details).toMatchObject({ taskId: "task-2", blockedBy: ["task-1"] })
+
+    const claimed = update(first.state, worker, first.task, "claim")
+    const completed = update(withTask(first.state, claimed), worker, claimed, "complete", { evidence: [snapshotRef] })
+    const afterComplete = withTask(withTask(second.state, claimed), completed)
+    expect(taskReady(afterComplete, second.task)).toBe(true)
+    const claimedSecond = update(afterComplete, workerB, second.task, "claim")
+    expect(claimedSecond.status).toBe("in_progress")
+    expect(claimedSecond.ownerName).toBe("invariant")
+  })
+
+  test("self, duplicate-free, missing and cyclic dependencies are rejected", () => {
+    const { state } = create(emptyState("ses_root"))
+    expect(
+      codeOf(() => createTaskSnapshot(state, { subject: "s", description: "d", blockedBy: ["task-9"] }, 1, limits)),
+    ).toBe("TEAM_TASK_NOT_FOUND")
+    const second = create(state, { blockedBy: ["task-1"] })
+    // task-1 blocked by task-2 would close the cycle task-1 → task-2 → task-1.
+    expect(
+      codeOf(() => update(second.state, lead, second.state.tasks[0]!, "set_dependencies", { blockedBy: ["task-2"] })),
+    ).toBe("TEAM_TASK_DEPENDENCY_CYCLE")
+    expect(
+      codeOf(() => update(second.state, lead, second.state.tasks[0]!, "set_dependencies", { blockedBy: ["task-1"] })),
+    ).toBe("TEAM_TASK_DEPENDENCY_CYCLE")
+  })
+})
+
+describe("team board: ownership, leases and reclaim", () => {
+  test("claim grants a lease, renew extends it, a second claim before expiry is blocked, reclaim after expiry bumps generation", () => {
+    const { task, state } = create(emptyState("ses_root"))
+    const claimed = update(state, worker, task, "claim", {}, 2_000)
+    expect(claimed.status).toBe("in_progress")
+    expect(claimed.ownerId).toBe("ses_a")
+    expect(claimed.ownerName).toBe("empiric")
+    expect(claimed.leaseUntil).toBe(2_000 + limits.leaseMs)
+    expect(claimed.generation).toBe(1)
+    const claimedState = withTask(state, claimed)
+
+    // Another member cannot steal a live lease.
+    const blocked = (() => {
+      try {
+        update(claimedState, workerB, claimed, "claim", {}, 2_000 + 10_000)
+      } catch (caught) {
+        return caught as TeamError
+      }
+      return undefined
+    })()
+    expect(blocked?.code).toBe("TEAM_TASK_BLOCKED")
+    expect(blocked?.details).toMatchObject({ status: "in_progress", ownerId: "ses_a" })
+
+    // The owner renews before expiry.
+    const renewed = update(claimedState, worker, claimed, "renew", {}, 2_000 + 60_000)
+    expect(renewed.revision).toBe(claimed.revision + 1)
+    expect(renewed.leaseUntil).toBe(2_000 + 60_000 + limits.leaseMs)
+    expect(renewed.generation).toBe(1)
+    const renewedState = withTask(claimedState, renewed)
+
+    // Only the owner may renew.
+    expect(codeOf(() => update(renewedState, workerB, renewed, "renew", {}, 2_000 + 61_000))).toBe("TEAM_FORBIDDEN")
+
+    // After the lease elapses another member reclaims it on CAS; generation increments.
+    const expiredAt = renewed.leaseUntil! + 1
+    const before = projectTaskView(renewedState, renewed, expiredAt)
+    expect(before.leaseExpired).toBe(true)
+    const reclaimed = update(renewedState, workerB, renewed, "claim", {}, expiredAt)
+    expect(reclaimed.ownerId).toBe("ses_b")
+    expect(reclaimed.ownerName).toBe("invariant")
+    expect(reclaimed.status).toBe("in_progress")
+    expect(reclaimed.generation).toBe(2)
+    expect(reclaimed.leaseUntil).toBe(expiredAt + limits.leaseMs)
+    const reclaimedState = withTask(renewedState, reclaimed)
+    // The previous owner lost authority.
+    expect(codeOf(() => update(reclaimedState, worker, reclaimed, "renew"))).toBe("TEAM_FORBIDDEN")
+    expect(codeOf(() => update(reclaimedState, worker, reclaimed, "complete", { evidence: [snapshotRef] }))).toBe(
+      "TEAM_FORBIDDEN",
+    )
+  })
+
+  test("release returns the task to pending and keeps the generation; only owner or lead may mutate", () => {
+    const { task, state } = create(emptyState("ses_root"))
+    const claimed = update(state, worker, task, "claim")
+    const claimedState = withTask(state, claimed)
+    expect(codeOf(() => update(claimedState, workerB, claimed, "release"))).toBe("TEAM_FORBIDDEN")
+    expect(codeOf(() => update(claimedState, workerB, claimed, "complete", { evidence: [snapshotRef] }))).toBe(
+      "TEAM_FORBIDDEN",
+    )
+    const released = update(claimedState, lead, claimed, "release")
+    expect(released.status).toBe("pending")
+    expect(released.ownerId).toBeUndefined()
+    expect(released.leaseUntil).toBeUndefined()
+    expect(released.generation).toBe(1)
+    const releasedState = withTask(claimedState, released)
+    expect(taskReady(releasedState, released)).toBe(true)
+    expect(codeOf(() => update(releasedState, worker, released, "release"))).toBe("TEAM_TASK_INVALID_STATE")
+  })
+})
+
+describe("team board: evidence gate and completion", () => {
+  test("complete without evidence is TEAM_EVIDENCE_REQUIRED when gated; a snapshot or report reference passes", () => {
+    const { task, state } = create(emptyState("ses_root"), { evidenceRequired: true })
+    const claimed = update(state, worker, task, "claim")
+    const claimedState = withTask(state, claimed)
+    const error = (() => {
+      try {
+        update(claimedState, worker, claimed, "complete")
+      } catch (caught) {
+        return caught as TeamError
+      }
+      return undefined
+    })()
+    expect(error?.code).toBe("TEAM_EVIDENCE_REQUIRED")
+    // A weak reference is refused by the audit evidence rule.
+    expect(codeOf(() => update(claimedState, worker, claimed, "complete", { evidence: ["looks fine to me"] }))).toBe(
+      "TEAM_EVIDENCE_REQUIRED",
+    )
+    const completed = update(claimedState, worker, claimed, "complete", {
+      evidence: [snapshotRef, "report:empiric/v1"],
+    })
+    expect(completed.status).toBe("completed")
+    expect(completed.evidence).toEqual([snapshotRef, "report:empiric/v1"])
+    expect(completed.leaseUntil).toBeUndefined()
+    expect(completed.ownerId).toBe("ses_a")
+    const completedState = withTask(claimedState, completed)
+    // Completed tasks are not claimable and cannot be edited without reopen.
+    expect(codeOf(() => update(completedState, workerB, completed, "claim"))).toBe("TEAM_TASK_BLOCKED")
+    expect(codeOf(() => update(completedState, worker, completed, "edit", { subject: "x" }))).toBe(
+      "TEAM_TASK_INVALID_STATE",
+    )
+    const reopened = update(completedState, worker, completed, "reopen")
+    expect(reopened.status).toBe("pending")
+    expect(reopened.ownerId).toBeUndefined()
+    expect(reopened.evidence).toEqual([])
+  })
+
+  test("requireEvidence policy gates every task; ungated tasks accept completion without evidence", () => {
+    const policy: TeamLimits = { ...limits, requireEvidence: true }
+    const task = createTaskSnapshot(emptyState("r"), { subject: "s", description: "d" }, 1, policy)
+    const state = withTask(emptyState("r"), task)
+    const claimed = applyTaskAction(
+      state,
+      worker,
+      { taskId: "task-1", expectedRevision: 1, action: "claim" },
+      2,
+      policy,
+    )
+    const claimedState = withTask(state, claimed)
+    expect(
+      codeOf(() =>
+        applyTaskAction(claimedState, worker, { taskId: "task-1", expectedRevision: 2, action: "complete" }, 3, policy),
+      ),
+    ).toBe("TEAM_EVIDENCE_REQUIRED")
+    const free = create(emptyState("free"))
+    const freeClaimed = update(free.state, worker, free.task, "claim")
+    const done = update(withTask(free.state, freeClaimed), worker, freeClaimed, "complete")
+    expect(done.status).toBe("completed")
+    expect(done.evidence).toEqual([])
+  })
+})
+
+describe("team board: edit, reassign, delete, write scopes", () => {
+  test("edit and set_dependencies are owner-or-lead; reassign is lead-only and grants a new generation", () => {
+    const { task, state } = create(emptyState("ses_root"))
+    expect(
+      codeOf(() => update(state, workerB, task, "reassign", { reassignTo: { id: "ses_b", name: "invariant" } })),
+    ).toBe("TEAM_FORBIDDEN")
+    expect(codeOf(() => update(state, workerB, task, "edit", { subject: "hijack" }))).toBe("TEAM_FORBIDDEN")
+    const edited = update(state, lead, task, "edit", {
+      subject: "Renamed",
+      description: "New details",
+      writeScopes: ["src/a.ts"],
+    })
+    expect(edited.subject).toBe("Renamed")
+    expect(edited.writeScopes).toEqual(["src/a.ts"])
+    const editedState = withTask(state, edited)
+    const assigned = update(editedState, lead, edited, "reassign", { reassignTo: { id: "ses_b", name: "invariant" } })
+    expect(assigned.status).toBe("in_progress")
+    expect(assigned.ownerId).toBe("ses_b")
+    expect(assigned.ownerName).toBe("invariant")
+    expect(assigned.generation).toBe(1)
+    expect(assigned.leaseUntil).toBe(2_000 + limits.leaseMs)
+    const assignedState = withTask(editedState, assigned)
+    const unassigned = update(assignedState, lead, assigned, "reassign", { reassignTo: null })
+    expect(unassigned.status).toBe("pending")
+    expect(unassigned.ownerId).toBeUndefined()
+    expect(unassigned.leaseUntil).toBeUndefined()
+  })
+
+  test("write scopes are normalized, validated, and overlap warnings are advisory only", () => {
+    expect(normalizeWriteScopes(["./src\\a.ts/", "src//a.ts", "docs/planning/"])).toEqual(["src/a.ts", "docs/planning"])
+    expect(normalizeWriteScopes(undefined)).toEqual([])
+    for (const bad of [["/abs"], ["C:/x"], ["../x"], ["src/../x"], ["src/*.ts"], [""], "src"]) {
+      expect(
+        codeOf(() => normalizeWriteScopes(bad)),
+        JSON.stringify(bad),
+      ).toBe("TEAM_INVALID_ARGUMENT")
+    }
+    const first = create(emptyState("ses_root"), { writeScopes: ["src"] })
+    const second = create(first.state, { writeScopes: ["src/index.ts", "docs"] })
+    const claimedFirst = update(first.state, worker, first.task, "claim")
+    const claimedSecond = update(second.state, workerB, second.task, "claim")
+    const state = withTask(withTask(second.state, claimedFirst), claimedSecond)
+    const warnings = projectTaskView(state, claimedSecond, 3_000).writeScopeWarnings
+    expect(warnings.length).toBe(1)
+    expect(warnings[0]).toContain('scope "src/index.ts" overlaps in_progress task task-1')
+    // Advisory: the claim itself succeeded.
+    expect(claimedSecond.status).toBe("in_progress")
+    // Completed tasks carry no overlap warnings.
+    const completed = update(state, workerB, claimedSecond, "complete", { evidence: [snapshotRef] })
+    expect(projectTaskView(withTask(state, completed), completed, 3_000).writeScopeWarnings).toEqual([])
+  })
+})
+
+describe("team board: inbox", () => {
+  const target = { id: "ses_a", name: "empiric" }
+
+  test("planMessage deduplicates by request_id, rejects conflicting text and enforces the pending cap", () => {
+    const state = emptyState("ses_root")
+    const planned = planMessage(state, { from: lead, to: target, text: "hello", requestId: "req-1" }, 10, limits)
+    expect(planned.snapshot?.id).toBe("msg-1")
+    expect(planned.snapshot?.state).toBe("queued")
+    const after = applyEvent(state, { kind: "message", message: planned.snapshot! })
+    const repeat = planMessage(after, { from: lead, to: target, text: "hello", requestId: "req-1" }, 11, limits)
+    expect(repeat.existing?.id).toBe("msg-1")
+    expect(repeat.snapshot).toBeUndefined()
+    expect(
+      codeOf(() => planMessage(after, { from: lead, to: target, text: "different", requestId: "req-1" }, 12, limits)),
+    ).toBe("TEAM_REQUEST_CONFLICT")
+    expect(
+      codeOf(() => planMessage(after, { from: lead, to: target, text: "x", requestId: "bad id!" }, 12, limits)),
+    ).toBe("TEAM_INVALID_ARGUMENT")
+    const tiny: TeamLimits = { ...limits, maxPendingMessagesPerMember: 1 }
+    expect(
+      codeOf(() => planMessage(after, { from: leader(), to: target, text: "second", requestId: undefined }, 12, tiny)),
+    ).toBe("TEAM_MESSAGE_LIMIT")
+    expect(
+      codeOf(() =>
+        planMessage(state, { from: lead, to: target, text: "hello", requestId: undefined }, 12, {
+          ...limits,
+          maxMessageBytes: 3,
+        }),
+      ),
+    ).toBe("TEAM_INVALID_ARGUMENT")
+  })
+
+  test("transitions bump the revision, inbox holds only queued/accepted for the target, read clears it", () => {
+    const state = emptyState("ses_root")
+    const planned = planMessage(state, { from: lead, to: target, text: "hello", requestId: undefined }, 10, limits)
+    const current = planned.snapshot!
+    let next = applyEvent(state, { kind: "message", message: current })
+    expect(inboxFor(next, "ses_a")).toHaveLength(1)
+    expect(inboxFor(next, "ses_b")).toHaveLength(0)
+    const accepted = transitionMessage(current, "accepted", 20)
+    expect(accepted.revision).toBe(2)
+    next = applyEvent(next, { kind: "message", message: accepted })
+    expect(inboxFor(next, "ses_a")[0]?.state).toBe("accepted")
+    const failed = transitionMessage(accepted, "failed", 30, "boom")
+    next = applyEvent(next, { kind: "message", message: failed })
+    expect(inboxFor(next, "ses_a")).toHaveLength(0)
+    const read = transitionMessage(failed, "read", 40)
+    expect(read.state).toBe("read")
+  })
+})
+
+describe("team board: log replay", () => {
+  test("incremental applyEvent matches rebuildState from the same event log", () => {
+    const base = emptyState("ses_root")
+    const first = createTaskSnapshot(base, { subject: "one", description: "a", writeScopes: ["src"] }, 1, limits)
+    const claimed = applyTaskAction(
+      withTask(base, first),
+      worker,
+      { taskId: "task-1", expectedRevision: 1, action: "claim" },
+      2,
+      limits,
+    )
+    const message = planMessage(
+      base,
+      { from: worker, to: { id: "ses_root", name: "lead" }, text: "done", requestId: "r1" },
+      3,
+      limits,
+    ).snapshot!
+    const events: TeamLogEvent[] = [
+      { seq: 1, at: 1, event: { kind: "mode", enabled: true } },
+      { seq: 2, at: 1, event: taskEvent(first) },
+      { seq: 3, at: 2, event: taskEvent(claimed) },
+      { seq: 4, at: 3, event: { kind: "message", message } },
+    ]
+    let incremental = base
+    for (const entry of events) incremental = applyEvent(incremental, entry.event)
+    const replayed = rebuildState("ses_root", undefined, events)
+    expect(replayed).toEqual(incremental)
+    expect(replayed.enabled).toBe(true)
+    expect(replayed.tasks[0]?.status).toBe("in_progress")
+    expect(replayed.messages[0]?.text).toBe("done")
+  })
+})
+
+function leader(): TeamCaller {
+  return lead
+}

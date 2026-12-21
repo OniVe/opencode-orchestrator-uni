@@ -19,6 +19,7 @@ import { readdir, readFile } from "node:fs/promises"
 import path from "node:path"
 import { schemaForRole } from "../eval/derive"
 import { AGENTS_DIRECTORY, DOCS_DIRECTORY, PLUGIN_ID, SUPPORTED_LOCALES } from "../index"
+import { TEAM_TOOL_NAMES } from "../lib/team/tools"
 import { COMPATIBILITY_VALIDATE_REPORT, loadSchemas, SCHEMAS_DIRECTORY, TOOL_NAMES } from "../lib/tools"
 import { agentFiles as localeAgentFiles } from "./support/locales"
 
@@ -195,7 +196,7 @@ describe("prose references only existing agent and tool ids", () => {
         )
       }
       for (const match of markdown.matchAll(CANONICAL_TOKEN)) {
-        if (TOOL_NAMES.includes(match[1]!)) continue
+        if (TOOL_NAMES.includes(match[1]!) || (TEAM_TOOL_NAMES as readonly string[]).includes(match[1]!)) continue
         const line = markdown.slice(0, match.index).split("\n").length
         violations.push(
           `${relative}:${line}: unknown canonical tool "${match[0]}" (TOOL_NAMES: ${TOOL_NAMES.join(", ")})`,
@@ -311,9 +312,9 @@ describe("agent prompt caps match the tool", () => {
 // R6-5/R7-7: both READMEs state the same shipped test count and the same file
 // count, and the English count equals the pinned constant, so a round that adds
 // tests cannot leave both locales stale at the same old number.
-const SHIPPED_TEST_COUNT = 1030
+const SHIPPED_TEST_COUNT = 1086
 describe("README test count", () => {
-  test("both READMEs agree on the shipped test count and 33 files", async () => {
+  test("both READMEs agree on the shipped test count and 38 files", async () => {
     const guards = [
       { name: "README.md", pattern: /\*\*(\d+) tests in (\d+) files\*\*/ },
       { name: "README.ru.md", pattern: /\*\*(\d+) тест(?:ов|а)? в (\d+) файл(?:ах|е|ов|а)?\*\*/ },
@@ -330,8 +331,8 @@ describe("README test count", () => {
     expect(english.tests).toBeGreaterThan(0)
     expect(english.tests).toBe(russian.tests)
     expect(english.tests).toBe(SHIPPED_TEST_COUNT)
-    expect(english.files).toBe(33)
-    expect(russian.files).toBe(33)
+    expect(english.files).toBe(38)
+    expect(russian.files).toBe(38)
   })
 })
 

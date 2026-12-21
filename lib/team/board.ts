@@ -1,0 +1,911 @@
+/**
+ * team/board — the pure Team state machine: task board, leases, inbox.
+ *
+ * Everything here is pure with respect to the host: state comes in, a new
+ * snapshot or derived view comes out, and failures are typed `TeamError`s.
+ * Persistence and host calls live in `ledger.ts` / `service.ts`, so the whole
+ * contract (compare-and-set revisions, dependency DAG, leases, evidence gate,
+ * advisory write scopes, request-id idempotency) is testable without a host.
+ */
+import {
+  TEAM_LEDGER_VERSION,
+  TEAM_TASK_ACTIONS,
+  TEAM_TASK_STATUSES,
+  type TeamCaller,
+  type TeamCheckpoint,
+  TeamError,
+  type TeamEvent,
+  type TeamLogDocument,
+  type TeamLogEvent,
+  type TeamMessageSnapshot,
+  type TeamMessageState,
+  type TeamState,
+  type TeamTaskAction,
+  type TeamTaskSnapshot,
+  type TeamTaskStatus,
+  type TeamTaskView,
+} from "./types"
+
+export const MAX_SUBJECT = 200
+export const MAX_DESCRIPTION = 16_384
+export const MAX_BLOCKERS = 256
+export const MAX_SCOPE_ITEMS = 64
+export const MAX_SCOPE_LEN = 256
+export const MAX_EVIDENCE_ITEMS = 32
+export const MAX_EVIDENCE_REF = 200
+
+/** `request_id` shape for idempotent sends (same alphabet as ensemble's). */
+export const REQUEST_ID_PATTERN = /^[a-zA-Z0-9._:-]{1,128}$/
+
+/** Audit-profile evidence references: a state snapshot, a validated SGR report, a test or a diff. */
+export const EVIDENCE_SNAPSHOT = /^snapshot:[0-9a-f]{64}$/
+export const EVIDENCE_REPORT = /^report:[a-z][a-z0-9-]*\/v1$/
+
+export interface TeamLimits {
+  readonly maxTasks: number
+  readonly leaseMs: number
+  readonly maxMessageBytes: number
+  readonly maxPendingMessagesPerMember: number
+  readonly maxMessagesKept: number
+  readonly requireEvidence: boolean
+}
+
+export const DEFAULT_TEAM_LIMITS: TeamLimits = {
+  maxTasks: 256,
+  leaseMs: 120_000,
+  maxMessageBytes: 65_536,
+  maxPendingMessagesPerMember: 64,
+  maxMessagesKept: 500,
+  requireEvidence: false,
+}
+
+export function emptyState(rootId: string): TeamState {
+  return { rootId, enabled: undefined, nextTaskNumber: 1, nextMessageNumber: 1, tasks: [], messages: [] }
+}
+
+/** Apply one ledger event; returns a new state, never mutates the input. */
+export function applyEvent(
+  state: TeamState,
+  event: TeamEvent,
+  maxMessagesKept = DEFAULT_TEAM_LIMITS.maxMessagesKept,
+): TeamState {
+  if (event.kind === "mode") return { ...state, enabled: event.enabled }
+  if (event.kind === "task") {
+    const task = event.task
+    const existing = state.tasks.findIndex((candidate) => candidate.id === task.id)
+    const tasks =
+      existing === -1
+        ? [...state.tasks, task]
+        : state.tasks.map((candidate) => (candidate.id === task.id ? task : candidate))
+    const number = taskNumber(task.id)
+    const nextTaskNumber = number !== undefined && number + 1 > state.nextTaskNumber ? number + 1 : state.nextTaskNumber
+    return { ...state, tasks, nextTaskNumber }
+  }
+  const message = event.message
+  const existing = state.messages.findIndex((candidate) => candidate.id === message.id)
+  let messages =
+    existing === -1
+      ? [...state.messages, message]
+      : state.messages.map((candidate) => (candidate.id === message.id ? message : candidate))
+  if (messages.length > maxMessagesKept) {
+    // Drop the oldest terminal (read/failed) messages first; never drop a live
+    // queued/accepted one while a terminal one is available to go.
+    const overflow = messages.length - maxMessagesKept
+    let dropped = 0
+    messages = messages.filter((candidate) => {
+      if (dropped >= overflow) return true
+      if (candidate.state === "read" || candidate.state === "failed") {
+        dropped += 1
+        return false
+      }
+      return true
+    })
+    if (messages.length > maxMessagesKept) messages = messages.slice(messages.length - maxMessagesKept)
+  }
+  const number = messageNumber(message.id)
+  const nextMessageNumber =
+    number !== undefined && number + 1 > state.nextMessageNumber ? number + 1 : state.nextMessageNumber
+  return { ...state, messages, nextMessageNumber }
+}
+
+/** Rebuild projected state: checkpoint first, then the event suffix. */
+export function rebuildState(
+  rootId: string,
+  checkpoint: TeamCheckpoint | undefined,
+  events: readonly TeamLogEvent[],
+  maxMessagesKept = DEFAULT_TEAM_LIMITS.maxMessagesKept,
+): TeamState {
+  let state = checkpoint?.state ?? emptyState(rootId)
+  for (const entry of events) state = applyEvent(state, entry.event, maxMessagesKept)
+  return state
+}
+
+function taskNumber(id: string): number | undefined {
+  const match = /^task-(\d+)$/.exec(id)
+  if (match === null) return undefined
+  const value = Number(match[1])
+  return Number.isSafeInteger(value) && value >= 1 ? value : undefined
+}
+
+function messageNumber(id: string): number | undefined {
+  const match = /^msg-(\d+)$/.exec(id)
+  if (match === null) return undefined
+  const value = Number(match[1])
+  return Number.isSafeInteger(value) && value >= 1 ? value : undefined
+}
+
+// ---------------------------------------------------------------------------
+// Validation helpers
+// ---------------------------------------------------------------------------
+
+function invalid(message: string, details?: Record<string, unknown>): TeamError {
+  return new TeamError("TEAM_INVALID_ARGUMENT", message, details)
+}
+
+function requiredText(value: unknown, field: string, max: number): string {
+  if (typeof value !== "string") throw invalid(`"${field}" must be a string`)
+  const text = value.trim()
+  if (text === "") throw invalid(`"${field}" must not be empty`)
+  if (text.length > max) throw invalid(`"${field}" is limited to ${max} characters (got ${text.length})`)
+  return text
+}
+
+function requiredTaskId(value: unknown, field = "task_id"): string {
+  if (typeof value !== "string" || value.trim() === "") throw invalid(`"${field}" must be a non-empty string`)
+  return value.trim()
+}
+
+function requiredRevision(value: unknown): number {
+  if (typeof value !== "number" || !Number.isFinite(value) || !Number.isInteger(value) || value < 1) {
+    throw invalid('"expected_revision" must be a positive integer')
+  }
+  return value
+}
+
+/** Normalize advisory workspace-relative write scopes; reject absolute and `..` paths. */
+export function normalizeWriteScopes(value: unknown): string[] {
+  if (value === undefined) return []
+  if (!Array.isArray(value)) throw invalid('"write_scopes" must be an array of workspace-relative path prefixes')
+  if (value.length > MAX_SCOPE_ITEMS) throw invalid(`"write_scopes" is limited to ${MAX_SCOPE_ITEMS} entries`)
+  const scopes: string[] = []
+  const seen = new Set<string>()
+  for (const raw of value) {
+    if (typeof raw !== "string") throw invalid('"write_scopes" entries must be strings')
+    let scope = raw.trim().replaceAll("\\", "/")
+    while (scope.startsWith("./")) scope = scope.slice(2)
+    scope = scope.replace(/\/{2,}/g, "/").replace(/\/+$/, "")
+    if (scope === "" || scope === ".") throw invalid(`write scope ${JSON.stringify(raw)} is empty`)
+    if (scope.length > MAX_SCOPE_LEN) throw invalid(`write scope is limited to ${MAX_SCOPE_LEN} characters`)
+    if (scope.startsWith("/") || /^[A-Za-z]:/.test(scope) || scope.startsWith("~")) {
+      throw invalid(`write scope ${JSON.stringify(raw)} must be relative to the workspace root`)
+    }
+    const segments = scope.split("/")
+    if (segments.some((segment) => segment === ".." || segment === "." || segment === "")) {
+      throw invalid(`write scope ${JSON.stringify(raw)} must not contain "." or ".." segments`)
+    }
+    if (hasControlOrGlob(scope)) {
+      throw invalid(`write scope ${JSON.stringify(raw)} must be a plain path prefix, not a glob`)
+    }
+    if (!seen.has(scope)) {
+      seen.add(scope)
+      scopes.push(scope)
+    }
+  }
+  return scopes
+}
+
+/** Normalize evidence references (short non-empty strings, deduplicated). */
+export function normalizeEvidence(value: unknown): string[] {
+  if (value === undefined) return []
+  if (!Array.isArray(value)) throw invalid('"evidence" must be an array of non-empty references')
+  if (value.length > MAX_EVIDENCE_ITEMS) throw invalid(`"evidence" is limited to ${MAX_EVIDENCE_ITEMS} entries`)
+  const refs: string[] = []
+  const seen = new Set<string>()
+  for (const raw of value) {
+    if (typeof raw !== "string") throw invalid('"evidence" entries must be strings')
+    const ref = raw.trim()
+    if (ref === "") throw invalid('"evidence" entries must not be empty')
+    if (ref.length > MAX_EVIDENCE_REF)
+      throw invalid(`an evidence reference is limited to ${MAX_EVIDENCE_REF} characters`)
+    if (hasControl(ref)) throw invalid("an evidence reference must not contain control characters")
+    if (!seen.has(ref)) {
+      seen.add(ref)
+      refs.push(ref)
+    }
+  }
+  return refs
+}
+
+/** Any C0 control character or DEL. */
+function hasControl(value: string): boolean {
+  for (let index = 0; index < value.length; index += 1) {
+    const code = value.charCodeAt(index)
+    if (code < 0x20 || code === 0x7f) return true
+  }
+  return false
+}
+
+/** Control characters or a glob metacharacter. */
+function hasControlOrGlob(value: string): boolean {
+  if (hasControl(value)) return true
+  for (const character of value) {
+    if (character === "*" || character === "?" || character === "[" || character === "]") return true
+  }
+  return false
+}
+
+function booleanField(value: unknown, field: string): boolean | undefined {
+  if (value === undefined) return undefined
+  if (typeof value !== "boolean") throw invalid(`"${field}" must be a boolean`)
+  return value
+}
+
+/** Validate and normalize `blocked_by` against the board (no self-reference, no missing/deleted tasks). */
+export function normalizeBlockedBy(state: TeamState, value: unknown, selfId?: string): string[] {
+  if (value === undefined) return []
+  if (!Array.isArray(value)) throw invalid('"blocked_by" must be an array of task ids')
+  if (value.length > MAX_BLOCKERS) throw invalid(`"blocked_by" is limited to ${MAX_BLOCKERS} entries`)
+  const blockers: string[] = []
+  const seen = new Set<string>()
+  for (const raw of value) {
+    if (typeof raw !== "string" || raw.trim() === "") throw invalid('"blocked_by" entries must be non-empty task ids')
+    const id = raw.trim()
+    if (id === selfId)
+      throw new TeamError("TEAM_TASK_DEPENDENCY_CYCLE", `task "${id}" cannot depend on itself`, { taskId: id })
+    if (seen.has(id)) continue
+    seen.add(id)
+    const target = state.tasks.find((task) => task.id === id)
+    if (target === undefined || target.status === "deleted") {
+      throw new TeamError("TEAM_TASK_NOT_FOUND", `blocked_by task "${id}" was not found`, { taskId: id })
+    }
+    blockers.push(id)
+  }
+  return blockers
+}
+
+/** Throw TEAM_TASK_DEPENDENCY_CYCLE when `candidate`'s blockers reach `candidate` again. */
+function assertNoCycle(state: TeamState, candidate: TeamTaskSnapshot): void {
+  const edges = new Map<string, readonly string[]>()
+  for (const task of state.tasks) {
+    edges.set(task.id, task.id === candidate.id ? candidate.blockedBy : task.blockedBy)
+  }
+  edges.set(candidate.id, candidate.blockedBy)
+  const stack = [...candidate.blockedBy]
+  const visited = new Set<string>()
+  while (stack.length > 0) {
+    const current = stack.pop() as string
+    if (current === candidate.id) {
+      throw new TeamError(
+        "TEAM_TASK_DEPENDENCY_CYCLE",
+        `task "${candidate.id}" would create a dependency cycle through "${current}"`,
+        { taskId: candidate.id },
+      )
+    }
+    if (visited.has(current)) continue
+    visited.add(current)
+    for (const next of edges.get(current) ?? []) stack.push(next)
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Derived views
+// ---------------------------------------------------------------------------
+
+/** A pending task whose blockers are all completed. */
+export function taskReady(state: TeamState, task: TeamTaskSnapshot): boolean {
+  if (task.status !== "pending") return false
+  return task.blockedBy.every((id) => state.tasks.find((candidate) => candidate.id === id)?.status === "completed")
+}
+
+/** `true` when an in_progress task's lease has elapsed at `now`. */
+export function isLeaseExpired(task: TeamTaskSnapshot, now: number): boolean {
+  return task.status === "in_progress" && task.leaseUntil !== undefined && task.leaseUntil <= now
+}
+
+/** Prefix overlap of two normalized workspace-relative scopes. */
+export function scopesOverlap(a: string, b: string): boolean {
+  return a === b || a.startsWith(`${b}/`) || b.startsWith(`${a}/`)
+}
+
+/** Advisory warning texts for scopes of `task` that overlap another in_progress task. */
+export function writeScopeWarnings(state: TeamState, task: TeamTaskSnapshot): string[] {
+  if (task.status !== "pending" && task.status !== "in_progress") return []
+  const warnings: string[] = []
+  for (const other of state.tasks) {
+    if (other.id === task.id || other.status !== "in_progress") continue
+    for (const mine of task.writeScopes) {
+      for (const theirs of other.writeScopes) {
+        if (scopesOverlap(mine, theirs)) {
+          warnings.push(`write scope "${mine}" overlaps in_progress task ${other.id} (${theirs})`)
+        }
+      }
+    }
+  }
+  return warnings
+}
+
+export function projectTaskView(state: TeamState, task: TeamTaskSnapshot, now: number): TeamTaskView {
+  return {
+    id: task.id,
+    revision: task.revision,
+    subject: task.subject,
+    description: task.description,
+    status: task.status,
+    ...(task.ownerId === undefined ? {} : { ownerId: task.ownerId }),
+    ...(task.ownerName === undefined ? {} : { ownerName: task.ownerName }),
+    ...(task.ownerId === undefined ? {} : { owner: task.ownerName ?? task.ownerId }),
+    blockedBy: task.blockedBy,
+    writeScopes: task.writeScopes,
+    evidenceRequired: task.evidenceRequired,
+    evidence: task.evidence,
+    ...(task.leaseUntil === undefined ? {} : { leaseUntil: task.leaseUntil }),
+    generation: task.generation,
+    createdAt: task.createdAt,
+    updatedAt: task.updatedAt,
+    ready: taskReady(state, task),
+    leaseExpired: isLeaseExpired(task, now),
+    writeScopeWarnings: writeScopeWarnings(state, task),
+  }
+}
+
+/** Unread (queued|accepted) messages addressed to `sessionID`, oldest first. */
+export function inboxFor(state: TeamState, sessionID: string, limit = 50): TeamMessageSnapshot[] {
+  return state.messages
+    .filter((message) => message.toId === sessionID && (message.state === "queued" || message.state === "accepted"))
+    .slice(0, limit)
+}
+
+/** Count of unread (queued|accepted) messages for one recipient. */
+export function pendingMessageCount(state: TeamState, toId: string): number {
+  let count = 0
+  for (const message of state.messages) {
+    if (message.toId === toId && (message.state === "queued" || message.state === "accepted")) count += 1
+  }
+  return count
+}
+
+// ---------------------------------------------------------------------------
+// Task commands
+// ---------------------------------------------------------------------------
+
+export interface CreateTaskInput {
+  readonly subject: unknown
+  readonly description: unknown
+  readonly blockedBy?: unknown
+  readonly writeScopes?: unknown
+  readonly evidenceRequired?: unknown
+}
+
+/** Plan one new pending unowned task (`task-<n>`, revision 1). */
+export function createTaskSnapshot(
+  state: TeamState,
+  input: CreateTaskInput,
+  now: number,
+  limits: TeamLimits,
+): TeamTaskSnapshot {
+  const active = state.tasks.filter((task) => task.status !== "deleted").length
+  if (active >= limits.maxTasks) {
+    throw new TeamError("TEAM_TASK_LIMIT", `Team task limit ${limits.maxTasks} reached`, { maxTasks: limits.maxTasks })
+  }
+  const id = `task-${state.nextTaskNumber}`
+  const snapshot: TeamTaskSnapshot = {
+    id,
+    revision: 1,
+    subject: requiredText(input.subject, "subject", MAX_SUBJECT),
+    description: requiredText(input.description, "description", MAX_DESCRIPTION),
+    status: "pending",
+    blockedBy: normalizeBlockedBy(state, input.blockedBy),
+    writeScopes: normalizeWriteScopes(input.writeScopes),
+    evidenceRequired: booleanField(input.evidenceRequired, "evidence_required") ?? limits.requireEvidence,
+    evidence: [],
+    generation: 0,
+    createdAt: now,
+    updatedAt: now,
+  }
+  assertNoCycle(state, snapshot)
+  return snapshot
+}
+
+export interface UpdateTaskInput {
+  readonly taskId: unknown
+  readonly expectedRevision: unknown
+  readonly action: unknown
+  readonly subject?: unknown
+  readonly description?: unknown
+  readonly blockedBy?: unknown
+  readonly writeScopes?: unknown
+  readonly evidenceRequired?: unknown
+  readonly evidence?: unknown
+  /** Resolved reassign target; `null` unassigns. Only consulted for `reassign`. */
+  readonly reassignTo?: { readonly id: string; readonly name: string } | null
+}
+
+type TaskPatch = { -readonly [K in keyof TeamTaskSnapshot]?: TeamTaskSnapshot[K] }
+
+/**
+ * Apply one compare-and-set task command and return the next snapshot.
+ * Checks run in a fixed order: task exists (not deleted) → revision → action
+ * authorization → state transition → field validation.
+ */
+export function applyTaskAction(
+  state: TeamState,
+  caller: TeamCaller,
+  input: UpdateTaskInput,
+  now: number,
+  limits: TeamLimits,
+  evidenceCheck?: (evidence: readonly string[]) => string | undefined,
+): TeamTaskSnapshot {
+  const taskId = requiredTaskId(input.taskId)
+  const expectedRevision = requiredRevision(input.expectedRevision)
+  const action = input.action
+  if (typeof action !== "string" || !(TEAM_TASK_ACTIONS as readonly string[]).includes(action)) {
+    throw invalid(`"action" must be one of: ${TEAM_TASK_ACTIONS.join(", ")}`)
+  }
+  const current = state.tasks.find((task) => task.id === taskId)
+  if (current === undefined) throw new TeamError("TEAM_TASK_NOT_FOUND", `team task "${taskId}" not found`, { taskId })
+  if (current.status === "deleted") {
+    throw new TeamError("TEAM_TASK_NOT_FOUND", `team task "${taskId}" was deleted`, { taskId })
+  }
+  if (current.revision !== expectedRevision) {
+    throw new TeamError(
+      "TEAM_TASK_STALE_REVISION",
+      `team task "${taskId}" is at revision ${current.revision}, not ${expectedRevision}; re-read it before retrying`,
+      { taskId, currentRevision: current.revision, expectedRevision },
+    )
+  }
+  const ownerOrLead = current.ownerId === caller.id || caller.isLead
+  const next = (patch: Partial<TeamTaskSnapshot>): TeamTaskSnapshot => ({
+    ...current,
+    ...patch,
+    revision: current.revision + 1,
+    updatedAt: now,
+  })
+  switch (action as TeamTaskAction) {
+    case "claim": {
+      if (current.status === "pending") {
+        const blockers = current.blockedBy.filter(
+          (id) => state.tasks.find((candidate) => candidate.id === id)?.status !== "completed",
+        )
+        if (blockers.length > 0) {
+          throw new TeamError("TEAM_TASK_BLOCKED", `team task "${taskId}" is blocked by unfinished dependencies`, {
+            taskId,
+            blockedBy: blockers,
+          })
+        }
+        return next({
+          status: "in_progress",
+          ownerId: caller.id,
+          ownerName: caller.name,
+          generation: current.generation + 1,
+          leaseUntil: now + limits.leaseMs,
+        })
+      }
+      if (current.status === "in_progress" && isLeaseExpired(current, now)) {
+        // Reclaim of an expired lease: compare-and-set on the revision already
+        // passed, so two reclaimers cannot both win.
+        return next({
+          ownerId: caller.id,
+          ownerName: caller.name,
+          generation: current.generation + 1,
+          leaseUntil: now + limits.leaseMs,
+        })
+      }
+      throw new TeamError(
+        "TEAM_TASK_BLOCKED",
+        current.status === "in_progress"
+          ? `team task "${taskId}" is already owned by ${current.ownerName ?? current.ownerId} and its lease has not expired`
+          : `team task "${taskId}" is ${current.status}, not claimable`,
+        {
+          taskId,
+          status: current.status,
+          ...(current.ownerId === undefined ? {} : { ownerId: current.ownerId }),
+          ...(current.leaseUntil === undefined ? {} : { leaseUntil: current.leaseUntil }),
+        },
+      )
+    }
+    case "renew": {
+      if (current.status !== "in_progress") {
+        throw new TeamError("TEAM_TASK_INVALID_STATE", `team task "${taskId}" is ${current.status}, not in_progress`, {
+          taskId,
+          status: current.status,
+        })
+      }
+      if (current.ownerId !== caller.id) {
+        throw new TeamError("TEAM_FORBIDDEN", `only the owner may renew the lease of task "${taskId}"`, { taskId })
+      }
+      return next({ leaseUntil: now + limits.leaseMs })
+    }
+    case "release": {
+      if (current.status !== "in_progress") {
+        throw new TeamError("TEAM_TASK_INVALID_STATE", `team task "${taskId}" is ${current.status}, not in_progress`, {
+          taskId,
+          status: current.status,
+        })
+      }
+      if (!ownerOrLead)
+        throw new TeamError("TEAM_FORBIDDEN", `only the owner or the lead may release task "${taskId}"`, { taskId })
+      return next({ status: "pending", ownerId: undefined, ownerName: undefined, leaseUntil: undefined, evidence: [] })
+    }
+    case "complete": {
+      if (current.status !== "in_progress") {
+        throw new TeamError("TEAM_TASK_INVALID_STATE", `team task "${taskId}" is ${current.status}, not in_progress`, {
+          taskId,
+          status: current.status,
+        })
+      }
+      if (!ownerOrLead)
+        throw new TeamError("TEAM_FORBIDDEN", `only the owner or the lead may complete task "${taskId}"`, { taskId })
+      const added = normalizeEvidence(input.evidence)
+      const merged: string[] = []
+      for (const ref of [...current.evidence, ...added]) if (!merged.includes(ref)) merged.push(ref)
+      if ((current.evidenceRequired || limits.requireEvidence) && merged.length === 0) {
+        throw new TeamError(
+          "TEAM_EVIDENCE_REQUIRED",
+          `task "${taskId}" requires evidence before it can be completed (pass evidence: ["snapshot:<sha256>" | "report:<schema>/v1" | "test:<name>" | "diff:<ref>"])`,
+          { taskId },
+        )
+      }
+      if (evidenceCheck !== undefined && merged.length > 0 && (current.evidenceRequired || limits.requireEvidence)) {
+        const refused = evidenceCheck(merged)
+        if (refused !== undefined) throw new TeamError("TEAM_EVIDENCE_REQUIRED", refused, { taskId, evidence: merged })
+      }
+      return next({ status: "completed", evidence: merged, leaseUntil: undefined })
+    }
+    case "reopen": {
+      if (current.status !== "completed") {
+        throw new TeamError(
+          "TEAM_TASK_INVALID_STATE",
+          `team task "${taskId}" is ${current.status}, only a completed task can be reopened`,
+          {
+            taskId,
+            status: current.status,
+          },
+        )
+      }
+      if (!ownerOrLead)
+        throw new TeamError("TEAM_FORBIDDEN", `only the owner or the lead may reopen task "${taskId}"`, { taskId })
+      return next({ status: "pending", ownerId: undefined, ownerName: undefined, leaseUntil: undefined, evidence: [] })
+    }
+    case "edit": {
+      if (current.status === "completed") {
+        throw new TeamError("TEAM_TASK_INVALID_STATE", `team task "${taskId}" is completed; reopen it before editing`, {
+          taskId,
+          status: current.status,
+        })
+      }
+      if (!ownerOrLead)
+        throw new TeamError("TEAM_FORBIDDEN", `only the owner or the lead may edit task "${taskId}"`, { taskId })
+      const patch: TaskPatch = {}
+      if (input.subject !== undefined) patch.subject = requiredText(input.subject, "subject", MAX_SUBJECT)
+      if (input.description !== undefined)
+        patch.description = requiredText(input.description, "description", MAX_DESCRIPTION)
+      if (input.writeScopes !== undefined) patch.writeScopes = normalizeWriteScopes(input.writeScopes)
+      const evidenceRequired = booleanField(input.evidenceRequired, "evidence_required")
+      if (evidenceRequired !== undefined) patch.evidenceRequired = evidenceRequired
+      if (input.blockedBy !== undefined) {
+        const blockedBy = normalizeBlockedBy(state, input.blockedBy, current.id)
+        const candidate: TeamTaskSnapshot = { ...current, ...patch, blockedBy }
+        assertNoCycle(state, candidate)
+        patch.blockedBy = blockedBy
+      }
+      return next(patch)
+    }
+    case "set_dependencies": {
+      if (current.status === "completed") {
+        throw new TeamError(
+          "TEAM_TASK_INVALID_STATE",
+          `team task "${taskId}" is completed; reopen it before editing dependencies`,
+          {
+            taskId,
+            status: current.status,
+          },
+        )
+      }
+      if (!ownerOrLead) {
+        throw new TeamError("TEAM_FORBIDDEN", `only the owner or the lead may set dependencies of task "${taskId}"`, {
+          taskId,
+        })
+      }
+      const blockedBy = normalizeBlockedBy(state, input.blockedBy ?? [], current.id)
+      assertNoCycle(state, { ...current, blockedBy })
+      return next({ blockedBy })
+    }
+    case "reassign": {
+      if (!caller.isLead)
+        throw new TeamError("TEAM_FORBIDDEN", `only the team lead may reassign task "${taskId}"`, { taskId })
+      if (current.status === "completed") {
+        throw new TeamError(
+          "TEAM_TASK_INVALID_STATE",
+          `team task "${taskId}" is completed; reopen it before reassigning`,
+          {
+            taskId,
+            status: current.status,
+          },
+        )
+      }
+      const target = input.reassignTo ?? null
+      if (target === null) {
+        return next({ status: "pending", ownerId: undefined, ownerName: undefined, leaseUntil: undefined })
+      }
+      return next({
+        status: "in_progress",
+        ownerId: target.id,
+        ownerName: target.name,
+        generation: current.generation + 1,
+        leaseUntil: now + limits.leaseMs,
+      })
+    }
+    case "delete": {
+      if (!ownerOrLead)
+        throw new TeamError("TEAM_FORBIDDEN", `only the owner or the lead may delete task "${taskId}"`, { taskId })
+      return next({ status: "deleted", leaseUntil: undefined })
+    }
+  }
+  throw invalid(`unsupported action ${JSON.stringify(action)}`)
+}
+
+/** Task event for one next snapshot. */
+export function taskEvent(task: TeamTaskSnapshot): TeamEvent {
+  return { kind: "task", task }
+}
+
+// ---------------------------------------------------------------------------
+// Inbox commands
+// ---------------------------------------------------------------------------
+
+export interface PlanMessageInput {
+  readonly from: TeamCaller
+  readonly to: { readonly id: string; readonly name: string }
+  readonly text: unknown
+  readonly requestId: unknown
+}
+
+export interface PlannedMessage {
+  /** Existing message when `request_id` repeats an identical send. */
+  readonly existing?: TeamMessageSnapshot
+  /** New queued snapshot to append when `existing` is absent. */
+  readonly snapshot?: TeamMessageSnapshot
+}
+
+/** Plan one direct message: validate, deduplicate by `request_id`, enforce the pending cap. */
+export function planMessage(
+  state: TeamState,
+  input: PlanMessageInput,
+  now: number,
+  limits: TeamLimits,
+): PlannedMessage {
+  const text = requiredText(input.text, "text", Number.MAX_SAFE_INTEGER)
+  const bytes = new TextEncoder().encode(text).length
+  if (bytes > limits.maxMessageBytes) {
+    throw invalid(`"text" exceeds the ${limits.maxMessageBytes}-byte message limit (got ${bytes})`)
+  }
+  let requestId: string | undefined
+  if (input.requestId !== undefined && input.requestId !== null) {
+    if (typeof input.requestId !== "string" || !REQUEST_ID_PATTERN.test(input.requestId)) {
+      throw invalid('"request_id" must match [a-zA-Z0-9._:-]{1,128}')
+    }
+    requestId = input.requestId
+    const prior = state.messages.find(
+      (message) => message.requestId === requestId && message.fromId === input.from.id && message.toId === input.to.id,
+    )
+    if (prior !== undefined) {
+      if (prior.text !== text) {
+        throw new TeamError("TEAM_REQUEST_CONFLICT", `request_id "${requestId}" was already used with different text`, {
+          requestId,
+          messageId: prior.id,
+        })
+      }
+      return { existing: prior }
+    }
+  }
+  const pending = pendingMessageCount(state, input.to.id)
+  if (pending >= limits.maxPendingMessagesPerMember) {
+    throw new TeamError(
+      "TEAM_MESSAGE_LIMIT",
+      `inbox of ${input.to.name} already holds ${pending} unread messages (limit ${limits.maxPendingMessagesPerMember})`,
+      { to: input.to.id, pending, limit: limits.maxPendingMessagesPerMember },
+    )
+  }
+  const snapshot: TeamMessageSnapshot = {
+    id: `msg-${state.nextMessageNumber}`,
+    revision: 1,
+    fromId: input.from.id,
+    fromName: input.from.name,
+    toId: input.to.id,
+    toName: input.to.name,
+    text,
+    ...(requestId === undefined ? {} : { requestId }),
+    state: "queued",
+    createdAt: now,
+    updatedAt: now,
+  }
+  return { snapshot }
+}
+
+/** Next snapshot of one message after a state transition. */
+export function transitionMessage(
+  current: TeamMessageSnapshot,
+  state: TeamMessageState,
+  now: number,
+  error?: string,
+): TeamMessageSnapshot {
+  if (current.state === state) return current
+  return {
+    ...current,
+    revision: current.revision + 1,
+    state,
+    ...(error === undefined ? {} : { error }),
+    updatedAt: now,
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Ledger document decoding (used by the ledger before rebuilding state)
+// ---------------------------------------------------------------------------
+
+function isFiniteNumber(value: unknown): value is number {
+  return typeof value === "number" && Number.isFinite(value)
+}
+
+function isStringArray(value: unknown): value is string[] {
+  return Array.isArray(value) && value.every((entry) => typeof entry === "string")
+}
+
+function decodeTask(value: unknown): TeamTaskSnapshot | undefined {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) return undefined
+  const record = value as Record<string, unknown>
+  if (typeof record.id !== "string" || taskNumber(record.id) === undefined) return undefined
+  if (!isFiniteNumber(record.revision) || record.revision < 1) return undefined
+  if (typeof record.subject !== "string" || typeof record.description !== "string") return undefined
+  if (typeof record.status !== "string" || !(TEAM_TASK_STATUSES as readonly string[]).includes(record.status))
+    return undefined
+  if (!isStringArray(record.blockedBy) || !isStringArray(record.writeScopes) || !isStringArray(record.evidence))
+    return undefined
+  if (typeof record.evidenceRequired !== "boolean") return undefined
+  if (!isFiniteNumber(record.generation) || !isFiniteNumber(record.createdAt) || !isFiniteNumber(record.updatedAt))
+    return undefined
+  if (record.ownerId !== undefined && typeof record.ownerId !== "string") return undefined
+  if (record.ownerName !== undefined && typeof record.ownerName !== "string") return undefined
+  if (record.leaseUntil !== undefined && !isFiniteNumber(record.leaseUntil)) return undefined
+  return {
+    id: record.id,
+    revision: record.revision,
+    subject: record.subject,
+    description: record.description,
+    status: record.status as TeamTaskStatus,
+    ...(record.ownerId === undefined ? {} : { ownerId: record.ownerId }),
+    ...(record.ownerName === undefined ? {} : { ownerName: record.ownerName }),
+    blockedBy: record.blockedBy,
+    writeScopes: record.writeScopes,
+    evidenceRequired: record.evidenceRequired,
+    evidence: record.evidence,
+    ...(record.leaseUntil === undefined ? {} : { leaseUntil: record.leaseUntil }),
+    generation: record.generation,
+    createdAt: record.createdAt,
+    updatedAt: record.updatedAt,
+  }
+}
+
+function decodeMessage(value: unknown): TeamMessageSnapshot | undefined {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) return undefined
+  const record = value as Record<string, unknown>
+  if (typeof record.id !== "string" || messageNumber(record.id) === undefined) return undefined
+  if (!isFiniteNumber(record.revision) || record.revision < 1) return undefined
+  if (typeof record.fromId !== "string" || typeof record.fromName !== "string") return undefined
+  if (typeof record.toId !== "string" || typeof record.toName !== "string") return undefined
+  if (typeof record.text !== "string") return undefined
+  if (typeof record.state !== "string" || !["queued", "accepted", "failed", "read"].includes(record.state))
+    return undefined
+  if (!isFiniteNumber(record.createdAt) || !isFiniteNumber(record.updatedAt)) return undefined
+  if (record.requestId !== undefined && typeof record.requestId !== "string") return undefined
+  if (record.error !== undefined && typeof record.error !== "string") return undefined
+  return {
+    id: record.id,
+    revision: record.revision,
+    fromId: record.fromId,
+    fromName: record.fromName,
+    toId: record.toId,
+    toName: record.toName,
+    text: record.text,
+    ...(record.requestId === undefined ? {} : { requestId: record.requestId }),
+    state: record.state as TeamMessageState,
+    ...(record.error === undefined ? {} : { error: record.error }),
+    createdAt: record.createdAt,
+    updatedAt: record.updatedAt,
+  }
+}
+
+function decodeState(value: unknown, rootId: string): TeamState | undefined {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) return undefined
+  const record = value as Record<string, unknown>
+  if (typeof record.enabled !== "boolean" && record.enabled !== undefined) return undefined
+  if (!isFiniteNumber(record.nextTaskNumber) || record.nextTaskNumber < 1) return undefined
+  if (!isFiniteNumber(record.nextMessageNumber) || record.nextMessageNumber < 1) return undefined
+  if (!Array.isArray(record.tasks) || !Array.isArray(record.messages)) return undefined
+  const tasks: TeamTaskSnapshot[] = []
+  for (const raw of record.tasks) {
+    const task = decodeTask(raw)
+    if (task === undefined) return undefined
+    tasks.push(task)
+  }
+  const messages: TeamMessageSnapshot[] = []
+  for (const raw of record.messages) {
+    const message = decodeMessage(raw)
+    if (message === undefined) return undefined
+    messages.push(message)
+  }
+  return {
+    rootId,
+    enabled: record.enabled as boolean | undefined,
+    nextTaskNumber: record.nextTaskNumber,
+    nextMessageNumber: record.nextMessageNumber,
+    tasks,
+    messages,
+  }
+}
+
+function decodeEvent(value: unknown): TeamEvent | undefined {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) return undefined
+  const record = value as Record<string, unknown>
+  if (record.kind === "mode")
+    return typeof record.enabled === "boolean" ? { kind: "mode", enabled: record.enabled } : undefined
+  if (record.kind === "task") {
+    const task = decodeTask(record.task)
+    return task === undefined ? undefined : { kind: "task", task }
+  }
+  if (record.kind === "message") {
+    const message = decodeMessage(record.message)
+    return message === undefined ? undefined : { kind: "message", message }
+  }
+  return undefined
+}
+
+/**
+ * Decode a stored ledger document. Returns `undefined` for anything that is
+ * not a structurally valid v1 document for `rootId`; the caller maps that to
+ * `TEAM_STATE_CORRUPT` instead of guessing.
+ */
+export function decodeLogDocument(value: unknown, rootId: string): TeamLogDocument | undefined {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) return undefined
+  const record = value as Record<string, unknown>
+  if (record.v !== TEAM_LEDGER_VERSION) return undefined
+  if (record.rootId !== rootId) return undefined
+  if (!isFiniteNumber(record.seq) || record.seq < 0) return undefined
+  if (record.writerId !== null && typeof record.writerId !== "string") return undefined
+  if (!isFiniteNumber(record.writerSeenAt)) return undefined
+  if (!isFiniteNumber(record.epoch) || record.epoch < 0) return undefined
+  if (!Array.isArray(record.events)) return undefined
+  let checkpoint: TeamCheckpoint | undefined
+  if (record.checkpoint !== undefined) {
+    if (typeof record.checkpoint !== "object" || record.checkpoint === null || Array.isArray(record.checkpoint))
+      return undefined
+    const raw = record.checkpoint as Record<string, unknown>
+    if (!isFiniteNumber(raw.seq) || raw.seq < 0) return undefined
+    const state = decodeState(raw.state, rootId)
+    if (state === undefined) return undefined
+    checkpoint = { seq: raw.seq, state }
+  }
+  const events: TeamLogEvent[] = []
+  let lastSeq = checkpoint?.seq ?? 0
+  for (const raw of record.events) {
+    if (typeof raw !== "object" || raw === null || Array.isArray(raw)) return undefined
+    const entry = raw as Record<string, unknown>
+    if (!isFiniteNumber(entry.seq) || entry.seq <= lastSeq) return undefined
+    if (!isFiniteNumber(entry.at)) return undefined
+    const event = decodeEvent(entry.event)
+    if (event === undefined) return undefined
+    lastSeq = entry.seq
+    events.push({ seq: entry.seq, at: entry.at, event })
+  }
+  if (lastSeq !== record.seq) return undefined
+  return {
+    v: TEAM_LEDGER_VERSION,
+    rootId,
+    seq: record.seq,
+    writerId: record.writerId as string | null,
+    writerSeenAt: record.writerSeenAt,
+    epoch: record.epoch,
+    ...(checkpoint === undefined ? {} : { checkpoint }),
+    events,
+  }
+}

@@ -25,6 +25,7 @@ export interface PluginOptions {
   readonly costGuard?: unknown
   readonly sessionJournal?: unknown
   readonly protocolGuard?: unknown
+  readonly team?: unknown
 }
 
 /** Runtime list of the keys in `PluginOptions`, in documentation order. */
@@ -40,6 +41,7 @@ export const KNOWN_PLUGIN_OPTIONS = [
   "costGuard",
   "sessionJournal",
   "protocolGuard",
+  "team",
 ] as const satisfies readonly (keyof PluginOptions)[]
 
 const KNOWN: ReadonlySet<string> = new Set(KNOWN_PLUGIN_OPTIONS)

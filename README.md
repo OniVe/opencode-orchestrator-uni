@@ -141,6 +141,17 @@ Five core read-only tools in the `orch_uni` namespace
 compatibility alias `orch_uni_validate_report` for older prompts. Schemas and
 limits are in the [Reference](#reference).
 
+In `team` and `full` modes the same namespace carries nine Team tools:
+`tools.orch_uni.team_mode`, `team_task_create`, `team_task_list`,
+`team_task_get`, `team_task_update`, `send_message`, `list_agents`,
+`wait_agent`, `interrupt_agent`. Team mode is opt-in per root session
+(`team_mode({ enabled: true })`); the state is an append-only ledger per root
+in plugin storage, tasks are whole compare-and-set revisions with a
+dependency DAG, leases and an evidence gate (`snapshot:<sha256>`,
+`report:<schema>/v1`, `test:<name>`, `diff:<ref>`, enabled by default in
+`full`), and peer messages are idempotent by `request_id`. Team tools add no
+system-prompt text.
+
 ### Commands
 
 | Command      | What it does                                                                                                                                                     |
@@ -230,15 +241,17 @@ The default (`"light"`) entry looks like this:
 }
 ```
 
-- `mode` — `"light"` (default) or `"full"`. `"light"` is the process/hygiene
+- `mode` — `"light"` (default), `"team"` or `"full"`. `"light"` is the process/hygiene
   layer for a normal host agent: it keeps
   `sessionGuard`/compaction handoff/`toolOutputGuard`/`costGuard`/
   `sessionJournal`, the `orch_uni` tools, `/agents-md` `/spec` `/handoff` and
   the `audit-kit` reference, and skips kit agents, the write guard, the
-  protocol guard and `model`/`agents`/`costPolicy` overrides. `"full"` is
-  explicit opt-in for the multi-agent audit loop: it registers the kit agents
-  (`orchestrator`, the audit subagents, `fix-runner`), the write guard and the
-  protocol guard.
+  protocol guard, the team layer and `model`/`agents`/`costPolicy` overrides.
+  `"team"` adds the Team core on top of the light layer (the nine Team tools,
+  the per-root ledger, lease and inbox subscriptions) and nothing of the audit
+  kit. `"full"` is explicit opt-in for the multi-agent audit loop: Team core
+  plus the kit agents (`orchestrator`, the audit subagents, `fix-runner`), the
+  write guard, the protocol guard and the evidence gate on task completion.
 - `locale` — `"en"` or `"ru"`; full tags such as `"ru-RU"` are accepted.
 - `model` / `agents` — default and per-agent models in
   `"provider/model[#variant]"` or `{ providerID, model, variant }` form.
@@ -280,7 +293,17 @@ The default (`"light"`) entry looks like this:
 - `protocolGuard` — the source-write loop metric and the root artifact gate:
   warns on the next context when edits ran outside a full
   `empiric`+`invariant` → `fix-runner` cycle, or when a slice ended with no
-  handoff/state artifact and no report.
+  handoff/state artifact and no report. After a reload the loop metric is read
+  back from the protocol journal log.
+- `team` — Team core tuning (team/full modes): `defaultEnabled` (default
+  `false`; Team mode is opt-in per root via `team_mode`), `maxTasks` (default
+  256 non-deleted tasks), `leaseMs` (default 120000; a step event renews an
+  expiring lease, an expired lease can be reclaimed on CAS), `maxMessageBytes`
+  (65536), `maxPendingMessagesPerMember` (64), `maxMessagesKept` (500),
+  `waitDefaultMs` (10000), `waitMaxMs` (60000), `requireEvidence` (default
+  `true` in `full`, `false` in `team`), `writerTtlMs` (30000; one live writer
+  per root, a second instance answers `TEAM_FENCED` until the claim is stale)
+  and `maxLogEvents` (2000; above it the ledger folds into a checkpoint).
 
 Invalid values are ignored with an `[orchestrator.uni] …` warning. Full option
 reference:
@@ -350,7 +373,7 @@ npm run eval -- --cases merge-intervals --gate --allow-stale-provenance --baseli
 npm run eval -- --cases merge-intervals --model empiric=deepseek/deepseek-v4-pro --model invariant=deepseek/deepseek-v4-pro --gate --allow-stale-provenance --baseline eval/baselines/merge-v4pro-2026-12-10.json
 ```
 
-- `npm test` scans only `./test/` and runs **1030 tests in 33 files** — 1028 pass
+- `npm test` scans only `./test/` and runs **1086 tests in 38 files** — 1084 pass
   and 2 skip. A bare `bun test` from the root is red by design: it also picks up
   intentionally failing fixtures under `eval/cases/` and drafts under `lab/`;
   use `npm test`.

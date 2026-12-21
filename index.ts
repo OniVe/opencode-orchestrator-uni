@@ -47,10 +47,13 @@
  * Modes: `options.mode: "light"` (default) registers only the process/hygiene
  * layer — the `audit-kit` reference, the read-only tools, the slash commands,
  * the event journal and the session-budget hooks — plus the locale; kit agent
- * definitions, the write guard and the protocol guard are skipped and
- * `options.model`/`options.agents`/`options.costPolicy` are ignored. Full mode
- * (`options.mode: "full"`) is explicit opt-in for the kit agents, configured
- * models, write guard and protocol guard.
+ * definitions, the team layer, the write guard and the protocol guard are
+ * skipped and `options.model`/`options.agents`/`options.costPolicy` are
+ * ignored. `"team"` adds the Team core on top of the light layer: the durable
+ * shared task board and peer inbox tools in the `orch_uni` namespace, off by
+ * default per root (`team_mode`). `"full"` is the audit profile: Team core plus
+ * the kit agents, configured models, write guard, protocol guard and the
+ * evidence gate on task completion.
  *
  * The only runtime dependency is `gray-matter` (frontmatter parsing). OpenCode
  * installs package plugin dependencies automatically.
@@ -66,6 +69,9 @@ import { DEFAULT_LOCALE, type Locale, SUPPORTED_LOCALES } from "./lib/locale"
 import { warnUnknownPluginOptions } from "./lib/plugin-options"
 import { createProtocolGuard, readProtocolGuardOptions } from "./lib/protocol-guard"
 import { createSessionBudget, readSessionBudgetOptions, safeJson } from "./lib/session-budget"
+import { readTeamOptions } from "./lib/team/options"
+import { createTeamService, type TeamService } from "./lib/team/service"
+import { teamToolDefinitions } from "./lib/team/tools"
 import { registerAuditTools, SessionIndex } from "./lib/tools"
 import { asRecord } from "./lib/util"
 import { createWriteGuard } from "./lib/write-guard"
@@ -449,8 +455,8 @@ async function loadKitAgents(locale: Locale): Promise<KitAgent[]> {
   return agents
 }
 
-/** Plugin operating mode: `light` keeps process hygiene only; `full` registers the audit kit. */
-export type PluginMode = "full" | "light"
+/** Plugin operating mode: `light` keeps process hygiene; `team` adds the Team core; `full` adds the audit kit. */
+export type PluginMode = "full" | "light" | "team"
 
 /** Default mode: process/hygiene layer only; `"full"` is explicit opt-in for the audit loop. */
 export const DEFAULT_PLUGIN_MODE: PluginMode = "light"
@@ -464,9 +470,9 @@ export function readModeOptions(options: unknown): PluginMode {
   if (raw === undefined) return DEFAULT_PLUGIN_MODE
   if (typeof raw === "string") {
     const normalized = raw.trim().toLowerCase()
-    if (normalized === "full" || normalized === "light") return normalized
+    if (normalized === "full" || normalized === "light" || normalized === "team") return normalized
   }
-  warn(`options.mode: expected "full"|"light", got ${safeJson(raw)}, using "${DEFAULT_PLUGIN_MODE}"`)
+  warn(`options.mode: expected "full"|"team"|"light", got ${safeJson(raw)}, using "${DEFAULT_PLUGIN_MODE}"`)
   return DEFAULT_PLUGIN_MODE
 }
 
@@ -600,7 +606,7 @@ async function createInstance(ctx: Plugin.Context): Promise<Plugin.Cleanup> {
     locale = readLocaleOptions(ctx.options) ?? pickLocale(localeCandidates())
     const root = asRecord(ctx.options)
     if (root?.model !== undefined || root?.agents !== undefined) {
-      warn(`options.mode: "light" — kit agents are not registered; options.model/options.agents are ignored`)
+      warn(`options.mode: "${mode}" — kit agents are not registered; options.model/options.agents are ignored`)
     }
   }
   // `agent.transform`/`reference.transform` stay registered for the lifetime of
@@ -690,7 +696,7 @@ async function createInstance(ctx: Plugin.Context): Promise<Plugin.Cleanup> {
   // In light mode it stays disabled: no context hook, no event subscription,
   // and `session_stats.protocol` reports null.
   const protocolGuardConfig =
-    mode === "light"
+    mode !== "full"
       ? { ...readProtocolGuardOptions(ctx.options, warn), enabled: false }
       : readProtocolGuardOptions(ctx.options, warn)
   const protocolGuard = await createProtocolGuard(ctx, protocolGuardConfig, locale, warn, {
@@ -703,7 +709,7 @@ async function createInstance(ctx: Plugin.Context): Promise<Plugin.Cleanup> {
   // protocol guard's source-write counter for every agent. Light mode registers
   // no permission hook at all and uses a no-op guard.
   const writeGuard =
-    mode === "light"
+    mode !== "full"
       ? { available: false, cleanup: async () => {} }
       : await createWriteGuard(ctx, {
           locationDirectory: String(ctx.location.directory),
@@ -717,6 +723,18 @@ async function createInstance(ctx: Plugin.Context): Promise<Plugin.Cleanup> {
   // bounded by the index timeout and starts empty on a dead storage.
   const sessionIndex = new SessionIndex(ctx.storage)
   await sessionIndex.ensureLoaded()
+  // Team core (team/full modes): durable shared task board and peer inbox.
+  // Team mode itself is opt-in per root session (`team_mode`); the service
+  // answers TEAM_DISABLED until the lead enables it. Light mode registers no
+  // team tools or subscriptions.
+  const teamService: TeamService | undefined =
+    mode === "light"
+      ? undefined
+      : await createTeamService(ctx, {
+          sessionIndex,
+          config: readTeamOptions(ctx.options, warn, mode === "full"),
+          warn,
+        })
   const sessionBudget = await createSessionBudget(ctx, readSessionBudgetOptions(ctx.options, warn), locale, warn, {
     journal,
     costPolicy: mode === "light" ? undefined : costPolicy,
@@ -724,7 +742,14 @@ async function createInstance(ctx: Plugin.Context): Promise<Plugin.Cleanup> {
   })
   let toolsCleanup: Plugin.Cleanup
   try {
-    toolsCleanup = await registerAuditTools(ctx, { sessionBudget, journal, protocolGuard, warn, sessionIndex })
+    toolsCleanup = await registerAuditTools(ctx, {
+      sessionBudget,
+      journal,
+      protocolGuard,
+      warn,
+      sessionIndex,
+      ...(teamService === undefined ? {} : { teamTools: teamToolDefinitions(teamService) }),
+    })
   } catch (error) {
     try {
       // `registerAuditTools` owns the index only after a successful
@@ -734,6 +759,7 @@ async function createInstance(ctx: Plugin.Context): Promise<Plugin.Cleanup> {
     } finally {
       try {
         await sessionBudget.cleanup()
+        await teamService?.cleanup()
         await writeGuard.cleanup()
         await protocolGuard.cleanup()
       } finally {
@@ -753,12 +779,16 @@ async function createInstance(ctx: Plugin.Context): Promise<Plugin.Cleanup> {
         await sessionBudget.cleanup()
       } finally {
         try {
-          await writeGuard.cleanup()
+          await teamService?.cleanup()
         } finally {
           try {
-            await protocolGuard.cleanup()
+            await writeGuard.cleanup()
           } finally {
-            await disposeTransforms()
+            try {
+              await protocolGuard.cleanup()
+            } finally {
+              await disposeTransforms()
+            }
           }
         }
       }
@@ -776,18 +806,22 @@ async function createInstance(ctx: Plugin.Context): Promise<Plugin.Cleanup> {
         await toolsCleanup()
       } finally {
         try {
-          await sessionBudget.cleanup()
+          await teamService?.cleanup()
         } finally {
           try {
-            await writeGuard.cleanup()
+            await sessionBudget.cleanup()
           } finally {
             try {
-              await protocolGuard.cleanup()
+              await writeGuard.cleanup()
             } finally {
               try {
-                await disposeTransforms()
+                await protocolGuard.cleanup()
               } finally {
-                await journal.flush()
+                try {
+                  await disposeTransforms()
+                } finally {
+                  await journal.flush()
+                }
               }
             }
           }

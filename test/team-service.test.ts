@@ -1,0 +1,605 @@
+/**
+ * Team service over a mock host: durable ledger, writer fencing, rebuild after
+ * reload, mode gating, tree identity, task board tools, lease heartbeats,
+ * liveness-checked terminal release, peer inbox and ancestor-only interrupt.
+ */
+import { describe, expect, test } from "bun:test"
+import type { Plugin } from "@opencode/plugin"
+import type { TeamConfig } from "../lib/team/options"
+import { createTeamService, type TeamService } from "../lib/team/service"
+import { TEAM_LEDGER_KEY_PREFIX, TeamError, type TeamTaskView } from "../lib/team/types"
+import { SESSION_INDEX_KEY, SessionIndex } from "../lib/tools"
+import { memoryStorage } from "./support/harness"
+
+interface SessionInfo {
+  readonly id: string
+  readonly parentID?: string
+  readonly agent?: string
+  readonly outcome?: string
+}
+
+interface HostOptions {
+  readonly storage?: Map<string, unknown>
+  readonly sessions?: Record<string, SessionInfo>
+  readonly index?: Record<string, string>
+  readonly config?: Partial<TeamConfig>
+  readonly writerId?: string
+  readonly now?: () => number
+  readonly timeoutMs?: number
+  readonly failSynthetic?: boolean
+  readonly failSet?: boolean
+  readonly hangGet?: boolean
+}
+
+async function host(options: HostOptions = {}) {
+  const storage = options.storage ?? new Map<string, unknown>()
+  if (options.index !== undefined && !storage.has(SESSION_INDEX_KEY)) {
+    storage.set(SESSION_INDEX_KEY, { version: 1, children: { ...options.index } })
+  }
+  const sessions = new Map<string, SessionInfo>(Object.entries(options.sessions ?? {}))
+  const synthetic: unknown[] = []
+  const interrupted: string[] = []
+  let failSet = options.failSet === true
+  const store = memoryStorage(storage)
+  const wrappedStorage = {
+    ...store,
+    get: async (key: string) => {
+      if (options.hangGet === true) return await new Promise<unknown>(() => {})
+      return await store.get(key)
+    },
+    set: async (key: string, value: unknown) => {
+      if (failSet) throw new Error("storage write failed")
+      await store.set(key, value as Parameters<typeof store.set>[1])
+    },
+  }
+  const ctx = {
+    location: { directory: process.cwd() },
+    options: {},
+    storage: wrappedStorage,
+    session: {
+      get: async (input: { sessionID: string }) => {
+        const info = sessions.get(input.sessionID)
+        if (info === undefined)
+          throw Object.assign(new Error(`session ${input.sessionID} not found`), { _tag: "Session.NotFoundError" })
+        return info
+      },
+      synthetic: async (input: unknown) => {
+        if (options.failSynthetic === true) throw new Error("delivery down")
+        synthetic.push(input)
+        return { id: "inbox_msg" }
+      },
+      interrupt: async (input: { sessionID: string }) => {
+        interrupted.push(input.sessionID)
+        return {}
+      },
+    },
+  }
+  const index = new SessionIndex(memoryStorage(storage))
+  await index.ensureLoaded()
+  const service: TeamService = await createTeamService(ctx as unknown as Plugin.Context, {
+    sessionIndex: index,
+    storage: wrappedStorage as unknown as Plugin.Context["storage"],
+    events: false,
+    ...(options.config === undefined ? {} : { config: options.config }),
+    ...(options.writerId === undefined ? {} : { writerId: options.writerId }),
+    ...(options.now === undefined ? {} : { now: options.now }),
+    ...(options.timeoutMs === undefined ? {} : { timeoutMs: options.timeoutMs }),
+  })
+  return {
+    service,
+    storage,
+    sessions,
+    synthetic,
+    interrupted,
+    index,
+    ctx,
+    setFailWrite: (value: boolean) => {
+      failSet = value
+    },
+  }
+}
+
+const TREE: Record<string, SessionInfo> = {
+  ses_root: { id: "ses_root", agent: "build" },
+  ses_a: { id: "ses_a", parentID: "ses_root", agent: "empiric" },
+  ses_b: { id: "ses_b", parentID: "ses_root", agent: "invariant" },
+  ses_c: { id: "ses_c", parentID: "ses_a", agent: "empiric" },
+  // Not present in the session index: only session.get knows its parent.
+  ses_x: { id: "ses_x", parentID: "ses_root", agent: "build" },
+  ses_other: { id: "ses_other", agent: "build" },
+  ses_orphan: { id: "ses_orphan", parentID: "ses_root", agent: "general" },
+}
+const INDEX: Record<string, string> = { ses_a: "ses_root", ses_b: "ses_root", ses_c: "ses_a" }
+
+async function errorOf(promise: Promise<unknown>): Promise<TeamError | undefined> {
+  try {
+    await promise
+    return undefined
+  } catch (error) {
+    return error instanceof TeamError ? error : new TeamError("TEAM_INTERNAL", String(error))
+  }
+}
+
+describe("team service: modes and identity", () => {
+  test("team mode is off by default, lead-only to toggle, and tools answer TEAM_DISABLED until enabled", async () => {
+    const { service } = await host({ sessions: TREE, index: INDEX })
+    expect(await service.mode("ses_root", {})).toMatchObject({ root: "ses_root", enabled: false, selection: null })
+    const disabled = await errorOf(service.createTask("ses_root", { subject: "s", description: "d" }))
+    expect(disabled?.code).toBe("TEAM_DISABLED")
+    const forbidden = await errorOf(service.mode("ses_a", { enabled: true }))
+    expect(forbidden?.code).toBe("TEAM_FORBIDDEN")
+    expect(await service.mode("ses_root", { enabled: true })).toMatchObject({ enabled: true, selection: true })
+    // Descendants follow the live root's selection.
+    expect(await service.mode("ses_a", {})).toMatchObject({ root: "ses_root", enabled: true })
+    const task = await service.createTask("ses_a", { subject: "s", description: "d" })
+    expect(task.id).toBe("task-1")
+    expect(await service.mode("ses_root", { enabled: false })).toMatchObject({ enabled: false })
+    expect((await errorOf(service.listTasks("ses_root", {})))?.code).toBe("TEAM_DISABLED")
+  })
+
+  test("defaultEnabled turns Team mode on for roots without a saved selection", async () => {
+    const { service } = await host({ sessions: TREE, index: INDEX, config: { defaultEnabled: true } })
+    expect(await service.mode("ses_root", {})).toMatchObject({ enabled: true, selection: null, defaultEnabled: true })
+    expect((await service.createTask("ses_root", { subject: "s", description: "d" })).id).toBe("task-1")
+  })
+
+  test("team identity is the session tree: index chain, bounded session.get fallback, and member names", async () => {
+    const { service, storage } = await host({ sessions: TREE, index: INDEX, config: { defaultEnabled: true } })
+    // ses_x is not in the index; its parentID comes from session.get → root is ses_root.
+    const task = await service.createTask("ses_x", { subject: "from fallback", description: "d" })
+    expect(task.id).toBe("task-1")
+    const keys = [...storage.keys()].filter((key) => key.startsWith(TEAM_LEDGER_KEY_PREFIX))
+    expect(keys).toEqual([`${TEAM_LEDGER_KEY_PREFIX}ses_root`])
+    const agents = await service.listAgents("ses_c")
+    expect(agents.teamRoot).toBe("ses_root")
+    expect(agents.members.map((member) => member.name).sort()).toEqual([
+      "empiric-es_a",
+      "empiric-es_c",
+      "invariant",
+      "lead",
+    ])
+    expect(agents.members.find((member) => member.sessionID === "ses_c")).toMatchObject({
+      name: "empiric-es_c",
+      role: "member",
+      agent: "empiric",
+      current: true,
+    })
+    expect(agents.members.find((member) => member.role === "lead")).toMatchObject({
+      name: "lead",
+      sessionID: "ses_root",
+    })
+    // An unrelated root has its own team.
+    expect((await service.listAgents("ses_other")).teamRoot).toBe("ses_other")
+  })
+})
+
+describe("team service: durable ledger", () => {
+  test("state is rebuilt from the ledger on a fresh instance; a foreign live writer is fenced, takeover bumps epoch", async () => {
+    let clock = 10_000
+    const storage = new Map<string, unknown>()
+    const first = await host({ storage, sessions: TREE, index: INDEX, writerId: "writer-1", now: () => clock })
+    await first.service.mode("ses_root", { enabled: true })
+    const task = await first.service.createTask("ses_root", { subject: "one", description: "d", writeScopes: ["src"] })
+    const claimed = await first.service.updateTask("ses_a", { task_id: task.id, expected_revision: 1, action: "claim" })
+    expect(claimed.owner).toBe("empiric-es_a")
+
+    // A second live instance with a fresh writer id cannot interleave writes.
+    const second = await host({ storage, sessions: TREE, index: INDEX, writerId: "writer-2", now: () => clock })
+    const fenced = await errorOf(second.service.createTask("ses_root", { subject: "two", description: "d" }))
+    expect(fenced?.code).toBe("TEAM_FENCED")
+    expect(fenced?.details).toMatchObject({ writerId: "writer-1" })
+    // Reads still work and see the rebuilt projection.
+    expect((await second.service.getTask("ses_root", "task-1")).owner).toBe("empiric-es_a")
+
+    // Once the old writer's claim is stale, the new writer takes over (epoch+1) and keeps going.
+    clock += 30_001
+    const created = await second.service.createTask("ses_root", { subject: "two", description: "d" })
+    expect(created.id).toBe("task-2")
+    const doc = storage.get(`${TEAM_LEDGER_KEY_PREFIX}ses_root`) as {
+      writerId: string
+      epoch: number
+      events: Array<{ seq: number }>
+    }
+    expect(doc.writerId).toBe("writer-2")
+    expect(doc.epoch).toBe(2)
+    expect(doc.events.at(-1)?.seq).toBeDefined()
+    expect(Math.max(...doc.events.map((entry) => entry.seq))).toBe(doc.events.at(-1)?.seq as number)
+
+    // A later instance with a new writer after the TTL sees every committed task.
+    clock += 30_001
+    const third = await host({ storage, sessions: TREE, index: INDEX, writerId: "writer-3", now: () => clock })
+    const listed = await third.service.listTasks("ses_root", {})
+    expect(listed.tasks.map((entry) => entry.id)).toEqual(["task-1", "task-2"])
+    expect(listed.tasks[0]).toMatchObject({ status: "in_progress", owner: "empiric-es_a", revision: 2 })
+  })
+
+  test("a corrupt ledger document answers TEAM_STATE_CORRUPT", async () => {
+    const storage = new Map<string, unknown>([
+      [
+        `${TEAM_LEDGER_KEY_PREFIX}ses_root`,
+        { v: 1, rootId: "ses_root", seq: 5, writerId: null, writerSeenAt: 0, epoch: 0, events: "nope" },
+      ],
+    ])
+    const { service } = await host({ storage, sessions: TREE, index: INDEX })
+    expect((await errorOf(service.mode("ses_root", {})))?.code).toBe("TEAM_STATE_CORRUPT")
+  })
+
+  test("a failed write is TEAM_UNCONFIRMED; a hung storage read is TEAM_TIMEOUT", async () => {
+    const failing = await host({ sessions: TREE, index: INDEX })
+    await failing.service.mode("ses_root", { enabled: true })
+    failing.setFailWrite(true)
+    const unconfirmed = await errorOf(failing.service.createTask("ses_root", { subject: "s", description: "d" }))
+    expect(unconfirmed?.code).toBe("TEAM_UNCONFIRMED")
+
+    const hung = await host({ sessions: TREE, index: INDEX, hangGet: true, timeoutMs: 15 })
+    const timedOut = await errorOf(hung.service.mode("ses_root", {}))
+    expect(timedOut?.code).toBe("TEAM_TIMEOUT")
+  })
+
+  test("log compaction folds old events into a checkpoint without losing state", async () => {
+    const storage = new Map<string, unknown>()
+    let clock = 1_000
+    const first = await host({
+      storage,
+      sessions: TREE,
+      index: INDEX,
+      now: () => clock,
+      config: { maxLogEvents: 3 },
+    })
+    await first.service.mode("ses_root", { enabled: true })
+    const task = await first.service.createTask("ses_root", { subject: "one", description: "d" })
+    clock += 1
+    await first.service.updateTask("ses_a", { task_id: task.id, expected_revision: 1, action: "claim" })
+    clock += 1
+    await first.service.updateTask("ses_a", { task_id: task.id, expected_revision: 2, action: "renew" })
+    clock += 1
+    await first.service.updateTask("ses_a", { task_id: task.id, expected_revision: 3, action: "renew" })
+    const doc = storage.get(`${TEAM_LEDGER_KEY_PREFIX}ses_root`) as {
+      seq: number
+      checkpoint?: { seq: number; state: { tasks: Array<{ status: string; revision: number }>; enabled: boolean } }
+      events: unknown[]
+    }
+    // Events compact once the suffix exceeds maxLogEvents (3): the checkpoint
+    // holds seq 4 state, the latest event stays as the suffix.
+    expect(doc.checkpoint).toBeDefined()
+    expect((doc.checkpoint?.seq ?? 0) + doc.events.length).toBe(doc.seq)
+    expect(doc.events.length).toBeLessThanOrEqual(3)
+    expect(doc.checkpoint?.state.enabled).toBe(true)
+    expect(doc.checkpoint?.state.tasks[0]).toMatchObject({ status: "in_progress", revision: 3 })
+    // A fresh instance replays the checkpoint and keeps numbering later tasks.
+    clock += 30_001
+    const second = await host({ storage, sessions: TREE, index: INDEX, now: () => clock, config: { maxLogEvents: 3 } })
+    const view = await second.service.getTask("ses_root", "task-1")
+    expect(view).toMatchObject({ status: "in_progress", owner: "empiric-es_a", revision: 4, generation: 1 })
+    expect((await second.service.createTask("ses_root", { subject: "two", description: "d" })).id).toBe("task-2")
+  })
+})
+
+describe("team service: task board", () => {
+  test("create/list/get/update through the service, with filters, paging and CAS errors", async () => {
+    const { service } = await host({ sessions: TREE, index: INDEX, config: { defaultEnabled: true } })
+    const one = await service.createTask("ses_root", { subject: "one", description: "d", write_scopes: ["src"] })
+    const two = await service.createTask("ses_root", { subject: "two", description: "d", blocked_by: ["task-1"] })
+    const three = await service.createTask("ses_root", { subject: "three", description: "d" })
+    expect([one.id, two.id, three.id]).toEqual(["task-1", "task-2", "task-3"])
+    expect(one.owner).toBeUndefined()
+    expect(two.ready).toBe(false)
+    const claimed = await service.updateTask("ses_a", { task_id: "task-3", expected_revision: 1, action: "claim" })
+    expect(claimed).toMatchObject({ status: "in_progress", owner: "empiric-es_a", ownerId: "ses_a", generation: 1 })
+    const stale = await errorOf(
+      service.updateTask("ses_a", { task_id: "task-3", expected_revision: 1, action: "renew" }),
+    )
+    expect(stale?.code).toBe("TEAM_TASK_STALE_REVISION")
+    expect(stale?.details).toMatchObject({ currentRevision: 2, expectedRevision: 1 })
+    // Filters.
+    expect((await service.listTasks("ses_root", { owner: "empiric-es_a" })).tasks.map((task) => task.id)).toEqual([
+      "task-3",
+    ])
+    expect((await service.listTasks("ses_root", { unowned: true })).tasks.map((task) => task.id)).toEqual([
+      "task-1",
+      "task-2",
+    ])
+    expect((await service.listTasks("ses_root", { ready: true })).tasks.map((task) => task.id)).toEqual(["task-1"])
+    const page = await service.listTasks("ses_root", { limit: 2, cursor: 1 })
+    expect(page.tasks.map((task) => task.id)).toEqual(["task-2", "task-3"])
+    expect(page.total).toBe(3)
+    expect(page.nextCursor).toBeUndefined()
+    const firstPage = await service.listTasks("ses_root", { limit: 2 })
+    expect(firstPage.tasks.map((task) => task.id)).toEqual(["task-1", "task-2"])
+    expect(firstPage.nextCursor).toBe(2)
+    expect((await errorOf(service.listTasks("ses_root", { owner: "lead", unowned: false })))?.code).toBe(
+      "TEAM_INVALID_ARGUMENT",
+    )
+    expect((await errorOf(service.listTasks("ses_root", { owner: "nobody" })))?.code).toBe("TEAM_NOT_FOUND")
+    // Delete tombstone: hidden by default, visible through get and status:'deleted'.
+    const deleted = await service.updateTask("ses_root", { task_id: "task-2", expected_revision: 1, action: "delete" })
+    expect(deleted.status).toBe("deleted")
+    expect((await service.listTasks("ses_root", {})).total).toBe(2)
+    expect((await service.listTasks("ses_root", { status: "deleted" })).tasks.map((task) => task.id)).toEqual([
+      "task-2",
+    ])
+    expect((await service.getTask("ses_root", "task-2")).status).toBe("deleted")
+  })
+
+  test("claim requires readiness; lead-only reassign resolves the member; evidence gate applies in full policy", async () => {
+    const { service } = await host({
+      sessions: TREE,
+      index: INDEX,
+      config: { defaultEnabled: true, requireEvidence: true },
+    })
+    await service.createTask("ses_root", { subject: "one", description: "d" })
+    await service.createTask("ses_root", { subject: "two", description: "d", blocked_by: ["task-1"] })
+    const blocked = await errorOf(
+      service.updateTask("ses_a", { task_id: "task-2", expected_revision: 1, action: "claim" }),
+    )
+    expect(blocked?.code).toBe("TEAM_TASK_BLOCKED")
+    expect(blocked?.details).toMatchObject({ blockedBy: ["task-1"] })
+    const forbidden = await errorOf(
+      service.updateTask("ses_a", { task_id: "task-1", expected_revision: 1, action: "reassign", owner: "invariant" }),
+    )
+    expect(forbidden?.code).toBe("TEAM_FORBIDDEN")
+    const assigned = await service.updateTask("ses_root", {
+      task_id: "task-1",
+      expected_revision: 1,
+      action: "reassign",
+      owner: "invariant",
+    })
+    expect(assigned).toMatchObject({ status: "in_progress", owner: "invariant", ownerId: "ses_b", generation: 1 })
+    const noEvidence = await errorOf(
+      service.updateTask("ses_b", { task_id: "task-1", expected_revision: 2, action: "complete" }),
+    )
+    expect(noEvidence?.code).toBe("TEAM_EVIDENCE_REQUIRED")
+    const weak = await errorOf(
+      service.updateTask("ses_b", {
+        task_id: "task-1",
+        expected_revision: 2,
+        action: "complete",
+        evidence: ["trust me"],
+      }),
+    )
+    expect(weak?.code).toBe("TEAM_EVIDENCE_REQUIRED")
+    const snapshotRef = `snapshot:${"b".repeat(64)}`
+    const completed = await service.updateTask("ses_b", {
+      task_id: "task-1",
+      expected_revision: 2,
+      action: "complete",
+      evidence: [snapshotRef, "report:empiric/v1"],
+    })
+    expect(completed).toMatchObject({ status: "completed", revision: 3, evidence: [snapshotRef, "report:empiric/v1"] })
+    const next = await service.updateTask("ses_a", { task_id: "task-2", expected_revision: 1, action: "claim" })
+    expect(next.status).toBe("in_progress")
+  })
+
+  test("concurrent claims and reclaims on one revision: exactly one wins, the loser gets TEAM_TASK_STALE_REVISION", async () => {
+    let clock = 5_000
+    const { service } = await host({
+      sessions: TREE,
+      index: INDEX,
+      config: { defaultEnabled: true, leaseMs: 1_000 },
+      now: () => clock,
+    })
+    await service.createTask("ses_root", { subject: "one", description: "d" })
+    const claims = await Promise.allSettled([
+      service.updateTask("ses_a", { task_id: "task-1", expected_revision: 1, action: "claim" }),
+      service.updateTask("ses_b", { task_id: "task-1", expected_revision: 1, action: "claim" }),
+    ])
+    const winners = claims.filter(
+      (result): result is PromiseFulfilledResult<TeamTaskView> => result.status === "fulfilled",
+    )
+    const losers = claims.filter((result): result is PromiseRejectedResult => result.status === "rejected")
+    expect(winners).toHaveLength(1)
+    expect(losers).toHaveLength(1)
+    expect((losers[0]!.reason as TeamError).code).toBe("TEAM_TASK_STALE_REVISION")
+    const owner = winners[0]!.value.ownerId as string
+    const other = owner === "ses_a" ? "ses_b" : "ses_a"
+    expect(await service.getTask("ses_root", "task-1")).toMatchObject({
+      status: "in_progress",
+      revision: 2,
+      generation: 1,
+    })
+
+    // After the lease expires, two reclaimers race on the same revision: one CAS wins.
+    clock = 6_001
+    const reclaims = await Promise.allSettled([
+      service.updateTask(owner, { task_id: "task-1", expected_revision: 2, action: "claim" }),
+      service.updateTask(other, { task_id: "task-1", expected_revision: 2, action: "claim" }),
+    ])
+    expect(reclaims.filter((result) => result.status === "fulfilled")).toHaveLength(1)
+    const reclaimLosers = reclaims.filter((result): result is PromiseRejectedResult => result.status === "rejected")
+    expect((reclaimLosers[0]!.reason as TeamError).code).toBe("TEAM_TASK_STALE_REVISION")
+    expect(await service.getTask("ses_root", "task-1")).toMatchObject({
+      status: "in_progress",
+      revision: 3,
+      generation: 2,
+    })
+  })
+})
+
+describe("team service: leases, heartbeats and terminal release", () => {
+  test("a step event renews an expiring lease; an unrelated session's step event is a no-op", async () => {
+    let clock = 5_000
+    const { service, storage } = await host({
+      sessions: TREE,
+      index: INDEX,
+      config: { defaultEnabled: true, leaseMs: 1_000 },
+      now: () => clock,
+    })
+    await service.createTask("ses_root", { subject: "one", description: "d" })
+    const claimed = await service.updateTask("ses_a", { task_id: "task-1", expected_revision: 1, action: "claim" })
+    expect(claimed.leaseUntil).toBe(6_000)
+    const seqBefore = (storage.get(`${TEAM_LEDGER_KEY_PREFIX}ses_root`) as { seq: number }).seq
+    // Half the lease still remains at t=5300 (700ms): no renewal yet.
+    clock = 5_300
+    await service.handleEvent({ type: "session.step.ended", data: { sessionID: "ses_a" } })
+    expect((storage.get(`${TEAM_LEDGER_KEY_PREFIX}ses_root`) as { seq: number }).seq).toBe(seqBefore)
+    // At t=5700 only 300ms remain (< half): the step event renews the lease.
+    clock = 5_700
+    await service.handleEvent({ type: "session.step.started", data: { sessionID: "ses_a" } })
+    const renewed = await service.getTask("ses_root", "task-1")
+    expect(renewed).toMatchObject({ revision: 3, leaseUntil: 6_700, owner: "empiric-es_a", generation: 1 })
+    // A step event of a session that owns nothing changes nothing.
+    const seqAfter = (storage.get(`${TEAM_LEDGER_KEY_PREFIX}ses_root`) as { seq: number }).seq
+    await service.handleEvent({ type: "session.step.ended", data: { sessionID: "ses_b" } })
+    expect((storage.get(`${TEAM_LEDGER_KEY_PREFIX}ses_root`) as { seq: number }).seq).toBe(seqAfter)
+  })
+
+  test("after the lease expires another member reclaims on CAS; generation increments", async () => {
+    let clock = 5_000
+    const { service } = await host({
+      sessions: TREE,
+      index: INDEX,
+      config: { defaultEnabled: true, leaseMs: 1_000 },
+      now: () => clock,
+    })
+    await service.createTask("ses_root", { subject: "one", description: "d" })
+    await service.updateTask("ses_a", { task_id: "task-1", expected_revision: 1, action: "claim" })
+    clock = 6_001
+    const reclaimed = await service.updateTask("ses_b", { task_id: "task-1", expected_revision: 2, action: "claim" })
+    expect(reclaimed).toMatchObject({
+      status: "in_progress",
+      owner: "invariant",
+      ownerId: "ses_b",
+      generation: 2,
+      revision: 3,
+    })
+  })
+
+  test("terminal events release owned tasks only when the liveness check says dead or terminally failed", async () => {
+    const clock = 1_000
+    const setup = async (outcome: string | undefined, deleteSession = false) => {
+      const sessions: Record<string, SessionInfo> = { ...TREE }
+      if (outcome !== undefined) sessions.ses_a = { ...TREE.ses_a, outcome }
+      if (deleteSession) delete sessions.ses_a
+      const handle = await host({
+        sessions,
+        index: INDEX,
+        config: { defaultEnabled: true, leaseMs: 60_000 },
+        now: () => clock,
+      })
+      await handle.service.createTask("ses_root", { subject: "one", description: "d" })
+      await handle.service.updateTask("ses_a", { task_id: "task-1", expected_revision: 1, action: "claim" })
+      return handle
+    }
+    // Alive session with a successful (or no) outcome keeps its task.
+    const alive = await setup("succeeded")
+    await alive.service.handleEvent({ type: "session.execution.failed", data: { sessionID: "ses_a" } })
+    expect(await alive.service.getTask("ses_root", "task-1")).toMatchObject({
+      status: "in_progress",
+      owner: "empiric-es_a",
+      revision: 2,
+    })
+    // A terminally failed session releases its task back to pending (owner/lease cleared, generation kept).
+    const failed = await setup("failed")
+    await failed.service.handleEvent({ type: "session.execution.failed", data: { sessionID: "ses_a" } })
+    const released = await failed.service.getTask("ses_root", "task-1")
+    expect(released).toMatchObject({ status: "pending", revision: 3, generation: 1, ready: true })
+    expect(released.owner).toBeUndefined()
+    expect(released.leaseUntil).toBeUndefined()
+    // A vanished session (session.get says not found) is dead and releases too.
+    const dead = await setup(undefined, true)
+    await dead.service.handleEvent({ type: "session.execution.interrupted", data: { sessionID: "ses_a" } })
+    expect((await dead.service.getTask("ses_root", "task-1")).status).toBe("pending")
+    // session.deleted releases without consulting the store.
+    const deleted = await setup("succeeded")
+    await deleted.service.handleEvent({ type: "session.deleted", data: { sessionID: "ses_a" } })
+    expect((await deleted.service.getTask("ses_root", "task-1")).status).toBe("pending")
+  })
+})
+
+describe("team service: inbox, wait and interrupt", () => {
+  test("send_message queues then delivers; request_id dedups; delivery failure marks failed without losing the message", async () => {
+    const { service, synthetic } = await host({ sessions: TREE, index: INDEX, config: { defaultEnabled: true } })
+    const sent = await service.sendMessage("ses_root", {
+      to: "empiric-es_a",
+      text: "please check the diff",
+      request_id: "req-1",
+    })
+    expect(sent.deduplicated).toBe(false)
+    expect(sent.delivered).toBe(true)
+    expect(sent.message).toMatchObject({
+      id: "msg-1",
+      fromName: "lead",
+      toName: "empiric-es_a",
+      state: "accepted",
+      revision: 2,
+    })
+    expect(synthetic).toHaveLength(1)
+    expect(synthetic[0]).toMatchObject({
+      sessionID: "ses_a",
+      delivery: "steer",
+      metadata: { source: "team-message", messageID: "msg-1" },
+    })
+    expect(String((synthetic[0] as { text: string }).text)).toContain("[Team message msg-1 from lead]")
+    expect(String((synthetic[0] as { text: string }).text)).toContain("please check the diff")
+
+    const repeat = await service.sendMessage("ses_root", {
+      to: "empiric-es_a",
+      text: "please check the diff",
+      request_id: "req-1",
+    })
+    expect(repeat).toMatchObject({ deduplicated: true, delivered: true, message: { id: "msg-1", state: "accepted" } })
+    expect(synthetic).toHaveLength(1)
+    const conflict = await errorOf(
+      service.sendMessage("ses_root", { to: "empiric-es_a", text: "other text", request_id: "req-1" }),
+    )
+    expect(conflict?.code).toBe("TEAM_REQUEST_CONFLICT")
+    expect((await errorOf(service.sendMessage("ses_root", { to: "lead", text: "self" })))?.code).toBe(
+      "TEAM_INVALID_ARGUMENT",
+    )
+    expect((await errorOf(service.sendMessage("ses_root", { to: "nobody", text: "x" })))?.code).toBe("TEAM_NOT_FOUND")
+
+    const failing = await host({ sessions: TREE, index: INDEX, config: { defaultEnabled: true }, failSynthetic: true })
+    const failed = await failing.service.sendMessage("ses_root", { to: "invariant", text: "hello" })
+    expect(failed).toMatchObject({
+      delivered: false,
+      deduplicated: false,
+      message: { state: "failed", error: "delivery down" },
+    })
+    expect((await failing.service.listTasks("ses_root", {})).total).toBe(0)
+  })
+
+  test("wait_agent returns the caller's unread inbox and marks it read; task changes do not end the wait", async () => {
+    const { service } = await host({ sessions: TREE, index: INDEX, config: { defaultEnabled: true } })
+    await service.sendMessage("ses_root", { to: "empiric-es_a", text: "first" })
+    const waited = await service.waitAgent("ses_a", { timeout_ms: 100 })
+    expect(waited.timedOut).toBe(false)
+    expect(waited.messages).toHaveLength(1)
+    expect(waited.messages[0]).toMatchObject({ id: "msg-1", text: "first", state: "read", revision: 3 })
+    // The inbox is drained now: a second wait times out immediately.
+    expect(await service.waitAgent("ses_a", { timeout_ms: 0 })).toEqual({ timedOut: true, messages: [] })
+
+    // A task created while a member waits does not end the wait.
+    const pendingWait = service.waitAgent("ses_a", { timeout_ms: 120 })
+    await service.createTask("ses_root", { subject: "no wake", description: "d" })
+    const result = await pendingWait
+    expect(result.timedOut).toBe(true)
+    expect(result.messages).toEqual([])
+    // A message sent during the wait does end it.
+    const liveWait = service.waitAgent("ses_b", { timeout_ms: 2_000 })
+    setTimeout(() => {
+      void service.sendMessage("ses_root", { to: "invariant", text: "ping" })
+    }, 30)
+    const delivered = await liveWait
+    expect(delivered.timedOut).toBe(false)
+    expect(delivered.messages.map((message) => message.text)).toEqual(["ping"])
+    expect((await errorOf(service.waitAgent("ses_a", { timeout_ms: -1 })))?.code).toBe("TEAM_INVALID_ARGUMENT")
+  })
+
+  test("interrupt_agent is ancestor-only: lead or parent may interrupt a descendant, siblings and self may not", async () => {
+    const { service, interrupted } = await host({ sessions: TREE, index: INDEX, config: { defaultEnabled: true } })
+    expect(await service.interruptAgent("ses_root", { agent: "invariant" })).toEqual({
+      sessionID: "ses_b",
+      name: "invariant",
+    })
+    // A parent interrupts its own child (indexed nested descendant).
+    expect(await service.interruptAgent("ses_a", { agent: "empiric-es_c" })).toEqual({
+      sessionID: "ses_c",
+      name: "empiric-es_c",
+    })
+    expect(interrupted).toEqual(["ses_b", "ses_c"])
+    expect((await errorOf(service.interruptAgent("ses_a", { agent: "invariant" })))?.code).toBe("TEAM_FORBIDDEN")
+    expect((await errorOf(service.interruptAgent("ses_a", { agent: "empiric-es_a" })))?.code).toBe("TEAM_FORBIDDEN")
+    expect((await errorOf(service.interruptAgent("ses_root", { agent: "ghost" })))?.code).toBe("TEAM_NOT_FOUND")
+    expect((await errorOf(service.interruptAgent("ses_root", { agent: "" })))?.code).toBe("TEAM_INVALID_ARGUMENT")
+  })
+})

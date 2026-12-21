@@ -12,6 +12,11 @@
  * - `recall` may drop by at most `recallDrop` (default 0.10) in absolute terms;
  * - `costUsd` may exceed `baseline.costUsd * costFactor + costSlackUsd`
  *   (defaults 1.25 and $0.05) only when both numbers are known;
+ * - team metrics (`team` block, see `eval/team-metrics.ts`) may not exceed the
+ *   baseline plus their slack (`leadCostShare` +0.10, `cacheRewriteRatio` +0.05,
+ *   `duplicateWakeRate` +0.05, `claimCollisions`/`staleLeaseReclaims` +0): a
+ *   baseline that recorded a metric requires the current run to record it too,
+ *   while a historical baseline without the block keeps gating as before;
  * - an empty baseline or an empty current run is a failure;
  * - an incomplete run (a budget stop, fewer records than planned cells) is a
  *   failure on its own (`gateCompleteness`);
@@ -34,6 +39,7 @@
  * The caller owns IO (reading the baseline file, mapping run records); keeping
  * this module pure lets `test/eval-gate.test.ts` cover every rule without models.
  */
+import { TEAM_METRIC_KEYS, type TeamMetricKey, type TeamMetrics } from "./team-metrics"
 
 export interface GateRun {
   readonly case: string
@@ -42,6 +48,8 @@ export interface GateRun {
   readonly recall: number
   readonly recallMajor: number
   readonly costUsd?: number | null
+  /** Optional team telemetry (`eval/team-metrics.ts`); absent on historical records. */
+  readonly team?: TeamMetrics | null
 }
 
 export interface GateOptions {
@@ -51,6 +59,16 @@ export interface GateOptions {
   readonly costFactor?: number
   /** Fixed USD slack added to the scaled baseline cost (default 0.05). */
   readonly costSlackUsd?: number
+  /** Allowed absolute increase of `leadCostShare` (default 0.10). */
+  readonly leadCostShareSlack?: number
+  /** Allowed absolute increase of `cacheRewriteRatio` (default 0.05). */
+  readonly cacheRewriteRatioSlack?: number
+  /** Allowed absolute increase of `duplicateWakeRate` (default 0.05). */
+  readonly duplicateWakeRateSlack?: number
+  /** Allowed increase of `claimCollisions` (default 0: no new collisions). */
+  readonly claimCollisionsSlack?: number
+  /** Allowed increase of `staleLeaseReclaims` (default 0: no new stale reclaims). */
+  readonly staleLeaseReclaimsSlack?: number
 }
 
 const cellKey = (run: GateRun): string => `${run.case}::${run.role}`
@@ -200,6 +218,21 @@ export function gateProvenanceFailures(current: unknown, baseline: unknown, allo
 const isNumber = (value: number | null | undefined): value is number =>
   typeof value === "number" && Number.isFinite(value)
 
+function teamSlack(key: TeamMetricKey, opts: GateOptions): number {
+  switch (key) {
+    case "leadCostShare":
+      return opts.leadCostShareSlack ?? 0.1
+    case "cacheRewriteRatio":
+      return opts.cacheRewriteRatioSlack ?? 0.05
+    case "duplicateWakeRate":
+      return opts.duplicateWakeRateSlack ?? 0.05
+    case "claimCollisions":
+      return opts.claimCollisionsSlack ?? 0
+    case "staleLeaseReclaims":
+      return opts.staleLeaseReclaimsSlack ?? 0
+  }
+}
+
 /** Every gate violation; `[]` means the current run does not regress the baseline. */
 export function gateFailures(
   current: readonly GateRun[],
@@ -239,6 +272,19 @@ export function gateFailures(
         )
       }
     }
+    for (const key of TEAM_METRIC_KEYS) {
+      const oldValue = old.team?.[key]
+      if (!isNumber(oldValue)) continue
+      const curValue = run.team?.[key]
+      if (!isNumber(curValue)) {
+        failures.push(`${id}: ${key} отсутствует в текущем прогоне (baseline ${oldValue})`)
+        continue
+      }
+      const slack = teamSlack(key, opts)
+      if (curValue > oldValue + slack) {
+        failures.push(`${id}: ${key} ${curValue} > baseline ${oldValue} + ${slack}`)
+      }
+    }
   }
   return failures
 }
@@ -274,6 +320,13 @@ export function aggregateRuns(runs: readonly GateRun[]): GateRun[] {
     if (group.every((run) => isNumber(run.costUsd))) {
       costUsd = mean(group.map((run) => run.costUsd as number))
     }
+    // A team metric aggregates to its mean only when every repeat measured it.
+    const team: { -readonly [K in TeamMetricKey]?: number } = {}
+    for (const key of TEAM_METRIC_KEYS) {
+      if (group.every((run) => isNumber(run.team?.[key]))) {
+        team[key] = mean(group.map((run) => run.team?.[key] as number))
+      }
+    }
     aggregated.push({
       case: first.case,
       role: first.role,
@@ -281,6 +334,7 @@ export function aggregateRuns(runs: readonly GateRun[]): GateRun[] {
       recall: mean(group.map((run) => run.recall)),
       recallMajor: mean(group.map((run) => run.recallMajor)),
       costUsd,
+      ...(Object.keys(team).length === 0 ? {} : { team }),
     })
   }
   return aggregated

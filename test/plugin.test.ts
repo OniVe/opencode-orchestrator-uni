@@ -19,8 +19,10 @@ import plugin, {
   PLUGIN_ID,
   REFERENCE_NAME,
   readCostPolicyOptions,
+  readModeOptions,
 } from "../index"
 import { JOURNAL_KEY_PREFIX } from "../lib/event-journal"
+import { TEAM_TOOL_NAMES } from "../lib/team/tools"
 import { WRITE_GUARD_MESSAGE } from "../lib/write-guard"
 import { agentFiles, docFiles } from "./support/locales"
 
@@ -960,7 +962,8 @@ describe("opencode-orchestrator-uni", () => {
     expect([...sessionHooks.keys()].sort()).toEqual(["compaction", "context"])
     expect(sessionHooks.get("context")).toHaveLength(2)
     expect([...toolHooks.keys()]).toEqual(["execute.after"])
-    expect(subscriptionSignals).toHaveLength(3) // session index + compaction events + protocol guard
+    // session index + compaction events + protocol guard + team service (team/full modes)
+    expect(subscriptionSignals).toHaveLength(4)
   })
 
   test("session_stats exposes the slice view backed by the shared session index", async () => {
@@ -996,7 +999,7 @@ describe("opencode-orchestrator-uni", () => {
   test("cleanup aborts every guard event subscription", async () => {
     const harness = createHarness({ mode: "full", locale: "ru" })
     const cleanup = await trackSetup(harness.ctx)
-    expect(harness.subscriptionSignals).toHaveLength(3)
+    expect(harness.subscriptionSignals).toHaveLength(4)
     expect(harness.subscriptionSignals.every((signal) => signal.aborted)).toBe(false)
     await cleanup?.()
     expect(harness.subscriptionSignals.every((signal) => signal.aborted)).toBe(true)
@@ -1211,5 +1214,145 @@ describe("opencode-orchestrator-uni", () => {
     if (cleanup === undefined) throw new Error("setup returned no cleanup")
     await expect(cleanup()).rejects.toThrow("dispose failed")
     expect(harness.permissionDisposals).toBe(1)
+  })
+})
+
+describe("team mode: the Team core inside the plugin", () => {
+  const CORE_TOOL_IDS = [
+    "orch_uni.context_lint",
+    "orch_uni.list_tools",
+    "orch_uni.session_stats",
+    "orch_uni.sessions",
+    "orch_uni.snapshot",
+    "orch_uni.validate_report",
+    "orch_uni_validate_report",
+  ]
+  const TEAM_TOOL_IDS = TEAM_TOOL_NAMES.map((name) => `orch_uni.${name}`)
+  type Tool = { execute: (input: unknown, context: unknown) => Promise<{ content: string }> }
+  const invoke = async (tools: Map<string, unknown>, id: string, input: unknown, sessionID = "ses_team") => {
+    const tool = tools.get(id) as Tool | undefined
+    if (tool === undefined) throw new Error(`tool ${id} is not registered`)
+    const response = await tool.execute(input, { sessionID, signal: new AbortController().signal })
+    return JSON.parse(response.content) as Record<string, unknown>
+  }
+
+  test("readModeOptions accepts team (case-insensitive, trimmed) and the invalid warning names all three modes", () => {
+    expect(readModeOptions({ mode: "  TeAm " })).toBe("team")
+    const warnings: string[] = []
+    const original = console.warn
+    console.warn = (...args: unknown[]) => warnings.push(args.map(String).join(" "))
+    try {
+      expect(readModeOptions({ mode: "turbo" })).toBe("light")
+    } finally {
+      console.warn = original
+    }
+    expect(warnings.some((line) => line.includes('expected "full"|"team"|"light"'))).toBe(true)
+  })
+
+  test("team mode registers the nine team tools in the orch_uni namespace and no kit agents or guards", async () => {
+    const { tools, agents, registrations, warnings } = await runSetup({ mode: "team" })
+    expect(warnings).toEqual([])
+    expect(agents.size).toBe(0)
+    expect(registrations.agent).toBe(0)
+    expect(registrations.reference).toBe(1)
+    expect(registrations.tool).toBe(1)
+    expect(registrations.permissionHooks).toBe(0)
+    expect([...tools.keys()].sort()).toEqual([...CORE_TOOL_IDS, ...TEAM_TOOL_IDS].sort())
+    for (const id of TEAM_TOOL_IDS) {
+      expect((tools.get(id) as { options?: { namespace?: string; codemode?: boolean } }).options, id).toMatchObject({
+        namespace: "orch_uni",
+        codemode: true,
+      })
+    }
+  })
+
+  test("team mode is off by default: the team tools answer TEAM_DISABLED until the root enables it", async () => {
+    const { tools } = await runSetup({ mode: "team" })
+    expect(await invoke(tools, "orch_uni.team_mode", {})).toEqual({
+      ok: true,
+      root: "ses_team",
+      enabled: false,
+      selection: null,
+      defaultEnabled: false,
+    })
+    expect(await invoke(tools, "orch_uni.team_task_list", {})).toMatchObject({ ok: false, code: "TEAM_DISABLED" })
+    expect(await invoke(tools, "orch_uni.team_mode", { enabled: true })).toMatchObject({
+      ok: true,
+      enabled: true,
+      selection: true,
+    })
+    const created = await invoke(tools, "orch_uni.team_task_create", {
+      subject: "Audit the parser",
+      description: "Reproduce the bug.",
+    })
+    expect(created).toMatchObject({ ok: true, task: { id: "task-1", revision: 1, status: "pending", ready: true } })
+    const claimed = await invoke(tools, "orch_uni.team_task_update", {
+      task_id: "task-1",
+      expected_revision: 1,
+      action: "claim",
+    })
+    expect(claimed).toMatchObject({ ok: true, task: { status: "in_progress", owner: "lead", generation: 1 } })
+    // Evidence is not required by default in team mode.
+    const completed = await invoke(tools, "orch_uni.team_task_update", {
+      task_id: "task-1",
+      expected_revision: 2,
+      action: "complete",
+    })
+    expect(completed).toMatchObject({ ok: true, task: { status: "completed", revision: 3 } })
+    expect(await invoke(tools, "orch_uni.list_agents", {})).toMatchObject({
+      ok: true,
+      teamRoot: "ses_team",
+      members: [{ name: "lead", sessionID: "ses_team", role: "lead", current: true }],
+    })
+  })
+
+  test("full mode = team + audit kit: sixteen tools, nine agents, the write guard, and evidence gated on by default", async () => {
+    const { tools, agents, registrations, warnings } = await runSetup({ mode: "full", locale: "en" })
+    expect(warnings).toEqual([])
+    expect(agents.size).toBe(9)
+    expect([...tools.keys()].sort()).toEqual([...CORE_TOOL_IDS, ...TEAM_TOOL_IDS].sort())
+    expect(registrations.permissionHooks).toBeGreaterThan(0)
+    expect(await invoke(tools, "orch_uni.team_mode", { enabled: true })).toMatchObject({ ok: true, enabled: true })
+    const created = await invoke(tools, "orch_uni.team_task_create", { subject: "s", description: "d" })
+    expect(created).toMatchObject({ ok: true, task: { evidenceRequired: true } })
+    await invoke(tools, "orch_uni.team_task_update", { task_id: "task-1", expected_revision: 1, action: "claim" })
+    const refused = await invoke(tools, "orch_uni.team_task_update", {
+      task_id: "task-1",
+      expected_revision: 2,
+      action: "complete",
+    })
+    expect(refused).toMatchObject({ ok: false, code: "TEAM_EVIDENCE_REQUIRED" })
+    const completed = await invoke(tools, "orch_uni.team_task_update", {
+      task_id: "task-1",
+      expected_revision: 2,
+      action: "complete",
+      evidence: ["report:empiric/v1"],
+    })
+    expect(completed).toMatchObject({ ok: true, task: { status: "completed", evidence: ["report:empiric/v1"] } })
+  })
+
+  test("light mode keeps exactly the read-only tools: no team tools and no team subscription", async () => {
+    const light = await runSetup({ mode: "light" })
+    expect([...light.tools.keys()].sort()).toEqual([...CORE_TOOL_IDS].sort())
+    expect(light.tools.has("orch_uni.team_mode")).toBe(false)
+    expect(light.subscriptionSignals).toHaveLength(2) // session index + compaction events
+    const team = await runSetup({ mode: "team" })
+    expect(team.subscriptionSignals).toHaveLength(3) // + the team service subscription
+    expect(team.tools.has("orch_uni.team_mode")).toBe(true)
+    // The Team core adds no system-prompt text or session hooks: the prompt and
+    // hook surface of team mode equals light mode (the prefix cache stays stable).
+    expect(team.registrations.sessionHooks).toBe(light.registrations.sessionHooks)
+    expect(team.registrations.toolHooks).toBe(light.registrations.toolHooks)
+  })
+
+  test("options.team.requireEvidence false overrides the full-mode default; invalid team options warn without failing setup", async () => {
+    const relaxed = await runSetup({ mode: "full", locale: "en", team: { requireEvidence: false } })
+    await invoke(relaxed.tools, "orch_uni.team_mode", { enabled: true })
+    const created = await invoke(relaxed.tools, "orch_uni.team_task_create", { subject: "s", description: "d" })
+    expect(created).toMatchObject({ ok: true, task: { evidenceRequired: false } })
+
+    const warned = await runSetup({ mode: "team", team: { maxTasks: 0 } })
+    expect(warned.warnings.some((line) => line.includes("options.team.maxTasks:"))).toBe(true)
+    expect(warned.tools.has("orch_uni.team_mode")).toBe(true)
   })
 })

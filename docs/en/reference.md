@@ -35,21 +35,24 @@ directory; OpenCode lists it as an additional local directory, so agents read
 
 `options.mode` selects how much of the kit is registered: `"light"` (default)
 keeps only the process/hygiene layer for a normal host agent (`build`, `plan`,
-…) and leaves existing host agents untouched; `"full"` is explicit opt-in for
-the multi-agent audit loop (the `orchestrator` agent plus the audit subagents).
-Values are trimmed and case-insensitive; an invalid value warns and falls back
-to `"light"`.
+…) and leaves existing host agents untouched; `"team"` adds the Team core (the
+durable shared task board and peer inbox) on top of the light layer; `"full"`
+is explicit opt-in for the multi-agent audit loop (Team core plus the
+`orchestrator` agent and the audit subagents). Values are trimmed and
+case-insensitive; an invalid value warns and falls back to `"light"`.
 
-| Registration                                              | `"light"` (default)                         | `"full"` (opt-in) |
-| --------------------------------------------------------- | ------------------------------------------- | ----------------- |
-| Kit agents (`agents/<locale>/*.md`)                       | no (`ctx.agent.transform` unused)           | yes               |
-| `audit-kit` reference                                     | yes                                         | yes               |
-| `orch_uni` tools                                          | yes                                         | yes               |
-| `/agents-md`, `/spec`, `/handoff`                         | yes                                         | yes               |
-| Session hygiene (`sessionGuard`, handoff compaction, `toolOutputGuard`, `costGuard`, `auditBudget`, `sessionJournal`) | yes | yes               |
-| `model` / `agents` / `costPolicy` option overrides        | ignored (`model`/`agents` warn)             | yes               |
-| Write guard (`permission.hook("evaluate")`)               | no                                          | yes               |
-| Protocol guard (loop metric, artifact gate, events)       | no (`session_stats.protocol` null)          | yes               |
+| Registration                                              | `"light"` (default)                         | `"team"`                            | `"full"` (opt-in) |
+| --------------------------------------------------------- | ------------------------------------------- | ----------------------------------- | ----------------- |
+| Kit agents (`agents/<locale>/*.md`)                       | no (`ctx.agent.transform` unused)           | no                                  | yes               |
+| `audit-kit` reference                                     | yes                                         | yes                                 | yes               |
+| Read-only `orch_uni` tools                                | yes                                         | yes                                 | yes               |
+| Team tools (nine, `orch_uni` namespace)                   | no                                          | yes (Team mode off per root)        | yes (Team mode off per root) |
+| `/agents-md`, `/spec`, `/handoff`                         | yes                                         | yes                                 | yes               |
+| Session hygiene (`sessionGuard`, handoff compaction, `toolOutputGuard`, `costGuard`, `auditBudget`, `sessionJournal`) | yes | yes               | yes               |
+| `model` / `agents` / `costPolicy` option overrides        | ignored (`model`/`agents` warn)             | ignored (`model`/`agents` warn)     | yes               |
+| Write guard (`permission.hook("evaluate")`)               | no                                          | no                                  | yes               |
+| Protocol guard (loop metric, artifact gate, events)       | no (`session_stats.protocol` null)          | no (`session_stats.protocol` null)  | yes               |
+| Evidence gate on task completion                          | —                                           | `options.team.requireEvidence` (default false) | `options.team.requireEvidence` (default true) |
 
 Default (`"light"`) configuration:
 
@@ -75,6 +78,10 @@ guard, opt in explicitly (omitting `mode` stays `"light"`):
 In light mode `tools.orch_uni.session_stats` reports `protocol: null` and
 `limits.costPolicy` is omitted; the session guard runs without the kit cost
 policy.
+
+Team mode (`"team"` or `"full"`) is still off for a concrete root session
+until its lead calls `tools.orch_uni.team_mode({ enabled: true })`; every
+other Team tool answers `TEAM_DISABLED` until then.
 
 ## Write Guard
 
@@ -1267,6 +1274,97 @@ maxArtifactEntries: 500 }`.
   `session.get`/`session.update` failures and timeouts are one warning and the
   journal stays); multiple `context` hooks on one live host are **not_verified**
   (the API returns a separate registration per call).
+
+## Team Core
+
+The Team core runs in `"team"` and `"full"` modes. A Team is the live session
+tree of its root Session: the root is the lead, every indexed descendant is a
+member (`tools.orch_uni.list_agents`). Team mode is a per-root opt-in selection
+saved in the ledger (`tools.orch_uni.team_mode`, lead only); descendants follow
+the live root; with Team mode off every other Team tool answers
+`TEAM_DISABLED`. The core adds no system-prompt text, so the prefix cache stays
+stable; dynamic facts arrive only in tool results and peer messages.
+
+### Team tools
+
+- `tools.orch_uni.team_mode` — read or set the per-root selection (`{ enabled }`,
+  lead only; `options.team.defaultEnabled` covers new roots without a saved
+  selection).
+- `tools.orch_uni.team_task_create`, `tools.orch_uni.team_task_list`,
+  `tools.orch_uni.team_task_get`, `tools.orch_uni.team_task_update` — the shared
+  compare-and-set task board. Tasks are whole snapshots with a monotonic
+  `revision` (`task-<n>`), status `pending | in_progress | completed | deleted`,
+  `ownerId` + immutable `ownerName`, `blockedBy` (DAG), advisory normalized
+  `writeScopes`, `evidenceRequired`, `evidence`, `leaseUntil` and `generation`.
+  Update actions: `claim`, `release`, `renew`, `complete`, `reopen`, `edit`,
+  `set_dependencies`, `reassign` (lead only), `delete`.
+- `tools.orch_uni.send_message`, `tools.orch_uni.list_agents`,
+  `tools.orch_uni.wait_agent`, `tools.orch_uni.interrupt_agent` — the peer inbox
+  and tree control. `send_message` is idempotent by `request_id` (same text →
+  the existing message, `deduplicated: true`; different text →
+  `TEAM_REQUEST_CONFLICT`). `wait_agent` returns and marks read only the
+  caller's unread inbox; task and mode changes never end a wait.
+  `interrupt_agent` is ancestor-only (self, siblings and unrelated sessions
+  answer `TEAM_FORBIDDEN`).
+
+Task rules: every mutation requires `expected_revision` (a stale value answers
+`TEAM_TASK_STALE_REVISION` with `currentRevision`); only the owner or the lead
+may mutate a task, only the lead may reassign it, and any member may claim a
+ready `pending` task or reclaim an `in_progress` task whose lease expired (CAS,
+`generation + 1`). A blocked claim answers `TEAM_TASK_BLOCKED` with the
+unfinished blockers; a cycle answers `TEAM_TASK_DEPENDENCY_CYCLE`; `maxTasks`
+exhaustion answers `TEAM_TASK_LIMIT` (deleted tombstones do not count).
+Overlapping `writeScopes` only produce advisory `writeScopeWarnings` — they
+never block a claim and are not a lock or a sandbox. When the task or the policy
+(`options.team.requireEvidence`, default `true` in `"full"`, `false` in
+`"team"`) requires evidence, `complete` needs at least one reference matching
+`snapshot:<sha256>`, `report:<schema>/v1`, `test:<name>` or `diff:<ref>`;
+otherwise it answers `TEAM_EVIDENCE_REQUIRED`.
+
+### Team state and durability
+
+- One append-only ledger per root in plugin storage, key
+  `orchestrator.uni/team-ledger/v1/<path-safe rootId>`; the document carries
+  `seq`, the writer claim (`writerId`, `writerSeenAt`, `epoch`), an optional
+  compaction `checkpoint` and the event suffix (`mode`, `task`, `message`
+  snapshots). State is a projection rebuilt from the checkpoint and the suffix
+  on every read, so a reload loses nothing.
+- One writer per root: a foreign writer token seen within `writerTtlMs`
+  rejects mutations with `TEAM_FENCED`; once the claim is stale the next writer
+  takes over and bumps `epoch`. A write that is not confirmed persisted answers
+  `TEAM_UNCONFIRMED` ("read the board before retrying"); a corrupt or
+  unsupported document answers `TEAM_STATE_CORRUPT`; every storage and session
+  call is bounded (`TEAM_TIMEOUT`, `TEAM_ABORTED`).
+- Leases: `claim`, `reassign` and `renew` grant `leaseMs`; a step event
+  (`session.step.*`, `session.execution.started`) renews an owned lease when
+  less than half remains; after expiry another member may claim the task on CAS.
+  On terminal events the liveness check decides: a missing session (`session.get`
+  says not found) or an outcome `failed`/`interrupted` releases the owned
+  `in_progress` tasks back to `pending` (owner and lease cleared, generation
+  kept); `session.deleted` releases directly. Tasks owned by a live, merely
+  idle session are not released — the lease TTL is the backstop.
+- Messages: `queued` (committed before delivery) → `accepted` (delivered to the
+  target session with steer) or `failed` (with the error, never lost) → `read`
+  (returned by `wait_agent`). Delivery uses the host `session.synthetic` API
+  (fallback `session.prompt`). Per-recipient unread messages are capped by
+  `maxPendingMessagesPerMember`; retained snapshots by `maxMessagesKept`.
+- Team options (`options.team`): `defaultEnabled`, `maxTasks`, `leaseMs`,
+  `maxMessageBytes`, `maxPendingMessagesPerMember`, `maxMessagesKept`,
+  `waitDefaultMs`, `waitMaxMs`, `requireEvidence`, `writerTtlMs`, `maxLogEvents`.
+  Invalid values warn with the option path and fall back to the default.
+
+### Team limits
+
+- One live writer per root: a second plugin instance is fenced until its
+  `writerTtlMs` claim window expires; there is no cross-process lock beyond
+  that fencing token.
+- A shared checkout: `writeScopes` are advisory; there is no worktree manager,
+  no auto-merge and no filesystem lock.
+- Membership is discovered from the shared session index (plus a bounded
+  `session.get` parent walk for the caller's root): a descendant created before
+  the plugin loaded is not listed by `list_agents` until it is indexed.
+- Deleted tasks stay as tombstones; the ledger folds into a checkpoint above
+  `maxLogEvents` events. Nothing is purged automatically.
 
 ## Models
 

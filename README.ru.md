@@ -144,6 +144,17 @@ root-оркестратор с аудиторским циклом, read-only с
 плоский compatibility-алиас `orch_uni_validate_report` для старых промптов.
 Схемы и лимиты — в [Справочнике](#справочник).
 
+В режимах `team` и `full` то же пространство имён несёт девять командных
+инструментов: `tools.orch_uni.team_mode`, `team_task_create`, `team_task_list`,
+`team_task_get`, `team_task_update`, `send_message`, `list_agents`,
+`wait_agent`, `interrupt_agent`. Командный режим включается отдельно на
+корневой сессии (`team_mode({ enabled: true })`); состояние — append-only
+журнал на корень в хранилище плагина, задачи — целые ревизии с compare-and-set,
+DAG зависимостей, арендами и гейтом доказательств (`snapshot:<sha256>`,
+`report:<schema>/v1`, `test:<name>`, `diff:<ref>`; в `full` включён по
+умолчанию), а личные сообщения идемпотентны по `request_id`. Командные
+инструменты не добавляют текста в системный промпт.
+
 ### Команды
 
 | Команда     | Что делает                                                                                                                                                                       |
@@ -236,15 +247,18 @@ hooks, tools и подписки один раз.
 }
 ```
 
-- `mode` — `"light"` (по умолчанию) или `"full"`. `"light"` — слой процесса
+- `mode` — `"light"` (по умолчанию), `"team"` или `"full"`. `"light"` — слой процесса
   и гигиены для обычного host-агента: он оставляет
   `sessionGuard`/handoff-компакцию/`toolOutputGuard`/`costGuard`/
   `sessionJournal`, инструменты `orch_uni`, `/agents-md` `/spec` `/handoff` и
   reference `audit-kit`, а kit-агентов, write guard, protocol guard и
-  переопределения `model`/`agents`/`costPolicy` пропускает. `"full"` — явный
-  opt-in для мультиагентного аудиторского цикла: он регистрирует kit-агентов
-  (`orchestrator`, аудиторских субагентов, `fix-runner`), write guard и
-  protocol guard.
+  переопределения `model`/`agents`/`costPolicy`, командный слой пропускает.
+  `"team"` добавляет командное ядро поверх light-слоя (девять командных
+  инструментов, журнал на корень, подписки аренд и inbox) и ничего из
+  аудиторского кита. `"full"` — явный opt-in для мультиагентного аудиторского
+  цикла: командное ядро плюс kit-агенты (`orchestrator`, аудиторские
+  субагенты, `fix-runner`), write guard, protocol guard и гейт доказательств
+  при завершении задачи.
 - `locale` — `"ru"` или `"en"`; полные теги вроде `"ru-RU"` принимаются.
 - `model` / `agents` — модель по умолчанию и переопределения по агентам в форме
   `"provider/model[#variant]"` или `{ providerID, model, variant }`.
@@ -287,7 +301,18 @@ hooks, tools и подписки один раз.
 - `protocolGuard` — метрика цикла по правкам в исходники и артефактный гейт
   root-сессии: предупреждение на следующем контексте, если правки прошли без
   полного цикла `empiric`+`invariant` → `fix-runner` или если срез закончился
-  без артефакта handoff/state и без отчёта.
+  без артефакта handoff/state и без отчёта. После перезагрузки метрика цикла
+  читается обратно из журнала протокола.
+- `team` — настройка командного ядра (режимы team/full): `defaultEnabled` (по
+  умолчанию `false`; командный режим включается на корне через `team_mode`),
+  `maxTasks` (256 неудалённых задач), `leaseMs` (120000; шаговое событие
+  продлевает истекающую аренду, просроченную аренду можно забрать по CAS),
+  `maxMessageBytes` (65536), `maxPendingMessagesPerMember` (64),
+  `maxMessagesKept` (500), `waitDefaultMs` (10000), `waitMaxMs` (60000),
+  `requireEvidence` (по умолчанию `true` в `full`, `false` в `team`),
+  `writerTtlMs` (30000; один живой писатель на корень, второй инстанс получает
+  `TEAM_FENCED`, пока claim свеж) и `maxLogEvents` (2000; выше — журнал
+  сворачивается в checkpoint).
 
 Неверные значения игнорируются с предупреждением `[orchestrator.uni] …`. Полный
 справочник опций:
@@ -359,7 +384,7 @@ npm run eval -- --cases merge-intervals --gate --allow-stale-provenance --baseli
 npm run eval -- --cases merge-intervals --model empiric=deepseek/deepseek-v4-pro --model invariant=deepseek/deepseek-v4-pro --gate --allow-stale-provenance --baseline eval/baselines/merge-v4pro-2026-12-10.json
 ```
 
-- `npm test` сканирует только `./test/` и насчитывает **1030 тестов в 33 файлах** — 1028 проходят, 2 пропущены. Голый `bun test` из корня красный по
+- `npm test` сканирует только `./test/` и насчитывает **1086 тестов в 38 файлах** — 1084 проходят, 2 пропущены. Голый `bun test` из корня красный по
   замыслу: он подхватывает и специально падающие фикстуры в `eval/cases/`, и
   черновики в `lab/`; используйте `npm test`.
 - `npm run verify:kit` прогоняет locale parity, release truth, тесты и их

@@ -1,0 +1,171 @@
+/** Team tool definitions: canonical calls, JSON schemas, and the JSON answer envelope. */
+import { describe, expect, test } from "bun:test"
+import { DEFAULT_TEAM_CONFIG } from "../lib/team/options"
+import type { TeamService } from "../lib/team/service"
+import { TEAM_TOOL_NAMES, teamToolDefinitions } from "../lib/team/tools"
+import { TeamError, type TeamTaskView } from "../lib/team/types"
+
+const taskView: TeamTaskView = {
+  id: "task-1",
+  revision: 1,
+  subject: "s",
+  description: "d",
+  status: "pending",
+  blockedBy: [],
+  writeScopes: [],
+  evidenceRequired: false,
+  evidence: [],
+  generation: 0,
+  createdAt: 1,
+  updatedAt: 1,
+  ready: true,
+  leaseExpired: false,
+  writeScopeWarnings: [],
+}
+
+function stubService(overrides: Partial<TeamService> = {}): TeamService {
+  return {
+    available: true,
+    config: DEFAULT_TEAM_CONFIG,
+    mode: async () => ({ root: "ses_root", enabled: true, selection: true, defaultEnabled: false }),
+    createTask: async () => taskView,
+    getTask: async () => taskView,
+    listTasks: async () => ({ tasks: [taskView], total: 1 }),
+    updateTask: async () => ({ ...taskView, status: "in_progress", revision: 2, owner: "empiric" }),
+    sendMessage: async () => ({
+      message: {
+        id: "msg-1",
+        revision: 2,
+        fromId: "ses_root",
+        fromName: "lead",
+        toId: "ses_a",
+        toName: "empiric",
+        text: "hi",
+        state: "accepted",
+        createdAt: 1,
+        updatedAt: 2,
+      },
+      deduplicated: false,
+      delivered: true,
+    }),
+    listAgents: async () => ({ teamRoot: "ses_root", members: [] }),
+    waitAgent: async () => ({ timedOut: true, messages: [] }),
+    interruptAgent: async () => ({ sessionID: "ses_a", name: "empiric" }),
+    handleEvent: async () => {},
+    cleanup: async () => {},
+    ...overrides,
+  }
+}
+
+const context = { sessionID: "ses_root", signal: new AbortController().signal }
+
+async function call(service: TeamService, name: string, input: unknown = {}) {
+  const tool = teamToolDefinitions(service).find((candidate) => candidate.name === name)
+  if (tool === undefined) throw new Error(`missing tool ${name}`)
+  const response = await tool.execute(input, context)
+  return JSON.parse(response.content) as Record<string, unknown>
+}
+
+describe("team tools", () => {
+  test("nine tools are defined in the orch_uni namespace, each naming its canonical call and an object input", () => {
+    const tools = teamToolDefinitions(stubService())
+    expect(tools.map((tool) => tool.name)).toEqual([...TEAM_TOOL_NAMES])
+    expect(tools).toHaveLength(9)
+    for (const tool of tools) {
+      expect(tool.description, tool.name).toContain(`Canonical call: tools.orch_uni.${tool.name}({`)
+      expect(tool.description.length, tool.name).toBeGreaterThan(120)
+      expect(tool.input.type, tool.name).toBe("object")
+      expect(typeof tool.execute, tool.name).toBe("function")
+      // Team tools add no system-prompt text: the static-prefix rule is testable here.
+      expect(JSON.stringify(tool.input), tool.name).not.toContain("system")
+    }
+    const update = tools.find((tool) => tool.name === "team_task_update")!
+    expect(update.input.required).toEqual(["task_id", "expected_revision", "action"])
+    expect((update.input.properties as Record<string, { enum?: string[] }>).action?.enum).toEqual([
+      "claim",
+      "release",
+      "renew",
+      "complete",
+      "reopen",
+      "edit",
+      "set_dependencies",
+      "reassign",
+      "delete",
+    ])
+    const create = tools.find((tool) => tool.name === "team_task_create")!
+    expect(create.input.required).toEqual(["subject", "description"])
+  })
+
+  test("successful answers are compact JSON with ok:true and the operation payload", async () => {
+    const service = stubService()
+    expect(await call(service, "team_mode", {})).toMatchObject({ ok: true, root: "ses_root", enabled: true })
+    expect(await call(service, "team_task_create", { subject: "s", description: "d" })).toMatchObject({
+      ok: true,
+      task: { id: "task-1", revision: 1 },
+    })
+    expect(await call(service, "team_task_list", {})).toEqual({ ok: true, tasks: [taskView], total: 1 })
+    expect(await call(service, "team_task_get", { task_id: "task-1" })).toMatchObject({
+      ok: true,
+      task: { id: "task-1" },
+    })
+    expect(
+      await call(service, "team_task_update", { task_id: "task-1", expected_revision: 1, action: "claim" }),
+    ).toMatchObject({
+      ok: true,
+      task: { status: "in_progress", owner: "empiric", revision: 2 },
+    })
+    expect(await call(service, "send_message", { to: "empiric", text: "hi" })).toMatchObject({
+      ok: true,
+      deduplicated: false,
+      delivered: true,
+      message: { id: "msg-1", state: "accepted" },
+    })
+    expect(await call(service, "list_agents", {})).toEqual({ ok: true, teamRoot: "ses_root", members: [] })
+    expect(await call(service, "wait_agent", {})).toEqual({ ok: true, timedOut: true, messages: [] })
+    expect(await call(service, "interrupt_agent", { agent: "empiric" })).toEqual({
+      ok: true,
+      sessionID: "ses_a",
+      name: "empiric",
+    })
+  })
+
+  test("TeamError answers {ok:false, code, message, details}; any other failure is TEAM_INTERNAL", async () => {
+    const disabled = stubService({
+      createTask: async () => {
+        throw new TeamError("TEAM_DISABLED", "Agent Teams is disabled", { root: "ses_root" })
+      },
+    })
+    expect(await call(disabled, "team_task_create", {})).toEqual({
+      ok: false,
+      code: "TEAM_DISABLED",
+      message: "Agent Teams is disabled",
+      details: { root: "ses_root" },
+    })
+    const broken = stubService({
+      getTask: async () => {
+        throw new TypeError("boom")
+      },
+    })
+    expect(await call(broken, "team_task_get", { task_id: "task-1" })).toEqual({
+      ok: false,
+      code: "TEAM_INTERNAL",
+      message: "boom",
+    })
+  })
+
+  test("tools forward the calling session id and the abort signal", async () => {
+    const seen: Array<{ id: string; signal?: AbortSignal }> = []
+    const service = stubService({
+      listTasks: async (sessionID, _args, signal) => {
+        seen.push({ id: sessionID, signal })
+        return { tasks: [], total: 0 }
+      },
+    })
+    const controller = new AbortController()
+    const tool = teamToolDefinitions(service).find((candidate) => candidate.name === "team_task_list")!
+    await tool.execute({}, { sessionID: "ses_caller", signal: controller.signal })
+    expect(seen).toHaveLength(1)
+    expect(seen[0]?.id).toBe("ses_caller")
+    expect(seen[0]?.signal).toBe(controller.signal)
+  })
+})
