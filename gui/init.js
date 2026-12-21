@@ -3,15 +3,23 @@
  *
  * Adds a composer pill and a Settings › Plugins row that read and switch the
  * server plugin's mode through its RPC (`orchestrator.uni.getMode` / `setMode` /
- * `resetMode`) and follow `rpc.orchestrator.uni.changed` events. The mode is
- * persisted by the server plugin per workspace directory; this window keeps
- * only a read-through cache and never stores a second copy of the state.
+ * `resetMode`) and follow `rpc.orchestrator.uni.changed` events, plus a
+ * read-only Team tasks panel that reads `orchestrator.uni.getTeam` and follows
+ * `rpc.orchestrator.uni.teamChanged`. The mode is persisted by the server
+ * plugin per workspace directory; this window keeps only a read-through cache
+ * and never stores a second copy of the state.
  */
 const plugin = require("@opencode/plugin")
 const ui = require("@opencode/ui")
 
 const RPC_ID = "orchestrator.uni"
 const MODES = ["light", "team", "full"]
+const TEAM_STATUS_TONES = {
+  pending: "warning",
+  in_progress: "accent",
+  completed: "success",
+  deleted: "danger",
+}
 
 /** @param {unknown} value */
 function isMode(value) {
@@ -55,6 +63,30 @@ function parseModeState(value) {
     source: state.source === "stored" ? "stored" : "config",
     configuredMode: isMode(state.configuredMode) ? state.configuredMode : "light",
   }
+}
+
+/**
+ * Unwrap a Team board payload: hosts may return the board directly or inside
+ * `json` / `output` / `data` (including `data.output`).
+ * @param {any} value
+ * @param {number} [depth]
+ * @returns {any}
+ */
+function unwrapTeamBoard(value, depth) {
+  const level = depth || 0
+  if (!value || typeof value !== "object" || Array.isArray(value) || level > 4) {
+    return undefined
+  }
+  if (typeof value.available === "boolean" && Array.isArray(value.tasks)) {
+    return value
+  }
+  for (const key of ["json", "output", "data"]) {
+    const inner = unwrapTeamBoard(value[key], level + 1)
+    if (inner) {
+      return inner
+    }
+  }
+  return undefined
 }
 
 /** @param {unknown} error */
@@ -107,6 +139,19 @@ module.exports = plugin.defineWindow((ctx) => {
   /** @type {Map<string, DirectoryEntry>} */
   const directories = new Map()
 
+  /**
+   * @typedef {{
+   *   directory: string;
+   *   board: any | null;
+   *   error: string | null;
+   *   loaded: boolean;
+   *   loading: boolean;
+   *   request: number;
+   * }} TeamBoardEntry
+   */
+  /** @type {Map<string, TeamBoardEntry>} */
+  const teamBoards = new Map()
+
   /** @param {string} key @param {Record<string, unknown>} [params] */
   function t(key, params) {
     if (I18n && typeof I18n.T === "function") {
@@ -121,6 +166,18 @@ module.exports = plugin.defineWindow((ctx) => {
     if (!entry) {
       entry = { state: null, error: null, loaded: false, loading: false, busy: false, request: 0 }
       directories.set(directory, entry)
+    }
+    return entry
+  }
+
+  /** @param {string} sessionId @param {string} directory @returns {TeamBoardEntry} */
+  function teamEntryFor(sessionId, directory) {
+    let entry = teamBoards.get(sessionId)
+    if (!entry) {
+      entry = { directory, board: null, error: null, loaded: false, loading: false, request: 0 }
+      teamBoards.set(sessionId, entry)
+    } else if (directory) {
+      entry.directory = directory
     }
     return entry
   }
@@ -194,6 +251,67 @@ module.exports = plugin.defineWindow((ctx) => {
   }
 
   /**
+   * Load the read-only Team board for one session (per-session cache).
+   * @param {string} sessionId
+   * @param {string} directory
+   * @param {boolean} [force]
+   */
+  function loadTeam(sessionId, directory, force) {
+    if (!sessionId || !directory) {
+      return
+    }
+    const entry = teamEntryFor(sessionId, directory)
+    if (entry.loading) {
+      return
+    }
+    if (!force && entry.loaded) {
+      return
+    }
+    if (!Server.IsLive()) {
+      entry.error = t("error.offline")
+      entry.loaded = true
+      changed.Fire()
+      return
+    }
+    entry.loading = true
+    const attempt = ++entry.request
+    spawn(async () => {
+      try {
+        const res = await Server.RpcAsync(RPC_ID, "getTeam", { sessionID: sessionId }, { directory })
+        if (attempt !== entry.request) {
+          return
+        }
+        const next = res?.ok ? (unwrapTeamBoard(res.json) ?? unwrapTeamBoard(res)) : undefined
+        if (next) {
+          entry.board = next
+          entry.error = null
+        } else {
+          entry.error = res && !res.ok && res.error ? res.error : t("error.unavailable")
+        }
+      } catch (error) {
+        if (attempt === entry.request) {
+          entry.error = errorMessage(error) || t("error.unavailable")
+        }
+      } finally {
+        if (attempt === entry.request) {
+          entry.loading = false
+          entry.loaded = true
+          changed.Fire()
+        }
+      }
+    })
+  }
+
+  /** @param {string | undefined} directory */
+  function reloadTeamBoards(directory) {
+    for (const [sessionId, entry] of teamBoards) {
+      if (!directory || entry.directory === directory) {
+        loadTeam(sessionId, entry.directory, true)
+      }
+    }
+  }
+
+  /**
    * @param {string} directory
    * @param {"setMode" | "resetMode"} method
    * @param {Record<string, unknown>} input
@@ -258,26 +376,42 @@ module.exports = plugin.defineWindow((ctx) => {
       if (!event) {
         return
       }
-      const next = parseModeState(event.data)
-      if (!next) {
-        return
-      }
       const directory = typeof event.directory === "string" ? event.directory : undefined
-      if (directory) {
-        const entry = entryFor(directory)
-        entry.state = next
-        entry.error = null
-        entry.loaded = true
-        changed.Fire()
-      } else if (directories.size === 1) {
-        const entry = directories.values().next().value
-        if (entry) {
+      const next = parseModeState(event.data)
+      if (next) {
+        if (directory) {
+          const entry = entryFor(directory)
           entry.state = next
           entry.error = null
           entry.loaded = true
           changed.Fire()
+        } else if (directories.size === 1) {
+          const entry = directories.values().next().value
+          if (entry) {
+            entry.state = next
+            entry.error = null
+            entry.loaded = true
+            changed.Fire()
+          }
         }
       }
+      // Team availability follows the mode layer (light ↔ team/full).
+      if (teamBoards.size > 0) {
+        reloadTeamBoards(directory)
+        changed.Fire()
+      }
+    })
+  }
+
+  const teamEvents = Server.OnEvent("rpc.orchestrator.uni.teamChanged")
+  if (teamEvents && typeof teamEvents.Connect === "function") {
+    teamEvents.Connect((event) => {
+      if (!event) {
+        return
+      }
+      const directory = typeof event.directory === "string" ? event.directory : undefined
+      reloadTeamBoards(directory)
+      changed.Fire()
     })
   }
 
@@ -424,11 +558,148 @@ module.exports = plugin.defineWindow((ctx) => {
     },
   })
 
+  const panel = ctx.AddPanel({
+    id: "team",
+    title: t("team.title"),
+    description: t("team.description"),
+    icon: "outline-steer",
+    order: 20,
+    width: 360,
+    render: (view, props) => {
+      const sessionId = props && typeof props.sessionId === "string" ? props.sessionId : ""
+      const directory = props && typeof props.directory === "string" ? props.directory : ""
+      return view.Memo("uni-team", `${sessionId}:${changed.Version()}`, () => {
+        if (!sessionId || !directory) {
+          return ui.text(t("team.loading"), { color: "text-weak", size: 12 })
+        }
+        const entry = teamEntryFor(sessionId, directory)
+        if (!entry.loaded && !entry.loading && !entry.board) {
+          loadTeam(sessionId, directory)
+        }
+        const refreshButton = () =>
+          ui.button({
+            text: t("team.refresh"),
+            icon: "refresh",
+            variant: "ghost",
+            size: "small",
+            loading: entry.loading,
+            onPress: view.Handler(() => loadTeam(sessionId, directory, true)),
+          })
+        if (!entry.board && !entry.error) {
+          return ui.text(t("team.loading"), { color: "text-weak", size: 12 })
+        }
+        if (!entry.board) {
+          return ui.col({ w: "full", gap: 8 }, [
+            ui.text(entry.error || t("error.unavailable"), { color: "status-danger", size: 12 }),
+            refreshButton(),
+          ])
+        }
+        const board = entry.board
+        if (board.available === false) {
+          return ui.col({ w: "full", gap: 8 }, [
+            ui.text(t("team.unavailable"), { color: "text-weak", size: 12 }),
+            refreshButton(),
+          ])
+        }
+        if (board.enabled === false) {
+          return ui.col({ w: "full", gap: 8 }, [
+            ui.text(t("team.disabled"), { color: "text-weak", size: 12 }),
+            refreshButton(),
+          ])
+        }
+        const counts = board.counts || {}
+        const telemetry = board.telemetry || {}
+        const members = Array.isArray(board.members) ? board.members : []
+        const tasks = Array.isArray(board.tasks) ? board.tasks : []
+        const children = [
+          ui.row({ w: "full", gap: 8, align: "center" }, [
+            ui.text(
+              t("team.counts", {
+                pending: counts.pending ?? 0,
+                inProgress: counts.in_progress ?? 0,
+                completed: counts.completed ?? 0,
+              }),
+              { weight: "semibold", size: 13 },
+            ),
+            ui.spacer(),
+            refreshButton(),
+          ]),
+        ]
+        if (members.length > 0) {
+          const names = members
+            .map((member) => (member && typeof member.name === "string" ? member.name : ""))
+            .filter((name) => name !== "")
+            .join(", ")
+          children.push(ui.text(t("team.members", { names }), { size: 11, color: "text-weak", maxLines: 2 }))
+        }
+        if (tasks.length === 0) {
+          children.push(ui.text(t("team.noTasks"), { color: "text-weak", size: 12 }))
+        } else {
+          children.push(
+            ui.col(
+              { w: "full", gap: 8 },
+              tasks.map((task) => {
+                const blockedBy = Array.isArray(task.blockedBy) ? task.blockedBy : []
+                const evidence = Array.isArray(task.evidence) ? task.evidence : []
+                const flags = [t("team.revision", { revision: task.revision })]
+                if (task.ready === true) flags.push(t("team.ready"))
+                if (blockedBy.length > 0) flags.push(t("team.blocked", { ids: blockedBy.join(", ") }))
+                if (task.leaseExpired === true) flags.push(t("team.leaseExpired"))
+                if (task.evidenceRequired === true) flags.push(t("team.evidenceRequired"))
+                if (evidence.length > 0) flags.push(t("team.evidence", { items: evidence.join(", ") }))
+                return ui.col({ key: task.id, w: "full", gap: 2, pad: 8, fill: "surface-1" }, [
+                  ui.row({ w: "full", gap: 8, align: "center" }, [
+                    ui.pill({
+                      text: t(`team.status.${task.status}`),
+                      tone: TEAM_STATUS_TONES[task.status] || "warning",
+                    }),
+                    ui.text(task.id, { mono: true, size: 11, color: "text-weak" }),
+                    ui.spacer(),
+                    ui.text(t("team.owner", { name: task.owner || t("team.unassigned") }), {
+                      size: 11,
+                      color: "text-weak",
+                    }),
+                  ]),
+                  ui.text(task.subject, { weight: "semibold", size: 13 }),
+                  ui.text(task.description, { size: 12, color: "text-weak", maxLines: 3 }),
+                  ui.text(flags.join(" · "), { size: 11, color: "text-weak" }),
+                ])
+              }),
+            ),
+          )
+        }
+        if (typeof board.total === "number" && board.total > tasks.length) {
+          children.push(
+            ui.text(t("team.truncated", { shown: tasks.length, total: board.total }), {
+              size: 11,
+              color: "text-weak",
+            }),
+          )
+        }
+        children.push(
+          ui.text(
+            t("team.telemetry", {
+              collisions: telemetry.claimCollisions ?? 0,
+              reclaims: telemetry.staleLeaseReclaims ?? 0,
+              wakes: telemetry.wakes ?? 0,
+              duplicates: telemetry.duplicateWakes ?? 0,
+            }),
+            { size: 11, color: "text-weak" },
+          ),
+        )
+        return ui.col({ w: "full", gap: 8 }, children)
+      })
+    },
+  })
+
   if (I18n?.Changed && typeof I18n.Changed.Connect === "function") {
     I18n.Changed.Connect(() => {
       changed.Fire()
       if (setting && typeof setting.Refresh === "function") {
         setting.Refresh()
+      }
+      if (panel && typeof panel.Refresh === "function") {
+        panel.Refresh()
       }
     })
   }

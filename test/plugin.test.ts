@@ -23,6 +23,7 @@ import plugin, {
 } from "../index"
 import { JOURNAL_KEY_PREFIX } from "../lib/event-journal"
 import { TEAM_TOOL_NAMES } from "../lib/team/tools"
+import { emptyTeamBoard } from "../lib/team/ui-board"
 import { WRITE_GUARD_MESSAGE } from "../lib/write-guard"
 import { agentFiles, docFiles } from "./support/locales"
 
@@ -1503,6 +1504,18 @@ describe("runtime mode switching (/uni, RPC, persistence, Desktop bridge)", () =
     if (command === undefined) throw new Error("/uni is not registered")
     await command.execute({ sessionID, prompt: { text }, delivery: "queue" })
   }
+  type Tool = { execute: (input: unknown, context: unknown) => Promise<{ content: string }> }
+  const invokeTeamTool = async (
+    harness: ReturnType<typeof createHarness>,
+    name: string,
+    input: unknown,
+    sessionID: string,
+  ) => {
+    const tool = harness.tools.get(`orch_uni.${name}`) as Tool | undefined
+    if (tool === undefined) throw new Error(`tool ${name} is not registered`)
+    const response = await tool.execute(input, { sessionID, signal: new AbortController().signal })
+    return JSON.parse(response.content) as Record<string, unknown>
+  }
   const activeSubscriptions = (harness: ReturnType<typeof createHarness>): number =>
     harness.subscriptionSignals.filter((signal) => !signal.aborted).length
 
@@ -1730,5 +1743,81 @@ describe("runtime mode switching (/uni, RPC, persistence, Desktop bridge)", () =
     } finally {
       await cleanup?.()
     }
+  })
+
+  test("getTeam follows the mode layer; Team tools emit teamChanged and the board stays read-only", async () => {
+    const harness = await runSetup({ mode: "light", locale: "en" })
+    const teamChangedEvents = () => harness.rpcEvents.filter((event) => event.name === "teamChanged")
+    const emptyBoard = emptyTeamBoard() as unknown as Record<string, unknown>
+    expect(await callRpc(harness, "getTeam", { sessionID: "ses_board" })).toEqual(emptyBoard)
+
+    await executeUni(harness, "/uni team", "ses_board")
+    expect(await callRpc(harness, "getTeam", { sessionID: "ses_board" })).toEqual({
+      ...emptyTeamBoard(),
+      available: true,
+      root: "ses_board",
+    })
+    expect(teamChangedEvents()).toHaveLength(0)
+
+    expect(await invokeTeamTool(harness, "team_mode", { enabled: true }, "ses_board")).toMatchObject({
+      ok: true,
+      enabled: true,
+    })
+    expect(
+      await invokeTeamTool(
+        harness,
+        "team_task_create",
+        { subject: "Ship the Team panel", description: "Expose the board over RPC." },
+        "ses_board",
+      ),
+    ).toMatchObject({ ok: true, task: { id: "task-1", revision: 1, status: "pending" } })
+    expect(teamChangedEvents().map((event) => event.data)).toEqual([
+      { sessionID: "ses_board" },
+      { sessionID: "ses_board" },
+    ])
+    expect(teamChangedEvents()[0]).toMatchObject({ id: "orchestrator.uni", name: "teamChanged" })
+
+    const board = await callRpc(harness, "getTeam", { sessionID: "ses_board" })
+    expect(board).toMatchObject({
+      available: true,
+      enabled: true,
+      root: "ses_board",
+      total: 1,
+      counts: { pending: 1, in_progress: 0, completed: 0, deleted: 0 },
+      telemetry: { claimCollisions: 0, staleLeaseReclaims: 0, wakes: 0, duplicateWakes: 0, duplicateWakeRate: 0 },
+      members: [{ name: "lead", sessionID: "ses_board", role: "lead", agent: "", current: true }],
+    })
+    const tasks = board.tasks as Record<string, unknown>[]
+    expect(tasks).toHaveLength(1)
+    expect(tasks[0]).toMatchObject({
+      id: "task-1",
+      subject: "Ship the Team panel",
+      description: "Expose the board over RPC.",
+      status: "pending",
+      owner: "",
+      revision: 1,
+      blockedBy: [],
+      writeScopes: [],
+      ready: true,
+      leaseExpired: false,
+      leaseUntil: 0,
+      evidenceRequired: false,
+      evidence: [],
+    })
+    expect(typeof tasks[0]?.updatedAt).toBe("number")
+
+    // The read-only RPC and a failed Team tool emit nothing.
+    expect(teamChangedEvents()).toHaveLength(2)
+    const failed = await invokeTeamTool(harness, "team_task_get", { task_id: "task-404" }, "ses_board")
+    expect(failed).toMatchObject({ ok: false, code: "TEAM_TASK_NOT_FOUND" })
+    expect(teamChangedEvents()).toHaveLength(2)
+
+    await executeUni(harness, "/uni light", "ses_board")
+    expect(await callRpc(harness, "getTeam", { sessionID: "ses_board" })).toEqual(emptyBoard)
+    expect(teamChangedEvents()).toHaveLength(2)
+    expect(await callRpc(harness, "getTeam", { sessionID: "" })).toMatchObject({
+      type: "team_error",
+      message: "sessionID must be a non-empty string",
+    })
   })
 })

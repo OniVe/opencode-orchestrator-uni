@@ -11,6 +11,10 @@
  * - `/uni team` (via the session command API) and RPC `setMode` switch the
  *   server plugin layer without dropping the orchestrator; `resetMode` returns
  *   to `light/config` and keeps the kit agents live;
+ * - RPC `getTeam` follows the mode layer: unavailable (`available:false`) in
+ *   `light`, `available:true, enabled:false` after `/uni team` (Team mode is
+ *   per-root opt-in), `available:true` in `full`, and unavailable again after
+ *   `resetMode`;
  * - RPC `setMode`/`resetMode` answer the documented state shape and events.
  *
  * Exit codes: 0 = OK, 1 = FAIL, 2 = SKIP (no `opencode` binary found).
@@ -262,18 +266,31 @@ async function main(): Promise<number> {
     if (!warmup.includes("READY")) throw new Error(`warm-up turn did not answer READY: ${tail(warmup)}`)
 
     const location = `location%5Bdirectory%5D=${encodeURIComponent(project)}`
-    const rpc = async (method: string, input: unknown = {}): Promise<ModeState> => {
+    const rpcOutput = async (method: string, input: unknown = {}): Promise<Record<string, unknown>> => {
       const response = await api.post(`/api/rpc/orchestrator.uni/${method}?${location}`, { input })
       const output = asRecord(response?.output) ?? asRecord(response)
+      if (output === undefined) {
+        throw new Error(`RPC ${method} returned an unexpected body: ${JSON.stringify(response)}`)
+      }
+      return output
+    }
+    const rpc = async (method: string, input: unknown = {}): Promise<ModeState> => {
+      const output = await rpcOutput(method, input)
       if (
-        output === undefined ||
         typeof output.mode !== "string" ||
         typeof output.source !== "string" ||
         typeof output.configuredMode !== "string"
       ) {
-        throw new Error(`RPC ${method} returned an unexpected body: ${JSON.stringify(response)}`)
+        throw new Error(`RPC ${method} returned an unexpected body: ${JSON.stringify(output)}`)
       }
       return { mode: output.mode, source: output.source, configuredMode: output.configuredMode }
+    }
+    const getTeam = async (): Promise<Record<string, unknown>> => {
+      const output = await rpcOutput("getTeam", { sessionID })
+      if (typeof output.available !== "boolean" || !Array.isArray(output.tasks)) {
+        throw new Error(`RPC getTeam returned an unexpected body: ${JSON.stringify(output)}`)
+      }
+      return output
     }
     const agentNames = async (): Promise<string[]> => {
       const response = await api.get(`/api/agent?${location}`)
@@ -308,6 +325,11 @@ async function main(): Promise<number> {
         throw new Error(`light mode is missing kit agent ${agent}: ${lightAgents.join(", ")}`)
       }
     }
+    const lightTeam = await getTeam()
+    if (lightTeam.available !== false) {
+      throw new Error(`getTeam in light mode must be unavailable: ${JSON.stringify(lightTeam)}`)
+    }
+    console.log("live-mode-smoke: getTeam light unavailable OK")
 
     // `/uni team` through the real session command API: no reinstall, no restart.
     await api.post(`/api/session/${sessionID}/command`, { name: "uni", text: "team" })
@@ -319,6 +341,11 @@ async function main(): Promise<number> {
     for (const agent of KIT_AGENTS) {
       if (!teamAgents.includes(agent)) throw new Error(`team mode dropped kit agent ${agent}`)
     }
+    const teamTeam = await getTeam()
+    if (teamTeam.available !== true || teamTeam.enabled !== false) {
+      throw new Error(`getTeam after /uni team must be available and disabled: ${JSON.stringify(teamTeam)}`)
+    }
+    console.log("live-mode-smoke: getTeam team available/disabled OK")
     console.log("live-mode-smoke: /uni team OK")
 
     // RPC full switch keeps the nine kit agents live and adds Team + guards.
@@ -329,6 +356,10 @@ async function main(): Promise<number> {
     const fullAgents = await agentNames()
     for (const agent of KIT_AGENTS) {
       if (!fullAgents.includes(agent)) throw new Error(`full mode is missing agent ${agent}: ${fullAgents.join(", ")}`)
+    }
+    const fullTeam = await getTeam()
+    if (fullTeam.available !== true) {
+      throw new Error(`getTeam in full mode must be available: ${JSON.stringify(fullTeam)}`)
     }
     console.log(`live-mode-smoke: setMode full OK (${KIT_AGENTS.length} kit agents live)`)
 
@@ -343,6 +374,11 @@ async function main(): Promise<number> {
         throw new Error(`light mode lost kit agent ${agent} after reset: ${resetAgents.join(", ")}`)
       }
     }
+    const resetTeam = await getTeam()
+    if (resetTeam.available !== false) {
+      throw new Error(`getTeam after resetMode must be unavailable: ${JSON.stringify(resetTeam)}`)
+    }
+    console.log("live-mode-smoke: getTeam reset unavailable OK")
     if (!(await commandNames()).includes("uni")) throw new Error("/uni disappeared after a mode switch")
 
     console.log("live-mode-smoke: OK (light → team → full → light without restart)")

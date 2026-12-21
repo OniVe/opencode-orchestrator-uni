@@ -1,8 +1,8 @@
 #:schema ../node_modules/@opencode/plugin/gui-experimental/plugin.schema.json
 id = "orchestrator-uni"
 name = "Orchestrator Uni"
-version = "1.0.0"
+version = "1.1.0"
 contract = "1.22"
 entry = "init.js"
-description = "Switch the orchestrator.uni plugin mode (light, team, full) from the composer pill or Settings."
+description = "Switch the orchestrator.uni plugin mode (light, team, full) from the composer pill or Settings, and view the Team task board."
 capabilities = ["server-rpc"]

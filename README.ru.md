@@ -172,7 +172,8 @@ DAG зависимостей, арендами и гейтом доказате�
 оркестратор дальше работает по обычным правилам evidence и подтверждения.
 Исключение — `/uni`: она переключает режим серверного плагина и общая с
 Desktop UI и RPC `orchestrator.uni` (`getMode`, `setMode`, `resetMode`,
-событие `rpc.orchestrator.uni.changed`).
+`getTeam`, события `rpc.orchestrator.uni.changed` и
+`rpc.orchestrator.uni.teamChanged`).
 
 ### Desktop UI
 
@@ -186,6 +187,13 @@ Desktop UI и RPC `orchestrator.uni` (`getMode`, `setMode`, `resetMode`,
 - строку **Режим плагина** в Settings › Plugins с сегментированным контролом
   `light | team | full`, кнопкой сброса и источником режима
   (`options.mode` или явный выбор `/uni`).
+- панель **«Задачи команды»** для текущей сессии: read-only доска Team корня
+  (задачи со статусом, владельцем, блокерами, готовностью, арендой и
+  доказательствами; участники; счётчики; телеметрия координации; первые 100
+  задач плюс общее количество). Обновляется вживую через RPC `getTeam` после
+  вызовов командных инструментов и смены режима; в `light` показывает
+  подсказку, что Team недоступен, а при выключенном на корне командном режиме
+  объясняет, как его включить (`team_mode({ enabled: true })`).
 
 GUI-часть запрашивает только capability `server-rpc` и вызывает RPC
 серверного плагина для каталога рабочей области сессии; сам режим хранится в
@@ -417,7 +425,7 @@ npm run eval -- --cases merge-intervals --gate --allow-stale-provenance --baseli
 npm run eval -- --cases merge-intervals --model empiric=deepseek/deepseek-v4-pro --model invariant=deepseek/deepseek-v4-pro --gate --allow-stale-provenance --baseline eval/baselines/merge-v4pro-2026-12-10.json
 ```
 
-- `npm test` сканирует только `./test/` и насчитывает **1125 тестов в 40 файлах** — 1123 проходят, 2 пропущены. Голый `bun test` из корня красный по
+- `npm test` сканирует только `./test/` и насчитывает **1137 тестов в 40 файлах** — 1135 проходят, 2 пропущены. Голый `bun test` из корня красный по
   замыслу: он подхватывает и специально падающие фикстуры в `eval/cases/`, и
   черновики в `lab/`; используйте `npm test`.
 - `npm run verify:kit` прогоняет locale parity, release truth, тесты и их

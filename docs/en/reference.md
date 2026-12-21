@@ -93,11 +93,13 @@ runtime without reinstalling the plugin or restarting the server:
   failed switch keeps the previous mode and stored choice. The `/uni` notice is
   a synthetic inbox item with `resume: false`, so it does not wake the model.
 - The server plugin exposes the same controller through the `orchestrator.uni`
-  RPC (`getMode`, `setMode`, `resetMode`) and emits
-  `rpc.orchestrator.uni.changed` after each effective change. The Desktop GUI
-  part (`./gui-experimental` → `gui/plugin.toml`, capability `server-rpc`) adds
-  a `Uni · <mode>` composer pill and a "Plugin mode" row in Settings › Plugins;
-  it reads the RPC per workspace directory and follows the event.
+  RPC (`getMode`, `setMode`, `resetMode`, `getTeam`) and emits
+  `rpc.orchestrator.uni.changed` after each effective change and
+  `rpc.orchestrator.uni.teamChanged` after successful Team tool calls. The
+  Desktop GUI part (`./gui-experimental` → `gui/plugin.toml`, capability
+  `server-rpc`) adds a `Uni · <mode>` composer pill, a "Plugin mode" row in
+  Settings › Plugins and a read-only Team tasks panel; it reads the RPC per
+  workspace directory and follows both events.
 - Precedence: stored `/uni`/RPC choice (per normalized location directory, under
   `orchestrator.uni/plugin-mode/v1/<encoded directory>`) → `options.mode` →
   `"light"`. Switching any mode disposes and recreates the mode layer (Team
@@ -1308,6 +1310,16 @@ saved in the ledger (`tools.orch_uni.team_mode`, lead only); descendants follow
 the live root; with Team mode off every other Team tool answers
 `TEAM_DISABLED`. The core adds no system-prompt text, so the prefix cache stays
 stable; dynamic facts arrive only in tool results and peer messages.
+
+The Desktop GUI part shows the same board in a read-only **Team tasks** panel
+fed by the `getTeam` RPC: up to the first 100 tasks plus the total, with status,
+owner, blockers, readiness, lease expiry, evidence, members and coordination
+telemetry. `available: false` means Team is not part of the active mode (for
+example `light`), while `enabled: false` means Team mode is off for the root
+(tasks and members are not read then; the panel shows the enable hint). The
+panel refreshes after successful Team tool calls through
+`rpc.orchestrator.uni.teamChanged` and on mode changes; it never mutates the
+ledger.
 
 ### Team tools
 

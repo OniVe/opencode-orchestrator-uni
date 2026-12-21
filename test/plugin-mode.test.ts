@@ -23,6 +23,21 @@ import {
   storedModeRecord,
 } from "../lib/plugin-mode"
 import { safeJson } from "../lib/session-budget"
+import type {
+  TeamAgentsReport,
+  TeamModeReport,
+  TeamService,
+  TeamStatsReport,
+  TeamTaskListReport,
+} from "../lib/team/service"
+import type { TeamTaskView } from "../lib/team/types"
+import {
+  buildTeamBoard,
+  emptyTeamBoard,
+  TEAM_BOARD_JSON_SCHEMA,
+  type TeamBoard,
+  type TeamBoardTask,
+} from "../lib/team/ui-board"
 
 const ROOT = path.resolve(fileURLToPath(new URL("..", import.meta.url)))
 
@@ -423,20 +438,39 @@ describe("mode controller", () => {
 })
 
 describe("mode RPC", () => {
-  test("the contract exposes getMode/setMode/resetMode and the changed event", () => {
+  test("the contract exposes getMode/getTeam/setMode/resetMode and the changed/teamChanged events", () => {
     expect(PluginModeRpc.id).toBe(MODE_RPC_ID)
     expect(MODE_RPC_ID).toBe("orchestrator.uni")
-    expect(Object.keys(PluginModeRpc.methods).sort()).toEqual(["getMode", "resetMode", "setMode"])
-    expect(Object.keys(PluginModeRpc.events)).toEqual(["changed"])
+    expect(Object.keys(PluginModeRpc.methods).sort()).toEqual(["getMode", "getTeam", "resetMode", "setMode"])
+    expect(Object.keys(PluginModeRpc.events).sort()).toEqual(["changed", "teamChanged"])
     expect(PluginModeRpc.methods.setMode.input).toMatchObject({
       type: "object",
       properties: { mode: { enum: ["light", "team", "full"] } },
       required: ["mode"],
       additionalProperties: false,
     })
+    expect(PluginModeRpc.methods.getTeam.input).toMatchObject({
+      type: "object",
+      properties: { sessionID: { type: "string" } },
+      required: ["sessionID"],
+      additionalProperties: false,
+    })
+    expect(PluginModeRpc.methods.getTeam.output).toBe(TEAM_BOARD_JSON_SCHEMA)
+    expect(PluginModeRpc.methods.getTeam.errors.team_error).toMatchObject({
+      type: "object",
+      properties: { message: { type: "string" } },
+      required: ["message"],
+      additionalProperties: false,
+    })
     expect(PluginModeRpc.events.changed.schema).toMatchObject({
       type: "object",
       required: ["mode", "source", "configuredMode"],
+    })
+    expect(PluginModeRpc.events.teamChanged.schema).toMatchObject({
+      type: "object",
+      properties: { sessionID: { type: "string" } },
+      required: ["sessionID"],
+      additionalProperties: false,
     })
   })
 
@@ -484,7 +518,7 @@ describe("mode RPC", () => {
     const handle = await registerModeRpc(ctx, stub)
     expect(handle).toBeDefined()
     expect(registered.id).toBe(MODE_RPC_ID)
-    expect(Object.keys(registered.handlers ?? {}).sort()).toEqual(["getMode", "resetMode", "setMode"])
+    expect(Object.keys(registered.handlers ?? {}).sort()).toEqual(["getMode", "getTeam", "resetMode", "setMode"])
     const rpcContext = {
       signal: new AbortController().signal,
       error: (type: string, message: string, data?: unknown) => ({ type, message, data }),
@@ -495,10 +529,51 @@ describe("mode RPC", () => {
     expect(calls).toEqual(["set:team", "reset"])
     const invalid = await registered.handlers?.setMode?.({ mode: "turbo" }, rpcContext)
     expect(invalid).toMatchObject({ type: "mode_error", message: "mode must be one of light, team, full" })
+    // No Team board provider: the read-only RPC still answers the empty unavailable board.
+    expect(await registered.handlers?.getTeam?.({ sessionID: "ses_board" }, rpcContext)).toEqual(emptyTeamBoard())
+    const invalidTeam = await registered.handlers?.getTeam?.({ sessionID: "  " }, rpcContext)
+    expect(invalidTeam).toMatchObject({
+      type: "team_error",
+      message: "sessionID must be a non-empty string",
+      data: { message: "sessionID must be a non-empty string" },
+    })
     await handle?.emitChanged(state as never)
-    expect(emitted).toEqual([{ name: "changed", data: state }])
+    await handle?.emitTeamChanged("ses_board")
+    expect(emitted).toEqual([
+      { name: "changed", data: state },
+      { name: "teamChanged", data: { sessionID: "ses_board" } },
+    ])
     await handle?.cleanup()
     expect(disposals).toBe(1)
+
+    const teamBoard: TeamBoard = { ...emptyTeamBoard(), available: true, enabled: true, root: "ses_root" }
+    const providerSignal = new AbortController().signal
+    const providerCalls: Array<{ sessionID: string; signal: AbortSignal | undefined }> = []
+    const depsHandle = await registerModeRpc(ctx, stub, undefined, {
+      getTeamBoard: async (sessionID, signal) => {
+        providerCalls.push({ sessionID, signal })
+        return teamBoard
+      },
+    })
+    const teamContext = {
+      signal: providerSignal,
+      error: (type: string, message: string, data?: unknown) => ({ type, message, data }),
+    }
+    expect(await registered.handlers?.getTeam?.({ sessionID: "ses_root" }, teamContext)).toEqual(teamBoard)
+    expect(providerCalls).toEqual([{ sessionID: "ses_root", signal: providerSignal }])
+    await depsHandle?.cleanup()
+
+    const failingDepsHandle = await registerModeRpc(ctx, stub, undefined, {
+      getTeamBoard: async () => {
+        throw new Error("storage offline")
+      },
+    })
+    expect(await registered.handlers?.getTeam?.({ sessionID: "ses_root" }, rpcContext)).toMatchObject({
+      type: "team_error",
+      message: "storage offline",
+      data: { message: "storage offline" },
+    })
+    await failingDepsHandle?.cleanup()
 
     const failingStub: ModeController = {
       ...stub,
@@ -537,6 +612,322 @@ describe("mode RPC", () => {
   })
 })
 
+function teamServiceStub(overrides: Partial<TeamService> = {}): TeamService {
+  const notStubbed = async (): Promise<never> => {
+    throw new Error("not stubbed")
+  }
+  return {
+    available: true,
+    config: {} as TeamService["config"],
+    mode: notStubbed as TeamService["mode"],
+    createTask: notStubbed as TeamService["createTask"],
+    getTask: notStubbed as TeamService["getTask"],
+    listTasks: notStubbed as TeamService["listTasks"],
+    updateTask: notStubbed as TeamService["updateTask"],
+    sendMessage: notStubbed as TeamService["sendMessage"],
+    listAgents: notStubbed as TeamService["listAgents"],
+    waitAgent: notStubbed as TeamService["waitAgent"],
+    interruptAgent: notStubbed as TeamService["interruptAgent"],
+    teamStats: notStubbed as TeamService["teamStats"],
+    handleEvent: async () => {},
+    cleanup: async () => {},
+    ...overrides,
+  }
+}
+
+const taskView: TeamTaskView = {
+  id: "task-1",
+  revision: 3,
+  subject: "Audit parser",
+  description: "Reproduce and fix",
+  status: "in_progress",
+  owner: "lead",
+  ownerId: "ses_root",
+  ownerName: "lead",
+  blockedBy: ["task-0"],
+  writeScopes: ["lib/team"],
+  evidenceRequired: true,
+  evidence: ["test:team"],
+  leaseUntil: 123456,
+  generation: 2,
+  createdAt: 100,
+  updatedAt: 200,
+  ready: false,
+  leaseExpired: false,
+  writeScopeWarnings: [],
+}
+
+describe("Team board projection", () => {
+  test("emptyTeamBoard is the unavailable zero board", () => {
+    expect(emptyTeamBoard()).toEqual({
+      available: false,
+      enabled: false,
+      root: "",
+      tasks: [],
+      total: 0,
+      members: [],
+      counts: { pending: 0, in_progress: 0, completed: 0, deleted: 0 },
+      telemetry: { claimCollisions: 0, staleLeaseReclaims: 0, wakes: 0, duplicateWakes: 0, duplicateWakeRate: 0 },
+    })
+  })
+
+  test("TEAM_BOARD_JSON_SCHEMA pins the TeamBoard shape strictly", () => {
+    expect(TEAM_BOARD_JSON_SCHEMA.type).toBe("object")
+    expect(TEAM_BOARD_JSON_SCHEMA.additionalProperties).toBe(false)
+    expect(TEAM_BOARD_JSON_SCHEMA.required).toEqual([
+      "available",
+      "enabled",
+      "root",
+      "tasks",
+      "total",
+      "members",
+      "counts",
+      "telemetry",
+    ])
+    expect(Object.keys(TEAM_BOARD_JSON_SCHEMA.properties).sort()).toEqual([...TEAM_BOARD_JSON_SCHEMA.required].sort())
+    const taskSchema = TEAM_BOARD_JSON_SCHEMA.properties.tasks.items
+    expect(taskSchema.additionalProperties).toBe(false)
+    const taskFields = [
+      "id",
+      "subject",
+      "description",
+      "status",
+      "owner",
+      "revision",
+      "blockedBy",
+      "writeScopes",
+      "ready",
+      "leaseExpired",
+      "leaseUntil",
+      "evidenceRequired",
+      "evidence",
+      "updatedAt",
+    ] as const
+    expect([...taskSchema.required]).toEqual([...taskFields])
+    expect(Object.keys(taskSchema.properties).sort()).toEqual([...taskFields].sort())
+    expect(taskSchema.properties.status.enum).toEqual(["pending", "in_progress", "completed", "deleted"])
+    expect(taskSchema.properties.revision.type).toBe("integer")
+    expect(taskSchema.properties.leaseUntil.type).toBe("integer")
+    const memberSchema = TEAM_BOARD_JSON_SCHEMA.properties.members.items
+    expect(memberSchema.additionalProperties).toBe(false)
+    expect(memberSchema.required).toEqual(["name", "sessionID", "role", "agent", "current"])
+    expect(memberSchema.properties.role.enum).toEqual(["lead", "member"])
+    const countsSchema = TEAM_BOARD_JSON_SCHEMA.properties.counts
+    expect(countsSchema.additionalProperties).toBe(false)
+    expect(countsSchema.required).toEqual(["pending", "in_progress", "completed", "deleted"])
+    const telemetrySchema = TEAM_BOARD_JSON_SCHEMA.properties.telemetry
+    expect(telemetrySchema.additionalProperties).toBe(false)
+    expect(telemetrySchema.required).toEqual([
+      "claimCollisions",
+      "staleLeaseReclaims",
+      "wakes",
+      "duplicateWakes",
+      "duplicateWakeRate",
+    ])
+    expect(telemetrySchema.properties.duplicateWakeRate.type).toBe("number")
+  })
+
+  test("buildTeamBoard answers the empty board when the service is missing or unavailable", async () => {
+    expect(await buildTeamBoard(undefined, "ses_root")).toEqual(emptyTeamBoard())
+    const calls: string[] = []
+    const unavailable = teamServiceStub({
+      available: false,
+      mode: async () => {
+        calls.push("mode")
+        throw new Error("must not be called")
+      },
+    })
+    expect(await buildTeamBoard(unavailable, "ses_root")).toEqual(emptyTeamBoard())
+    expect(calls).toEqual([])
+  })
+
+  test("buildTeamBoard rejects an empty sessionID", async () => {
+    const service = teamServiceStub()
+    await expect(buildTeamBoard(service, "")).rejects.toThrow("sessionID")
+    await expect(buildTeamBoard(service, "   ")).rejects.toThrow("sessionID")
+    await expect(buildTeamBoard(service, 42 as unknown as string)).rejects.toThrow("sessionID")
+  })
+
+  test("disabled Team mode keeps counts/telemetry from teamStats and skips task/member listing", async () => {
+    const signal = new AbortController().signal
+    const seen: string[] = []
+    const service = teamServiceStub({
+      mode: async (sessionID, args, passed): Promise<TeamModeReport> => {
+        seen.push(`mode:${sessionID}:${JSON.stringify(args)}:${passed === signal}`)
+        return { root: "ses_root", enabled: false, selection: null, defaultEnabled: false }
+      },
+      teamStats: async (sessionID, args, passed): Promise<TeamStatsReport> => {
+        seen.push(`stats:${sessionID}:${JSON.stringify(args)}:${passed === signal}`)
+        return {
+          root: "ses_root",
+          enabled: false,
+          tasks: { pending: 2, in_progress: 1, completed: 3, deleted: 4 },
+          telemetry: {
+            claimCollisions: 1,
+            staleLeaseReclaims: 2,
+            wakes: 3,
+            duplicateWakes: 1,
+            duplicateWakeRate: 1 / 3,
+          },
+        }
+      },
+      listTasks: async (): Promise<TeamTaskListReport> => {
+        seen.push("listTasks")
+        throw new Error("must not list tasks when Team mode is off")
+      },
+      listAgents: async (): Promise<TeamAgentsReport> => {
+        seen.push("listAgents")
+        throw new Error("must not list agents when Team mode is off")
+      },
+    })
+    const board = await buildTeamBoard(service, "ses_root", signal)
+    expect(seen).toEqual(["mode:ses_root:{}:true", "stats:ses_root:{}:true"])
+    expect(board).toEqual({
+      available: true,
+      enabled: false,
+      root: "ses_root",
+      tasks: [],
+      total: 0,
+      members: [],
+      counts: { pending: 2, in_progress: 1, completed: 3, deleted: 4 },
+      telemetry: { claimCollisions: 1, staleLeaseReclaims: 2, wakes: 3, duplicateWakes: 1, duplicateWakeRate: 1 / 3 },
+    })
+  })
+
+  test("disabled Team mode fills missing counts and a null duplicateWakeRate with zeros", async () => {
+    const service = teamServiceStub({
+      mode: async () => ({ root: "ses_root", enabled: false, selection: false, defaultEnabled: false }),
+      teamStats: async () => ({
+        root: "ses_root",
+        enabled: false,
+        tasks: { pending: 5 },
+        telemetry: { claimCollisions: 0, staleLeaseReclaims: 0, wakes: 0, duplicateWakes: 0, duplicateWakeRate: null },
+      }),
+    })
+    const board = await buildTeamBoard(service, "ses_root")
+    expect(board.counts).toEqual({ pending: 5, in_progress: 0, completed: 0, deleted: 0 })
+    expect(board.telemetry).toEqual({
+      claimCollisions: 0,
+      staleLeaseReclaims: 0,
+      wakes: 0,
+      duplicateWakes: 0,
+      duplicateWakeRate: 0,
+    })
+  })
+
+  test("enabled Team mode lists up to 100 tasks and members with the documented fallbacks", async () => {
+    const signal = new AbortController().signal
+    const calls: string[] = []
+    const service = teamServiceStub({
+      mode: async (): Promise<TeamModeReport> => ({
+        root: "ses_root",
+        enabled: true,
+        selection: true,
+        defaultEnabled: false,
+      }),
+      teamStats: async (): Promise<TeamStatsReport> => ({
+        root: "ses_root",
+        enabled: true,
+        tasks: { pending: 1, in_progress: 1, completed: 0, deleted: 0 },
+        telemetry: { claimCollisions: 0, staleLeaseReclaims: 0, wakes: 2, duplicateWakes: 1, duplicateWakeRate: 0.5 },
+      }),
+      listTasks: async (sessionID, args, passed): Promise<TeamTaskListReport> => {
+        calls.push(`listTasks:${sessionID}:${JSON.stringify(args)}:${passed === signal}`)
+        return {
+          tasks: [
+            taskView,
+            {
+              ...taskView,
+              id: "task-2",
+              subject: "Second task",
+              description: "Unassigned",
+              status: "pending",
+              owner: undefined,
+              ownerId: undefined,
+              ownerName: undefined,
+              blockedBy: [],
+              writeScopes: [],
+              evidenceRequired: false,
+              evidence: [],
+              leaseUntil: undefined,
+              revision: 1,
+              updatedAt: 150,
+              ready: true,
+            },
+          ],
+          total: 7,
+        }
+      },
+      listAgents: async (sessionID, passed): Promise<TeamAgentsReport> => {
+        calls.push(`listAgents:${sessionID}:${passed === signal}`)
+        return {
+          teamRoot: "ses_root",
+          members: [
+            { name: "lead", sessionID: "ses_root", role: "lead", current: true },
+            { name: "empiric", sessionID: "ses_child", role: "member", agent: "empiric", current: false },
+          ],
+        }
+      },
+    })
+    const board = await buildTeamBoard(service, "ses_root", signal)
+    expect(calls).toEqual(['listTasks:ses_root:{"limit":100}:true', "listAgents:ses_root:true"])
+    expect(board.available).toBe(true)
+    expect(board.enabled).toBe(true)
+    expect(board.root).toBe("ses_root")
+    expect(board.total).toBe(7)
+    const expectedFirst: TeamBoardTask = {
+      id: "task-1",
+      subject: "Audit parser",
+      description: "Reproduce and fix",
+      status: "in_progress",
+      owner: "lead",
+      revision: 3,
+      blockedBy: ["task-0"],
+      writeScopes: ["lib/team"],
+      ready: false,
+      leaseExpired: false,
+      leaseUntil: 123456,
+      evidenceRequired: true,
+      evidence: ["test:team"],
+      updatedAt: 200,
+    }
+    expect(board.tasks[0]).toEqual(expectedFirst)
+    expect(Object.keys(board.tasks[0] ?? {}).sort()).toEqual(Object.keys(expectedFirst).sort())
+    expect(board.tasks[1]).toMatchObject({
+      id: "task-2",
+      status: "pending",
+      owner: "",
+      leaseUntil: 0,
+      ready: true,
+      evidence: [],
+      blockedBy: [],
+      writeScopes: [],
+    })
+    expect(board.members).toEqual([
+      { name: "lead", sessionID: "ses_root", role: "lead", agent: "", current: true },
+      { name: "empiric", sessionID: "ses_child", role: "member", agent: "empiric", current: false },
+    ])
+    expect(board.counts).toEqual({ pending: 1, in_progress: 1, completed: 0, deleted: 0 })
+    expect(board.telemetry).toEqual({
+      claimCollisions: 0,
+      staleLeaseReclaims: 0,
+      wakes: 2,
+      duplicateWakes: 1,
+      duplicateWakeRate: 0.5,
+    })
+    expect(Object.keys(board).sort()).toEqual([
+      "available",
+      "counts",
+      "enabled",
+      "members",
+      "root",
+      "tasks",
+      "telemetry",
+      "total",
+    ])
+  })
+})
+
 interface GuiNode {
   readonly kind: string
   readonly props?: Record<string, unknown>
@@ -562,8 +953,15 @@ function loadGuiPlugin() {
         text: (text: string, props?: Record<string, unknown>): GuiNode => ({ kind: "text", text, props }),
         segmented: (props: Record<string, unknown>): GuiNode => ({ kind: "segmented", props }),
         button: (props: Record<string, unknown>): GuiNode => ({ kind: "button", props }),
+        pill: (props: Record<string, unknown>): GuiNode => ({ kind: "pill", props }),
+        spacer: (props?: Record<string, unknown>): GuiNode => ({ kind: "spacer", props }),
         row: (props: Record<string, unknown>, children: readonly GuiNode[]): GuiNode => ({
           kind: "row",
+          props,
+          children,
+        }),
+        col: (props: Record<string, unknown>, children: readonly GuiNode[]): GuiNode => ({
+          kind: "col",
           props,
           children,
         }),
@@ -576,7 +974,12 @@ function loadGuiPlugin() {
   return definition
 }
 
-function guiMock(options: { readonly dictionary: Record<string, string>; readonly directory: string }) {
+function guiMock(options: {
+  readonly dictionary: Record<string, string>
+  readonly directory: string
+  readonly teamBoards?: Record<string, unknown>
+  readonly teamEnvelope?: "direct" | "output" | "data" | "dataOutput"
+}) {
   const calls: { id: string; method: string; input: unknown; options: unknown }[] = []
   const toasts: unknown[] = []
   const events: { prefix: string; callback: (event: unknown) => void }[] = []
@@ -597,12 +1000,32 @@ function guiMock(options: { readonly dictionary: Record<string, string>; readonl
         }) => GuiNode
       }
     | undefined
+  let panel:
+    | {
+        id: string
+        title: string
+        description: string
+        icon: string
+        order: number
+        width: number
+        render: (
+          view: {
+            Memo: (key: string, version: string, build: () => GuiNode) => GuiNode
+            Handler: (cb: (ev: unknown) => void) => (ev: unknown) => void
+          },
+          props: { readonly sessionId?: string; readonly directory?: string },
+        ) => GuiNode
+      }
+    | undefined
   let settingRefreshes = 0
   const state: Record<string, { mode: string; source: string; configuredMode: string }> = {
     [options.directory]: { mode: "light", source: "config", configuredMode: "light" },
   }
+  const teamState: Record<string, unknown> = { ...(options.teamBoards ?? {}) }
+  let teamEnvelope = options.teamEnvelope ?? "direct"
   let failNextGet = false
   let failNextSet = false
+  let failNextTeam = false
 
   const t = (key: string, params?: Record<string, unknown>): string => {
     const template = options.dictionary[key] ?? key
@@ -639,6 +1062,28 @@ function guiMock(options: { readonly dictionary: Record<string, string>; readonl
           configuredMode: state[options.directory]?.configuredMode ?? "light",
         }
         return { ok: true, status: 200, json: state[options.directory] }
+      }
+      if (method === "getTeam") {
+        if (failNextTeam) {
+          failNextTeam = false
+          return { ok: false, status: 500, error: "RPC unavailable" }
+        }
+        const sessionID = (input as { readonly sessionID?: string } | undefined)?.sessionID ?? ""
+        const board = teamState[sessionID] ?? {
+          available: false,
+          enabled: false,
+          root: "",
+          tasks: [],
+          total: 0,
+          members: [],
+          counts: { pending: 0, in_progress: 0, completed: 0, deleted: 0 },
+          telemetry: { claimCollisions: 0, staleLeaseReclaims: 0, wakes: 0, duplicateWakes: 0, duplicateWakeRate: 0 },
+        }
+        let json: unknown = board
+        if (teamEnvelope === "output") json = { output: board }
+        else if (teamEnvelope === "data") json = { data: board }
+        else if (teamEnvelope === "dataOutput") json = { data: { output: board } }
+        return { ok: true, status: 200, json }
       }
       return { ok: false, status: 404, error: "unknown method" }
     },
@@ -700,6 +1145,10 @@ function guiMock(options: { readonly dictionary: Record<string, string>; readonl
         },
       }
     },
+    AddPanel: (spec: NonNullable<typeof panel>) => {
+      panel = spec
+      return { Refresh: () => {} }
+    },
   }
   const flush = async (): Promise<void> => {
     for (let tick = 0; tick < 12; tick += 1) await Promise.resolve()
@@ -711,12 +1160,16 @@ function guiMock(options: { readonly dictionary: Record<string, string>; readonl
     events,
     routedCallbacks,
     state,
+    teamState,
     flush,
     get pill() {
       return pill
     },
     get setting() {
       return setting
+    },
+    get panel() {
+      return panel
     },
     get settingRefreshes() {
       return settingRefreshes
@@ -726,6 +1179,15 @@ function guiMock(options: { readonly dictionary: Record<string, string>; readonl
     },
     failNextSet: () => {
       failNextSet = true
+    },
+    failNextTeam: () => {
+      failNextTeam = true
+    },
+    setTeamBoard: (sessionId: string, board: unknown) => {
+      teamState[sessionId] = board
+    },
+    setTeamEnvelope: (value: "direct" | "output" | "data" | "dataOutput") => {
+      teamEnvelope = value
     },
     view: {
       Memo: (_key: string, _version: string, build: () => GuiNode) => build(),
@@ -743,11 +1205,80 @@ function findNode(node: GuiNode, kind: string): GuiNode | undefined {
   return undefined
 }
 
+function collectNodes(node: GuiNode, kind: string, out: GuiNode[] = []): GuiNode[] {
+  if (node.kind === kind) out.push(node)
+  for (const child of node.children ?? []) collectNodes(child, kind, out)
+  return out
+}
+
+function textValues(node: GuiNode): string[] {
+  return collectNodes(node, "text")
+    .map((item) => item.text ?? "")
+    .filter((text) => text !== "")
+}
+
 describe("Desktop GUI part", () => {
   const dictionary = JSON.parse(readFileSync(path.join(ROOT, "gui", "locales", "en.json"), "utf8")) as Record<
     string,
     string
   >
+  const inactiveBoard = {
+    available: false,
+    enabled: false,
+    root: "",
+    tasks: [],
+    total: 0,
+    members: [],
+    counts: { pending: 0, in_progress: 0, completed: 0, deleted: 0 },
+    telemetry: { claimCollisions: 0, staleLeaseReclaims: 0, wakes: 0, duplicateWakes: 0, duplicateWakeRate: 0 },
+  }
+  const disabledBoard = { ...inactiveBoard, available: true }
+  const activeBoard = {
+    available: true,
+    enabled: true,
+    root: "ses_root",
+    tasks: [
+      {
+        id: "task-1",
+        subject: "Audit the parser",
+        description: "Reproduce the defect and fix it",
+        status: "in_progress",
+        owner: "lead",
+        revision: 2,
+        blockedBy: ["task-0"],
+        writeScopes: ["lib/parser"],
+        ready: false,
+        leaseExpired: true,
+        leaseUntil: 123,
+        evidenceRequired: true,
+        evidence: ["test:parser"],
+        updatedAt: 456,
+      },
+      {
+        id: "task-2",
+        subject: "Write the smoke",
+        description: "Cover the new RPC",
+        status: "pending",
+        owner: "",
+        revision: 1,
+        blockedBy: [],
+        writeScopes: [],
+        ready: true,
+        leaseExpired: false,
+        leaseUntil: 0,
+        evidenceRequired: false,
+        evidence: [],
+        updatedAt: 457,
+      },
+    ],
+    total: 5,
+    members: [
+      { name: "lead", sessionID: "ses_root", role: "lead", agent: "build", current: true },
+      { name: "empiric", sessionID: "ses_child", role: "member", agent: "empiric", current: false },
+    ],
+    counts: { pending: 2, in_progress: 1, completed: 3, deleted: 0 },
+    telemetry: { claimCollisions: 1, staleLeaseReclaims: 2, wakes: 5, duplicateWakes: 1, duplicateWakeRate: 0.2 },
+  }
 
   test("package manifest exports the GUI part and RPC; plugin.toml requests only server-rpc", () => {
     const manifest = JSON.parse(readFileSync(path.join(ROOT, "package.json"), "utf8")) as {
@@ -874,5 +1405,163 @@ describe("Desktop GUI part", () => {
     expect(mock.pill?.show({ sessionId: "ses_gui", directory })).toBeNull()
     const rendered = mock.setting?.render(mock.view)
     expect(rendered).toMatchObject({ kind: "text", text: "RPC unavailable", props: { color: "status-danger" } })
+  })
+
+  test("the Team tasks panel is registered and asks for a session before loading", async () => {
+    const directory = path.join(ROOT, "work", "gui-team-empty")
+    const mock = guiMock({ dictionary, directory })
+    loadGuiPlugin()(mock.ctx)
+    await mock.flush()
+    expect(mock.panel).toBeDefined()
+    expect(mock.panel).toMatchObject({
+      id: "team",
+      title: "Team tasks",
+      description: dictionary["team.description"],
+      icon: "outline-steer",
+      order: 20,
+      width: 360,
+    })
+    const noSession = mock.panel?.render(mock.view, { directory }) as GuiNode
+    expect(noSession).toMatchObject({ kind: "text", text: "Loading Team tasks…", props: { color: "text-weak" } })
+    const noDirectory = mock.panel?.render(mock.view, { sessionId: "ses_gui" }) as GuiNode
+    expect(noDirectory).toMatchObject({ kind: "text", text: "Loading Team tasks…", props: { color: "text-weak" } })
+    expect(mock.calls.filter((call) => call.method === "getTeam")).toHaveLength(0)
+  })
+
+  test("first load calls getTeam wrapped output; disabled/unavailable Team show hints and Refresh reloads", async () => {
+    const directory = path.join(ROOT, "work", "gui-team-disabled")
+    const mock = guiMock({
+      dictionary,
+      directory,
+      teamBoards: { ses_gui: disabledBoard },
+      teamEnvelope: "dataOutput",
+    })
+    loadGuiPlugin()(mock.ctx)
+    await mock.flush()
+    const loading = mock.panel?.render(mock.view, { sessionId: "ses_gui", directory }) as GuiNode
+    expect(loading).toMatchObject({ kind: "text", text: "Loading Team tasks…", props: { color: "text-weak" } })
+    await mock.flush()
+    const teamCalls = mock.calls.filter((call) => call.method === "getTeam")
+    expect(teamCalls).toHaveLength(1)
+    expect(teamCalls[0]).toMatchObject({
+      id: "orchestrator.uni",
+      method: "getTeam",
+      input: { sessionID: "ses_gui" },
+      options: { directory },
+    })
+    const rendered = mock.panel?.render(mock.view, { sessionId: "ses_gui", directory }) as GuiNode
+    expect(textValues(rendered)).toContain(dictionary["team.disabled"])
+    const button = findNode(rendered, "button")
+    expect(button?.props).toMatchObject({ text: "Refresh", icon: "refresh" })
+    mock.setTeamBoard("ses_gui", inactiveBoard)
+    const onRefresh = button?.props?.onPress
+    expect(typeof onRefresh).toBe("function")
+    if (typeof onRefresh === "function") onRefresh()
+    await mock.flush()
+    expect(mock.calls.filter((call) => call.method === "getTeam")).toHaveLength(2)
+    const unavailable = mock.panel?.render(mock.view, { sessionId: "ses_gui", directory }) as GuiNode
+    expect(textValues(unavailable)).toContain(dictionary["team.unavailable"])
+  })
+
+  test("enabled Team board renders tasks, flags, telemetry and follows refresh/teamChanged/changed events", async () => {
+    const directory = path.join(ROOT, "work", "gui-team-active")
+    const mock = guiMock({
+      dictionary,
+      directory,
+      teamBoards: { ses_gui: activeBoard },
+    })
+    loadGuiPlugin()(mock.ctx)
+    await mock.flush()
+    mock.panel?.render(mock.view, { sessionId: "ses_gui", directory })
+    await mock.flush()
+    const rendered = mock.panel?.render(mock.view, { sessionId: "ses_gui", directory }) as GuiNode
+    const texts = textValues(rendered)
+    expect(texts).toContain("2 pending · 1 in progress · 3 completed")
+    expect(texts).toContain("Members: lead, empiric")
+    expect(texts).toContain("Audit the parser")
+    expect(texts).toContain("Reproduce the defect and fix it")
+    expect(texts).toContain("Owner: lead")
+    expect(texts).toContain("Owner: unassigned")
+    expect(texts).toContain("rev 2 · blocked by task-0 · lease expired · evidence required · evidence: test:parser")
+    expect(texts).toContain("rev 1 · ready")
+    expect(texts).toContain("Showing 2 of 5 tasks (limit 100).")
+    expect(texts).toContain("Collisions 1 · reclaims 2 · wakes 5 · duplicate wakes 1")
+    const pills = collectNodes(rendered, "pill")
+    expect(pills.map((pill) => pill.props)).toEqual([
+      { text: "in progress", tone: "accent" },
+      { text: "pending", tone: "warning" },
+    ])
+    const refresh = findNode(rendered, "button")
+    expect(refresh?.props).toMatchObject({ text: "Refresh" })
+    const beforeRefresh = mock.calls.filter((call) => call.method === "getTeam").length
+    const onRefresh = refresh?.props?.onPress
+    expect(typeof onRefresh).toBe("function")
+    if (typeof onRefresh === "function") onRefresh()
+    await mock.flush()
+    expect(mock.calls.filter((call) => call.method === "getTeam").length).toBe(beforeRefresh + 1)
+
+    const changedBoard = {
+      ...activeBoard,
+      tasks: [{ ...activeBoard.tasks[0], subject: "Updated by team" }, activeBoard.tasks[1]],
+    }
+    mock.setTeamBoard("ses_gui", changedBoard)
+    const beforeEvent = mock.calls.filter((call) => call.method === "getTeam").length
+    mock.events
+      .find((entry) => entry.prefix === "rpc.orchestrator.uni.teamChanged")
+      ?.callback({
+        type: "rpc.orchestrator.uni.teamChanged",
+        directory,
+        data: { sessionID: "ses_gui" },
+      })
+    await mock.flush()
+    expect(mock.calls.filter((call) => call.method === "getTeam").length).toBe(beforeEvent + 1)
+    expect(textValues(mock.panel?.render(mock.view, { sessionId: "ses_gui", directory }) as GuiNode)).toContain(
+      "Updated by team",
+    )
+
+    const beforeNoDirectory = mock.calls.filter((call) => call.method === "getTeam").length
+    mock.events
+      .find((entry) => entry.prefix === "rpc.orchestrator.uni.teamChanged")
+      ?.callback({
+        type: "rpc.orchestrator.uni.teamChanged",
+        data: { sessionID: "ses_gui" },
+      })
+    await mock.flush()
+    expect(mock.calls.filter((call) => call.method === "getTeam").length).toBe(beforeNoDirectory + 1)
+
+    mock.setTeamBoard("ses_gui", disabledBoard)
+    mock.state[directory] = { mode: "team", source: "stored", configuredMode: "light" }
+    const beforeMode = mock.calls.filter((call) => call.method === "getTeam").length
+    mock.events
+      .find((entry) => entry.prefix === "rpc.orchestrator.uni.changed")
+      ?.callback({
+        type: "rpc.orchestrator.uni.changed",
+        directory,
+        data: { mode: "team", source: "stored", configuredMode: "light" },
+      })
+    await mock.flush()
+    expect(mock.calls.filter((call) => call.method === "getTeam").length).toBe(beforeMode + 1)
+    expect(textValues(mock.panel?.render(mock.view, { sessionId: "ses_gui", directory }) as GuiNode)).toContain(
+      dictionary["team.disabled"],
+    )
+  })
+
+  test("a Team RPC failure renders the error text with Refresh and does not loop the render", async () => {
+    const directory = path.join(ROOT, "work", "gui-team-error")
+    const mock = guiMock({ dictionary, directory })
+    loadGuiPlugin()(mock.ctx)
+    await mock.flush()
+    mock.failNextTeam()
+    mock.panel?.render(mock.view, { sessionId: "ses_gui", directory })
+    await mock.flush()
+    const rendered = mock.panel?.render(mock.view, { sessionId: "ses_gui", directory }) as GuiNode
+    const errorText = collectNodes(rendered, "text").find((node) => node.text === "RPC unavailable")
+    expect(errorText?.props).toMatchObject({ color: "status-danger" })
+    expect(findNode(rendered, "button")?.props).toMatchObject({ text: "Refresh" })
+    const count = mock.calls.filter((call) => call.method === "getTeam").length
+    mock.panel?.render(mock.view, { sessionId: "ses_gui", directory })
+    mock.panel?.render(mock.view, { sessionId: "ses_gui", directory })
+    await mock.flush()
+    expect(mock.calls.filter((call) => call.method === "getTeam")).toHaveLength(count)
   })
 })

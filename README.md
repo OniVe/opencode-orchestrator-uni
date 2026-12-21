@@ -169,7 +169,8 @@ A command is a prompt, not a writer: it injects a workflow into the current
 session, and the orchestrator follows the usual evidence and approval rules.
 `/uni` is the exception: it switches the server plugin's mode and is shared
 with the Desktop UI and the `orchestrator.uni` RPC (`getMode`, `setMode`,
-`resetMode`, event `rpc.orchestrator.uni.changed`).
+`resetMode`, `getTeam`, events `rpc.orchestrator.uni.changed` and
+`rpc.orchestrator.uni.teamChanged`).
 
 ### Desktop UI
 
@@ -183,6 +184,13 @@ plugin is enabled, Desktop shows:
 - a **Plugin mode** row in Settings › Plugins with a segmented
   `light | team | full` control, the reset button and the mode source
   (`options.mode` or explicit `/uni` choice).
+- a **Team tasks** panel for the current session: a read-only view of the root
+  Team board (tasks with status, owner, blockers, readiness, lease expiry and
+  evidence; members; counts; coordination telemetry; the first 100 tasks plus
+  the total). It refreshes live through the `getTeam` RPC after Team tool calls
+  and mode switches; in `light` it shows a hint that Team is unavailable, and
+  while Team mode is off for the root it explains how to enable it
+  (`team_mode({ enabled: true })`).
 
 The GUI part requests only the `server-rpc` capability and calls the server
 plugin's RPC for the session's workspace directory; the mode itself lives in
@@ -406,7 +414,7 @@ npm run eval -- --cases merge-intervals --gate --allow-stale-provenance --baseli
 npm run eval -- --cases merge-intervals --model empiric=deepseek/deepseek-v4-pro --model invariant=deepseek/deepseek-v4-pro --gate --allow-stale-provenance --baseline eval/baselines/merge-v4pro-2026-12-10.json
 ```
 
-- `npm test` scans only `./test/` and runs **1125 tests in 40 files** — 1123 pass
+- `npm test` scans only `./test/` and runs **1137 tests in 40 files** — 1135 pass
   and 2 skip. A bare `bun test` from the root is red by design: it also picks up
   intentionally failing fixtures under `eval/cases/` and drafts under `lab/`;
   use `npm test`.

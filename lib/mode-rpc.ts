@@ -1,11 +1,13 @@
 /**
  * mode-rpc — the typed RPC contract the server part exposes for the Desktop GUI
  * and other clients (`Server.RpcAsync("orchestrator.uni", "getMode" | "setMode" |
- * "resetMode")`), plus the `changed` event emitted after every effective switch.
+ * "resetMode" | "getTeam")`), the `changed` event emitted after every effective
+ * switch and the `teamChanged` event emitted after Team tool mutations.
  */
 import type { Plugin, Rpc } from "@opencode/plugin"
 import type { ModeController } from "./mode-controller"
 import { type ModeState, PLUGIN_MODES, parsePluginMode } from "./plugin-mode"
+import { emptyTeamBoard, TEAM_BOARD_JSON_SCHEMA, type TeamBoard } from "./team/ui-board"
 import { errorMessage } from "./util"
 
 /** RPC id used by Desktop and other clients; event types are `rpc.orchestrator.uni.changed`. */
@@ -29,6 +31,32 @@ const MODE_STATE_JSON_SCHEMA = {
   required: ["mode", "source", "configuredMode"],
   additionalProperties: false,
 } as const
+
+const TEAM_INPUT_JSON_SCHEMA = {
+  type: "object",
+  properties: { sessionID: { type: "string" } },
+  required: ["sessionID"],
+  additionalProperties: false,
+} as const
+
+const TEAM_ERROR_JSON_SCHEMA = {
+  type: "object",
+  properties: { message: { type: "string" } },
+  required: ["message"],
+  additionalProperties: false,
+} as const
+
+const TEAM_CHANGED_JSON_SCHEMA = {
+  type: "object",
+  properties: { sessionID: { type: "string" } },
+  required: ["sessionID"],
+  additionalProperties: false,
+} as const
+
+/** Server-side provider for the read-only Desktop Team board. */
+export interface ModeRpcDeps {
+  readonly getTeamBoard?: (sessionID: string, signal?: AbortSignal) => Promise<TeamBoard>
+}
 
 /** RPC definition for the runtime mode switch. */
 export const PluginModeRpc = {
@@ -64,15 +92,24 @@ export const PluginModeRpc = {
         },
       },
     },
+    getTeam: {
+      input: TEAM_INPUT_JSON_SCHEMA,
+      output: TEAM_BOARD_JSON_SCHEMA,
+      errors: {
+        team_error: TEAM_ERROR_JSON_SCHEMA,
+      },
+    },
   },
   events: {
     changed: { schema: MODE_STATE_JSON_SCHEMA },
+    teamChanged: { schema: TEAM_CHANGED_JSON_SCHEMA },
   },
 } as const satisfies Rpc.PortableDefinition
 
 export interface ModeRpcHandle {
   readonly cleanup: () => Promise<void>
   readonly emitChanged: (state: ModeState) => Promise<void>
+  readonly emitTeamChanged: (sessionID: string) => Promise<void>
 }
 
 interface RpcRegistrationLike {
@@ -89,6 +126,7 @@ export async function registerModeRpc(
   ctx: Plugin.Context,
   controller: ModeController,
   warn: (message: string) => void = () => {},
+  deps: ModeRpcDeps = {},
 ): Promise<ModeRpcHandle | undefined> {
   const rpc = (ctx as { rpc?: Partial<Plugin.Context["rpc"]> }).rpc
   if (rpc === undefined || typeof rpc.register !== "function") {
@@ -124,6 +162,20 @@ export async function registerModeRpc(
           return fail(context, error) as never
         }
       },
+      getTeam: async (input, context) => {
+        const sessionID = (input as { readonly sessionID?: unknown } | undefined)?.sessionID
+        if (typeof sessionID !== "string" || sessionID.trim() === "") {
+          const message = "sessionID must be a non-empty string"
+          return context.error("team_error", message, { message })
+        }
+        if (deps.getTeamBoard === undefined) return emptyTeamBoard()
+        try {
+          return await deps.getTeamBoard(sessionID, context.signal)
+        } catch (error) {
+          const message = errorMessage(error)
+          return context.error("team_error", message, { message })
+        }
+      },
     })) as unknown as RpcRegistrationLike
   } catch (error) {
     warn(`mode RPC registration failed (${errorMessage(error)}); Desktop mode switching is unavailable`)
@@ -135,6 +187,9 @@ export async function registerModeRpc(
     },
     emitChanged: async (state: ModeState) => {
       await registration.events.emit("changed", state)
+    },
+    emitTeamChanged: async (sessionID: string) => {
+      await registration.events.emit("teamChanged", { sessionID })
     },
   }
 }

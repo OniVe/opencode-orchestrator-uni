@@ -87,6 +87,7 @@ import { createSessionBudget, readSessionBudgetOptions, type SessionBudgetConfig
 import { readTeamOptions, type TeamConfig } from "./lib/team/options"
 import { createTeamService, type TeamService } from "./lib/team/service"
 import { teamToolDefinitions } from "./lib/team/tools"
+import { buildTeamBoard } from "./lib/team/ui-board"
 import { registerAuditTools, SessionIndex } from "./lib/tools"
 import { createWriteGuard } from "./lib/write-guard"
 
@@ -708,6 +709,41 @@ async function createInstance(ctx: Plugin.Context): Promise<Plugin.Cleanup> {
     throw error
   }
 
+  let rpcHandle: ModeRpcHandle | undefined
+  let activeTeamService: TeamService | undefined
+
+  /**
+   * Wrap the Team tools so every successful call announces a board change to
+   * the Desktop Team panel (`teamChanged`). Results, descriptions and input
+   * schemas stay unchanged; a failing event emit is logged and never breaks
+   * the tool.
+   */
+  const withTeamChangeEvents = (service: TeamService) =>
+    teamToolDefinitions(service).map((definition) => ({
+      ...definition,
+      execute: async (
+        input: unknown,
+        context: { readonly sessionID: string; readonly signal?: AbortSignal },
+      ): Promise<{ content: string }> => {
+        const result = await definition.execute(input, context)
+        try {
+          const parsed = JSON.parse(result.content) as { readonly ok?: unknown }
+          if (parsed?.ok === true && rpcHandle !== undefined) {
+            try {
+              await rpcHandle.emitTeamChanged(context.sessionID)
+            } catch (error) {
+              warn(
+                `team: cannot emit the teamChanged event (${error instanceof Error ? error.message : String(error)})`,
+              )
+            }
+          }
+        } catch {
+          // A non-JSON tool result is not a board change; return it unchanged.
+        }
+        return result
+      },
+    }))
+
   /**
    * Register the behavior of one mode. The returned cleanup disposes the layer
    * in reverse registration order; every step runs even when an earlier one
@@ -733,7 +769,15 @@ async function createInstance(ctx: Plugin.Context): Promise<Plugin.Cleanup> {
         }
       }
       await step("tool transform", toolsCleanup)
-      await step("team service", teamService === undefined ? undefined : () => teamService?.cleanup())
+      await step(
+        "team service",
+        teamService === undefined
+          ? undefined
+          : async () => {
+              if (activeTeamService === teamService) activeTeamService = undefined
+              await teamService?.cleanup()
+            },
+      )
       await step("session guard", sessionBudget === undefined ? undefined : () => sessionBudget?.cleanup())
       await step("write guard", writeGuard === undefined ? undefined : () => writeGuard?.cleanup())
       await step("protocol guard", protocolGuard === undefined ? undefined : () => protocolGuard?.cleanup())
@@ -765,6 +809,7 @@ async function createInstance(ctx: Plugin.Context): Promise<Plugin.Cleanup> {
               warn,
             })
       teamService = nextTeamService
+      if (nextTeamService !== undefined) activeTeamService = nextTeamService
       const nextSessionBudget = await createSessionBudget(ctx, sessionBudgetConfig(), locale, warn, {
         journal,
         costPolicy,
@@ -777,7 +822,7 @@ async function createInstance(ctx: Plugin.Context): Promise<Plugin.Cleanup> {
         protocolGuard,
         warn,
         sessionIndex,
-        ...(nextTeamService === undefined ? {} : { teamTools: teamToolDefinitions(nextTeamService) }),
+        ...(nextTeamService === undefined ? {} : { teamTools: withTeamChangeEvents(nextTeamService) }),
       })
       return cleanup
     } catch (error) {
@@ -795,12 +840,13 @@ async function createInstance(ctx: Plugin.Context): Promise<Plugin.Cleanup> {
     apply: activateMode,
     warn,
   })
-  let rpcHandle: ModeRpcHandle | undefined
   let commandsCleanup: Plugin.Cleanup | undefined
 
   try {
     await controller.start()
-    rpcHandle = await registerModeRpc(ctx, controller, warn)
+    rpcHandle = await registerModeRpc(ctx, controller, warn, {
+      getTeamBoard: (sessionID, signal) => buildTeamBoard(activeTeamService, sessionID, signal),
+    })
     controller.setOnChange(async (state: ModeState) => {
       if (rpcHandle === undefined) return
       try {
