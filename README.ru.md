@@ -402,6 +402,12 @@ npm run eval -- --cases merge-intervals --model empiric=deepseek/deepseek-v4-pro
   `file://`-плагин. Нужен авторизованный CLI (workflow передаёт секрет
   `DEEPSEEK_API_KEY`); rc=2 означает, что бинарь не найден и смоук пропущен, а
   не пройден. `--keep` оставляет временный проект.
+- `npm run smoke:team` и `npm run smoke:team:peer` проверяют командное ядро
+  вживую в `"mode": "team"`: первый прогоняет общую доску задач на небольшой
+  файловой задаче и сверяет долговечный журнал в базе OpenCode; второй
+  запускает настоящего субагента-тиммейта, который забирает задачу, пишет файл
+  и шлёт сообщение лиду (`send_message` + `wait_agent`). Те же правила
+  бинаря, авторизации и rc=2-пропуска, что у `smoke:live`.
 - `npm run eval -- --gate --baseline <path>` падает с rc=1 при регрессии
   относительно baseline (пороги — в
   [`eval/README.md`](https://github.com/OniVe/opencode-orchestrator-uni/blob/main/eval/README.md)).

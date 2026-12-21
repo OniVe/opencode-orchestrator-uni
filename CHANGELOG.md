@@ -6,6 +6,7 @@
 * **team:** add the opt-in Team core (`team_mode`, `team_task_create`/`list`/`get`/`update`, `send_message`, `list_agents`, `wait_agent`, `interrupt_agent`) with a durable append-only ledger per root session, compare-and-set task revisions with a dependency DAG, leases with step-event heartbeats and liveness-checked terminal release, an evidence gate on completion, request-id idempotent peer messages and single-writer fencing; new `"team"` mode registers only the Team core, `"full"` keeps Team + audit kit
 * **protocol-guard:** read the loop metric back from the protocol journal log when the in-memory snapshot is gone after a reload
 * **eval:** add team gate metrics — lead cost share, cache-rewrite ratio, duplicate-wake rate, claim collisions, stale-lease reclaims
+* **smoke:** add live Team smokes (`tools/live-team-smoke.ts`, `tools/live-team-peer-smoke.ts`; scripts `smoke:team` / `smoke:team:peer`) that drive the task board and a real subagent peer message flow on the OpenCode CLI and verify the durable ledger in the OpenCode database
 
 # [0.17.0](https://github.com/OniVe/opencode-orchestrator-uni/compare/v0.16.0...v0.17.0) (2026-12-15)
 
