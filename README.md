@@ -198,7 +198,8 @@ plugin is enabled, Desktop shows:
   `completed`, `deleted`; the first 100 tasks plus the total) and a row tooltip
   with description, owner, revision, write scopes, flags, blockers and
   evidence; an empty board shows `No tasks yet`. A members table shows
-  `Members: N`, active marker, session name, last activity
+  `Members: N`, active marker, the session title (or the member name when the
+  title is unavailable), last activity
   `DD.MM.YYYY HH:mm`, and `working`/`queued` status, sorted by recent activity;
   clicking a member opens its session; working-agents count in the header. Both
   lists preview the first 10 rows with a `Show N more` / `Collapse` button for
@@ -436,7 +437,7 @@ npm run eval -- --cases merge-intervals --gate --allow-stale-provenance --baseli
 npm run eval -- --cases merge-intervals --model empiric=deepseek/deepseek-v4-pro --model invariant=deepseek/deepseek-v4-pro --gate --allow-stale-provenance --baseline eval/baselines/merge-v4pro-2026-12-10.json
 ```
 
-- `npm test` scans only `./test/` and runs **1203 tests in 40 files** — 1201 pass
+- `npm test` scans only `./test/` and runs **1204 tests in 40 files** — 1202 pass
   and 2 skip. A bare `bun test` from the root is red by design: it also picks up
   intentionally failing fixtures under `eval/cases/` and drafts under `lab/`;
   use `npm test`.

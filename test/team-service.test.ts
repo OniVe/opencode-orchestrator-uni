@@ -17,6 +17,7 @@ interface SessionInfo {
   readonly parentID?: string
   readonly agent?: string
   readonly outcome?: string
+  readonly title?: string
 }
 
 interface HostOptions {
@@ -126,10 +127,10 @@ async function host(options: HostOptions = {}) {
 }
 
 const TREE: Record<string, SessionInfo> = {
-  ses_root: { id: "ses_root", agent: "build" },
-  ses_a: { id: "ses_a", parentID: "ses_root", agent: "empiric" },
+  ses_root: { id: "ses_root", agent: "build", title: "  Root goal  " },
+  ses_a: { id: "ses_a", parentID: "ses_root", agent: "empiric", title: "Fix parser" },
   ses_b: { id: "ses_b", parentID: "ses_root", agent: "invariant" },
-  ses_c: { id: "ses_c", parentID: "ses_a", agent: "empiric" },
+  ses_c: { id: "ses_c", parentID: "ses_a", agent: "empiric", title: "   " },
   // Not present in the session index: only session.get knows its parent.
   ses_x: { id: "ses_x", parentID: "ses_root", agent: "build" },
   ses_other: { id: "ses_other", agent: "build" },
@@ -216,7 +217,34 @@ describe("team service: modes and identity", () => {
     expect(agents.members.find((member) => member.role === "lead")).toMatchObject({
       name: "lead",
       sessionID: "ses_root",
+      title: "Root goal",
     })
+    // Session titles are display-only: trimmed when set, omitted when untitled or whitespace-only.
+    expect(agents.members.find((member) => member.sessionID === "ses_a")).toMatchObject({
+      name: "empiric-es_a",
+      title: "Fix parser",
+    })
+    for (const sessionID of ["ses_b", "ses_c"]) {
+      const member = agents.members.find((candidate) => candidate.sessionID === sessionID)
+      expect(member?.name).toBe(sessionID === "ses_b" ? "invariant" : "empiric-es_c")
+      expect(Object.hasOwn(member ?? {}, "title")).toBe(false)
+    }
+    // The board projection always carries a string title (`""` when unavailable) and keeps its shape.
+    const board = await buildTeamBoard(service, "ses_c")
+    expect(board.members.find((member) => member.sessionID === "ses_root")?.title).toBe("Root goal")
+    expect(board.members.find((member) => member.sessionID === "ses_a")?.title).toBe("Fix parser")
+    expect(board.members.find((member) => member.sessionID === "ses_b")?.title).toBe("")
+    expect(board.members.find((member) => member.sessionID === "ses_c")?.title).toBe("")
+    expect(Object.keys(board).sort()).toEqual([
+      "available",
+      "counts",
+      "enabled",
+      "members",
+      "root",
+      "tasks",
+      "telemetry",
+      "total",
+    ])
     // An unrelated root has its own team.
     expect((await service.listAgents("ses_other")).teamRoot).toBe("ses_other")
   })
@@ -817,7 +845,10 @@ describe("team service: board snapshot", () => {
       telemetry: { claimCollisions: 0, staleLeaseReclaims: 0, wakes: 0, duplicateWakes: 0, duplicateWakeRate: null },
     })
     expect(full.tasks.map((task) => task.id)).toEqual(["task-1", "task-3"])
-    expect(full.members.find((member) => member.sessionID === "ses_a")).toMatchObject({ current: true })
+    expect(full.members.find((member) => member.sessionID === "ses_a")).toMatchObject({
+      current: true,
+      title: "Fix parser",
+    })
     expect(full.members.find((member) => member.sessionID === "ses_root")).toMatchObject({
       name: "lead",
       current: false,

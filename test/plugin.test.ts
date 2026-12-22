@@ -2274,6 +2274,7 @@ describe("runtime mode switching (/uni, RPC, persistence, Desktop bridge)", () =
           current: true,
           active: false,
           lastActiveAt: 0,
+          title: "",
         },
       ],
     })
@@ -2376,6 +2377,7 @@ describe("runtime mode switching (/uni, RPC, persistence, Desktop bridge)", () =
         current: true,
         active: false,
         lastActiveAt: 0,
+        title: "",
       },
       {
         name: "member",
@@ -2385,6 +2387,7 @@ describe("runtime mode switching (/uni, RPC, persistence, Desktop bridge)", () =
         current: false,
         active: false,
         lastActiveAt: 0,
+        title: "",
       },
     ])
 

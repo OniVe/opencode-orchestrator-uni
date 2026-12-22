@@ -216,4 +216,6 @@ export interface TeamMember {
   readonly role: "lead" | "member"
   readonly agent?: string
   readonly parentID?: string
+  /** Session title for display; omitted when empty or unavailable. */
+  readonly title?: string
 }

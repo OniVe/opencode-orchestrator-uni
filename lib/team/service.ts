@@ -434,6 +434,13 @@ export async function createTeamService(ctx: Plugin.Context, options: TeamServic
     }
   }
 
+  /** Trimmed session title for display; whitespace-only or missing is absent. */
+  const sessionTitle = (info: Record<string, unknown> | undefined): string | undefined => {
+    if (typeof info?.title !== "string") return undefined
+    const title = info.title.trim()
+    return title === "" ? undefined : title
+  }
+
   /** Liveness of one session: dead only when the store says so; timeouts stay unknown (alive). */
   const liveness = async (sessionID: string): Promise<"alive" | "dead" | "unknown"> => {
     if (sessionGet === undefined) return "unknown"
@@ -466,11 +473,13 @@ export async function createTeamService(ctx: Plugin.Context, options: TeamServic
   const listMembers = async (rootId: string): Promise<TeamMember[]> => {
     const rootInfo = await sessionInfo(rootId)
     const rootAgent = typeof rootInfo?.agent === "string" && rootInfo.agent !== "" ? rootInfo.agent : undefined
+    const rootTitle = sessionTitle(rootInfo)
     const lead: TeamMember = {
       name: "lead",
       sessionID: rootId,
       role: "lead",
       ...(rootAgent === undefined ? {} : { agent: rootAgent }),
+      ...(rootTitle === undefined ? {} : { title: rootTitle }),
     }
     const descendantIDs = index
       .descendantsOf(rootId)
@@ -479,7 +488,12 @@ export async function createTeamService(ctx: Plugin.Context, options: TeamServic
     const infos = await Promise.all(descendantIDs.map(async (id) => ({ id, info: await sessionInfo(id) })))
     const bases = infos.map(({ id, info }) => {
       const agent = typeof info?.agent === "string" && info.agent !== "" ? info.agent : "member"
-      return { id, parentID: typeof info?.parentID === "string" ? info.parentID : undefined, base: agent }
+      return {
+        id,
+        parentID: typeof info?.parentID === "string" ? info.parentID : undefined,
+        base: agent,
+        title: sessionTitle(info),
+      }
     })
     const counts = new Map<string, number>()
     for (const entry of bases) counts.set(entry.base, (counts.get(entry.base) ?? 0) + 1)
@@ -496,6 +510,7 @@ export async function createTeamService(ctx: Plugin.Context, options: TeamServic
         role: "member",
         agent: entry.base,
         ...(entry.parentID === undefined ? {} : { parentID: entry.parentID }),
+        ...(entry.title === undefined ? {} : { title: entry.title }),
       })
     }
     return members

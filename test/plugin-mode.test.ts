@@ -1185,10 +1185,20 @@ describe("Team board projection", () => {
     expect(taskSchema.properties.leaseUntil.type).toBe("integer")
     const memberSchema = TEAM_BOARD_JSON_SCHEMA.properties.members.items
     expect(memberSchema.additionalProperties).toBe(false)
-    expect(memberSchema.required).toEqual(["name", "sessionID", "role", "agent", "current", "active", "lastActiveAt"])
+    expect(memberSchema.required).toEqual([
+      "name",
+      "sessionID",
+      "role",
+      "agent",
+      "current",
+      "active",
+      "lastActiveAt",
+      "title",
+    ])
     expect(memberSchema.properties.role.enum).toEqual(["lead", "member"])
     expect(memberSchema.properties.active.type).toBe("boolean")
     expect(memberSchema.properties.lastActiveAt.type).toBe("integer")
+    expect(memberSchema.properties.title.type).toBe("string")
     const countsSchema = TEAM_BOARD_JSON_SCHEMA.properties.counts
     expect(countsSchema.additionalProperties).toBe(false)
     expect(countsSchema.required).toEqual(["pending", "in_progress", "completed", "deleted"])
@@ -1278,6 +1288,7 @@ describe("Team board projection", () => {
           current: true,
           active: false,
           lastActiveAt: 100,
+          title: "",
         },
         {
           name: "empiric",
@@ -1287,6 +1298,7 @@ describe("Team board projection", () => {
           current: false,
           active: true,
           lastActiveAt: 200,
+          title: "",
         },
       ],
       counts: { pending: 2, in_progress: 1, completed: 3, deleted: 4 },
@@ -1362,6 +1374,7 @@ describe("Team board projection", () => {
               current: false,
               active: true,
               lastActiveAt: 200,
+              title: "Fix child",
             },
           ],
         })
@@ -1402,7 +1415,16 @@ describe("Team board projection", () => {
       writeScopes: [],
     })
     expect(board.members).toEqual([
-      { name: "lead", sessionID: "ses_root", role: "lead", agent: "", current: true, active: false, lastActiveAt: 100 },
+      {
+        name: "lead",
+        sessionID: "ses_root",
+        role: "lead",
+        agent: "",
+        current: true,
+        active: false,
+        lastActiveAt: 100,
+        title: "",
+      },
       {
         name: "empiric",
         sessionID: "ses_child",
@@ -1411,6 +1433,7 @@ describe("Team board projection", () => {
         current: false,
         active: true,
         lastActiveAt: 200,
+        title: "Fix child",
       },
     ])
     expect(board.counts).toEqual({ pending: 1, in_progress: 1, completed: 0, deleted: 0 })
@@ -1884,6 +1907,7 @@ describe("Desktop GUI part", () => {
         current: true,
         active: false,
         lastActiveAt: 0,
+        title: "",
       },
       {
         name: "empiric",
@@ -1893,6 +1917,7 @@ describe("Desktop GUI part", () => {
         current: false,
         active: true,
         lastActiveAt: 1234567890000,
+        title: "",
       },
     ],
     counts: { pending: 2, in_progress: 1, completed: 3, deleted: 0 },
@@ -2531,6 +2556,7 @@ describe("Desktop GUI part", () => {
         current: index === 0,
         active: false,
         lastActiveAt: 0,
+        title: "",
       })),
     })
     const onRefresh = refresh?.props?.onPress
@@ -2559,6 +2585,71 @@ describe("Desktop GUI part", () => {
     expect(textValues(membersCardMany as GuiNode)).not.toContain("+2 more")
   })
 
+  test("member rows show the session title and fall back to the member name when the title is unavailable", async () => {
+    const directory = path.join(ROOT, "work", "gui-team-titles")
+    const titledBoard = {
+      ...activeBoard,
+      members: [
+        {
+          name: "general-5QQy",
+          sessionID: "ses_titled",
+          role: "lead",
+          agent: "general",
+          current: true,
+          active: false,
+          lastActiveAt: 0,
+          title: "Fix parser",
+        },
+        {
+          name: "general-DyWY",
+          sessionID: "ses_untitled",
+          role: "member",
+          agent: "general",
+          current: false,
+          active: false,
+          lastActiveAt: 0,
+          title: "",
+        },
+        {
+          // Older host payload without a `title` field still falls back to the generated member name.
+          name: "empiric-Aa5b",
+          sessionID: "ses_legacy",
+          role: "member",
+          agent: "empiric",
+          current: false,
+          active: false,
+          lastActiveAt: 0,
+        },
+      ],
+    }
+    const mock = guiMock({ dictionary, directory, teamBoards: { ses_gui: titledBoard } })
+    loadGuiPlugin()(mock.ctx)
+    await mock.flush()
+    mock.panel?.render(mock.view, { sessionId: "ses_gui", directory })
+    await mock.flush()
+    const rendered = mock.panel?.render(mock.view, { sessionId: "ses_gui", directory }) as GuiNode
+    const memberRows = collectNodes(rendered, "row").filter((row) => row.props?.role === "button")
+    expect(memberRows.map((row) => textValues(row))).toEqual([
+      ["○", "Fix parser", "—", "queued"],
+      ["○", "general-DyWY", "—", "queued"],
+      ["○", "empiric-Aa5b", "—", "queued"],
+    ])
+    expect(memberRows.map((row) => row.props?.label)).toEqual(["Fix parser", "general-DyWY", "empiric-Aa5b"])
+    expect(memberRows.map((row) => row.props?.help)).toEqual([
+      "Open session Fix parser",
+      "Open session general-DyWY",
+      "Open session empiric-Aa5b",
+    ])
+    expect(memberRows.map((row) => row.props?.key)).toEqual(["ses_titled", "ses_untitled", "ses_legacy"])
+    const openTitled = memberRows[0]?.props?.onPress
+    const openUntitled = memberRows[1]?.props?.onPress
+    expect(typeof openTitled).toBe("function")
+    expect(typeof openUntitled).toBe("function")
+    if (typeof openTitled === "function") openTitled()
+    if (typeof openUntitled === "function") openUntitled()
+    expect(mock.tabsCalls).toEqual([{ sessionId: "ses_titled" }, { sessionId: "ses_untitled" }])
+  })
+
   test("active members sort to the front, open on click, and task/member lists page independently", async () => {
     const directory = path.join(ROOT, "work", "gui-team-working")
     const workingBoard = {
@@ -2575,6 +2666,7 @@ describe("Desktop GUI part", () => {
           current: true,
           active: false,
           lastActiveAt: 0,
+          title: "",
         },
         {
           name: "empiric",
@@ -2584,6 +2676,7 @@ describe("Desktop GUI part", () => {
           current: false,
           active: true,
           lastActiveAt: 1234567890000,
+          title: "",
         },
       ],
       telemetry: { claimCollisions: 0, staleLeaseReclaims: 0, wakes: 0, duplicateWakes: 0, duplicateWakeRate: 0 },
@@ -2664,6 +2757,7 @@ describe("Desktop GUI part", () => {
         current: index === 0,
         active: index === 13,
         lastActiveAt: index === 13 ? 999 : index + 1,
+        title: "",
       })),
     })
     const onRefresh = findNode(rendered, "button")?.props?.onPress

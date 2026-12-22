@@ -1374,8 +1374,9 @@ cache stays stable; dynamic facts arrive only in tool results and peer messages.
 The Desktop GUI part shows the same board in a read-only **Team tasks** panel
 fed by the `getTeam` RPC: up to the first 100 tasks plus the total, with status,
 owner, blockers, readiness, lease expiry, evidence, members (each carries
-`name`, `sessionID`, `role`, `agent`, `current`, the live `active` flag and
-`lastActiveAt`) and coordination telemetry. Member activity is in-memory only:
+`name`, `sessionID`, `role`, `agent`, `current`, the live `active` flag,
+`lastActiveAt` and `title` — the session title, empty when unavailable) and
+coordination telemetry. Member activity is in-memory only:
 working session events (`session.execution.started`, `session.step.started`,
 `session.step.streamed`) set `active`; an explicit restart (`session.execution.started`)
 or an inactive → active transition updates `lastActiveAt` monotonically and
@@ -1404,7 +1405,8 @@ revision, write scopes, flags (`ready`, `lease expired`, `evidence required`),
 blockers and evidence. An empty board shows `Tasks: 0` and `No tasks yet`. The
 members table card shows `Members: N`, the working-agents indicator when any
 member is active, column headers (`Mark`, `Session`, `Last active`, `Status`)
-and rows with active marker `●`/idle `○`, session name, last activity formatted
+and rows with active marker `●`/idle `○`, the session title (or the member
+name when the title is unavailable), last activity formatted
 locally as `DD.MM.YYYY HH:mm` (`—` when unknown) and `working`/`queued` status,
 sorted by `lastActiveAt` descending. Both lists preview the first 10 rows; with
 more rows a `Show N more` / `Collapse` ghost button expands or collapses the

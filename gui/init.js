@@ -1007,6 +1007,7 @@ module.exports = plugin.defineWindow((ctx) => {
           const visibleMembers = membersExpanded ? sortedMembers : sortedMembers.slice(0, LIST_PREVIEW_LIMIT)
           const memberRows = visibleMembers.map((member) => {
             const active = member.active === true
+            const displayName = (typeof member.title === "string" ? member.title.trim() : "") || member.name
             return ui.row(
               {
                 key: member.sessionID || member.name,
@@ -1015,8 +1016,8 @@ module.exports = plugin.defineWindow((ctx) => {
                 align: "center",
                 pad: 6,
                 role: "button",
-                label: member.name,
-                help: t("team.memberOpen", { name: member.name }),
+                label: displayName,
+                help: t("team.memberOpen", { name: displayName }),
                 onPress: view.Handler(() => openSession(member.sessionID)),
               },
               [
@@ -1026,7 +1027,7 @@ module.exports = plugin.defineWindow((ctx) => {
                   color: active ? "accent" : "text-weak",
                   maxLines: 1,
                 }),
-                ui.text(member.name, {
+                ui.text(displayName, {
                   size: 12,
                   grow: 1,
                   shrink: true,
