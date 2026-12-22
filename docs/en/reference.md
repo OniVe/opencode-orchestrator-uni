@@ -1402,7 +1402,13 @@ Below it, a `surface-1` tasks table card shows `Tasks: N`, column headers
 (`in_progress`, `pending`, `completed`, `deleted`) with id, subject, owner or
 `unassigned`, and status; the row tooltip carries the description, owner,
 revision, write scopes, flags (`ready`, `lease expired`, `evidence required`),
-blockers and evidence. An empty board shows `Tasks: 0` and `No tasks yet`. The
+blockers and evidence. The hover tooltip stays on list rows. Clicking a task
+row opens the task card in place of the list: it shows the task title, status,
+the full subject and description (selectable, in a bounded vertical scroll),
+owner, revision, update time, flags, `blockedBy`, `writeScopes` and `evidence`,
+with a `Back to tasks` button. The selected task id is in memory per panel
+session, survives live refreshes of the board and resets to the list when the
+task disappears. An empty board shows `Tasks: 0` and `No tasks yet`. The
 members table card shows `Members: N`, the working-agents indicator when any
 member is active, column headers (`Mark`, `Session`, `Last active`, `Status`)
 and rows with active marker `●`/idle `○`, the session title (or the member

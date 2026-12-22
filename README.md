@@ -208,7 +208,12 @@ plugin is enabled, Desktop shows:
   `ID`/`Task`/`Owner`/`Status`, rows sorted by status (`in_progress`, `pending`,
   `completed`, `deleted`; the first 100 tasks plus the total) and a row tooltip
   with description, owner, revision, write scopes, flags, blockers and
-  evidence; an empty board shows `No tasks yet`. A members table shows
+  evidence; clicking a task row opens the task card with the full subject and
+  description (selectable, in a bounded vertical scroll), owner, revision,
+  update time, status, flags, `blockedBy`, `writeScopes` and `evidence`, and
+  `Back to tasks` returns to the list. The open task selection lives in memory,
+  survives live refreshes and resets to the list when the task disappears from
+  the board; the list hover tooltip stays. An empty board shows `No tasks yet`. A members table shows
   `Members: N`, active marker, the session title (or the member name when the
   title is unavailable), last activity
   `DD.MM.YYYY HH:mm`, and `working`/`queued` status, sorted by recent activity;
@@ -448,7 +453,7 @@ npm run eval -- --cases merge-intervals --gate --allow-stale-provenance --baseli
 npm run eval -- --cases merge-intervals --model empiric=deepseek/deepseek-v4-pro --model invariant=deepseek/deepseek-v4-pro --gate --allow-stale-provenance --baseline eval/baselines/merge-v4pro-2026-12-10.json
 ```
 
-- `npm test` scans only `./test/` and runs **1210 tests in 40 files** — 1208 pass
+- `npm test` scans only `./test/` and runs **1212 tests in 40 files** — 1210 pass
   and 2 skip. A bare `bun test` from the root is red by design: it also picks up
   intentionally failing fixtures under `eval/cases/` and drafts under `lab/`;
   use `npm test`.

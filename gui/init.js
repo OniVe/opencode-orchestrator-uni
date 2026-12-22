@@ -193,6 +193,8 @@ module.exports = plugin.defineWindow((ctx) => {
   const changed = ctx.CreateSignal()
   /** Per-panel/session/list expanded state; in-memory only, never persisted. */
   const expandedLists = new Set()
+  /** Per-panel/session selected Team task id for the detail view; in-memory only, never persisted. */
+  const selectedTasks = new Map()
 
   /** @param {string} key */
   function toggleList(key) {
@@ -201,6 +203,18 @@ module.exports = plugin.defineWindow((ctx) => {
     } else {
       expandedLists.add(key)
     }
+    changed.Fire()
+  }
+
+  /** @param {string} key @param {unknown} taskId */
+  function selectTask(key, taskId) {
+    selectedTasks.set(key, taskId)
+    changed.Fire()
+  }
+
+  /** @param {string} key */
+  function clearTaskSelection(key) {
+    selectedTasks.delete(key)
     changed.Fire()
   }
 
@@ -895,7 +909,7 @@ module.exports = plugin.defineWindow((ctx) => {
               statusPriority[left.task.status] - statusPriority[right.task.status] || left.index - right.index,
           )
           .map((entry) => entry.task)
-        const taskHelp = (task) => {
+        const taskFields = (task) => {
           const blockedBy = Array.isArray(task.blockedBy) ? task.blockedBy : []
           const evidence = Array.isArray(task.evidence) ? task.evidence : []
           const writeScopes = Array.isArray(task.writeScopes)
@@ -905,8 +919,12 @@ module.exports = plugin.defineWindow((ctx) => {
           if (task.ready === true) flags.push(t("team.ready"))
           if (task.leaseExpired === true) flags.push(t("team.leaseExpired"))
           if (task.evidenceRequired === true) flags.push(t("team.evidenceRequired"))
-          const lines = []
           const description = String(task.description ?? "")
+          return { blockedBy, evidence, writeScopes, flags, description }
+        }
+        const taskHelp = (task) => {
+          const { blockedBy, evidence, writeScopes, flags, description } = taskFields(task)
+          const lines = []
           if (description !== "") lines.push(description)
           lines.push(t("team.owner", { name: task.owner || t("team.unassigned") }))
           lines.push(t("team.revision", { revision: task.revision }))
@@ -916,64 +934,135 @@ module.exports = plugin.defineWindow((ctx) => {
           if (evidence.length > 0) lines.push(t("team.evidence", { items: evidence.join(", ") }))
           return lines.join("\n")
         }
+        const selectionKey = `${directory}:${sessionId}`
+        const selectedTaskId = selectedTasks.get(selectionKey)
+        const selectedTask = selectedTaskId ? sortedTasks.find((task) => task.id === selectedTaskId) : undefined
+        if (selectedTaskId !== undefined && selectedTask === undefined) {
+          selectedTasks.delete(selectionKey)
+        }
         const taskCount = typeof board.total === "number" ? board.total : tasks.length
         const taskListKey = `${directory}:${sessionId}:tasks`
         const tasksExpanded = expandedLists.has(taskListKey)
         const visibleTasks = tasksExpanded ? sortedTasks : sortedTasks.slice(0, LIST_PREVIEW_LIMIT)
-        const taskChildren = [
-          ui.text(t("team.tasksTitle", { count: taskCount }), { weight: "semibold", size: 12 }),
-          ui.divider({ w: "full" }),
-        ]
-        if (sortedTasks.length === 0) {
-          taskChildren.push(ui.text(t("team.tasksEmpty"), { size: 12, color: "text-weak" }))
-        } else {
-          taskChildren.push(
-            ui.row({ w: "full", gap: 8, align: "center" }, [
-              ui.text(t("team.tasks.id"), { w: 58, size: 11, color: "text-weak", maxLines: 1 }),
-              ui.text(t("team.tasks.subject"), { grow: 1, shrink: true, maxLines: 1, size: 11, color: "text-weak" }),
-              ui.text(t("team.tasks.owner"), { w: 94, size: 11, color: "text-weak", maxLines: 1 }),
-              ui.text(t("team.tasks.status"), { w: 84, size: 11, color: "text-weak", maxLines: 1 }),
-            ]),
+        let taskChildren
+        if (selectedTask) {
+          const task = selectedTask
+          const { blockedBy, evidence, writeScopes, flags, description } = taskFields(task)
+          const active = task.status === "in_progress"
+          taskChildren = [
+            ui.text(t("team.task.title", { id: task.id }), { weight: "semibold", size: 12 }),
             ui.divider({ w: "full" }),
-          )
-          for (const task of visibleTasks) {
-            const active = task.status === "in_progress"
-            taskChildren.push(
-              ui.row({ key: task.id, w: "full", gap: 8, align: "center", pad: 6, help: taskHelp(task) }, [
-                ui.text(String(task.id ?? ""), { mono: true, size: 11, w: 58, maxLines: 1, color: "text-weak" }),
-                ui.text(String(task.subject ?? ""), {
-                  size: 12,
-                  grow: 1,
-                  shrink: true,
-                  maxLines: 1,
-                  ...(active ? { weight: "semibold" } : {}),
-                }),
-                ui.text(String(task.owner || t("team.unassigned")), {
-                  size: 11,
-                  w: 94,
-                  maxLines: 1,
-                  color: "text-weak",
-                }),
-                ui.text(t(`team.status.${task.status}`), {
-                  size: 11,
-                  w: 84,
-                  maxLines: 1,
-                  color: active ? "accent" : "text-weak",
-                }),
-              ]),
-            )
-          }
-          if (sortedTasks.length > LIST_PREVIEW_LIMIT) {
-            taskChildren.push(
+            ui.row({ w: "full", gap: 8, align: "center" }, [
               ui.button({
-                text: tasksExpanded
-                  ? t("team.list.collapse")
-                  : t("team.list.showMore", { count: sortedTasks.length - LIST_PREVIEW_LIMIT }),
+                text: t("team.task.back"),
                 variant: "ghost",
                 size: "small",
-                onPress: view.Handler(() => toggleList(taskListKey)),
+                onPress: view.Handler(() => clearTaskSelection(selectionKey)),
               }),
+              ui.spacer(),
+              ui.text(t(`team.status.${task.status}`), {
+                size: 11,
+                color: active ? "accent" : "text-weak",
+              }),
+              ui.text(String(task.id ?? ""), { mono: true, size: 11, color: "text-weak" }),
+            ]),
+            ui.divider({ w: "full" }),
+            ui.text(String(task.subject ?? ""), { size: 13, weight: "semibold" }),
+          ]
+          if (flags.length > 0) {
+            taskChildren.push(ui.text(flags.join("; "), { size: 11, color: "text-weak" }))
+          }
+          taskChildren.push(
+            ui.text(t("team.owner", { name: task.owner || t("team.unassigned") }), { size: 12 }),
+            ui.text(t("team.revision", { revision: task.revision }), { size: 12 }),
+            ui.text(t("team.task.updated", { time: formatStamp(task.updatedAt) }), { size: 12, color: "text-weak" }),
+            ui.text(t("team.task.description"), { size: 11, color: "text-weak" }),
+            ui.col({ w: "full", maxH: 260, scrollY: true }, [
+              ui.text(description !== "" ? description : "—", { size: 12, selectable: true }),
+            ]),
+          )
+          if (blockedBy.length > 0) {
+            taskChildren.push(
+              ui.text(t("team.blocked", { ids: blockedBy.join(", ") }), { size: 11, color: "text-weak" }),
             )
+          }
+          if (writeScopes.length > 0) {
+            taskChildren.push(
+              ui.text(t("team.writeScopes", { scopes: writeScopes.join(", ") }), { size: 11, color: "text-weak" }),
+            )
+          }
+          if (evidence.length > 0) {
+            taskChildren.push(ui.text(t("team.evidence", { items: evidence.join(", ") }), { size: 12 }))
+          }
+        } else {
+          taskChildren = [
+            ui.text(t("team.tasksTitle", { count: taskCount }), { weight: "semibold", size: 12 }),
+            ui.divider({ w: "full" }),
+          ]
+          if (sortedTasks.length === 0) {
+            taskChildren.push(ui.text(t("team.tasksEmpty"), { size: 12, color: "text-weak" }))
+          } else {
+            taskChildren.push(
+              ui.row({ w: "full", gap: 8, align: "center" }, [
+                ui.text(t("team.tasks.id"), { w: 58, size: 11, color: "text-weak", maxLines: 1 }),
+                ui.text(t("team.tasks.subject"), { grow: 1, shrink: true, maxLines: 1, size: 11, color: "text-weak" }),
+                ui.text(t("team.tasks.owner"), { w: 94, size: 11, color: "text-weak", maxLines: 1 }),
+                ui.text(t("team.tasks.status"), { w: 84, size: 11, color: "text-weak", maxLines: 1 }),
+              ]),
+              ui.divider({ w: "full" }),
+            )
+            for (const task of visibleTasks) {
+              const active = task.status === "in_progress"
+              taskChildren.push(
+                ui.row(
+                  {
+                    key: task.id,
+                    w: "full",
+                    gap: 8,
+                    align: "center",
+                    pad: 6,
+                    role: "button",
+                    label: String(task.subject ?? ""),
+                    help: taskHelp(task),
+                    onPress: view.Handler(() => selectTask(selectionKey, task.id)),
+                  },
+                  [
+                    ui.text(String(task.id ?? ""), { mono: true, size: 11, w: 58, maxLines: 1, color: "text-weak" }),
+                    ui.text(String(task.subject ?? ""), {
+                      size: 12,
+                      grow: 1,
+                      shrink: true,
+                      maxLines: 1,
+                      ...(active ? { weight: "semibold" } : {}),
+                    }),
+                    ui.text(String(task.owner || t("team.unassigned")), {
+                      size: 11,
+                      w: 94,
+                      maxLines: 1,
+                      color: "text-weak",
+                    }),
+                    ui.text(t(`team.status.${task.status}`), {
+                      size: 11,
+                      w: 84,
+                      maxLines: 1,
+                      color: active ? "accent" : "text-weak",
+                    }),
+                  ],
+                ),
+              )
+            }
+            if (sortedTasks.length > LIST_PREVIEW_LIMIT) {
+              taskChildren.push(
+                ui.button({
+                  text: tasksExpanded
+                    ? t("team.list.collapse")
+                    : t("team.list.showMore", { count: sortedTasks.length - LIST_PREVIEW_LIMIT }),
+                  variant: "ghost",
+                  size: "small",
+                  onPress: view.Handler(() => toggleList(taskListKey)),
+                }),
+              )
+            }
           }
         }
         const children = [...cachedError, pillsRow]
