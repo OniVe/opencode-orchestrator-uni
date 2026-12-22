@@ -16,6 +16,8 @@ const RPC_ID = "orchestrator.uni"
 const MODES = ["light", "team", "full"]
 /** Bound for one `Server.RpcAsync` call; a hung host RPC must not wedge loading/busy. */
 const RPC_TIMEOUT_MS = 10000
+/** Collapsed preview length for the Team panel task and member lists. */
+const LIST_PREVIEW_LIMIT = 10
 
 /** @param {unknown} value */
 function isMode(value) {
@@ -182,6 +184,18 @@ module.exports = plugin.defineWindow((ctx) => {
     }
   })()
   const changed = ctx.CreateSignal()
+  /** Per-panel/session/list expanded state; in-memory only, never persisted. */
+  const expandedLists = new Set()
+
+  /** @param {string} key */
+  function toggleList(key) {
+    if (expandedLists.has(key)) {
+      expandedLists.delete(key)
+    } else {
+      expandedLists.add(key)
+    }
+    changed.Fire()
+  }
 
   /** Open a member session through the host Tabs service; fail-open. */
   function openSession(sessionId) {
@@ -736,7 +750,6 @@ module.exports = plugin.defineWindow((ctx) => {
             ]),
           ])
         }
-        const counts = board.counts || {}
         const telemetry = board.telemetry || {}
         const members = Array.isArray(board.members)
           ? board.members.filter((member) => member && typeof member.name === "string" && member.name !== "")
@@ -755,105 +768,119 @@ module.exports = plugin.defineWindow((ctx) => {
           const date = new Date(ms)
           return `${pad2(date.getDate())}.${pad2(date.getMonth() + 1)}.${date.getFullYear()} ${pad2(date.getHours())}:${pad2(date.getMinutes())}`
         }
-        const tasks = Array.isArray(board.tasks) ? board.tasks.filter((task) => task && typeof task === "object") : []
-        const statuses = ["in_progress", "pending", "completed"]
-        if ((counts.deleted ?? 0) > 0) {
-          statuses.push("deleted")
-        }
-        const statusRows = statuses.map((status) => {
-          const statusTasks = tasks.filter((task) => task.status === status)
-          const count =
-            typeof counts[status] === "number" && Number.isFinite(counts[status]) ? counts[status] : statusTasks.length
-          return ui.row({ w: "full", gap: 8 }, [
-            ui.text(t(`team.status.${status}`)),
-            ui.spacer(),
-            ui.text(String(count), { weight: "semibold" }),
-          ])
-        })
-        const statusCard = ui.col({ grow: 1, shrink: true, fill: "surface-1", pad: 10, gap: 6, minH: 112 }, [
-          ui.text(t("team.statusTitle"), { weight: "semibold", size: 12 }),
-          ...statusRows,
+        const metric = (value) => (typeof value === "number" && Number.isFinite(value) ? value : 0)
+        const pillSpecs = [
+          { key: "collisions", value: metric(telemetry.claimCollisions), tone: "danger" },
+          { key: "reclaims", value: metric(telemetry.staleLeaseReclaims), tone: "warning" },
+          { key: "wakes", value: metric(telemetry.wakes), tone: "accent" },
+          { key: "duplicates", value: metric(telemetry.duplicateWakes), tone: "danger" },
+        ]
+        const pillsRow = ui.row({ w: "full", gap: 6, align: "center" }, [
+          ...pillSpecs.map((pill) =>
+            ui.pill({
+              text: `${t(`team.telemetry.${pill.key}`)} ${pill.value}`,
+              tone: pill.value > 0 ? pill.tone : "success",
+              px: 6,
+              py: 2,
+            }),
+          ),
+          ui.spacer(),
+          refreshButton(),
         ])
-        const metricRow = (labelKey, value) =>
-          ui.row({ w: "full", gap: 8 }, [
-            ui.text(t(labelKey), { size: 11, color: "text-weak" }),
-            ui.spacer(),
-            ui.text(String(value), { size: 12, weight: "semibold" }),
-          ])
-        const telemetryCard = ui.col({ grow: 1, shrink: true, fill: "surface-1", pad: 10, gap: 6, minH: 112 }, [
-          ui.text(t("team.telemetryTitle"), { weight: "semibold", size: 12 }),
-          metricRow("team.telemetry.collisions", telemetry.claimCollisions ?? 0),
-          metricRow("team.telemetry.reclaims", telemetry.staleLeaseReclaims ?? 0),
-          metricRow("team.telemetry.wakes", telemetry.wakes ?? 0),
-          metricRow("team.telemetry.duplicates", telemetry.duplicateWakes ?? 0),
-        ])
-        const children = []
-        if (entry.error) {
-          children.push(ui.text(entry.error, { color: "status-danger", size: 12 }))
+        const statusPriority = { in_progress: 0, pending: 1, completed: 2, deleted: 3 }
+        const tasks = Array.isArray(board.tasks)
+          ? board.tasks.filter((task) => task && typeof task === "object" && Object.hasOwn(statusPriority, task.status))
+          : []
+        const sortedTasks = tasks
+          .map((task, index) => ({ task, index }))
+          .sort(
+            (left, right) =>
+              statusPriority[left.task.status] - statusPriority[right.task.status] || left.index - right.index,
+          )
+          .map((entry) => entry.task)
+        const taskHelp = (task) => {
+          const blockedBy = Array.isArray(task.blockedBy) ? task.blockedBy : []
+          const evidence = Array.isArray(task.evidence) ? task.evidence : []
+          const writeScopes = Array.isArray(task.writeScopes)
+            ? task.writeScopes.filter((scope) => typeof scope === "string" && scope !== "")
+            : []
+          const flags = []
+          if (task.ready === true) flags.push(t("team.ready"))
+          if (task.leaseExpired === true) flags.push(t("team.leaseExpired"))
+          if (task.evidenceRequired === true) flags.push(t("team.evidenceRequired"))
+          const lines = []
+          const description = String(task.description ?? "")
+          if (description !== "") lines.push(description)
+          lines.push(t("team.owner", { name: task.owner || t("team.unassigned") }))
+          lines.push(t("team.revision", { revision: task.revision }))
+          if (writeScopes.length > 0) lines.push(t("team.writeScopes", { scopes: writeScopes.join(", ") }))
+          if (flags.length > 0) lines.push(flags.join("; "))
+          if (blockedBy.length > 0) lines.push(t("team.blocked", { ids: blockedBy.join(", ") }))
+          if (evidence.length > 0) lines.push(t("team.evidence", { items: evidence.join(", ") }))
+          return lines.join("\n")
         }
-        children.push(ui.row({ w: "full", gap: 12, align: "start" }, [statusCard, telemetryCard]))
-        if (tasks.length > 0) {
-          for (const status of statuses) {
-            const statusTasks = tasks.filter((task) => task.status === status)
-            if (statusTasks.length === 0) {
-              continue
-            }
-            const statusChildren = [
-              ui.row({ w: "full", gap: 6, align: "center" }, [
-                ui.text(t(`team.status.${status}`), { weight: "semibold", size: 12 }),
-                ui.spacer(),
-              ]),
-            ]
-            for (const task of statusTasks) {
-              const blockedBy = Array.isArray(task.blockedBy) ? task.blockedBy : []
-              const evidence = Array.isArray(task.evidence) ? task.evidence : []
-              const writeScopes = Array.isArray(task.writeScopes)
-                ? task.writeScopes.filter((scope) => typeof scope === "string" && scope !== "")
-                : []
-              const flags = []
-              if (task.ready === true) flags.push(t("team.ready"))
-              if (task.leaseExpired === true) flags.push(t("team.leaseExpired"))
-              if (task.evidenceRequired === true) flags.push(t("team.evidenceRequired"))
-              const card = [
-                ui.row({ w: "full", gap: 8, align: "center" }, [
-                  ui.text(String(task.id ?? ""), { mono: true, size: 11, color: "text-weak" }),
-                  ui.spacer(),
-                  ui.text(t("team.revision", { revision: task.revision }), { size: 11, color: "text-weak" }),
-                ]),
-                ui.text(String(task.subject ?? ""), { weight: "semibold", size: 13 }),
-                ui.text(String(task.description ?? ""), { size: 12, color: "text-weak", maxLines: 3 }),
-                ui.text(t("team.owner", { name: task.owner || t("team.unassigned") }), {
+        const taskCount = typeof board.total === "number" ? board.total : tasks.length
+        const taskListKey = `${directory}:${sessionId}:tasks`
+        const tasksExpanded = expandedLists.has(taskListKey)
+        const visibleTasks = tasksExpanded ? sortedTasks : sortedTasks.slice(0, LIST_PREVIEW_LIMIT)
+        const taskChildren = [
+          ui.text(t("team.tasksTitle", { count: taskCount }), { weight: "semibold", size: 12 }),
+          ui.divider({ w: "full" }),
+        ]
+        if (sortedTasks.length === 0) {
+          taskChildren.push(ui.text(t("team.tasksEmpty"), { size: 12, color: "text-weak" }))
+        } else {
+          taskChildren.push(
+            ui.row({ w: "full", gap: 8, align: "center" }, [
+              ui.text(t("team.tasks.id"), { w: 58, size: 11, color: "text-weak", maxLines: 1 }),
+              ui.text(t("team.tasks.subject"), { grow: 1, shrink: true, maxLines: 1, size: 11, color: "text-weak" }),
+              ui.text(t("team.tasks.owner"), { w: 94, size: 11, color: "text-weak", maxLines: 1 }),
+              ui.text(t("team.tasks.status"), { w: 84, size: 11, color: "text-weak", maxLines: 1 }),
+            ]),
+            ui.divider({ w: "full" }),
+          )
+          for (const task of visibleTasks) {
+            const active = task.status === "in_progress"
+            taskChildren.push(
+              ui.row({ key: task.id, w: "full", gap: 8, align: "center", pad: 6, help: taskHelp(task) }, [
+                ui.text(String(task.id ?? ""), { mono: true, size: 11, w: 58, maxLines: 1, color: "text-weak" }),
+                ui.text(String(task.subject ?? ""), {
+                  size: 12,
+                  grow: 1,
+                  shrink: true,
+                  maxLines: 1,
+                  ...(active ? { weight: "semibold" } : {}),
+                }),
+                ui.text(String(task.owner || t("team.unassigned")), {
                   size: 11,
+                  w: 94,
+                  maxLines: 1,
                   color: "text-weak",
                 }),
-              ]
-              if (writeScopes.length > 0) {
-                card.push(
-                  ui.text(t("team.writeScopes", { scopes: writeScopes.join(", ") }), {
-                    size: 11,
-                    color: "text-weak",
-                  }),
-                )
-              }
-              if (flags.length > 0) {
-                card.push(
-                  ui.row(
-                    { w: "full", gap: 6, align: "center" },
-                    flags.map((flag) => ui.text(flag, { size: 11, color: "text-weak" })),
-                  ),
-                )
-              }
-              if (blockedBy.length > 0) {
-                card.push(ui.text(t("team.blocked", { ids: blockedBy.join(", ") }), { size: 11, color: "text-weak" }))
-              }
-              if (evidence.length > 0) {
-                card.push(ui.text(t("team.evidence", { items: evidence.join(", ") }), { size: 11, color: "text-weak" }))
-              }
-              statusChildren.push(ui.col({ key: task.id, w: "full", gap: 6, pad: 10, fill: "surface-1" }, card))
-            }
-            children.push(ui.col({ w: "full", gap: 6 }, statusChildren))
+                ui.text(t(`team.status.${task.status}`), {
+                  size: 11,
+                  w: 84,
+                  maxLines: 1,
+                  color: active ? "accent" : "text-weak",
+                }),
+              ]),
+            )
+          }
+          if (sortedTasks.length > LIST_PREVIEW_LIMIT) {
+            taskChildren.push(
+              ui.button({
+                text: tasksExpanded
+                  ? t("team.list.collapse")
+                  : t("team.list.showMore", { count: sortedTasks.length - LIST_PREVIEW_LIMIT }),
+                variant: "ghost",
+                size: "small",
+                onPress: view.Handler(() => toggleList(taskListKey)),
+              }),
+            )
           }
         }
+        const children = [...cachedError, pillsRow]
+        children.push(ui.col({ w: "full", gap: 6, pad: 10, fill: "surface-1" }, taskChildren))
         if (typeof board.total === "number" && board.total > tasks.length) {
           children.push(
             ui.text(t("team.truncated", { shown: tasks.length, total: board.total }), {
@@ -878,7 +905,10 @@ module.exports = plugin.defineWindow((ctx) => {
             ui.text(t("team.members.lastMessage"), { w: 108, size: 11, color: "text-weak", maxLines: 1 }),
             ui.text(t("team.members.status"), { w: 70, size: 11, color: "text-weak", maxLines: 1 }),
           ])
-          const memberRows = sortedMembers.map((member) => {
+          const memberListKey = `${directory}:${sessionId}:members`
+          const membersExpanded = expandedLists.has(memberListKey)
+          const visibleMembers = membersExpanded ? sortedMembers : sortedMembers.slice(0, LIST_PREVIEW_LIMIT)
+          const memberRows = visibleMembers.map((member) => {
             const active = member.active === true
             return ui.row(
               {
@@ -916,17 +946,27 @@ module.exports = plugin.defineWindow((ctx) => {
               ],
             )
           })
-          children.push(
-            ui.col({ w: "full", gap: 6, pad: 10, fill: "surface-1" }, [
-              ui.row({ w: "full", gap: 6, align: "center" }, memberHeader),
-              ui.divider({ w: "full" }),
-              columnHeader,
-              ui.divider({ w: "full" }),
-              ...memberRows,
-            ]),
-          )
+          const memberChildren = [
+            ui.row({ w: "full", gap: 6, align: "center" }, memberHeader),
+            ui.divider({ w: "full" }),
+            columnHeader,
+            ui.divider({ w: "full" }),
+            ...memberRows,
+          ]
+          if (sortedMembers.length > LIST_PREVIEW_LIMIT) {
+            memberChildren.push(
+              ui.button({
+                text: membersExpanded
+                  ? t("team.list.collapse")
+                  : t("team.list.showMore", { count: sortedMembers.length - LIST_PREVIEW_LIMIT }),
+                variant: "ghost",
+                size: "small",
+                onPress: view.Handler(() => toggleList(memberListKey)),
+              }),
+            )
+          }
+          children.push(ui.col({ w: "full", gap: 6, pad: 10, fill: "surface-1" }, memberChildren))
         }
-        children.push(ui.row({ w: "full", gap: 6, align: "center" }, [ui.spacer(), refreshButton()]))
         return shell(children)
       })
     },

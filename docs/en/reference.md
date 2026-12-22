@@ -1390,19 +1390,25 @@ example `light`), while `enabled: false` means Team mode is off for the root
 are not read then, counts, telemetry and members stay from the snapshot and the
 panel shows the enable hint). An active Team layer without plugin storage
 answers `team_error` (`team service is unavailable: plugin storage is missing`)
-instead of a board. The panel opens with two side-by-side `surface-1` cards:
-task status counts (`in_progress`, `pending`, `completed`, and `deleted` when
-non-zero) as label/value rows on the left and coordination telemetry as
-label/value rows on the right (no pills). Below them, non-empty status groups
-render task cards; a members table card shows `Members: N`, the working-agents
-indicator when any member is active, column headers (`Mark`, `Session`, `Last
-active`, `Status`) and rows with active marker `●`/idle `○`, session name,
-last activity formatted locally as `DD.MM.YYYY HH:mm` (`—` when unknown) and
-`working`/`queued` status, sorted by `lastActiveAt` descending. Clicking a
-member opens its session through the host `Tabs.Open({ sessionId })` service
-(fail-open). An empty board shows the zero-count status card instead of an
-empty-state card. Task counts keep counting Team tasks only, never agents. The
-panel refreshes after
+instead of a board. The panel opens with a single row of four coordination
+telemetry pills (`Collisions`, `Reclaims`, `Wakes`, `Duplicates` with their
+values; non-zero values use danger/warning/accent tones and zero is green) and
+the Refresh button at the right edge.
+Below it, a `surface-1` tasks table card shows `Tasks: N`, column headers
+(`ID`, `Task`, `Owner`, `Status`) and rows sorted stably by status
+(`in_progress`, `pending`, `completed`, `deleted`) with id, subject, owner or
+`unassigned`, and status; the row tooltip carries the description, owner,
+revision, write scopes, flags (`ready`, `lease expired`, `evidence required`),
+blockers and evidence. An empty board shows `Tasks: 0` and `No tasks yet`. The
+members table card shows `Members: N`, the working-agents indicator when any
+member is active, column headers (`Mark`, `Session`, `Last active`, `Status`)
+and rows with active marker `●`/idle `○`, session name, last activity formatted
+locally as `DD.MM.YYYY HH:mm` (`—` when unknown) and `working`/`queued` status,
+sorted by `lastActiveAt` descending. Both lists preview the first 10 rows; with
+more rows a `Show N more` / `Collapse` ghost button expands or collapses the
+rest in memory (no extra RPC). Clicking a member opens its session through the
+host `Tabs.Open({ sessionId })` service (fail-open). Task counts keep counting
+Team tasks only, never agents. The panel refreshes after
 successful mutating Team tool calls through `rpc.orchestrator.uni.teamChanged`,
 on member activity/order changes and on mode changes; it never mutates the
 ledger.
