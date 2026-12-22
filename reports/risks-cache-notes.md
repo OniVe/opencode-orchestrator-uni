@@ -1,0 +1,11 @@
+# Risks / accepted coverage gaps — review cache-notes (fix/cache-notes-1)
+
+- Ревизия аудита: `dada79d53421c7fdb64dad3703990e19efe34d14` (ветка `fix/cache-notes-1`, база `8a7b6a2`, не запушена). Отчёт: `reports/summary-cache-notes.md`.
+- Принятые риски/пробелы (фиксируются до/после правок; C8 принят сразу):
+  1. **RU prompt budget 6670/6670 (C8 NIT, accepted):** `agents/ru/orchestrator.md` 2332/2350, `docs/ru/call-mechanics.md` 3344/3350, `process-ready-loop.md` 994/1000, mandatory sum 6670/6670 — нулевой запас. Любая следующая правка RU-промптов требует сжатия или решения владельца; лимиты `test/prompt-budget.test.ts` не менялись.
+  2. **Сырые per-turn A/B данные утеряны:** temp-каталог `cache-ab` с `result.json` удалён после сведения таблицы; в репозитории только сводка `docs/planning/cache-ab-2026-12-21.md` (n=1 на вариант, один провайдер/модель DeepSeek). Таблица арифметически пересчитана, независимый повтор A/B не выполнялся; экономия кэша — provider-dependent, не гарантия.
+  3. **Оригинальный live-прогон `HYGIENE-SEEN` без артефакта:** транскрипт не сохранён; empiric независимо воспроизвёл доставку/видимость tail-заметки на OpenCode 2.6.6 (`promptTokensSoft=1230`, reasoning цитирует заметку; контроль без заметки — `NONE`).
+  4. **Платформы/провайдеры:** mid-conversation `role:"system"` проверен live только на `deepseek/deepseek-flash` (OpenCode 2.6.6); типы `@opencode/plugin`/`@opencode/ai` допускают `role:"system"`, но адаптеры других провайдеров живьём не проверялись. Транзиентность/неперсистентность tail-сообщения не зафиксирована в типах хоста (contract gap).
+  5. **Live CS1 / combined hooks:** CS1 surface contract проверен mock-harness; совместная доставка session-budget + protocol-guard в full-режиме даёт 2 tail-сообщения (unit/probe), live не исполнялась. Полный `kit-verify` на базе `8a7b6a2` не прогонялся (только `bun test`: 1184/40, 0 fail; 3 skip без .git).
+  6. **Планировочные доки/отчёты не входят в npm tarball** (`docs/planning`, `reports`), проверено `pack-smoke`/`npm pack --dry-run`; их правки не меняют поведение поставки.
+- Находки аудита C1–C7 (MINOR/NIT) исправляются; C8 принят. После правок — re-audit тех же сессий; принятие владельцем покрытия — по запросу/после ре-аудита.
