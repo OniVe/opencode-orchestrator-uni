@@ -12,9 +12,9 @@
  *   server plugin layer without dropping the orchestrator; `resetMode` returns
  *   to `light/config` and keeps the kit agents live;
  * - RPC `getTeam` follows the mode layer: unavailable (`available:false`) in
- *   `light`, `available:true, enabled:false` after `/uni team` (Team mode is
- *   per-root opt-in), `available:true` in `full`, and unavailable again after
- *   `resetMode`;
+ *   `light`, `available:true, enabled:true` after `/uni team` (Team mode is on
+ *   by default for a new root), `available:true, enabled:true` in `full`, and
+ *   unavailable again after `resetMode`;
  * - RPC `setMode`/`resetMode` answer the documented state shape and events.
  *
  * Exit codes: 0 = OK, 1 = FAIL, 2 = SKIP (no `opencode` binary found).
@@ -342,10 +342,10 @@ async function main(): Promise<number> {
       if (!teamAgents.includes(agent)) throw new Error(`team mode dropped kit agent ${agent}`)
     }
     const teamTeam = await getTeam()
-    if (teamTeam.available !== true || teamTeam.enabled !== false) {
-      throw new Error(`getTeam after /uni team must be available and disabled: ${JSON.stringify(teamTeam)}`)
+    if (teamTeam.available !== true || teamTeam.enabled !== true) {
+      throw new Error(`getTeam after /uni team must be available and enabled: ${JSON.stringify(teamTeam)}`)
     }
-    console.log("live-mode-smoke: getTeam team available/disabled OK")
+    console.log("live-mode-smoke: getTeam team available/enabled OK")
     console.log("live-mode-smoke: /uni team OK")
 
     // RPC full switch keeps the nine kit agents live and adds Team + guards.
@@ -358,8 +358,8 @@ async function main(): Promise<number> {
       if (!fullAgents.includes(agent)) throw new Error(`full mode is missing agent ${agent}: ${fullAgents.join(", ")}`)
     }
     const fullTeam = await getTeam()
-    if (fullTeam.available !== true) {
-      throw new Error(`getTeam in full mode must be available: ${JSON.stringify(fullTeam)}`)
+    if (fullTeam.available !== true || fullTeam.enabled !== true) {
+      throw new Error(`getTeam in full mode must be available and enabled: ${JSON.stringify(fullTeam)}`)
     }
     console.log(`live-mode-smoke: setMode full OK (${KIT_AGENTS.length} kit agents live)`)
 

@@ -208,9 +208,10 @@ export function teamToolDefinitions(service: TeamService): TeamToolDefinition[] 
       name: "team_mode",
       description:
         "Canonical call: tools.orch_uni.team_mode({ enabled: true }) from the root session, or team_mode({}) to read it. " +
-        "Agent Teams is opt-in per root: while off every other team tool answers TEAM_DISABLED. Only the lead (root) may " +
-        "change it; descendants follow the live root. Returns {ok, root, enabled, selection, defaultEnabled} or typed codes " +
-        "TEAM_FORBIDDEN|TEAM_INVALID_ARGUMENT|TEAM_UNAVAILABLE|TEAM_TIMEOUT|TEAM_UNCONFIRMED.",
+        "Team mode is enabled by default for new roots in team/full modes; only the lead (root) may disable or enable it " +
+        "per root, and descendants follow the live root. While disabled every other team tool answers TEAM_DISABLED; set " +
+        "options.team.defaultEnabled:false for opt-in. Returns {ok, root, enabled, selection, defaultEnabled} or typed " +
+        "codes TEAM_FORBIDDEN|TEAM_INVALID_ARGUMENT|TEAM_UNAVAILABLE|TEAM_TIMEOUT|TEAM_UNCONFIRMED.",
       input: TEAM_MODE_INPUT,
       execute: (input, context) =>
         run(async () => {

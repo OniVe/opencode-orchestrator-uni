@@ -148,8 +148,10 @@ guard'ы). «Read-only» означает: `edit` запрещён и промп
 В режимах `team` и `full` то же пространство имён несёт десять командных
 инструментов: `tools.orch_uni.team_mode`, `team_task_create`, `team_task_list`,
 `team_task_get`, `team_task_update`, `send_message`, `list_agents`,
-`wait_agent`, `interrupt_agent`, `team_stats`. Командный режим включается отдельно на
-корневой сессии (`team_mode({ enabled: true })`); состояние — append-only
+`wait_agent`, `interrupt_agent`, `team_stats`. Командный режим включён по
+умолчанию для новых корней в режимах `team`/`full`; лид может выключить или
+включить его на корне через `team_mode` (`options.team.defaultEnabled: false`
+возвращает opt-in). Состояние — append-only
 журнал на корень в хранилище плагина, задачи — целые ревизии с compare-and-set,
 DAG зависимостей, арендами и гейтом доказательств (`snapshot:<sha256>`,
 `report:<schema>/v1`, `test:<name>`, `diff:<ref>`; в `full` включён по
@@ -193,7 +195,8 @@ Desktop UI и RPC `orchestrator.uni` (`getMode`, `setMode`, `resetMode`,
   задач плюс общее количество). Обновляется вживую через RPC `getTeam` после
   успешных мутирующих вызовов командных инструментов и смены режима; в `light`
   (`available: false`) показывает подсказку, что Team не активен, а при
-  выключенном на корне командном режиме объясняет, как его включить
+  выключенном на корне командном режиме (явно или через
+  `options.team.defaultEnabled: false`) объясняет, как его включить
   (`team_mode({ enabled: true })`); активный слой Team без хранилища плагина
   отвечает `team_error`, и панель показывает эту ошибку.
 
@@ -299,8 +302,9 @@ hooks, tools и подписки один раз.
   `sessionJournal`) и опции `model`/`agents`/`costPolicy`. `"light"` не
   включает командное ядро, write guard и protocol guard. `"team"` добавляет
   командное ядро (десять командных инструментов, журнал на корень, подписки
-  аренд и inbox); командный режим на корне по-прежнему включается через
-  `team_mode`. `"full"` добавляет write guard, protocol guard и гейт
+  аренд и inbox); командный режим включён по умолчанию для новых корней и
+  переключается на корне через `team_mode`. `"full"` добавляет write guard,
+  protocol guard и гейт
   доказательств при завершении задачи (по умолчанию `true`).
   Все три режима переключаются на лету через `/uni` или Desktop UI без
   переустановки плагина: явный выбор хранится для каталога рабочей области и
@@ -350,8 +354,9 @@ hooks, tools и подписки один раз.
   без артефакта handoff/state и без отчёта. После перезагрузки метрика цикла
   читается обратно из журнала протокола.
 - `team` — настройка командного ядра (режимы team/full): `defaultEnabled` (по
-  умолчанию `false`; командный режим включается на корне через `team_mode`),
-  `maxTasks` (256 неудалённых задач), `leaseMs` (120000; шаговое событие
+  умолчанию `true`; командный режим включён для новых корней, `false`
+  возвращает opt-in через `team_mode`), `maxTasks` (256 неудалённых задач),
+  `leaseMs` (120000; шаговое событие
   продлевает истекающую аренду, просроченную аренду можно забрать по CAS),
   `maxMessageBytes` (65536), `maxPendingMessagesPerMember` (64),
   `maxMessagesKept` (500), `waitDefaultMs` (10000), `waitMaxMs` (60000),

@@ -7,7 +7,7 @@ describe("team options", () => {
     expect(readTeamOptions(undefined, () => {})).toEqual(DEFAULT_TEAM_CONFIG)
     expect(readTeamOptions({}, () => {})).toEqual(DEFAULT_TEAM_CONFIG)
     expect(DEFAULT_TEAM_CONFIG).toMatchObject({
-      defaultEnabled: false,
+      defaultEnabled: true,
       maxTasks: 256,
       leaseMs: 120_000,
       waitDefaultMs: 10_000,
@@ -20,7 +20,7 @@ describe("team options", () => {
     const config = readTeamOptions(
       {
         team: {
-          defaultEnabled: true,
+          defaultEnabled: false,
           maxTasks: 12,
           leaseMs: 5_000,
           maxMessageBytes: 1_024,
@@ -36,7 +36,7 @@ describe("team options", () => {
       () => {},
     )
     expect(config).toEqual({
-      defaultEnabled: true,
+      defaultEnabled: false,
       maxTasks: 12,
       leaseMs: 5_000,
       maxMessageBytes: 1_024,
@@ -66,6 +66,7 @@ describe("team options", () => {
       (line) => warnings.push(line),
     )
     expect(config.defaultEnabled).toBe(DEFAULT_TEAM_CONFIG.defaultEnabled)
+    expect(config.defaultEnabled).toBe(true)
     expect(config.maxTasks).toBe(DEFAULT_TEAM_CONFIG.maxTasks)
     expect(config.leaseMs).toBe(DEFAULT_TEAM_CONFIG.leaseMs)
     expect(config.maxMessageBytes).toBe(DEFAULT_TEAM_CONFIG.maxMessageBytes)

@@ -1662,21 +1662,17 @@ describe("team mode: the Team core inside the plugin", () => {
     }
   })
 
-  test("team mode is off by default: the team tools answer TEAM_DISABLED until the root enables it", async () => {
+  test("team mode is on by default: team_mode can disable per root and defaultEnabled:false restores opt-in", async () => {
     const { tools } = await runSetup({ mode: "team" })
     expect(await invoke(tools, "orch_uni.team_mode", {})).toEqual({
       ok: true,
       root: "ses_team",
-      enabled: false,
-      selection: null,
-      defaultEnabled: false,
-    })
-    expect(await invoke(tools, "orch_uni.team_task_list", {})).toMatchObject({ ok: false, code: "TEAM_DISABLED" })
-    expect(await invoke(tools, "orch_uni.team_mode", { enabled: true })).toMatchObject({
-      ok: true,
       enabled: true,
-      selection: true,
+      selection: null,
+      defaultEnabled: true,
     })
+    expect(await invoke(tools, "orch_uni.team_task_list", {})).toMatchObject({ ok: true, tasks: [], total: 0 })
+    // Team tools work for a new root without an explicit team_mode({enabled:true}) first.
     const created = await invoke(tools, "orch_uni.team_task_create", {
       subject: "Audit the parser",
       description: "Reproduce the bug.",
@@ -1700,6 +1696,42 @@ describe("team mode: the Team core inside the plugin", () => {
       teamRoot: "ses_team",
       members: [{ name: "lead", sessionID: "ses_team", role: "lead", current: true }],
     })
+    expect(await invoke(tools, "orch_uni.team_mode", { enabled: false })).toMatchObject({
+      ok: true,
+      enabled: false,
+      selection: false,
+    })
+    expect(await invoke(tools, "orch_uni.team_task_list", {})).toMatchObject({ ok: false, code: "TEAM_DISABLED" })
+    expect(
+      await invoke(tools, "orch_uni.team_task_create", { subject: "After disable", description: "d" }),
+    ).toMatchObject({ ok: false, code: "TEAM_DISABLED" })
+    expect(await invoke(tools, "orch_uni.team_mode", { enabled: true })).toMatchObject({
+      ok: true,
+      enabled: true,
+      selection: true,
+    })
+
+    // Explicit options.team.defaultEnabled:false restores disabled-by-default opt-in.
+    const optIn = await runSetup({ mode: "team", team: { defaultEnabled: false } })
+    expect(await invoke(optIn.tools, "orch_uni.team_mode", {})).toEqual({
+      ok: true,
+      root: "ses_team",
+      enabled: false,
+      selection: null,
+      defaultEnabled: false,
+    })
+    expect(await invoke(optIn.tools, "orch_uni.team_task_list", {})).toMatchObject({
+      ok: false,
+      code: "TEAM_DISABLED",
+    })
+    expect(await invoke(optIn.tools, "orch_uni.team_mode", { enabled: true })).toMatchObject({
+      ok: true,
+      enabled: true,
+      selection: true,
+    })
+    expect(
+      await invoke(optIn.tools, "orch_uni.team_task_create", { subject: "Opt-in task", description: "d" }),
+    ).toMatchObject({ ok: true, task: { id: "task-1", status: "pending" } })
   })
 
   test("full mode = team + audit kit: seventeen tools, nine agents, the write guard, and evidence gated on by default", async () => {
@@ -1708,7 +1740,13 @@ describe("team mode: the Team core inside the plugin", () => {
     expect(agents.size).toBe(9)
     expect([...tools.keys()].sort()).toEqual([...CORE_TOOL_IDS, ...TEAM_TOOL_IDS].sort())
     expect(registrations.permissionHooks).toBeGreaterThan(0)
-    expect(await invoke(tools, "orch_uni.team_mode", { enabled: true })).toMatchObject({ ok: true, enabled: true })
+    expect(await invoke(tools, "orch_uni.team_mode", {})).toEqual({
+      ok: true,
+      root: "ses_team",
+      enabled: true,
+      selection: null,
+      defaultEnabled: true,
+    })
     const created = await invoke(tools, "orch_uni.team_task_create", { subject: "s", description: "d" })
     expect(created).toMatchObject({ ok: true, task: { evidenceRequired: true } })
     await invoke(tools, "orch_uni.team_task_update", { task_id: "task-1", expected_revision: 1, action: "claim" })
@@ -2186,6 +2224,7 @@ describe("runtime mode switching (/uni, RPC, persistence, Desktop bridge)", () =
     expect(await callRpc(harness, "getTeam", { sessionID: "ses_board" })).toEqual({
       ...emptyTeamBoard(),
       available: true,
+      enabled: true,
       root: "ses_board",
       members: [{ name: "lead", sessionID: "ses_board", role: "lead", agent: "", current: true }],
     })

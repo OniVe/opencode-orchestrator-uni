@@ -51,8 +51,9 @@
  * `options.model`/`options.agents`/`options.costPolicy`. `"light"` (default)
  * is the orchestrator without the Team core or guards. `"team"` adds the Team
  * core: the durable shared task board and peer inbox tools in the `orch_uni`
- * namespace, off by default per root (`team_mode`). `"full"` adds the write
- * guard, the protocol guard and the evidence gate on task completion.
+ * namespace, enabled by default for new roots (toggle per root via `team_mode`).
+ * `"full"` adds the write guard, the protocol guard and the evidence gate on
+ * task completion.
  *
  * Runtime switching: `options.mode` is the configured default; `/uni`, the
  * `orchestrator.uni` RPC (`getMode`/`setMode`/`resetMode`) and the Desktop UI

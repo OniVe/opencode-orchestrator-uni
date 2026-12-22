@@ -55,7 +55,7 @@ case-insensitive; an invalid value warns and falls back to `"light"`.
 | Kit agents (`agents/<locale>/*.md`)                       | yes                                         | yes                                 | yes               |
 | `audit-kit` reference                                     | yes                                         | yes                                 | yes               |
 | Read-only `orch_uni` tools                                | yes                                         | yes                                 | yes               |
-| Team tools (ten, `orch_uni` namespace)                    | no                                          | yes (Team mode off per root)        | yes (Team mode off per root) |
+| Team tools (ten, `orch_uni` namespace)                    | no                                          | yes (Team mode on for new roots)    | yes (Team mode on for new roots) |
 | `/agents-md`, `/spec`, `/handoff`, `/uni`                 | yes                                         | yes                                 | yes               |
 | Session hygiene (`sessionGuard`, handoff compaction, `toolOutputGuard`, `costGuard`, `auditBudget`, `sessionJournal`) | yes | yes               | yes               |
 | `model` / `agents` / `costPolicy` option overrides        | yes                                         | yes                                 | yes               |
@@ -88,9 +88,11 @@ In `"light"` and `"team"` modes `tools.orch_uni.session_stats` reports
 `protocol: null`; `limits.costPolicy` is present in every mode because the kit
 agents are active everywhere.
 
-Team mode (`"team"` or `"full"`) is still off for a concrete root session
-until its lead calls `tools.orch_uni.team_mode({ enabled: true })`; every
-other Team tool answers `TEAM_DISABLED` until then.
+In `"team"` and `"full"` modes Team mode is enabled by default for new roots
+without a saved selection; the lead can disable or re-enable it per root with
+`tools.orch_uni.team_mode({ enabled })` (set `options.team.defaultEnabled: false`
+to restore per-root opt-in), and while disabled every other Team tool answers
+`TEAM_DISABLED`.
 
 `options.mode` is the configured default. The active mode can be switched at
 runtime without reinstalling the plugin or restarting the server:
@@ -127,7 +129,8 @@ runtime without reinstalling the plugin or restarting the server:
   the tools); the reference, the kit agents, the event journal and the session
   index stay live. The in-flight turn finishes with the old registrations and
   the next request uses the new mode. Team mode per root
-  (`tools.orch_uni.team_mode`) remains a separate switch.
+  (`tools.orch_uni.team_mode`) remains a separate per-root selection, enabled
+  by default for new roots.
 - Prompt-cache surface: between requests in one mode the prompt-cache surface
   is invariant — tool definitions, registration order, descriptions and input
   schemas, kit-agent prompts, permissions, descriptions and configured models,
@@ -1341,29 +1344,31 @@ maxArtifactEntries: 500 }`.
 
 The Team core runs in `"team"` and `"full"` modes. A Team is the live session
 tree of its root Session: the root is the lead, every indexed descendant is a
-member (`tools.orch_uni.list_agents`). Team mode is a per-root opt-in selection
-saved in the ledger (`tools.orch_uni.team_mode`, lead only); descendants follow
-the live root; with Team mode off every other Team tool answers
-`TEAM_DISABLED`. The core adds no system-prompt text, so the prefix cache stays
-stable; dynamic facts arrive only in tool results and peer messages.
+member (`tools.orch_uni.list_agents`). Team mode is a per-root selection saved
+in the ledger (`tools.orch_uni.team_mode`, lead only), enabled by default for
+new roots in these modes (`options.team.defaultEnabled: false` restores
+opt-in); descendants follow the live root; while disabled every other Team tool
+answers `TEAM_DISABLED`. The core adds no system-prompt text, so the prefix
+cache stays stable; dynamic facts arrive only in tool results and peer messages.
 
 The Desktop GUI part shows the same board in a read-only **Team tasks** panel
 fed by the `getTeam` RPC: up to the first 100 tasks plus the total, with status,
 owner, blockers, readiness, lease expiry, evidence, members and coordination
 telemetry. `available: false` means Team is not part of the active mode (for
 example `light`), while `enabled: false` means Team mode is off for the root
-(tasks and total are not read then; counts, telemetry and members stay from the
-snapshot and the panel shows the enable hint). An active Team layer without
-plugin storage answers `team_error` (`team service is unavailable: plugin
-storage is missing`) instead of a board. The panel refreshes after successful
+(explicitly disabled or `options.team.defaultEnabled: false`; tasks and total
+are not read then, counts, telemetry and members stay from the snapshot and the
+panel shows the enable hint). An active Team layer without plugin storage
+answers `team_error` (`team service is unavailable: plugin storage is missing`)
+instead of a board. The panel refreshes after successful
 mutating Team tool calls through `rpc.orchestrator.uni.teamChanged` and on mode
 changes; it never mutates the ledger.
 
 ### Team tools
 
 - `tools.orch_uni.team_mode` — read or set the per-root selection (`{ enabled }`,
-  lead only; `options.team.defaultEnabled` covers new roots without a saved
-  selection).
+  lead only; enabled by default for new roots in team/full modes,
+  `options.team.defaultEnabled: false` restores opt-in).
 - `tools.orch_uni.team_task_create`, `tools.orch_uni.team_task_list`,
   `tools.orch_uni.team_task_get`, `tools.orch_uni.team_task_update` — the shared
   compare-and-set task board. Tasks are whole snapshots with a monotonic
@@ -1439,7 +1444,8 @@ otherwise it answers `TEAM_EVIDENCE_REQUIRED`.
   committed mutation the block is mirrored into root session metadata under
   `orchestrator.uni.team` (bounded, fail-open, merged with existing metadata);
   the ledger stays authoritative and `tools.orch_uni.team_stats` reads it.
-- Team options (`options.team`): `defaultEnabled`, `maxTasks`, `leaseMs`,
+- Team options (`options.team`): `defaultEnabled` (default `true`; `false`
+  restores per-root opt-in), `maxTasks`, `leaseMs`,
   `maxMessageBytes`, `maxPendingMessagesPerMember`, `maxMessagesKept`,
   `waitDefaultMs`, `waitMaxMs`, `requireEvidence`, `writerTtlMs`, `maxLogEvents`.
   Invalid values warn with the option path and fall back to the default.

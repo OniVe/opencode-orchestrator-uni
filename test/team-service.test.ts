@@ -140,20 +140,43 @@ async function errorOf(promise: Promise<unknown>): Promise<TeamError | undefined
 }
 
 describe("team service: modes and identity", () => {
-  test("team mode is off by default, lead-only to toggle, and tools answer TEAM_DISABLED until enabled", async () => {
+  test("team mode is on by default for new roots, lead-only to toggle, and tools answer TEAM_DISABLED once disabled", async () => {
     const { service } = await host({ sessions: TREE, index: INDEX })
-    expect(await service.mode("ses_root", {})).toMatchObject({ root: "ses_root", enabled: false, selection: null })
-    const disabled = await errorOf(service.createTask("ses_root", { subject: "s", description: "d" }))
-    expect(disabled?.code).toBe("TEAM_DISABLED")
-    const forbidden = await errorOf(service.mode("ses_a", { enabled: true }))
-    expect(forbidden?.code).toBe("TEAM_FORBIDDEN")
-    expect(await service.mode("ses_root", { enabled: true })).toMatchObject({ enabled: true, selection: true })
-    // Descendants follow the live root's selection.
+    expect(await service.mode("ses_root", {})).toMatchObject({
+      root: "ses_root",
+      enabled: true,
+      selection: null,
+      defaultEnabled: true,
+    })
+    // Descendants follow the live root's default.
     expect(await service.mode("ses_a", {})).toMatchObject({ root: "ses_root", enabled: true })
     const task = await service.createTask("ses_a", { subject: "s", description: "d" })
     expect(task.id).toBe("task-1")
-    expect(await service.mode("ses_root", { enabled: false })).toMatchObject({ enabled: false })
+    const forbidden = await errorOf(service.mode("ses_a", { enabled: false }))
+    expect(forbidden?.code).toBe("TEAM_FORBIDDEN")
+    expect(await service.mode("ses_root", { enabled: false })).toMatchObject({ enabled: false, selection: false })
+    expect(await service.mode("ses_a", {})).toMatchObject({ root: "ses_root", enabled: false })
     expect((await errorOf(service.listTasks("ses_root", {})))?.code).toBe("TEAM_DISABLED")
+    expect((await errorOf(service.createTask("ses_root", { subject: "s", description: "d" })))?.code).toBe(
+      "TEAM_DISABLED",
+    )
+    expect(await service.mode("ses_root", { enabled: true })).toMatchObject({ enabled: true, selection: true })
+    expect((await service.createTask("ses_root", { subject: "s", description: "d" })).id).toBe("task-2")
+
+    // Explicit defaultEnabled:false restores the old per-root opt-in.
+    const optIn = await host({ sessions: TREE, index: INDEX, config: { defaultEnabled: false } })
+    expect(await optIn.service.mode("ses_root", {})).toMatchObject({
+      root: "ses_root",
+      enabled: false,
+      selection: null,
+      defaultEnabled: false,
+    })
+    expect((await errorOf(optIn.service.createTask("ses_root", { subject: "s", description: "d" })))?.code).toBe(
+      "TEAM_DISABLED",
+    )
+    expect((await errorOf(optIn.service.mode("ses_a", { enabled: true })))?.code).toBe("TEAM_FORBIDDEN")
+    expect(await optIn.service.mode("ses_root", { enabled: true })).toMatchObject({ enabled: true, selection: true })
+    expect((await optIn.service.createTask("ses_root", { subject: "s", description: "d" })).id).toBe("task-1")
   })
 
   test("defaultEnabled turns Team mode on for roots without a saved selection", async () => {
@@ -749,7 +772,7 @@ describe("team service: coordination telemetry", () => {
   })
 
   test("team_stats works while Team mode is off and reports the saved ledger state", async () => {
-    const { service } = await host({ sessions: TREE, index: INDEX })
+    const { service } = await host({ sessions: TREE, index: INDEX, config: { defaultEnabled: false } })
     expect(await service.teamStats("ses_root", {})).toEqual({
       root: "ses_root",
       enabled: false,

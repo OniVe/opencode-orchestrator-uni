@@ -145,8 +145,10 @@ limits are in the [Reference](#reference).
 In `team` and `full` modes the same namespace carries ten Team tools:
 `tools.orch_uni.team_mode`, `team_task_create`, `team_task_list`,
 `team_task_get`, `team_task_update`, `send_message`, `list_agents`,
-`wait_agent`, `interrupt_agent`, `team_stats`. Team mode is opt-in per root session
-(`team_mode({ enabled: true })`); the state is an append-only ledger per root
+`wait_agent`, `interrupt_agent`, `team_stats`. Team mode is enabled by default
+for new roots in `team`/`full` modes; the lead can disable or re-enable it per
+root with `team_mode` (set `options.team.defaultEnabled: false` to restore
+opt-in). The state is an append-only ledger per root
 in plugin storage, tasks are whole compare-and-set revisions with a
 dependency DAG, leases and an evidence gate (`snapshot:<sha256>`,
 `report:<schema>/v1`, `test:<name>`, `diff:<ref>`, enabled by default in
@@ -189,10 +191,10 @@ plugin is enabled, Desktop shows:
   evidence; members; counts; coordination telemetry; the first 100 tasks plus
   the total). It refreshes live through the `getTeam` RPC after successful
   mutating Team tool calls and mode switches; in `light` (`available: false`) it
-  shows a hint that Team is not active, while Team mode is off for the root it
-  explains how to enable it (`team_mode({ enabled: true })`); an active Team
-  layer without plugin storage answers `team_error` and the panel shows that
-  error.
+  shows a hint that Team is not active, while Team mode is off for the root
+  (explicitly disabled or `options.team.defaultEnabled: false`) it explains how
+  to enable it (`team_mode({ enabled: true })`); an active Team layer without
+  plugin storage answers `team_error` and the panel shows that error.
 
 The GUI part requests only the `server-rpc` capability and calls the server
 plugin's RPC for the session's workspace directory; the mode itself lives in
@@ -292,8 +294,9 @@ The default (`"light"`) entry looks like this:
   `sessionJournal`) and the `model`/`agents`/`costPolicy` options. `"light"`
   skips the Team core, the write guard and the protocol guard. `"team"` adds
   the Team core (the ten Team tools, the per-root ledger, lease and inbox
-  subscriptions); Team mode stays off per root until `team_mode`. `"full"`
-  adds the write guard, the protocol guard and the evidence gate on task
+  subscriptions); Team mode is enabled by default for new roots and can be
+  toggled per root via `team_mode`. `"full"` adds the write guard, the protocol
+  guard and the evidence gate on task
   completion (default `true`).
   All three modes can be switched at runtime with `/uni` or the Desktop UI
   without reinstalling the plugin: the explicit choice is stored per workspace
@@ -342,8 +345,9 @@ The default (`"light"`) entry looks like this:
   handoff/state artifact and no report. After a reload the loop metric is read
   back from the protocol journal log.
 - `team` — Team core tuning (team/full modes): `defaultEnabled` (default
-  `false`; Team mode is opt-in per root via `team_mode`), `maxTasks` (default
-  256 non-deleted tasks), `leaseMs` (default 120000; a step event renews an
+  `true`; Team mode is on for new roots, set `false` to restore per-root opt-in
+  via `team_mode`), `maxTasks` (default 256 non-deleted tasks), `leaseMs`
+  (default 120000; a step event renews an
   expiring lease, an expired lease can be reclaimed on CAS), `maxMessageBytes`
   (65536), `maxPendingMessagesPerMember` (64), `maxMessagesKept` (500),
   `waitDefaultMs` (10000), `waitMaxMs` (60000), `requireEvidence` (default
