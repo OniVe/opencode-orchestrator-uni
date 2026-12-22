@@ -187,11 +187,15 @@ plugin is enabled, Desktop shows:
   `light | team | full` control, the reset button and the mode source
   (`options.mode` or explicit `/uni` choice).
 - a **Team tasks** panel for the current session: a read-only view of the root
-  Team board (tasks with status, owner, blockers, readiness, lease expiry and
-  evidence; task lists grouped by status with counts; a member queue with live
-  `active`/`lastActiveAt` status, active marker and `working` label, where
-  clicking a member opens its session; working-agents count; coordination
-  telemetry as rows; the first 100 tasks plus the total). It refreshes live
+  Team board. Two side-by-side cards sit at the top: task status counts
+  (`in_progress`, `pending`, `completed`, and `deleted` when non-zero) and
+  coordination telemetry (collisions, reclaims, wakes, duplicates) as
+  label/value rows. Below them are task cards grouped by status (status, owner,
+  blockers, readiness, lease expiry and evidence; the first 100 tasks plus the
+  total) and a members table (active marker, session name, last activity
+  `DD.MM.YYYY HH:mm`, and `working`/`queued` status, sorted by recent activity;
+  clicking a member opens its session; working-agents count in the header).
+  It refreshes live
   through the `getTeam` RPC after successful
   mutating Team tool calls, member activity changes (subagent start/stop) and
   mode switches; in `light` (`available: false`) it
