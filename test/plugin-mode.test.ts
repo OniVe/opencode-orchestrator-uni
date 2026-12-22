@@ -1956,7 +1956,7 @@ describe("Desktop GUI part", () => {
       description: dictionary["team.description"],
       icon: "outline-steer",
       order: 20,
-      width: 360,
+      width: 420,
     })
     const noSession = mock.panel?.render(mock.view, { directory }) as GuiNode
     expect(noSession).toMatchObject({ kind: "text", text: "Loading Team tasks…", props: { color: "text-weak" } })
@@ -2013,21 +2013,71 @@ describe("Desktop GUI part", () => {
     await mock.flush()
     const rendered = mock.panel?.render(mock.view, { sessionId: "ses_gui", directory }) as GuiNode
     const texts = textValues(rendered)
-    expect(texts).toContain("2 pending · 1 in progress · 3 completed")
-    expect(texts).toContain("Members: lead, empiric")
     expect(texts).toContain("Audit the parser")
     expect(texts).toContain("Reproduce the defect and fix it")
     expect(texts).toContain("Owner: lead")
     expect(texts).toContain("Owner: unassigned")
-    expect(texts).toContain("rev 2 · blocked by task-0 · lease expired · evidence required · evidence: test:parser")
-    expect(texts).toContain("rev 1 · ready")
+    expect(texts).toContain("write scopes: lib/parser")
+    expect(texts).toContain("blocked by task-0")
+    expect(texts).toContain("evidence: test:parser")
+    expect(texts).toContain("rev 2")
+    expect(texts).toContain("rev 1")
     expect(texts).toContain("Showing 2 of 5 tasks (limit 100).")
-    expect(texts).toContain("Collisions 1 · reclaims 2 · wakes 5 · duplicate wakes 1")
+    expect(texts).toContain("Members · 2")
+    expect(texts).not.toContain("Members: lead, empiric")
+    const headerRow = findNode(rendered, "row")
+    expect(headerRow?.props).toMatchObject({ w: "full", gap: 6, align: "center" })
+    expect(headerRow?.children?.filter((child) => child.kind === "pill").map((pill) => pill.props)).toEqual([
+      { text: "2 pending", tone: "warning" },
+      { text: "1 in progress", tone: "accent" },
+      { text: "3 completed", tone: "success" },
+    ])
     const pills = collectNodes(rendered, "pill")
     expect(pills.map((pill) => pill.props)).toEqual([
+      { text: "2 pending", tone: "warning" },
+      { text: "1 in progress", tone: "accent" },
+      { text: "3 completed", tone: "success" },
       { text: "in progress", tone: "accent" },
+      { text: "lease expired", tone: "danger" },
+      { text: "evidence required", tone: "warning" },
       { text: "pending", tone: "warning" },
+      { text: "ready", tone: "success" },
+      { text: "lead", tone: "accent" },
+      { text: "empiric", tone: "success" },
     ])
+    const taskCards = collectNodes(rendered, "col").filter((node) => node.props?.key !== undefined)
+    expect(taskCards.map((node) => node.props)).toEqual([
+      { key: "task-1", w: "full", gap: 6, pad: 10, fill: "surface-1" },
+      { key: "task-2", w: "full", gap: 6, pad: 10, fill: "surface-1" },
+    ])
+    const surfaceCards = collectNodes(rendered, "col").filter((node) => node.props?.fill === "surface-1")
+    expect(surfaceCards).toHaveLength(4)
+    expect(surfaceCards.every((node) => node.props?.w === "full" && (node.props?.pad as number) > 0)).toBe(true)
+    const membersCard = surfaceCards.find((node) => textValues(node).includes("Members · 2"))
+    expect(membersCard).toBeDefined()
+    const memberRows = collectNodes(membersCard as GuiNode, "row")
+    expect(memberRows).toHaveLength(1)
+    expect(memberRows[0]?.children?.map((child) => child.props)).toEqual([
+      { text: "lead", tone: "accent" },
+      { text: "empiric", tone: "success" },
+    ])
+    const telemetryCard = surfaceCards.find((node) => textValues(node).includes("Coordination"))
+    expect(telemetryCard).toBeDefined()
+    expect(textValues(telemetryCard as GuiNode)).toEqual([
+      "Coordination",
+      "Collisions",
+      "1",
+      "Reclaims",
+      "2",
+      "Wakes",
+      "5",
+      "Duplicates",
+      "1",
+    ])
+    const collisionLabel = collectNodes(telemetryCard as GuiNode, "text").find((node) => node.text === "Collisions")
+    expect(collisionLabel?.props).toMatchObject({ size: 11, color: "text-weak" })
+    const collisionValue = collectNodes(telemetryCard as GuiNode, "text").find((node) => node.text === "1")
+    expect(collisionValue?.props).toMatchObject({ weight: "semibold", size: 13 })
     const refresh = findNode(rendered, "button")
     expect(refresh?.props).toMatchObject({ text: "Refresh" })
     const beforeRefresh = mock.calls.filter((call) => call.method === "getTeam").length
@@ -2081,6 +2131,105 @@ describe("Desktop GUI part", () => {
     expect(textValues(mock.panel?.render(mock.view, { sessionId: "ses_gui", directory }) as GuiNode)).toContain(
       dictionary["team.disabled"],
     )
+  })
+
+  test("an enabled empty Team board renders zero count pills, the empty-state card, members and telemetry", async () => {
+    const directory = path.join(ROOT, "work", "gui-team-active-empty")
+    const emptyBoard = {
+      ...activeBoard,
+      tasks: [],
+      total: 0,
+      counts: { pending: 0, in_progress: 0, completed: 0, deleted: 0 },
+      telemetry: { claimCollisions: 0, staleLeaseReclaims: 0, wakes: 0, duplicateWakes: 0, duplicateWakeRate: 0 },
+    }
+    const mock = guiMock({ dictionary, directory, teamBoards: { ses_gui: emptyBoard } })
+    loadGuiPlugin()(mock.ctx)
+    await mock.flush()
+    mock.panel?.render(mock.view, { sessionId: "ses_gui", directory })
+    await mock.flush()
+    const rendered = mock.panel?.render(mock.view, { sessionId: "ses_gui", directory }) as GuiNode
+    const texts = textValues(rendered)
+    expect(texts).toContain(dictionary["team.emptyTitle"])
+    expect(texts).toContain(dictionary["team.emptyHint"])
+    expect(texts).toContain("Members · 2")
+    expect(texts).toContain("Coordination")
+    const title = collectNodes(rendered, "text").find((node) => node.text === dictionary["team.emptyTitle"])
+    expect(title?.props).toMatchObject({ weight: "semibold", size: 13 })
+    const headerPills = collectNodes(rendered, "pill").slice(0, 3)
+    expect(headerPills.map((pill) => pill.props)).toEqual([
+      { text: "0 pending", tone: "warning" },
+      { text: "0 in progress", tone: "accent" },
+      { text: "0 completed", tone: "success" },
+    ])
+    expect(collectNodes(rendered, "pill").some((pill) => pill.props?.tone === "danger")).toBe(false)
+    const surfaceCards = collectNodes(rendered, "col").filter((node) => node.props?.fill === "surface-1")
+    expect(surfaceCards).toHaveLength(3)
+    expect(surfaceCards.map((node) => node.props?.pad)).toEqual([12, 10, 10])
+    const emptyCard = surfaceCards[0] as GuiNode
+    expect(emptyCard.props).toMatchObject({ w: "full", gap: 4, pad: 12, fill: "surface-1" })
+    expect(textValues(emptyCard)).toEqual([dictionary["team.emptyTitle"], dictionary["team.emptyHint"]])
+    expect(collectNodes(rendered, "col").filter((node) => node.props?.key !== undefined)).toHaveLength(0)
+    const memberPills = collectNodes(surfaceCards[1] as GuiNode, "pill")
+    expect(memberPills.map((pill) => pill.props)).toEqual([
+      { text: "lead", tone: "accent" },
+      { text: "empiric", tone: "success" },
+    ])
+    expect(textValues(surfaceCards[2] as GuiNode)).toEqual([
+      "Coordination",
+      "Collisions",
+      "0",
+      "Reclaims",
+      "0",
+      "Wakes",
+      "0",
+      "Duplicates",
+      "0",
+    ])
+    const refresh = findNode(rendered, "button")
+    expect(refresh?.props).toMatchObject({ text: "Refresh" })
+
+    // The optional deleted pill appears only when the board has deleted tasks.
+    mock.setTeamBoard("ses_gui", { ...emptyBoard, counts: { ...emptyBoard.counts, deleted: 2 } })
+    const onRefresh = refresh?.props?.onPress
+    expect(typeof onRefresh).toBe("function")
+    if (typeof onRefresh === "function") onRefresh()
+    await mock.flush()
+    const withDeleted = mock.panel?.render(mock.view, { sessionId: "ses_gui", directory }) as GuiNode
+    expect(
+      collectNodes(withDeleted, "pill")
+        .slice(0, 4)
+        .map((pill) => pill.props),
+    ).toEqual([
+      { text: "0 pending", tone: "warning" },
+      { text: "0 in progress", tone: "accent" },
+      { text: "0 completed", tone: "success" },
+      { text: "2 deleted", tone: "danger" },
+    ])
+
+    // Member previews cap at 12 pills (rows of 3) and summarize the rest.
+    mock.setTeamBoard("ses_gui", {
+      ...emptyBoard,
+      members: Array.from({ length: 14 }, (_, index) => ({
+        name: `member-${index + 1}`,
+        sessionID: `ses_${index + 1}`,
+        role: index === 0 ? "lead" : "member",
+        agent: "general",
+        current: index === 0,
+      })),
+    })
+    const onRefreshAgain = findNode(withDeleted, "button")?.props?.onPress
+    if (typeof onRefreshAgain === "function") onRefreshAgain()
+    await mock.flush()
+    const manyMembers = mock.panel?.render(mock.view, { sessionId: "ses_gui", directory }) as GuiNode
+    const membersCard = collectNodes(manyMembers, "col").find(
+      (node) => node.props?.fill === "surface-1" && textValues(node).includes("Members · 14"),
+    )
+    expect(membersCard).toBeDefined()
+    const cappedPills = collectNodes(membersCard as GuiNode, "pill")
+    expect(cappedPills).toHaveLength(12)
+    expect(cappedPills.map((pill) => pill.props?.text)).not.toContain("member-13")
+    expect(collectNodes(membersCard as GuiNode, "row")).toHaveLength(4)
+    expect(textValues(membersCard as GuiNode)).toContain("+2 more")
   })
 
   test("a Team RPC failure renders the error text with Refresh and does not loop the render", async () => {
@@ -2301,7 +2450,13 @@ describe("Desktop GUI part", () => {
     const texts = textValues(rendered)
     expect(texts).toContain("Valid task")
     expect(texts).not.toContain("broken")
-    expect(collectNodes(rendered, "pill")).toHaveLength(1)
+    const taskCard = collectNodes(rendered, "col").find((node) => node.props?.key !== undefined)
+    expect(taskCard).toBeDefined()
+    expect(collectNodes(taskCard as GuiNode, "pill").map((pill) => pill.props)).toEqual([
+      { text: "in progress", tone: "accent" },
+      { text: "lease expired", tone: "danger" },
+      { text: "evidence required", tone: "warning" },
+    ])
   })
 
   test("Team RPC failures without a message fall back to the Team-specific locale key", async () => {
