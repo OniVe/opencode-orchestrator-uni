@@ -32,6 +32,7 @@ interface HostOptions {
   readonly hangGet?: boolean
   readonly metadata?: Record<string, Record<string, unknown>>
   readonly noStorage?: boolean
+  readonly onActivityChange?: (sessionID: string) => void
 }
 
 async function host(options: HostOptions = {}) {
@@ -44,6 +45,7 @@ async function host(options: HostOptions = {}) {
   const interrupted: string[] = []
   const metadata = new Map<string, Record<string, unknown>>(Object.entries(options.metadata ?? {}))
   const metadataUpdates: Array<{ sessionID: string; metadata: Record<string, unknown> }> = []
+  const activityChanges: string[] = []
   let failSet = options.failSet === true
   let failUpdate = false
   const store = memoryStorage(storage)
@@ -97,6 +99,10 @@ async function host(options: HostOptions = {}) {
     ...(options.writerId === undefined ? {} : { writerId: options.writerId }),
     ...(options.now === undefined ? {} : { now: options.now }),
     ...(options.timeoutMs === undefined ? {} : { timeoutMs: options.timeoutMs }),
+    onActivityChange: (sessionID: string) => {
+      activityChanges.push(sessionID)
+      options.onActivityChange?.(sessionID)
+    },
   })
   return {
     service,
@@ -107,6 +113,7 @@ async function host(options: HostOptions = {}) {
     interrupted,
     metadata,
     metadataUpdates,
+    activityChanges,
     index,
     ctx,
     setFailWrite: (value: boolean) => {
@@ -831,6 +838,127 @@ describe("team service: board snapshot", () => {
     expect(disabled.counts).toEqual({ pending: 1, in_progress: 1, completed: 0, deleted: 1 })
     expect(disabled.telemetry).toMatchObject({ claimCollisions: 0, staleLeaseReclaims: 0 })
     expect(disabled.members.find((member) => member.sessionID === "ses_a")).toMatchObject({ current: true })
+  })
+
+  test("live member activity tracks active/lastActiveAt, restarts move to the queue front and terminals clear active", async () => {
+    let clock = 5_000
+    const h = await host({
+      sessions: TREE,
+      index: INDEX,
+      config: { defaultEnabled: true },
+      now: () => clock,
+    })
+    const { service, activityChanges } = h
+    const members = async () => (await service.boardSnapshot("ses_root", 100)).members
+    const memberOf = async (sessionID: string) => (await members()).find((member) => member.sessionID === sessionID)
+    const initial = await members()
+    expect(initial.every((member) => member.active === false && member.lastActiveAt === 0)).toBe(true)
+    const initialOrder = initial.map((member) => member.sessionID)
+
+    await service.handleEvent({ type: "session.execution.started", data: { sessionID: "ses_a" } })
+    expect(activityChanges).toEqual(["ses_a"])
+    expect(await memberOf("ses_a")).toMatchObject({ active: true, lastActiveAt: 5_000 })
+    expect(await memberOf("ses_root")).toMatchObject({ active: false, lastActiveAt: 0 })
+    expect((await members())[0]?.sessionID).toBe("ses_a")
+
+    // A repeated step of an already active member is a no-op (no timestamp, no event).
+    await service.handleEvent({ type: "session.step.started", data: { sessionID: "ses_a" } })
+    await service.handleEvent({ type: "session.step.streamed", data: { sessionID: "ses_a" } })
+    expect(activityChanges).toEqual(["ses_a"])
+    expect(await memberOf("ses_a")).toMatchObject({ active: true, lastActiveAt: 5_000 })
+
+    // An activity-only event never reads or writes the ledger; the stamp is monotonic.
+    const originalGet = h.storageApi.get
+    let gets = 0
+    h.storageApi.get = async (key: string) => {
+      if (key.startsWith(TEAM_LEDGER_KEY_PREFIX)) gets += 1
+      return await originalGet(key)
+    }
+    await service.handleEvent({ type: "session.step.streamed", data: { sessionID: "ses_b" } })
+    expect(activityChanges).toEqual(["ses_a", "ses_b"])
+    expect(gets).toBe(0)
+    h.storageApi.get = originalGet
+    expect(await memberOf("ses_b")).toMatchObject({ active: true, lastActiveAt: 5_001 })
+    expect((await members()).map((member) => member.sessionID).slice(0, 2)).toEqual(["ses_b", "ses_a"])
+
+    // A restart (even with a backwards clock) bumps lastActiveAt and moves the member to the front.
+    clock = 4_000
+    await service.handleEvent({ type: "session.execution.started", data: { sessionID: "ses_a" } })
+    expect(activityChanges).toEqual(["ses_a", "ses_b", "ses_a"])
+    expect(await memberOf("ses_a")).toMatchObject({ active: true, lastActiveAt: 5_002 })
+    expect((await members()).map((member) => member.sessionID).slice(0, 2)).toEqual(["ses_a", "ses_b"])
+    await service.handleEvent({ type: "session.step.started", data: { sessionID: "ses_a" } })
+    expect(activityChanges).toHaveLength(3)
+    expect(await memberOf("ses_a")).toMatchObject({ active: true, lastActiveAt: 5_002 })
+
+    // Terminal events clear active once and keep lastActiveAt for queue ordering.
+    await service.handleEvent({ type: "session.execution.succeeded", data: { sessionID: "ses_a" } })
+    expect(activityChanges).toEqual(["ses_a", "ses_b", "ses_a", "ses_a"])
+    expect(await memberOf("ses_a")).toMatchObject({ active: false, lastActiveAt: 5_002 })
+    await service.handleEvent({ type: "session.execution.succeeded", data: { sessionID: "ses_a" } })
+    expect(activityChanges).toHaveLength(4)
+
+    await service.handleEvent({ type: "session.idle", data: { sessionID: "ses_b" } })
+    expect(await memberOf("ses_b")).toMatchObject({ active: false, lastActiveAt: 5_001 })
+    await service.handleEvent({ type: "session.idle", data: { sessionID: "ses_b" } })
+    expect(activityChanges).toEqual(["ses_a", "ses_b", "ses_a", "ses_a", "ses_b"])
+
+    await service.handleEvent({ type: "session.step.started", data: { sessionID: "ses_c" } })
+    expect(await memberOf("ses_c")).toMatchObject({ active: true, lastActiveAt: 5_003 })
+    await service.handleEvent({ type: "session.deleted", data: { sessionID: "ses_c" } })
+    expect(await memberOf("ses_c")).toMatchObject({ active: false, lastActiveAt: 5_003 })
+    await service.handleEvent({ type: "session.step.started", data: { sessionID: "ses_c" } })
+    expect(await memberOf("ses_c")).toMatchObject({ active: true, lastActiveAt: 5_004 })
+    await service.handleEvent({ type: "session.execution.interrupted", data: { sessionID: "ses_c" } })
+    expect(await memberOf("ses_c")).toMatchObject({ active: false, lastActiveAt: 5_004 })
+    const ordered = await members()
+    expect(ordered.map((member) => member.sessionID).slice(0, 3)).toEqual(["ses_c", "ses_a", "ses_b"])
+    // Members never active in this instance keep their original relative order at the tail.
+    expect(ordered.slice(3).map((member) => member.sessionID)).toEqual(
+      initialOrder.filter((id) => !["ses_a", "ses_b", "ses_c"].includes(id)),
+    )
+
+    // Unrelated sessions are tracked live but never appear or mark team members active.
+    await service.handleEvent({ type: "session.step.started", data: { sessionID: "ses_other" } })
+    expect(activityChanges.at(-1)).toBe("ses_other")
+    const board = await service.boardSnapshot("ses_root", 100)
+    expect(board.members.some((member) => member.sessionID === "ses_other")).toBe(false)
+    expect(board.members.every((member) => member.active === false)).toBe(true)
+    await service.handleEvent({ type: "session.deleted", data: { sessionID: "ses_other" } })
+    expect(activityChanges.at(-1)).toBe("ses_other")
+  })
+
+  test("activity callbacks fail open and cleanup/membership cap keep the active map bounded", async () => {
+    const h = await host({
+      sessions: TREE,
+      index: INDEX,
+      config: { defaultEnabled: true },
+      onActivityChange: () => {
+        throw new Error("observer failed")
+      },
+    })
+    await h.service.handleEvent({ type: "session.step.started", data: { sessionID: "ses_a" } })
+    const activeBoard = await h.service.boardSnapshot("ses_root", 100)
+    expect(activeBoard.members.find((member) => member.sessionID === "ses_a")?.active).toBe(true)
+
+    // Cleanup clears the active map silently.
+    const beforeCleanup = h.activityChanges.length
+    await h.service.cleanup()
+    expect(h.activityChanges).toHaveLength(beforeCleanup)
+    const cleared = await h.service.boardSnapshot("ses_root", 100)
+    expect(cleared.members.every((member) => member.active === false)).toBe(true)
+    expect(cleared.members.every((member) => member.lastActiveAt === 0)).toBe(true)
+
+    // Over the 512 cap the oldest session is evicted so memory stays bounded.
+    const bulk = await host({ sessions: TREE, index: INDEX, config: { defaultEnabled: true }, now: () => 1 })
+    for (let index = 0; index < 513; index += 1) {
+      await bulk.service.handleEvent({ type: "session.step.streamed", data: { sessionID: `ses_bulk_${index}` } })
+    }
+    expect(bulk.activityChanges[0]).toBe("ses_bulk_0")
+    // First session added and evicted, then sessions 1..512 added: 514 toggles total.
+    expect(bulk.activityChanges).toHaveLength(514)
+    expect(bulk.activityChanges.filter((id) => id === "ses_bulk_0")).toHaveLength(2)
+    expect(bulk.activityChanges.at(-1)).toBe("ses_bulk_512")
   })
 
   test("a service without storage answers TEAM_UNAVAILABLE from boardSnapshot and buildTeamBoard throws", async () => {

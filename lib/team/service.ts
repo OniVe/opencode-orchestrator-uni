@@ -60,6 +60,26 @@ export const TEAM_ACTIVITY_EVENTS: ReadonlySet<string> = new Set([
   "session.execution.started",
 ])
 
+/**
+ * Events that start or restart a session's active working state on the Team board.
+ * Activity-only members of this set (`session.step.streamed`) never touch the
+ * ledger; lease heartbeats remain governed by `TEAM_ACTIVITY_EVENTS`.
+ */
+export const TEAM_WORKING_EVENTS: ReadonlySet<string> = new Set([
+  "session.execution.started",
+  "session.step.started",
+  "session.step.streamed",
+])
+
+/** Events that clear a session's active working flag. */
+export const TEAM_WORKING_CLEAR_EVENTS: ReadonlySet<string> = new Set([
+  "session.execution.succeeded",
+  "session.execution.failed",
+  "session.execution.interrupted",
+  "session.idle",
+  "session.deleted",
+])
+
 /** Events after which the liveness check decides whether owned tasks are released. */
 export const TEAM_TERMINAL_EVENTS: ReadonlySet<string> = new Set([
   "session.execution.failed",
@@ -68,6 +88,7 @@ export const TEAM_TERMINAL_EVENTS: ReadonlySet<string> = new Set([
 ])
 
 const MAX_MEMBERS = 128
+const MAX_ACTIVE_SESSIONS = 512
 const MAX_TREE_DEPTH = 32
 const WAIT_POLL_MS = 150
 
@@ -120,7 +141,9 @@ export interface TeamBoardSnapshot {
   readonly total: number
   readonly counts: Readonly<Record<string, number>>
   readonly telemetry: TeamTelemetry
-  readonly members: ReadonlyArray<TeamMember & { readonly current: boolean }>
+  readonly members: ReadonlyArray<
+    TeamMember & { readonly current: boolean; readonly active: boolean; readonly lastActiveAt: number }
+  >
 }
 
 export interface TeamServiceOptions {
@@ -137,6 +160,8 @@ export interface TeamServiceOptions {
   readonly evidenceCheck?: (caller: TeamCaller, evidence: readonly string[]) => string | undefined
   /** `wait_agent` poll interval, ms (test seam). */
   readonly pollMs?: number
+  /** Called once when a session's active working membership toggles. */
+  readonly onActivityChange?: (sessionID: string) => void
   /** Disable the event subscription (tests drive `handleEvent` directly). */
   readonly events?: boolean
 }
@@ -267,6 +292,56 @@ export async function createTeamService(ctx: Plugin.Context, options: TeamServic
   const now = options.now ?? Date.now
   const timeoutMs = options.timeoutMs ?? 1000
   const pollMs = options.pollMs ?? WAIT_POLL_MS
+  /**
+   * Live member activity (sessionID -> { active, lastActiveAt }), bounded so a
+   * missed terminal event cannot grow memory forever. Activity changes only
+   * notify `onActivityChange`; they never transact the ledger.
+   */
+  const activeSessions = new Map<string, { active: boolean; lastActiveAt: number }>()
+  let lastActivityStamp: number | undefined
+  const notifyActivity = (sessionID: string): void => {
+    try {
+      options.onActivityChange?.(sessionID)
+    } catch {
+      // An observer failure never breaks event handling.
+    }
+  }
+  /** Monotonic start timestamp: a restart always moves its member ahead in the queue. */
+  const nextActivityStamp = (): number => {
+    const candidate = now()
+    const stamp = lastActivityStamp === undefined ? candidate : Math.max(candidate, lastActivityStamp + 1)
+    lastActivityStamp = stamp
+    return stamp
+  }
+  const evictOldestSession = (): void => {
+    let oldestID: string | undefined
+    let oldestAt = Number.POSITIVE_INFINITY
+    for (const [id, entry] of activeSessions) {
+      if (entry.lastActiveAt < oldestAt) {
+        oldestAt = entry.lastActiveAt
+        oldestID = id
+      }
+    }
+    if (oldestID === undefined) return
+    activeSessions.delete(oldestID)
+    notifyActivity(oldestID)
+  }
+  const markActive = (sessionID: string, restart: boolean): void => {
+    const existing = activeSessions.get(sessionID)
+    // A repeated step of an already active member is not a queue change.
+    if (!restart && existing?.active === true) return
+    if (existing === undefined && activeSessions.size >= MAX_ACTIVE_SESSIONS) evictOldestSession()
+    const lastActiveAt = nextActivityStamp()
+    activeSessions.delete(sessionID)
+    activeSessions.set(sessionID, { active: true, lastActiveAt })
+    notifyActivity(sessionID)
+  }
+  const clearActive = (sessionID: string): void => {
+    const existing = activeSessions.get(sessionID)
+    if (existing === undefined || existing.active !== true) return
+    activeSessions.set(sessionID, { active: false, lastActiveAt: existing.lastActiveAt })
+    notifyActivity(sessionID)
+  }
   const storage = options.storage ?? (ctx as { storage?: Plugin.Context["storage"] }).storage
   const usableStorage = storage !== undefined && typeof storage.get === "function" && typeof storage.set === "function"
   if (!usableStorage) {
@@ -928,7 +1003,21 @@ export async function createTeamService(ctx: Plugin.Context, options: TeamServic
       total: enabled ? nonDeleted.length : 0,
       counts,
       telemetry: deriveTeamTelemetry(state),
-      members: members.map((member) => ({ ...member, current: member.sessionID === sessionID })),
+      members: members
+        .map((member, index) => {
+          const state = activeSessions.get(member.sessionID)
+          return {
+            member: {
+              ...member,
+              current: member.sessionID === sessionID,
+              active: state?.active === true,
+              lastActiveAt: state?.lastActiveAt ?? 0,
+            },
+            index,
+          }
+        })
+        .sort((left, right) => right.member.lastActiveAt - left.member.lastActiveAt || left.index - right.index)
+        .map((entry) => entry.member),
     }
   }
 
@@ -1012,6 +1101,12 @@ export async function createTeamService(ctx: Plugin.Context, options: TeamServic
     const sessionID = data?.sessionID
     if (typeof sessionID !== "string" || sessionID === "") return
     try {
+      if (TEAM_WORKING_EVENTS.has(type)) markActive(sessionID, type === "session.execution.started")
+      else if (TEAM_WORKING_CLEAR_EVENTS.has(type)) clearActive(sessionID)
+    } catch {
+      // Activity tracking is best-effort and must not block lease handling.
+    }
+    try {
       if (TEAM_ACTIVITY_EVENTS.has(type)) await handleActivity(sessionID)
       else if (TEAM_TERMINAL_EVENTS.has(type)) await handleTerminal(sessionID, type === "session.deleted")
     } catch {
@@ -1065,6 +1160,8 @@ export async function createTeamService(ctx: Plugin.Context, options: TeamServic
     if (subscriptionTask !== undefined) {
       await boundedWait(subscriptionTask, timeoutMs, "team subscription drain").catch(() => undefined)
     }
+    activeSessions.clear()
+    lastActivityStamp = undefined
   }
 
   return {

@@ -111,7 +111,8 @@ runtime without reinstalling the plugin or restarting the server:
   `rpc.orchestrator.uni.changed` after each effective change and
   `rpc.orchestrator.uni.teamChanged` after successful mutating Team tool calls
   (task create/update, send_message, wait_agent and a `team_mode` write;
-  read-only tools and failed calls emit nothing). The
+  read-only tools and failed calls emit nothing) and whenever a Team member's
+  live activity or queue order changes (subagent start, restart or stop). The
   Desktop GUI part (`./gui-experimental` → `gui/plugin.toml`, capability
   `server-rpc`) adds a `Uni · <mode>` composer pill, a "Plugin mode" row in
   Settings › Plugins and a read-only Team tasks panel; it reads the RPC per
@@ -1370,16 +1371,37 @@ cache stays stable; dynamic facts arrive only in tool results and peer messages.
 
 The Desktop GUI part shows the same board in a read-only **Team tasks** panel
 fed by the `getTeam` RPC: up to the first 100 tasks plus the total, with status,
-owner, blockers, readiness, lease expiry, evidence, members and coordination
-telemetry. `available: false` means Team is not part of the active mode (for
+owner, blockers, readiness, lease expiry, evidence, members (each carries
+`name`, `sessionID`, `role`, `agent`, `current`, the live `active` flag and
+`lastActiveAt`) and coordination telemetry. Member activity is in-memory only:
+working session events (`session.execution.started`, `session.step.started`,
+`session.step.streamed`) set `active`; an explicit restart (`session.execution.started`)
+or an inactive → active transition updates `lastActiveAt` monotonically and
+moves the member to the front of the queue, while a repeated step of an
+already active member is a no-op. Terminal/idle events
+(`session.execution.succeeded`, `session.execution.failed`,
+`session.execution.interrupted`, `session.idle`, `session.deleted`) clear
+`active`; the tracked map is bounded (512 sessions, oldest evicted; cleared on
+cleanup). `boardSnapshot` sorts members by `lastActiveAt` descending (stable
+ties keep the original order); activity tracking never writes the ledger.
+`available: false` means Team is not part of the active mode (for
 example `light`), while `enabled: false` means Team mode is off for the root
 (explicitly disabled or `options.team.defaultEnabled: false`; tasks and total
 are not read then, counts, telemetry and members stay from the snapshot and the
 panel shows the enable hint). An active Team layer without plugin storage
 answers `team_error` (`team service is unavailable: plugin storage is missing`)
-instead of a board. The panel refreshes after successful
-mutating Team tool calls through `rpc.orchestrator.uni.teamChanged` and on mode
-changes; it never mutates the ledger.
+instead of a board. The panel shows a working-agents indicator and marks active
+members as a queue of rows (active marker `●`/idle `○`, name, `working` label
+and chevron) sorted by `lastActiveAt` descending; clicking a member opens its
+session through the host `Tabs.Open({ sessionId })` service (fail-open). Tasks
+are rendered as status lists (`in_progress`, `pending`, `completed`, and
+`deleted` when non-zero) with counts and no pills, with the working-agents
+count shown in the `in_progress` list header and the members card header;
+coordination telemetry is a vertical list of label/value rows. Task counts
+keep counting Team tasks only, never agents. The panel refreshes after
+successful mutating Team tool calls through `rpc.orchestrator.uni.teamChanged`,
+on member activity/order changes and on mode changes; it never mutates the
+ledger.
 
 ### Team tools
 

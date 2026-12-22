@@ -188,9 +188,13 @@ plugin is enabled, Desktop shows:
   (`options.mode` or explicit `/uni` choice).
 - a **Team tasks** panel for the current session: a read-only view of the root
   Team board (tasks with status, owner, blockers, readiness, lease expiry and
-  evidence; members; counts; coordination telemetry; the first 100 tasks plus
-  the total). It refreshes live through the `getTeam` RPC after successful
-  mutating Team tool calls and mode switches; in `light` (`available: false`) it
+  evidence; task lists grouped by status with counts; a member queue with live
+  `active`/`lastActiveAt` status, active marker and `working` label, where
+  clicking a member opens its session; working-agents count; coordination
+  telemetry as rows; the first 100 tasks plus the total). It refreshes live
+  through the `getTeam` RPC after successful
+  mutating Team tool calls, member activity changes (subagent start/stop) and
+  mode switches; in `light` (`available: false`) it
   shows a hint that Team is not active, while Team mode is off for the root
   (explicitly disabled or `options.team.defaultEnabled: false`) it explains how
   to enable it (`team_mode({ enabled: true })`); an active Team layer without
@@ -421,7 +425,7 @@ npm run eval -- --cases merge-intervals --gate --allow-stale-provenance --baseli
 npm run eval -- --cases merge-intervals --model empiric=deepseek/deepseek-v4-pro --model invariant=deepseek/deepseek-v4-pro --gate --allow-stale-provenance --baseline eval/baselines/merge-v4pro-2026-12-10.json
 ```
 
-- `npm test` scans only `./test/` and runs **1197 tests in 40 files** — 1195 pass
+- `npm test` scans only `./test/` and runs **1201 tests in 40 files** — 1199 pass
   and 2 skip. A bare `bun test` from the root is red by design: it also picks up
   intentionally failing fixtures under `eval/cases/` and drafts under `lab/`;
   use `npm test`.

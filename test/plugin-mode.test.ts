@@ -1185,8 +1185,10 @@ describe("Team board projection", () => {
     expect(taskSchema.properties.leaseUntil.type).toBe("integer")
     const memberSchema = TEAM_BOARD_JSON_SCHEMA.properties.members.items
     expect(memberSchema.additionalProperties).toBe(false)
-    expect(memberSchema.required).toEqual(["name", "sessionID", "role", "agent", "current"])
+    expect(memberSchema.required).toEqual(["name", "sessionID", "role", "agent", "current", "active", "lastActiveAt"])
     expect(memberSchema.properties.role.enum).toEqual(["lead", "member"])
+    expect(memberSchema.properties.active.type).toBe("boolean")
+    expect(memberSchema.properties.lastActiveAt.type).toBe("integer")
     const countsSchema = TEAM_BOARD_JSON_SCHEMA.properties.counts
     expect(countsSchema.additionalProperties).toBe(false)
     expect(countsSchema.required).toEqual(["pending", "in_progress", "completed", "deleted"])
@@ -1245,8 +1247,16 @@ describe("Team board projection", () => {
             duplicateWakeRate: 1 / 3,
           },
           members: [
-            { name: "lead", sessionID: "ses_root", role: "lead", current: true },
-            { name: "empiric", sessionID: "ses_child", role: "member", agent: "empiric", current: false },
+            { name: "lead", sessionID: "ses_root", role: "lead", current: true, active: false, lastActiveAt: 100 },
+            {
+              name: "empiric",
+              sessionID: "ses_child",
+              role: "member",
+              agent: "empiric",
+              current: false,
+              active: true,
+              lastActiveAt: 200,
+            },
           ],
         })
       },
@@ -1260,8 +1270,24 @@ describe("Team board projection", () => {
       tasks: [],
       total: 0,
       members: [
-        { name: "lead", sessionID: "ses_root", role: "lead", agent: "", current: true },
-        { name: "empiric", sessionID: "ses_child", role: "member", agent: "empiric", current: false },
+        {
+          name: "lead",
+          sessionID: "ses_root",
+          role: "lead",
+          agent: "",
+          current: true,
+          active: false,
+          lastActiveAt: 100,
+        },
+        {
+          name: "empiric",
+          sessionID: "ses_child",
+          role: "member",
+          agent: "empiric",
+          current: false,
+          active: true,
+          lastActiveAt: 200,
+        },
       ],
       counts: { pending: 2, in_progress: 1, completed: 3, deleted: 4 },
       telemetry: { claimCollisions: 1, staleLeaseReclaims: 2, wakes: 3, duplicateWakes: 1, duplicateWakeRate: 1 / 3 },
@@ -1327,8 +1353,16 @@ describe("Team board projection", () => {
           counts: { pending: 1, in_progress: 1, completed: 0, deleted: 0 },
           telemetry: { claimCollisions: 0, staleLeaseReclaims: 0, wakes: 2, duplicateWakes: 1, duplicateWakeRate: 0.5 },
           members: [
-            { name: "lead", sessionID: "ses_root", role: "lead", current: true },
-            { name: "empiric", sessionID: "ses_child", role: "member", agent: "empiric", current: false },
+            { name: "lead", sessionID: "ses_root", role: "lead", current: true, active: false, lastActiveAt: 100 },
+            {
+              name: "empiric",
+              sessionID: "ses_child",
+              role: "member",
+              agent: "empiric",
+              current: false,
+              active: true,
+              lastActiveAt: 200,
+            },
           ],
         })
       },
@@ -1368,8 +1402,16 @@ describe("Team board projection", () => {
       writeScopes: [],
     })
     expect(board.members).toEqual([
-      { name: "lead", sessionID: "ses_root", role: "lead", agent: "", current: true },
-      { name: "empiric", sessionID: "ses_child", role: "member", agent: "empiric", current: false },
+      { name: "lead", sessionID: "ses_root", role: "lead", agent: "", current: true, active: false, lastActiveAt: 100 },
+      {
+        name: "empiric",
+        sessionID: "ses_child",
+        role: "member",
+        agent: "empiric",
+        current: false,
+        active: true,
+        lastActiveAt: 200,
+      },
     ])
     expect(board.counts).toEqual({ pending: 1, in_progress: 1, completed: 0, deleted: 0 })
     expect(board.telemetry).toEqual({
@@ -1461,6 +1503,7 @@ function guiMock(options: {
 }) {
   const calls: { id: string; method: string; input: unknown; options: unknown }[] = []
   const toasts: unknown[] = []
+  const tabsCalls: { sessionId?: unknown }[] = []
   const events: { prefix: string; callback: (event: unknown) => void }[] = []
   const routedCallbacks: ((session: { id: string; directory: string } | undefined) => void)[] = []
   const connectedCallbacks: ((connected: boolean) => void)[] = []
@@ -1640,6 +1683,11 @@ function guiMock(options: {
         toasts.push(args)
       },
     },
+    Tabs: {
+      Open: (input: { sessionId?: unknown }) => {
+        tabsCalls.push(input)
+      },
+    },
   }
   const ctx = {
     GetService: (name: string) => {
@@ -1681,6 +1729,7 @@ function guiMock(options: {
     ctx,
     calls,
     toasts,
+    tabsCalls,
     events,
     routedCallbacks,
     state,
@@ -1810,8 +1859,24 @@ describe("Desktop GUI part", () => {
     ],
     total: 5,
     members: [
-      { name: "lead", sessionID: "ses_root", role: "lead", agent: "build", current: true },
-      { name: "empiric", sessionID: "ses_child", role: "member", agent: "empiric", current: false },
+      {
+        name: "lead",
+        sessionID: "ses_root",
+        role: "lead",
+        agent: "build",
+        current: true,
+        active: false,
+        lastActiveAt: 100,
+      },
+      {
+        name: "empiric",
+        sessionID: "ses_child",
+        role: "member",
+        agent: "empiric",
+        current: false,
+        active: true,
+        lastActiveAt: 200,
+      },
     ],
     counts: { pending: 2, in_progress: 1, completed: 3, deleted: 0 },
     telemetry: { claimCollisions: 1, staleLeaseReclaims: 2, wakes: 5, duplicateWakes: 1, duplicateWakeRate: 0.2 },
@@ -2000,7 +2065,7 @@ describe("Desktop GUI part", () => {
     expect(textValues(unavailable)).toContain(dictionary["team.unavailable"])
   })
 
-  test("enabled Team board renders tasks, flags, telemetry and follows refresh/teamChanged/changed events", async () => {
+  test("enabled Team board renders status lists, member queue, telemetry and follows refresh/teamChanged/changed events", async () => {
     const directory = path.join(ROOT, "work", "gui-team-active")
     const mock = guiMock({
       dictionary,
@@ -2020,31 +2085,21 @@ describe("Desktop GUI part", () => {
     expect(texts).toContain("write scopes: lib/parser")
     expect(texts).toContain("blocked by task-0")
     expect(texts).toContain("evidence: test:parser")
+    expect(texts).toContain("lease expired")
+    expect(texts).toContain("evidence required")
+    expect(texts).toContain("ready")
     expect(texts).toContain("rev 2")
     expect(texts).toContain("rev 1")
     expect(texts).toContain("Showing 2 of 5 tasks (limit 100).")
     expect(texts).toContain("Members · 2")
+    expect(texts).toContain("Working agents: 1")
+    expect(texts).toContain("working")
     expect(texts).not.toContain("Members: lead, empiric")
-    const headerRow = findNode(rendered, "row")
-    expect(headerRow?.props).toMatchObject({ w: "full", gap: 6, align: "center" })
-    expect(headerRow?.children?.filter((child) => child.kind === "pill").map((pill) => pill.props)).toEqual([
-      { text: "2 pending", tone: "warning" },
-      { text: "1 in progress", tone: "accent" },
-      { text: "3 completed", tone: "success" },
-    ])
-    const pills = collectNodes(rendered, "pill")
-    expect(pills.map((pill) => pill.props)).toEqual([
-      { text: "2 pending", tone: "warning" },
-      { text: "1 in progress", tone: "accent" },
-      { text: "3 completed", tone: "success" },
-      { text: "in progress", tone: "accent" },
-      { text: "lease expired", tone: "danger" },
-      { text: "evidence required", tone: "warning" },
-      { text: "pending", tone: "warning" },
-      { text: "ready", tone: "success" },
-      { text: "lead", tone: "accent" },
-      { text: "empiric", tone: "success" },
-    ])
+    expect(collectNodes(rendered, "pill")).toEqual([])
+    const rows = collectNodes(rendered, "row").map((row) => textValues(row))
+    expect(rows).toContainEqual(["in progress", "1", "Working agents: 1"])
+    expect(rows).toContainEqual(["pending", "2"])
+    expect(rows).toContainEqual(["completed", "3"])
     const taskCards = collectNodes(rendered, "col").filter((node) => node.props?.key !== undefined)
     expect(taskCards.map((node) => node.props)).toEqual([
       { key: "task-1", w: "full", gap: 6, pad: 10, fill: "surface-1" },
@@ -2055,12 +2110,36 @@ describe("Desktop GUI part", () => {
     expect(surfaceCards.every((node) => node.props?.w === "full" && (node.props?.pad as number) > 0)).toBe(true)
     const membersCard = surfaceCards.find((node) => textValues(node).includes("Members · 2"))
     expect(membersCard).toBeDefined()
-    const memberRows = collectNodes(membersCard as GuiNode, "row")
-    expect(memberRows).toHaveLength(1)
-    expect(memberRows[0]?.children?.map((child) => child.props)).toEqual([
-      { text: "lead", tone: "accent" },
-      { text: "empiric", tone: "success" },
+    const memberRows = collectNodes(membersCard as GuiNode, "row").filter((row) => row.props?.role === "button")
+    expect(memberRows).toHaveLength(2)
+    expect(memberRows[0]?.props).toMatchObject({
+      w: "full",
+      gap: 8,
+      align: "center",
+      pad: 6,
+      role: "button",
+      label: "empiric",
+      help: "Open session empiric",
+    })
+    expect(memberRows[1]?.props).toMatchObject({
+      w: "full",
+      gap: 8,
+      align: "center",
+      pad: 6,
+      role: "button",
+      label: "lead",
+      help: "Open session lead",
+    })
+    expect(memberRows.map((row) => textValues(row))).toEqual([
+      ["●", "empiric", "working", "›"],
+      ["○", "lead", "›"],
     ])
+    const activeName = collectNodes(memberRows[0] as GuiNode, "text").find((node) => node.text === "empiric")
+    expect(activeName?.props).toMatchObject({ weight: "semibold", size: 12 })
+    const onEmpiric = memberRows[0]?.props?.onPress
+    expect(typeof onEmpiric).toBe("function")
+    if (typeof onEmpiric === "function") onEmpiric()
+    expect(mock.tabsCalls).toEqual([{ sessionId: "ses_child" }])
     const telemetryCard = surfaceCards.find((node) => textValues(node).includes("Coordination"))
     expect(telemetryCard).toBeDefined()
     expect(textValues(telemetryCard as GuiNode)).toEqual([
@@ -2077,7 +2156,7 @@ describe("Desktop GUI part", () => {
     const collisionLabel = collectNodes(telemetryCard as GuiNode, "text").find((node) => node.text === "Collisions")
     expect(collisionLabel?.props).toMatchObject({ size: 11, color: "text-weak" })
     const collisionValue = collectNodes(telemetryCard as GuiNode, "text").find((node) => node.text === "1")
-    expect(collisionValue?.props).toMatchObject({ weight: "semibold", size: 13 })
+    expect(collisionValue?.props).toMatchObject({ weight: "semibold", size: 12 })
     const refresh = findNode(rendered, "button")
     expect(refresh?.props).toMatchObject({ text: "Refresh" })
     const beforeRefresh = mock.calls.filter((call) => call.method === "getTeam").length
@@ -2133,7 +2212,7 @@ describe("Desktop GUI part", () => {
     )
   })
 
-  test("an enabled empty Team board renders zero count pills, the empty-state card, members and telemetry", async () => {
+  test("an enabled empty Team board renders zero status lists, the empty-state card, members and telemetry", async () => {
     const directory = path.join(ROOT, "work", "gui-team-active-empty")
     const emptyBoard = {
       ...activeBoard,
@@ -2153,15 +2232,19 @@ describe("Desktop GUI part", () => {
     expect(texts).toContain(dictionary["team.emptyHint"])
     expect(texts).toContain("Members · 2")
     expect(texts).toContain("Coordination")
+    expect(texts).toContain("Working agents: 1")
+    expect(texts).toContain("working")
+    expect(collectNodes(rendered, "pill")).toEqual([])
     const title = collectNodes(rendered, "text").find((node) => node.text === dictionary["team.emptyTitle"])
     expect(title?.props).toMatchObject({ weight: "semibold", size: 13 })
-    const headerPills = collectNodes(rendered, "pill").slice(0, 3)
-    expect(headerPills.map((pill) => pill.props)).toEqual([
-      { text: "0 pending", tone: "warning" },
-      { text: "0 in progress", tone: "accent" },
-      { text: "0 completed", tone: "success" },
+    const statusRows = collectNodes(rendered, "row")
+      .map((row) => textValues(row))
+      .filter((rowTexts) => ["in progress", "pending", "completed", "deleted"].includes(rowTexts[0] ?? ""))
+    expect(statusRows).toEqual([
+      ["in progress", "0", "Working agents: 1"],
+      ["pending", "0"],
+      ["completed", "0"],
     ])
-    expect(collectNodes(rendered, "pill").some((pill) => pill.props?.tone === "danger")).toBe(false)
     const surfaceCards = collectNodes(rendered, "col").filter((node) => node.props?.fill === "surface-1")
     expect(surfaceCards).toHaveLength(3)
     expect(surfaceCards.map((node) => node.props?.pad)).toEqual([12, 10, 10])
@@ -2169,10 +2252,11 @@ describe("Desktop GUI part", () => {
     expect(emptyCard.props).toMatchObject({ w: "full", gap: 4, pad: 12, fill: "surface-1" })
     expect(textValues(emptyCard)).toEqual([dictionary["team.emptyTitle"], dictionary["team.emptyHint"]])
     expect(collectNodes(rendered, "col").filter((node) => node.props?.key !== undefined)).toHaveLength(0)
-    const memberPills = collectNodes(surfaceCards[1] as GuiNode, "pill")
-    expect(memberPills.map((pill) => pill.props)).toEqual([
-      { text: "lead", tone: "accent" },
-      { text: "empiric", tone: "success" },
+    const membersCard = surfaceCards[1] as GuiNode
+    const memberRows = collectNodes(membersCard, "row").filter((row) => row.props?.role === "button")
+    expect(memberRows.map((row) => textValues(row))).toEqual([
+      ["●", "empiric", "working", "›"],
+      ["○", "lead", "›"],
     ])
     expect(textValues(surfaceCards[2] as GuiNode)).toEqual([
       "Coordination",
@@ -2188,25 +2272,25 @@ describe("Desktop GUI part", () => {
     const refresh = findNode(rendered, "button")
     expect(refresh?.props).toMatchObject({ text: "Refresh" })
 
-    // The optional deleted pill appears only when the board has deleted tasks.
+    // The deleted list appears only when the board has deleted tasks.
     mock.setTeamBoard("ses_gui", { ...emptyBoard, counts: { ...emptyBoard.counts, deleted: 2 } })
     const onRefresh = refresh?.props?.onPress
     expect(typeof onRefresh).toBe("function")
     if (typeof onRefresh === "function") onRefresh()
     await mock.flush()
     const withDeleted = mock.panel?.render(mock.view, { sessionId: "ses_gui", directory }) as GuiNode
-    expect(
-      collectNodes(withDeleted, "pill")
-        .slice(0, 4)
-        .map((pill) => pill.props),
-    ).toEqual([
-      { text: "0 pending", tone: "warning" },
-      { text: "0 in progress", tone: "accent" },
-      { text: "0 completed", tone: "success" },
-      { text: "2 deleted", tone: "danger" },
+    const deletedStatusRows = collectNodes(withDeleted, "row")
+      .map((row) => textValues(row))
+      .filter((rowTexts) => ["in progress", "pending", "completed", "deleted"].includes(rowTexts[0] ?? ""))
+    expect(deletedStatusRows).toEqual([
+      ["in progress", "0", "Working agents: 1"],
+      ["pending", "0"],
+      ["completed", "0"],
+      ["deleted", "2"],
     ])
+    expect(collectNodes(withDeleted, "pill")).toEqual([])
 
-    // Member previews cap at 12 pills (rows of 3) and summarize the rest.
+    // Every member is rendered as a queue row (no 12-row preview cap).
     mock.setTeamBoard("ses_gui", {
       ...emptyBoard,
       members: Array.from({ length: 14 }, (_, index) => ({
@@ -2215,21 +2299,130 @@ describe("Desktop GUI part", () => {
         role: index === 0 ? "lead" : "member",
         agent: "general",
         current: index === 0,
+        active: false,
+        lastActiveAt: 0,
       })),
     })
     const onRefreshAgain = findNode(withDeleted, "button")?.props?.onPress
     if (typeof onRefreshAgain === "function") onRefreshAgain()
     await mock.flush()
     const manyMembers = mock.panel?.render(mock.view, { sessionId: "ses_gui", directory }) as GuiNode
-    const membersCard = collectNodes(manyMembers, "col").find(
+    const membersCardMany = collectNodes(manyMembers, "col").find(
       (node) => node.props?.fill === "surface-1" && textValues(node).includes("Members · 14"),
     )
+    expect(membersCardMany).toBeDefined()
+    const allMemberRows = collectNodes(membersCardMany as GuiNode, "row").filter((row) => row.props?.role === "button")
+    expect(allMemberRows).toHaveLength(14)
+    expect(allMemberRows.map((row) => row.props?.label)).toEqual(
+      Array.from({ length: 14 }, (_, index) => `member-${index + 1}`),
+    )
+    expect(collectNodes(membersCardMany as GuiNode, "pill")).toEqual([])
+    expect(textValues(membersCardMany as GuiNode)).not.toContain("+2 more")
+  })
+
+  test("active members sort to the front of the queue, open their session on click, and keep task counts separate", async () => {
+    const directory = path.join(ROOT, "work", "gui-team-working")
+    const workingBoard = {
+      ...activeBoard,
+      tasks: [],
+      total: 0,
+      counts: { pending: 0, in_progress: 0, completed: 0, deleted: 0 },
+      members: [
+        {
+          name: "lead",
+          sessionID: "ses_root",
+          role: "lead",
+          agent: "build",
+          current: true,
+          active: false,
+          lastActiveAt: 100,
+        },
+        {
+          name: "empiric",
+          sessionID: "ses_child",
+          role: "member",
+          agent: "empiric",
+          current: false,
+          active: true,
+          lastActiveAt: 200,
+        },
+      ],
+      telemetry: { claimCollisions: 0, staleLeaseReclaims: 0, wakes: 0, duplicateWakes: 0, duplicateWakeRate: 0 },
+    }
+    const mock = guiMock({ dictionary, directory, teamBoards: { ses_gui: workingBoard } })
+    loadGuiPlugin()(mock.ctx)
+    await mock.flush()
+    mock.panel?.render(mock.view, { sessionId: "ses_gui", directory })
+    await mock.flush()
+    const rendered = mock.panel?.render(mock.view, { sessionId: "ses_gui", directory }) as GuiNode
+    const texts = textValues(rendered)
+    expect(texts).toContain(dictionary["team.emptyTitle"])
+    expect(texts).toContain("Working agents: 1")
+    expect(texts).toContain("working")
+    expect(texts.filter((text) => text === "Working agents: 1")).toHaveLength(2)
+    expect(texts).not.toContain("Working agents: 0")
+    expect(collectNodes(rendered, "pill")).toEqual([])
+    const rootChildren = rendered.children ?? []
+    expect(rootChildren[0]).toMatchObject({ kind: "row" })
+    const statusRows = collectNodes(rendered, "row")
+      .map((row) => textValues(row))
+      .filter((rowTexts) => ["in progress", "pending", "completed"].includes(rowTexts[0] ?? ""))
+    expect(statusRows).toEqual([
+      ["in progress", "0", "Working agents: 1"],
+      ["pending", "0"],
+      ["completed", "0"],
+    ])
+    const membersCard = collectNodes(rendered, "col").find(
+      (node) => node.props?.fill === "surface-1" && textValues(node).includes("Members · 2"),
+    )
     expect(membersCard).toBeDefined()
-    const cappedPills = collectNodes(membersCard as GuiNode, "pill")
-    expect(cappedPills).toHaveLength(12)
-    expect(cappedPills.map((pill) => pill.props?.text)).not.toContain("member-13")
-    expect(collectNodes(membersCard as GuiNode, "row")).toHaveLength(4)
-    expect(textValues(membersCard as GuiNode)).toContain("+2 more")
+    const memberRows = collectNodes(membersCard as GuiNode, "row").filter((row) => row.props?.role === "button")
+    expect(memberRows.map((row) => row.props?.label)).toEqual(["empiric", "lead"])
+    expect(memberRows.map((row) => textValues(row))).toEqual([
+      ["●", "empiric", "working", "›"],
+      ["○", "lead", "›"],
+    ])
+    const activeName = collectNodes(memberRows[0] as GuiNode, "text").find((node) => node.text === "empiric")
+    expect(activeName?.props).toMatchObject({ weight: "semibold", size: 12 })
+    const openEmpiric = memberRows[0]?.props?.onPress
+    const openLead = memberRows[1]?.props?.onPress
+    expect(typeof openEmpiric).toBe("function")
+    expect(typeof openLead).toBe("function")
+    if (typeof openEmpiric === "function") openEmpiric()
+    if (typeof openLead === "function") openLead()
+    expect(mock.tabsCalls).toEqual([{ sessionId: "ses_child" }, { sessionId: "ses_root" }])
+
+    // A long roster keeps every member; the most recent active member leads the queue.
+    mock.setTeamBoard("ses_gui", {
+      ...workingBoard,
+      members: Array.from({ length: 14 }, (_, index) => ({
+        name: `member-${index + 1}`,
+        sessionID: `ses_${index + 1}`,
+        role: index === 0 ? "lead" : "member",
+        agent: "general",
+        current: index === 0,
+        active: index === 13,
+        lastActiveAt: index === 13 ? 999 : index + 1,
+      })),
+    })
+    const onRefresh = findNode(rendered, "button")?.props?.onPress
+    expect(typeof onRefresh).toBe("function")
+    if (typeof onRefresh === "function") onRefresh()
+    await mock.flush()
+    const many = mock.panel?.render(mock.view, { sessionId: "ses_gui", directory }) as GuiNode
+    expect(collectNodes(many, "pill")).toEqual([])
+    const manyMembersCard = collectNodes(many, "col").find(
+      (node) => node.props?.fill === "surface-1" && textValues(node).includes("Members · 14"),
+    )
+    expect(manyMembersCard).toBeDefined()
+    const manyRows = collectNodes(manyMembersCard as GuiNode, "row").filter((row) => row.props?.role === "button")
+    expect(manyRows).toHaveLength(14)
+    expect(manyRows[0]?.props?.label).toBe("member-14")
+    expect(textValues(manyRows[0] as GuiNode)).toEqual(["●", "member-14", "working", "›"])
+    expect(textValues(manyMembersCard as GuiNode)).toContain("Working agents: 1")
+    const openFirst = manyRows[0]?.props?.onPress
+    if (typeof openFirst === "function") openFirst()
+    expect(mock.tabsCalls.at(-1)).toEqual({ sessionId: "ses_14" })
   })
 
   test("a Team RPC failure renders the error text with Refresh and does not loop the render", async () => {
@@ -2452,11 +2645,10 @@ describe("Desktop GUI part", () => {
     expect(texts).not.toContain("broken")
     const taskCard = collectNodes(rendered, "col").find((node) => node.props?.key !== undefined)
     expect(taskCard).toBeDefined()
-    expect(collectNodes(taskCard as GuiNode, "pill").map((pill) => pill.props)).toEqual([
-      { text: "in progress", tone: "accent" },
-      { text: "lease expired", tone: "danger" },
-      { text: "evidence required", tone: "warning" },
-    ])
+    expect(collectNodes(taskCard as GuiNode, "pill")).toEqual([])
+    expect(textValues(taskCard as GuiNode)).toEqual(
+      expect.arrayContaining(["task-1", "rev 2", "Valid task", "lease expired", "evidence required"]),
+    )
   })
 
   test("Team RPC failures without a message fall back to the Team-specific locale key", async () => {

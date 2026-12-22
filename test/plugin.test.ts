@@ -139,6 +139,7 @@ function createHarness(
     readonly failingToolTransform?: boolean
     readonly hangingRpcEmit?: boolean
     readonly hangingChangedEmit?: boolean
+    readonly liveEventStream?: boolean
   } = {},
   directory: string = uniqueHarnessDirectory(),
   sharedStorage?: Map<string, unknown>,
@@ -158,6 +159,15 @@ function createHarness(
   const rpcDefinitions = new Map<string, unknown>()
   const rpcHandlers = new Map<string, Record<string, (...args: unknown[]) => Promise<unknown>>>()
   const rpcEvents: { readonly id: string; readonly name: string; readonly data: unknown }[] = []
+  const liveEventSubscribers = new Set<{ queue: unknown[]; wake?: () => void }>()
+  const pushEvent = (event: unknown): void => {
+    for (const subscriber of liveEventSubscribers) {
+      subscriber.queue.push(event)
+      const wake = subscriber.wake
+      subscriber.wake = undefined
+      wake?.()
+    }
+  }
   let subscriptionSignal: AbortSignal | undefined
   let resolveAgentTransform: (() => void) | undefined
   let resolveReferenceTransform: (() => void) | undefined
@@ -307,7 +317,34 @@ function createHarness(
         if (requestOptions?.signal !== undefined) subscriptionSignals.push(requestOptions.signal)
         return {
           async *[Symbol.asyncIterator]() {
-            // no events: the subscription ends immediately
+            // By default no events are pushed: the subscription ends immediately.
+            // Tests that drive live events opt into an open stream via pushEvent.
+            if (faults.liveEventStream !== true) return
+            const subscriber: { queue: unknown[]; wake?: () => void } = { queue: [] }
+            liveEventSubscribers.add(subscriber)
+            try {
+              while (requestOptions?.signal?.aborted !== true) {
+                if (subscriber.queue.length > 0) {
+                  yield subscriber.queue.shift()
+                  continue
+                }
+                await new Promise<void>((resolve) => {
+                  const signal = requestOptions?.signal
+                  const onAbort = () => {
+                    subscriber.wake = undefined
+                    resolve()
+                  }
+                  signal?.addEventListener("abort", onAbort, { once: true })
+                  subscriber.wake = () => {
+                    signal?.removeEventListener("abort", onAbort)
+                    resolve()
+                  }
+                })
+                subscriber.wake = undefined
+              }
+            } finally {
+              liveEventSubscribers.delete(subscriber)
+            }
           },
         }
       },
@@ -451,6 +488,7 @@ function createHarness(
     rpcDefinitions,
     rpcHandlers,
     rpcEvents,
+    pushEvent,
     storage,
     get aborted() {
       return subscriptionSignal?.aborted ?? false
@@ -515,6 +553,7 @@ async function runSetup(
     failingPrompt?: boolean
     hangingRpcEmit?: boolean
     hangingChangedEmit?: boolean
+    liveEventStream?: boolean
   } = {},
 ) {
   const harness = createHarness(options, faults)
@@ -2226,7 +2265,17 @@ describe("runtime mode switching (/uni, RPC, persistence, Desktop bridge)", () =
       available: true,
       enabled: true,
       root: "ses_board",
-      members: [{ name: "lead", sessionID: "ses_board", role: "lead", agent: "", current: true }],
+      members: [
+        {
+          name: "lead",
+          sessionID: "ses_board",
+          role: "lead",
+          agent: "",
+          current: true,
+          active: false,
+          lastActiveAt: 0,
+        },
+      ],
     })
     expect(teamChangedEvents()).toHaveLength(0)
 
@@ -2256,7 +2305,17 @@ describe("runtime mode switching (/uni, RPC, persistence, Desktop bridge)", () =
       total: 1,
       counts: { pending: 1, in_progress: 0, completed: 0, deleted: 0 },
       telemetry: { claimCollisions: 0, staleLeaseReclaims: 0, wakes: 0, duplicateWakes: 0, duplicateWakeRate: 0 },
-      members: [{ name: "lead", sessionID: "ses_board", role: "lead", agent: "", current: true }],
+      members: [
+        {
+          name: "lead",
+          sessionID: "ses_board",
+          role: "lead",
+          agent: "",
+          current: true,
+          active: false,
+          lastActiveAt: 0,
+        },
+      ],
     })
     const tasks = board.tasks as Record<string, unknown>[]
     expect(tasks).toHaveLength(1)
@@ -2290,6 +2349,89 @@ describe("runtime mode switching (/uni, RPC, persistence, Desktop bridge)", () =
       type: "team_error",
       message: "sessionID must be a non-empty string",
     })
+  })
+
+  test("member activity changes emit teamChanged so the Team panel refreshes live", async () => {
+    const storage = new Map<string, unknown>()
+    storage.set(SESSION_INDEX_KEY, { version: 1, children: { ses_child: "ses_board" } })
+    const harness = createHarness(
+      { mode: "team", locale: "en", team: { defaultEnabled: true } },
+      { liveEventStream: true },
+      undefined,
+      storage,
+    )
+    await trackSetup(harness.ctx)
+    const events = () => harness.rpcEvents.filter((event) => event.name === "teamChanged")
+    const waitForEvents = async (count: number): Promise<void> => {
+      for (let attempt = 0; attempt < 100 && events().length < count; attempt += 1) await sleep(10)
+    }
+    const getTeam = () => callRpc(harness, "getTeam", { sessionID: "ses_board" })
+    const initial = await getTeam()
+    expect(initial.members).toEqual([
+      {
+        name: "lead",
+        sessionID: "ses_board",
+        role: "lead",
+        agent: "",
+        current: true,
+        active: false,
+        lastActiveAt: 0,
+      },
+      {
+        name: "member",
+        sessionID: "ses_child",
+        role: "member",
+        agent: "member",
+        current: false,
+        active: false,
+        lastActiveAt: 0,
+      },
+    ])
+
+    harness.pushEvent({ type: "session.step.started", data: { sessionID: "ses_child" } })
+    await waitForEvents(1)
+    expect(events().map((event) => event.data)).toEqual([{ sessionID: "ses_child" }])
+    const working = await getTeam()
+    expect(working.members).toMatchObject([
+      { sessionID: "ses_child", active: true },
+      { sessionID: "ses_board", active: false },
+    ])
+    expect((working.members as { readonly lastActiveAt?: number }[])[0]?.lastActiveAt).toBeGreaterThan(0)
+
+    // A repeated working event does not re-emit.
+    harness.pushEvent({ type: "session.step.streamed", data: { sessionID: "ses_child" } })
+    await sleep(40)
+    expect(events()).toHaveLength(1)
+
+    harness.pushEvent({ type: "session.execution.succeeded", data: { sessionID: "ses_child" } })
+    await waitForEvents(2)
+    expect(events().map((event) => event.data)).toEqual([{ sessionID: "ses_child" }, { sessionID: "ses_child" }])
+    const stopped = await getTeam()
+    expect(stopped.members).toMatchObject([
+      { sessionID: "ses_child", active: false },
+      { sessionID: "ses_board", active: false },
+    ])
+    expect((stopped.members as { readonly lastActiveAt?: number }[])[0]?.lastActiveAt).toBeGreaterThan(0)
+
+    // Clearing an already inactive session emits nothing.
+    harness.pushEvent({ type: "session.idle", data: { sessionID: "ses_child" } })
+    await sleep(40)
+    expect(events()).toHaveLength(2)
+
+    harness.pushEvent({ type: "session.step.started", data: { sessionID: "ses_child" } })
+    await waitForEvents(3)
+    harness.pushEvent({ type: "session.deleted", data: { sessionID: "ses_child" } })
+    await waitForEvents(4)
+    expect(events().map((event) => event.data)).toEqual([
+      { sessionID: "ses_child" },
+      { sessionID: "ses_child" },
+      { sessionID: "ses_child" },
+      { sessionID: "ses_child" },
+    ])
+    const afterDelete = await getTeam()
+    expect((afterDelete.members as { readonly active?: boolean }[]).every((member) => member.active === false)).toBe(
+      true,
+    )
   })
 
   test("teamChanged is emitted only after successful mutating Team tools", async () => {

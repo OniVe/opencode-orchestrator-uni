@@ -16,12 +16,6 @@ const RPC_ID = "orchestrator.uni"
 const MODES = ["light", "team", "full"]
 /** Bound for one `Server.RpcAsync` call; a hung host RPC must not wedge loading/busy. */
 const RPC_TIMEOUT_MS = 10000
-const TEAM_STATUS_TONES = {
-  pending: "warning",
-  in_progress: "accent",
-  completed: "success",
-  deleted: "danger",
-}
 
 /** @param {unknown} value */
 function isMode(value) {
@@ -109,7 +103,7 @@ function sanitizeTask(task) {
   if (typeof task.subject !== "string" || typeof task.description !== "string") {
     return undefined
   }
-  if (typeof task.status !== "string" || !Object.hasOwn(TEAM_STATUS_TONES, task.status)) {
+  if (typeof task.status !== "string" || !["pending", "in_progress", "completed", "deleted"].includes(task.status)) {
     return undefined
   }
   return {
@@ -180,7 +174,25 @@ module.exports = plugin.defineWindow((ctx) => {
   const Composer = ctx.GetService("Composer")
   const I18n = ctx.GetService("I18n")
   const Toast = ctx.GetService("Toast")
+  const Tabs = (() => {
+    try {
+      return ctx.GetService("Tabs")
+    } catch {
+      return undefined
+    }
+  })()
   const changed = ctx.CreateSignal()
+
+  /** Open a member session through the host Tabs service; fail-open. */
+  function openSession(sessionId) {
+    try {
+      if (typeof Tabs?.Open === "function") {
+        Tabs.Open({ sessionId })
+      }
+    } catch {
+      // Navigation is best-effort: a host without Tabs keeps the panel readable.
+    }
+  }
 
   /**
    * Call `Server.RpcAsync` with a local bound so a hung host RPC cannot leave
@@ -722,19 +734,82 @@ module.exports = plugin.defineWindow((ctx) => {
         const members = Array.isArray(board.members)
           ? board.members.filter((member) => member && typeof member.name === "string" && member.name !== "")
           : []
+        const workingCount = members.filter((member) => member.active === true).length
+        const memberStamp = (member) =>
+          typeof member.lastActiveAt === "number" && Number.isFinite(member.lastActiveAt) ? member.lastActiveAt : 0
+        const sortedMembers = [...members].sort((left, right) => memberStamp(right) - memberStamp(left))
         const tasks = Array.isArray(board.tasks) ? board.tasks.filter((task) => task && typeof task === "object") : []
-        const header = [
-          ui.pill({ text: t("team.count.pending", { count: counts.pending ?? 0 }), tone: "warning" }),
-          ui.pill({ text: t("team.count.inProgress", { count: counts.in_progress ?? 0 }), tone: "accent" }),
-          ui.pill({ text: t("team.count.completed", { count: counts.completed ?? 0 }), tone: "success" }),
-        ]
-        if ((counts.deleted ?? 0) > 0) {
-          header.push(ui.pill({ text: t("team.count.deleted", { count: counts.deleted }), tone: "danger" }))
-        }
-        header.push(ui.spacer(), refreshButton())
-        const children = [ui.row({ w: "full", gap: 6, align: "center" }, header)]
+        const children = [ui.row({ w: "full", gap: 6, align: "center" }, [ui.spacer(), refreshButton()])]
         if (entry.error) {
           children.unshift(ui.text(entry.error, { color: "status-danger", size: 12 }))
+        }
+        const statuses = ["in_progress", "pending", "completed"]
+        if ((counts.deleted ?? 0) > 0) {
+          statuses.push("deleted")
+        }
+        for (const status of statuses) {
+          const statusTasks = tasks.filter((task) => task.status === status)
+          const count =
+            typeof counts[status] === "number" && Number.isFinite(counts[status]) ? counts[status] : statusTasks.length
+          const statusHeader = [
+            ui.text(t(`team.status.${status}`), { weight: "semibold", size: 12 }),
+            ui.text(String(count), { size: 11, color: "text-weak" }),
+            ui.spacer(),
+          ]
+          if (status === "in_progress" && workingCount > 0) {
+            statusHeader.push(
+              ui.text(t("team.workingAgents", { count: workingCount }), { size: 11, color: "text-weak" }),
+            )
+          }
+          const statusChildren = [ui.row({ w: "full", gap: 6, align: "center" }, statusHeader)]
+          for (const task of statusTasks) {
+            const blockedBy = Array.isArray(task.blockedBy) ? task.blockedBy : []
+            const evidence = Array.isArray(task.evidence) ? task.evidence : []
+            const writeScopes = Array.isArray(task.writeScopes)
+              ? task.writeScopes.filter((scope) => typeof scope === "string" && scope !== "")
+              : []
+            const flags = []
+            if (task.ready === true) flags.push(t("team.ready"))
+            if (task.leaseExpired === true) flags.push(t("team.leaseExpired"))
+            if (task.evidenceRequired === true) flags.push(t("team.evidenceRequired"))
+            const card = [
+              ui.row({ w: "full", gap: 8, align: "center" }, [
+                ui.text(String(task.id ?? ""), { mono: true, size: 11, color: "text-weak" }),
+                ui.spacer(),
+                ui.text(t("team.revision", { revision: task.revision }), { size: 11, color: "text-weak" }),
+              ]),
+              ui.text(String(task.subject ?? ""), { weight: "semibold", size: 13 }),
+              ui.text(String(task.description ?? ""), { size: 12, color: "text-weak", maxLines: 3 }),
+              ui.text(t("team.owner", { name: task.owner || t("team.unassigned") }), {
+                size: 11,
+                color: "text-weak",
+              }),
+            ]
+            if (writeScopes.length > 0) {
+              card.push(
+                ui.text(t("team.writeScopes", { scopes: writeScopes.join(", ") }), {
+                  size: 11,
+                  color: "text-weak",
+                }),
+              )
+            }
+            if (flags.length > 0) {
+              card.push(
+                ui.row(
+                  { w: "full", gap: 6, align: "center" },
+                  flags.map((flag) => ui.text(flag, { size: 11, color: "text-weak" })),
+                ),
+              )
+            }
+            if (blockedBy.length > 0) {
+              card.push(ui.text(t("team.blocked", { ids: blockedBy.join(", ") }), { size: 11, color: "text-weak" }))
+            }
+            if (evidence.length > 0) {
+              card.push(ui.text(t("team.evidence", { items: evidence.join(", ") }), { size: 11, color: "text-weak" }))
+            }
+            statusChildren.push(ui.col({ key: task.id, w: "full", gap: 6, pad: 10, fill: "surface-1" }, card))
+          }
+          children.push(ui.col({ w: "full", gap: 6 }, statusChildren))
         }
         if (tasks.length === 0) {
           children.push(
@@ -742,66 +817,6 @@ module.exports = plugin.defineWindow((ctx) => {
               ui.text(t("team.emptyTitle"), { weight: "semibold", size: 13 }),
               ui.text(t("team.emptyHint"), { size: 12, color: "text-weak" }),
             ]),
-          )
-        } else {
-          children.push(
-            ui.col(
-              { w: "full", gap: 8 },
-              tasks.map((task) => {
-                const blockedBy = Array.isArray(task.blockedBy) ? task.blockedBy : []
-                const evidence = Array.isArray(task.evidence) ? task.evidence : []
-                const writeScopes = Array.isArray(task.writeScopes)
-                  ? task.writeScopes.filter((scope) => typeof scope === "string" && scope !== "")
-                  : []
-                const flags = []
-                if (task.ready === true) {
-                  flags.push(ui.pill({ text: t("team.ready"), tone: "success" }))
-                }
-                if (task.leaseExpired === true) {
-                  flags.push(ui.pill({ text: t("team.leaseExpired"), tone: "danger" }))
-                }
-                if (task.evidenceRequired === true) {
-                  flags.push(ui.pill({ text: t("team.evidenceRequired"), tone: "warning" }))
-                }
-                const card = [
-                  ui.row({ w: "full", gap: 8, align: "center" }, [
-                    ui.pill({
-                      text: t(`team.status.${task.status}`),
-                      tone: TEAM_STATUS_TONES[task.status] || "warning",
-                    }),
-                    ui.text(task.id, { mono: true, size: 11, color: "text-weak" }),
-                    ui.spacer(),
-                    ui.text(t("team.revision", { revision: task.revision }), { size: 11, color: "text-weak" }),
-                  ]),
-                  ui.text(task.subject, { weight: "semibold", size: 13 }),
-                  ui.text(task.description, { size: 12, color: "text-weak", maxLines: 3 }),
-                  ui.text(t("team.owner", { name: task.owner || t("team.unassigned") }), {
-                    size: 11,
-                    color: "text-weak",
-                  }),
-                ]
-                if (writeScopes.length > 0) {
-                  card.push(
-                    ui.text(t("team.writeScopes", { scopes: writeScopes.join(", ") }), {
-                      size: 11,
-                      color: "text-weak",
-                    }),
-                  )
-                }
-                if (flags.length > 0) {
-                  card.push(ui.row({ w: "full", gap: 6, align: "center" }, flags))
-                }
-                if (blockedBy.length > 0) {
-                  card.push(ui.text(t("team.blocked", { ids: blockedBy.join(", ") }), { size: 11, color: "text-weak" }))
-                }
-                if (evidence.length > 0) {
-                  card.push(
-                    ui.text(t("team.evidence", { items: evidence.join(", ") }), { size: 11, color: "text-weak" }),
-                  )
-                }
-                return ui.col({ key: task.id, w: "full", gap: 6, pad: 10, fill: "surface-1" }, card)
-              }),
-            ),
           )
         }
         if (typeof board.total === "number" && board.total > tasks.length) {
@@ -813,52 +828,60 @@ module.exports = plugin.defineWindow((ctx) => {
           )
         }
         if (members.length > 0) {
-          const memberItems = []
-          const preview = members.slice(0, 12)
-          for (let index = 0; index < preview.length; index += 3) {
-            memberItems.push(
-              ui.row(
-                { w: "full", gap: 6, align: "center" },
-                preview.slice(index, index + 3).map((member) =>
-                  ui.pill({
-                    text: member.name,
-                    tone: member.role === "lead" || member.current === true ? "accent" : "success",
-                  }),
-                ),
-              ),
+          const memberHeader = [
+            ui.text(t("team.membersTitle", { count: members.length }), { weight: "semibold", size: 12 }),
+          ]
+          if (workingCount > 0) {
+            memberHeader.push(ui.spacer())
+            memberHeader.push(
+              ui.text(t("team.workingAgents", { count: workingCount }), { size: 11, color: "text-weak" }),
             )
           }
-          if (members.length > preview.length) {
-            memberItems.push(
-              ui.text(t("team.membersMore", { count: members.length - preview.length }), {
-                size: 11,
-                color: "text-weak",
-              }),
-            )
-          }
+          const memberRows = sortedMembers.map((member) =>
+            ui.row(
+              {
+                key: member.sessionID || member.name,
+                w: "full",
+                gap: 8,
+                align: "center",
+                pad: 6,
+                role: "button",
+                label: member.name,
+                help: t("team.memberOpen", { name: member.name }),
+                onPress: view.Handler(() => openSession(member.sessionID)),
+              },
+              [
+                ui.text(member.active === true ? "●" : "○", {
+                  size: 11,
+                  color: member.active === true ? "accent" : "text-weak",
+                }),
+                ui.text(member.name, member.active === true ? { weight: "semibold", size: 12 } : { size: 12 }),
+                ui.spacer(),
+                ...(member.active === true ? [ui.text(t("team.memberWorking"), { size: 11, color: "accent" })] : []),
+                ui.text("›", { size: 12, color: "text-weak" }),
+              ],
+            ),
+          )
           children.push(
             ui.col({ w: "full", gap: 6, pad: 10, fill: "surface-1" }, [
-              ui.text(t("team.membersTitle", { count: members.length }), { weight: "semibold", size: 12 }),
-              ...memberItems,
+              ui.row({ w: "full", gap: 6, align: "center" }, memberHeader),
+              ...memberRows,
             ]),
           )
         }
         const metric = (labelKey, value) =>
-          ui.col({ gap: 2 }, [
+          ui.row({ w: "full", gap: 8 }, [
             ui.text(t(labelKey), { size: 11, color: "text-weak" }),
-            ui.text(String(value), { weight: "semibold", size: 13 }),
+            ui.spacer(),
+            ui.text(String(value), { size: 12, weight: "semibold" }),
           ])
         children.push(
           ui.col({ w: "full", gap: 6, pad: 10, fill: "surface-1" }, [
             ui.text(t("team.telemetryTitle"), { weight: "semibold", size: 12 }),
-            ui.row({ w: "full", gap: 8, align: "center" }, [
-              metric("team.telemetry.collisions", telemetry.claimCollisions ?? 0),
-              metric("team.telemetry.reclaims", telemetry.staleLeaseReclaims ?? 0),
-            ]),
-            ui.row({ w: "full", gap: 8, align: "center" }, [
-              metric("team.telemetry.wakes", telemetry.wakes ?? 0),
-              metric("team.telemetry.duplicates", telemetry.duplicateWakes ?? 0),
-            ]),
+            metric("team.telemetry.collisions", telemetry.claimCollisions ?? 0),
+            metric("team.telemetry.reclaims", telemetry.staleLeaseReclaims ?? 0),
+            metric("team.telemetry.wakes", telemetry.wakes ?? 0),
+            metric("team.telemetry.duplicates", telemetry.duplicateWakes ?? 0),
           ]),
         )
         return ui.col({ w: "full", gap: 8 }, children)

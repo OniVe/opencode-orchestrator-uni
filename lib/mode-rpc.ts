@@ -5,7 +5,7 @@
  * switch and the `teamChanged` event emitted after successful mutating Team
  * tool calls (`team_task_create`, `team_task_update`, `send_message`,
  * `wait_agent`, and a `team_mode` write; read-only tools and failed calls
- * emit nothing).
+ * emit nothing) or a Team member's live activity toggle.
  */
 import type { Plugin, Rpc } from "@opencode/plugin"
 import { boundedWait, DEFAULT_BOUNDED_WAIT_MS, isTimeoutError } from "./bounded"

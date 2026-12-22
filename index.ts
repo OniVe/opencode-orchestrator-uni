@@ -785,6 +785,24 @@ async function createInstance(ctx: Plugin.Context): Promise<Plugin.Cleanup> {
   }
 
   /**
+   * Emit one bounded `teamChanged` event through the current RPC handle.
+   * No-op before the RPC is registered; a failing or hung emit is logged and
+   * never breaks the caller.
+   */
+  const emitTeamChanged = async (sessionID: string): Promise<void> => {
+    if (rpcHandle === undefined) return
+    try {
+      await boundedWait(rpcHandle.emitTeamChanged(sessionID), DEFAULT_BOUNDED_WAIT_MS, "teamChanged event")
+    } catch (error) {
+      if (isTimeoutError(error)) {
+        warn(`team: teamChanged event timed out after ${DEFAULT_BOUNDED_WAIT_MS} ms`)
+      } else {
+        warn(`team: cannot emit the teamChanged event (${error instanceof Error ? error.message : String(error)})`)
+      }
+    }
+  }
+
+  /**
    * Wrap the Team tools so every successful mutating call announces a board
    * change to the Desktop Team panel (`teamChanged`): task create/update,
    * send_message, wait_agent and an explicit team_mode write. Read-only tools
@@ -802,22 +820,8 @@ async function createInstance(ctx: Plugin.Context): Promise<Plugin.Cleanup> {
         const result = await definition.execute(input, context)
         try {
           const parsed = JSON.parse(result.content) as { readonly ok?: unknown }
-          if (parsed?.ok === true && rpcHandle !== undefined && mutatesTeamBoard(definition.name, input)) {
-            try {
-              await boundedWait(
-                rpcHandle.emitTeamChanged(context.sessionID),
-                DEFAULT_BOUNDED_WAIT_MS,
-                "teamChanged event",
-              )
-            } catch (error) {
-              if (isTimeoutError(error)) {
-                warn(`team: teamChanged event timed out after ${DEFAULT_BOUNDED_WAIT_MS} ms`)
-              } else {
-                warn(
-                  `team: cannot emit the teamChanged event (${error instanceof Error ? error.message : String(error)})`,
-                )
-              }
-            }
+          if (parsed?.ok === true && mutatesTeamBoard(definition.name, input)) {
+            await emitTeamChanged(context.sessionID)
           }
         } catch {
           // A non-JSON tool result is not a board change; return it unchanged.
@@ -889,6 +893,11 @@ async function createInstance(ctx: Plugin.Context): Promise<Plugin.Cleanup> {
               sessionIndex,
               config: teamOptions(mode === "full"),
               warn,
+              onActivityChange: (sessionID) => {
+                // Fire-and-forget: activity events must never block or fail
+                // session execution; emitTeamChanged bounds and logs failures.
+                void emitTeamChanged(sessionID)
+              },
             })
       teamService = nextTeamService
       if (nextTeamService !== undefined) activeTeamService = nextTeamService
