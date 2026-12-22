@@ -99,9 +99,10 @@ the number of small steps.
 - The **session output budget** (`toolOutputGuard.maxCharsPerSession`, default
   2,000,000 chars; `0` = off) counts every completed tool result in full before
   caps and queues one transient advisory note when the session total crosses the
-  limit. `sessionMode: "note"` (default) does not block; `"stop"` also refuses
-  expensive tools until the slice is closed. Root and child sessions have
-  separate budgets.
+  limit. The note is one-shot per session and its flag survives a plugin reload,
+  so a reload above the threshold does not re-queue it. `sessionMode: "note"`
+  (default) does not block; `"stop"` also refuses expensive tools until the
+  slice is closed. Root and child sessions have separate budgets.
 - Reading a cap file back into context is counted (`stubReads`): prefer
   `limit`/`offset` or the original tool with a filter.
 

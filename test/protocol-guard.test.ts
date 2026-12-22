@@ -1026,6 +1026,7 @@ describe("protocol guard: session_stats protocol field", () => {
       stubReadByTool: {},
       sessionOutputStop: false,
       sessionOutputBlocked: 0,
+      sessionOutputNoteWarned: false,
       blockedTools: 0,
       hardStopUnknown: 0,
       compactionRequests: 0,

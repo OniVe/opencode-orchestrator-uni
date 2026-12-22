@@ -396,7 +396,10 @@ export function createContextHook(env: SessionGuardEnv): (input: ContextHookInpu
       }
       if (auditPending) state.pendingAuditBudget = false
       if (costPending) state.pendingCostNote = false
-      if (sessionOutputPending) state.pendingSessionOutputNote = false
+      if (sessionOutputPending) {
+        state.pendingSessionOutputNote = false
+        persistNeeded = true
+      }
       for (const tool of advisoryPending) state.pendingAdvisoryTools.delete(tool)
       if (stubReadPending) state.pendingStubReadNote = false
       state.reminders += parts.length
@@ -635,11 +638,17 @@ export function createExecuteAfterHook(env: SessionGuardEnv): (input: ExecuteAft
       // C1: the session output budget is evaluated on the cumulative count;
       // the note is one-shot and the stop flag is sticky.
       if (env.sessionOutputConfigured && !state.sessionOutputStop && state.toolOutputChars >= env.maxCharsPerSession) {
+        let outputStateChanged = false
         if (!state.sessionOutputNoteWarned) {
           state.sessionOutputNoteWarned = true
           state.pendingSessionOutputNote = true
+          outputStateChanged = true
         }
-        if (env.sessionOutputMode === "stop") state.sessionOutputStop = true
+        if (env.sessionOutputMode === "stop") {
+          state.sessionOutputStop = true
+          outputStateChanged = true
+        }
+        if (outputStateChanged) store.requestPersist(sessionID)
       }
 
       // C2: protected tools are measured, never capped; one advisory per

@@ -658,6 +658,7 @@ export async function createSessionBudget(
         stubReadByTool: { ...state.stubReadByTool },
         sessionOutputStop: state.sessionOutputStop,
         sessionOutputBlocked: state.sessionOutputBlocked,
+        sessionOutputNoteWarned: state.sessionOutputNoteWarned,
         blockedTools: state.blockedTools,
         hardStopUnknown: state.hardStopUnknown,
         compactionRequests: state.compactionRequests,

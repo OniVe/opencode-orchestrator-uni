@@ -98,6 +98,8 @@ describe("session-budget-persist", () => {
       hardStopUnknown: 4,
       output: {
         sessionOutputStop: true,
+        sessionOutputNoteWarned: true,
+        pendingSessionOutputNote: true,
         toolOutputChars: 10,
         sessionOutputBlocked: 2,
         toolOutputAdvisories: 1,
@@ -135,6 +137,8 @@ describe("session-budget-persist", () => {
     expect(doc?.compactionAttempts).toBe(0)
     expect(doc?.output).toEqual({
       sessionOutputStop: true,
+      sessionOutputNoteWarned: true,
+      pendingSessionOutputNote: true,
       toolOutputChars: 10,
       sessionOutputBlocked: 2,
       toolOutputAdvisories: 1,
@@ -152,8 +156,61 @@ describe("session-budget-persist", () => {
     expect(legacy).toBeDefined()
     expect(legacy?.outputPersisted).toBe(false)
     expect(legacy?.output.toolOutputChars).toBe(5)
+    expect(legacy?.output.sessionOutputNoteWarned).toBe(false)
+    expect(legacy?.output.pendingSessionOutputNote).toBe(false)
     expect(parsePersistedState({ v: 3 })).toBeUndefined()
     expect(parsePersistedState(undefined)).toBeUndefined()
+  })
+
+  test("session-output note flags: old v2 docs parse false, serialize round-trips, and merges OR", () => {
+    const oldV2 = parsePersistedState({
+      v: 2,
+      output: { toolOutputChars: 5, sessionOutputStop: false },
+      outputPersisted: true,
+    })
+    expect(oldV2).toBeDefined()
+    expect(oldV2?.output.sessionOutputNoteWarned).toBe(false)
+    expect(oldV2?.output.pendingSessionOutputNote).toBe(false)
+
+    const live = mutableState()
+    live.sessionOutputNoteWarned = true
+    const doc = parsePersistedState({
+      v: 2,
+      output: { sessionOutputNoteWarned: false, pendingSessionOutputNote: true },
+      outputPersisted: true,
+    })
+    expect(doc).toBeDefined()
+    mergePersistedIntoState(live, doc!, 64)
+    expect(live.sessionOutputNoteWarned).toBe(true)
+    expect(live.pendingSessionOutputNote).toBe(true)
+
+    const other = mutableState()
+    other.pendingSessionOutputNote = true
+    const warned = parsePersistedState({
+      v: 2,
+      output: { sessionOutputNoteWarned: true, pendingSessionOutputNote: false },
+      outputPersisted: true,
+    })
+    expect(warned).toBeDefined()
+    mergePersistedIntoState(other, warned!, 64)
+    expect(other.sessionOutputNoteWarned).toBe(true)
+    expect(other.pendingSessionOutputNote).toBe(true)
+
+    const left = parsePersistedState({
+      v: 2,
+      output: { sessionOutputNoteWarned: true, pendingSessionOutputNote: false },
+      outputPersisted: true,
+    })
+    const right = parsePersistedState({
+      v: 2,
+      output: { sessionOutputNoteWarned: false, pendingSessionOutputNote: true },
+      outputPersisted: true,
+    })
+    expect(left).toBeDefined()
+    expect(right).toBeDefined()
+    const merged = mergePersistedDocuments(left!, right!)
+    expect(merged.output.sessionOutputNoteWarned).toBe(true)
+    expect(merged.output.pendingSessionOutputNote).toBe(true)
   })
 
   test("mergePersistedIntoState is max/OR and a legacy document marks the view partial", () => {
@@ -227,6 +284,8 @@ describe("session-budget-persist", () => {
     state.budgetEpoch = 2
     state.compactions = 3
     state.sessionOutputStop = true
+    state.sessionOutputNoteWarned = true
+    state.pendingSessionOutputNote = true
     state.toolOutputChars = 42
     state.outputPartial = true
     state.instances = new Set(["i1", "i2"])
@@ -265,6 +324,8 @@ describe("session-budget-persist", () => {
     expect(restored.budgetStop).toBe(true)
     expect(restored.compactions).toBe(3)
     expect(restored.toolOutputChars).toBe(42)
+    expect(restored.sessionOutputNoteWarned).toBe(true)
+    expect(restored.pendingSessionOutputNote).toBe(true)
     expect(restored.outputPartial).toBe(true)
     expect(restored.usage.input).toBe(10)
     expect(restored.usage.cacheRead).toBe(4)

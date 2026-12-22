@@ -5486,6 +5486,7 @@ describe("orch_uni_session_stats", () => {
     stubReadByTool: {},
     sessionOutputStop: false,
     sessionOutputBlocked: 0,
+    sessionOutputNoteWarned: false,
     blockedTools: 0,
     hardStopUnknown: 0,
     compactionRequests: 0,
@@ -5587,6 +5588,7 @@ describe("orch_uni_session_stats", () => {
       stubReads: 0,
       sessionOutputStop: false,
       sessionOutputBlocked: 0,
+      sessionOutputNoteWarned: false,
       compactionSource: "event",
       compactionAttempts: 1,
       toolCallsByTool: { shell: 5, read: 4 },
@@ -6845,6 +6847,7 @@ describe("v0.10 hardening: session_stats contract", () => {
     stubReadByTool: {},
     sessionOutputStop: false,
     sessionOutputBlocked: 0,
+    sessionOutputNoteWarned: false,
     blockedTools: 3,
     hardStopUnknown: 1,
     compactionRequests: 1,
@@ -7028,6 +7031,88 @@ describe("v0.10 hardening: C1 session output budget", () => {
       sessionOutputStopEnforced: false,
     })
     await budget.cleanup()
+  })
+
+  test("C1: the one-shot note flag survives a reload and cannot re-queue", async () => {
+    const storage = new Map<string, unknown>()
+    const cfg = config({
+      toolOutput: { ...DEFAULT_TOOL_OUTPUT_GUARD, maxCharsPerSession: 1000, sessionMode: "note" },
+    })
+    const s = sessionFor("c1_note_reload")
+    const before = createBudgetHarness({ storage })
+    const first = await createSessionBudget(before.ctx, cfg, "en")
+    const afterHook = before.hooks.get("tool.execute.after") as HookCallback
+    const contextHook = before.hooks.get("session.context") as HookCallback
+    await afterHook(toolCall(s, "c1_nr_1", "read", { content: "a".repeat(1000) }))
+    expect(first.stats(s).sessionOutputNoteWarned).toBe(true)
+    const input = contextInput(s, 100)
+    await contextHook(input)
+    expect(contextNotes(input).filter((entry) => entry.includes("Tool output this session reached 1000"))).toHaveLength(
+      1,
+    )
+    await first.flush?.()
+    const stored = parsePersistedState(storage.get(`${SESSION_STATE_KEY_PREFIX}${s}`))
+    expect(stored?.output.sessionOutputNoteWarned).toBe(true)
+    expect(stored?.output.pendingSessionOutputNote).toBe(false)
+    await first.cleanup()
+
+    const after = createBudgetHarness({ storage })
+    const second = await createSessionBudget(after.ctx, cfg, "en")
+    await second.ensureLoaded?.(s)
+    expect(second.stats(s).sessionOutputNoteWarned).toBe(true)
+    await (after.hooks.get("tool.execute.after") as HookCallback)(
+      toolCall(s, "c1_nr_2", "read", { content: "b".repeat(200) }),
+    )
+    const next = contextInput(s, 100)
+    await (after.hooks.get("session.context") as HookCallback)(next)
+    expect(contextNotes(next)).toHaveLength(0)
+    expect(second.stats(s).sessionOutputNoteWarned).toBe(true)
+    await second.cleanup()
+  })
+
+  test("C1: a queued session-output note survives a reload and is delivered once", async () => {
+    const storage = new Map<string, unknown>()
+    const cfg = config({
+      toolOutput: { ...DEFAULT_TOOL_OUTPUT_GUARD, maxCharsPerSession: 1000, sessionMode: "note" },
+    })
+    const s = sessionFor("c1_note_pending_reload")
+    const before = createBudgetHarness({ storage })
+    const first = await createSessionBudget(before.ctx, cfg, "en")
+    await (before.hooks.get("tool.execute.after") as HookCallback)(
+      toolCall(s, "c1_np_1", "read", { content: "a".repeat(1000) }),
+    )
+    await first.flush?.()
+    const stored = parsePersistedState(storage.get(`${SESSION_STATE_KEY_PREFIX}${s}`))
+    expect(stored?.output.sessionOutputNoteWarned).toBe(true)
+    expect(stored?.output.pendingSessionOutputNote).toBe(true)
+    await first.cleanup()
+
+    const after = createBudgetHarness({ storage })
+    const second = await createSessionBudget(after.ctx, cfg, "en")
+    await second.ensureLoaded?.(s)
+    expect(second.stats(s).sessionOutputNoteWarned).toBe(true)
+    const firstRequest = contextInput(s, 100)
+    await (after.hooks.get("session.context") as HookCallback)(firstRequest)
+    expect(
+      contextNotes(firstRequest).filter((entry) => entry.includes("Tool output this session reached 1000")),
+    ).toHaveLength(1)
+    const secondRequest = contextInput(s, 100)
+    await (after.hooks.get("session.context") as HookCallback)(secondRequest)
+    expect(contextNotes(secondRequest)).toHaveLength(0)
+    await second.flush?.()
+    await second.cleanup()
+
+    const thirdHarness = createBudgetHarness({ storage })
+    const third = await createSessionBudget(thirdHarness.ctx, cfg, "en")
+    await third.ensureLoaded?.(s)
+    await (thirdHarness.hooks.get("tool.execute.after") as HookCallback)(
+      toolCall(s, "c1_np_2", "read", { content: "b".repeat(200) }),
+    )
+    const thirdRequest = contextInput(s, 100)
+    await (thirdHarness.hooks.get("session.context") as HookCallback)(thirdRequest)
+    expect(contextNotes(thirdRequest)).toHaveLength(0)
+    expect(third.stats(s).sessionOutputNoteWarned).toBe(true)
+    await third.cleanup()
   })
 
   test("C1: stop blocks shell/read but allows orch_uni, question and artifact writes", async () => {

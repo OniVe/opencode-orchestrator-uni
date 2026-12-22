@@ -118,6 +118,8 @@ export interface SessionBudgetCounters {
   readonly sessionOutputStop: boolean
   /** Calls refused because of the session output stop. */
   readonly sessionOutputBlocked: number
+  /** The one-shot session-output note already fired (persisted, survives a reload). */
+  readonly sessionOutputNoteWarned: boolean
   /** Hard-stop policy refusals (`hardStopMode: "block"|"handoff"`). */
   readonly blockedTools: number
   /** `block`/`handoff` calls allowed fail-open because a write path could not be determined. */
@@ -277,8 +279,9 @@ export interface MutableCounters {
   cappedOutputPaths: Map<string, string>
   sessionOutputStop: boolean
   sessionOutputBlocked: number
-  /** The one-shot session-output note already fired. */
+  /** The one-shot session-output note already fired (persisted). */
   sessionOutputNoteWarned: boolean
+  /** The session-output note is waiting for the next context request (persisted). */
   pendingSessionOutputNote: boolean
   /** Protected tool names whose advisory note is waiting for the next context request. */
   pendingAdvisoryTools: Set<string>
@@ -741,6 +744,7 @@ export function emptyCounters(sessionID: string, source: CompactionSource): Sess
     stubReadByTool: {},
     sessionOutputStop: false,
     sessionOutputBlocked: 0,
+    sessionOutputNoteWarned: false,
     blockedTools: 0,
     hardStopUnknown: 0,
     compactionRequests: 0,

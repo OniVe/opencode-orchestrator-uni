@@ -33,4 +33,4 @@
 - **Deferred** static prefix diet: RU mandatory prompt budget is 6670/6670 (zero headroom); estimated cache effect is small (~0.2% lifetime cache read, cold savings negligible).
 - **Kept** session-guard defaults (`hardStopMode: "note"`, `autoCompact: false`, `scope: "slice"`, `compactionTransfer: "handoff"`): `autoCompact` risks lossy child compactions without child handoffs; `block`/`handoff` risks blocking slices mid-audit.
 - **Accepted** subagent session reuse as prompt-only (no default change): 35/35 new children first-step fresh 143,934 tokens/$0.0302 ≈1% of child cost; the reuse rule is already pinned (SR1).
-- **Not done** output-note persistence fix: the instance-scoped one-shot can re-queue after a reload above threshold; accepted as a low-risk caveat.
+- **Fixed** output-note persistence: `sessionOutputNoteWarned` and `pendingSessionOutputNote` are stored in the persisted session-output subset and OR-merged across reloads, so the one-shot session-output note fires once per session and a reload above 2M cannot re-queue it (commit `fix(cache): persist one-shot session output note flag`).

@@ -561,7 +561,7 @@ answers `{items: [...]}` is never reported as an authoritative empty list.
     "toolInputCharsByTool": { "shell": 4100, "read": 900, "grep": 200 },
     "toolOutputAdvisories": 1, "toolOutputAdvisoryByTool": { "read": 1 },
     "stubReads": 0, "stubReadByTool": {},
-    "sessionOutputStop": false, "sessionOutputBlocked": 0,
+    "sessionOutputStop": false, "sessionOutputBlocked": 0, "sessionOutputNoteWarned": false,
     "blockedTools": 0, "hardStopUnknown": 0,
     "compactionRequests": 0, "estimatePartial": false,
     "persisted": false, "instanceCount": 1, "partial": false,
@@ -675,10 +675,11 @@ encoded form exceeds 400 characters is bounded to a `~`-marked head plus a
 truncated key cannot alias an untruncated one and is not its own encoding. On a reload the
 stored `budgetStop`, `hardStopWarned`, `pendingHardStop`, `compactions`,
 `compactionAttempts`, `compactionRequests`, blocked/unknown counters,
-`sessionOutputStop`/`toolOutputChars`/`sessionOutputBlocked`/`toolOutputAdvisories`/
-`stubReads` and usage are
-merged with max/OR semantics (never added twice) before the first hook of that
-session. The per-tool breakdown and the one-shot note flags stay instance-scoped.
+`sessionOutputStop`/`sessionOutputNoteWarned`/`pendingSessionOutputNote`/
+`toolOutputChars`/`sessionOutputBlocked`/`toolOutputAdvisories`/`stubReads`
+and usage are merged with max/OR semantics (never added twice) before the first
+hook of that session. The per-tool breakdown and the other one-shot note flags
+(advisory, stub-read, cost) stay instance-scoped.
 `persisted` says a stored record was merged, `instanceCount` is the
 number of plugin instances that contributed (the last eight are kept), and
 `partial` means persistence was unavailable or a read/write failed — the
@@ -739,7 +740,8 @@ tool per session), `stubReads` / `stubReadByTool` count `read` calls that opened
 a path this guard capped (by the producing tool), `sessionOutputStop` is the
 sticky flag of a reached `sessionMode: "stop"` budget, and
 `sessionOutputBlocked` counts calls refused because of it (they also increment
-`blockedTools`). `compactions` counts confirmed
+`blockedTools`). `sessionOutputNoteWarned` says the one-shot session-output note
+already fired and is persisted with the session document. `compactions` counts confirmed
 `session.compaction.ended` events only; `compactionAttempts` counts every
 `session.compaction` hook call, so on a host with a dead or absent event stream
 attempts keep growing while `compactions` and `compactionLimitReached` stay put (a
@@ -1033,7 +1035,10 @@ is sticky, `sessionOutputBlocked` counts the refusals (they also increment
 `blockedTools`), and `limits.sessionOutputStopEnforced` says whether this host
 could register the hook; without it the mode degrades to the note. The default
 `note` mode leaves every tool call allowed and emits one advisory note once the
-session total is crossed; roots and children have separate session budgets.
+session total is crossed; roots and children have separate session budgets. The
+note is one-shot per session: `sessionOutputNoteWarned` and
+`pendingSessionOutputNote` are persisted, so the flag survives a plugin reload
+and a reload above the threshold cannot re-queue the note.
 
 `toolOutputGuard.advisoryChars` (default **50 000**, `0` off) covers the protected
 tools `read`, `execute` and `subagent`: an output above the threshold queues one
@@ -1055,11 +1060,15 @@ needs the tool input path in the after-hook payload: without it the guard does
 nothing (fail-open, `not_verified` — no path is invented). All of these notes and
 counters are fail-open: a metric or note error increments `errors` and leaves the
 tool result untouched. The per-tool breakdown, advisory one-shots, the 128-path
-window and the one-shot note flags are instance-scoped: a plugin reload starts
-them from zero. The cumulative `toolOutputChars` and the sticky
+window and the other instance-scoped note flags are instance-scoped: a plugin
+reload starts them from zero. The cumulative `toolOutputChars`, the sticky
 `sessionOutputStop` (plus `sessionOutputBlocked`, `toolOutputAdvisories`,
-`stubReads`) are persisted with the session document and survive a reload; a
-legacy `v1` document marks the counters `partial` because that subset is absent.
+`stubReads`) and the session-output note's one-shot flags
+(`sessionOutputNoteWarned`/`pendingSessionOutputNote`) are persisted with the
+session document and survive a reload: the note fires once per session, and a
+reload above the threshold cannot re-queue it (a note queued before the reload
+is delivered once on the next request). A legacy `v1` document marks the
+counters `partial` because that subset is absent.
 
 **Auto-compaction.** `sessionGuard.autoCompact` (default `false`, opt-in)
 requests one host compaction via `ctx.session.compact({ sessionID })` when the
@@ -1133,13 +1142,17 @@ other 2.x hosts were not checked.
 **Persisted counters.** `budgetStop`, `hardStopWarned`, `pendingHardStop`,
 `compactions`, `compactionAttempts`, `compactionRequests`, the auto-compaction
 flag, blocked/unknown counters, the session-output subset
-(`sessionOutputStop`, `toolOutputChars`, `sessionOutputBlocked`,
-`toolOutputAdvisories`, `stubReads`) and the usage aggregate (with the last 64
+(`sessionOutputStop`, `sessionOutputNoteWarned`, `pendingSessionOutputNote`,
+`toolOutputChars`, `sessionOutputBlocked`, `toolOutputAdvisories`, `stubReads`)
+and the usage aggregate (with the last 64
 message snapshots for reload deduplication) are stored per session (document
 `v2`; a `v1` document still loads but marks the output subset `partial`). A
 repeat setup or a
 later process merges the document with max/OR — a reload cannot reset
-`budgetStop` or `sessionOutputStop`, nor double count a repeated message. The
+`budgetStop` or `sessionOutputStop`, re-queue the one-shot session-output note,
+nor double count a repeated message. The session-output subset (including the
+note flags) merges unconditionally by max/OR, not gated by `budgetEpoch`; a
+handoff reset clears only the prompt-budget stop flags. The
 hard-stop flag triple is the exception: it is stored with `budgetEpoch`; a
 document with a **higher** epoch wins outright (a reset after a confirmed
 handoff compaction survives a reload), equal epochs merge with OR, and an older

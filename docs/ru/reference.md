@@ -562,7 +562,7 @@ reload не теряет записи. Чтение хранилища, не о�
     "toolInputCharsByTool": { "shell": 4100, "read": 900, "grep": 200 },
     "toolOutputAdvisories": 1, "toolOutputAdvisoryByTool": { "read": 1 },
     "stubReads": 0, "stubReadByTool": {},
-    "sessionOutputStop": false, "sessionOutputBlocked": 0,
+    "sessionOutputStop": false, "sessionOutputBlocked": 0, "sessionOutputNoteWarned": false,
     "blockedTools": 0, "hardStopUnknown": 0,
     "compactionRequests": 0, "estimatePartial": false,
     "persisted": false, "instanceCount": 1, "partial": false,
@@ -678,10 +678,11 @@ SHA-256; маркер вне safe-алфавита, поэтому такой у
 ни с одним неусечённым и не является собственным кодированием. При reload сохранённые
 `budgetStop`, `hardStopWarned`, `pendingHardStop`, `compactions`,
 `compactionAttempts`, `compactionRequests`, счётчики блокировок,
-`sessionOutputStop`/`toolOutputChars`/`sessionOutputBlocked`/`toolOutputAdvisories`/
-`stubReads` и usage
-сливаются по max/OR (никогда не складываются) до первого хука сессии.
-Per-tool разбивка и one-shot флаги заметок остаются в пределах инстанса.
+`sessionOutputStop`/`sessionOutputNoteWarned`/`pendingSessionOutputNote`/
+`toolOutputChars`/`sessionOutputBlocked`/`toolOutputAdvisories`/`stubReads`
+и usage сливаются по max/OR (никогда не складываются) до первого хука сессии.
+Per-tool разбивка и остальные one-shot флаги заметок (advisory, stub-read, cost)
+остаются в пределах инстанса.
 `persisted` говорит, что слита сохранённая запись; `instanceCount` — число
 инстансов, внёсших вклад (хранятся последние восемь); `partial` — персист
 недоступен или чтение/запись упали, и счётчики тогда только локальны для
@@ -741,7 +742,9 @@ per-tool счётчики включают вложенные вызовы Code 
 инструмент на сессию), `stubReads` / `stubReadByTool` — `read`, открывшие путь,
 урезанный этим guard-ом (по инструменту-источнику), `sessionOutputStop` —
 sticky-флаг достигнутого бюджета `sessionMode: "stop"`, `sessionOutputBlocked` —
-отказы по нему (они же входят в `blockedTools`).
+отказы по нему (они же входят в `blockedTools`). `sessionOutputNoteWarned`
+показывает, что one-shot заметка бюджета вывода сессии уже сработала, и
+персистится в документе сессии.
 `compactions` считает только подтверждённые `session.compaction.ended`;
 `compactionAttempts` — каждый вызов хука `session.compaction`, поэтому на хосте с
 умершим или отсутствующим потоком событий попытки растут, а `compactions` и
@@ -1034,7 +1037,9 @@ sticky, `sessionOutputBlocked` считает отказы (они же вход
 `limits.sessionOutputStopEnforced` говорит, зарегистрирован ли хук на этом хосте;
 без него режим деградирует до note. Дефолтный режим `note` не блокирует ни одного
 вызова и ставит одну advisory-заметку при пересечении порога сессии; у корня и
-детей бюджеты сессий раздельные.
+детей бюджеты сессий раздельные. Заметка one-shot на сессию:
+`sessionOutputNoteWarned` и `pendingSessionOutputNote` персистятся, поэтому флаг
+переживает reload плагина, и reload выше порога не ставит заметку повторно.
 
 `toolOutputGuard.advisoryChars` (по умолчанию **50 000**, `0` выключает)
 покрывает protected-инструменты `read`, `execute` и `subagent`: вывод выше
@@ -1057,11 +1062,15 @@ MCP включаются только конфигом. Это minor-измен�
 без него guard ничего не делает (fail-open, `not_verified` — путь не выдумывается).
 Все эти note и счётчики fail-open: ошибка метрики/заметки увеличивает `errors` и
 не трогает результат инструмента. Per-tool разбивка, one-shot advisory, окно
-128 путей и one-shot флаги заметок привязаны к инстансу плагина: reload начинает
-их с нуля. Накопительный `toolOutputChars` и sticky `sessionOutputStop` (плюс
-`sessionOutputBlocked`, `toolOutputAdvisories`, `stubReads`) персистятся вместе с
-документом сессии и переживают reload; legacy-документ `v1` помечает счётчики
-`partial`, потому что этого подмножества в нём нет.
+128 путей и остальные instance-scoped флаги заметок привязаны к инстансу
+плагина: reload начинает их с нуля. Накопительный `toolOutputChars`, sticky
+`sessionOutputStop` (плюс `sessionOutputBlocked`, `toolOutputAdvisories`,
+`stubReads`) и one-shot флаги заметки бюджета вывода сессии
+(`sessionOutputNoteWarned`/`pendingSessionOutputNote`) персистятся вместе с
+документом сессии и переживают reload: заметка срабатывает один раз на сессию,
+и reload выше порога не ставит её повторно (заметка, поставленная в очередь до
+reload, доставляется один раз на следующем запросе). Legacy-документ `v1`
+помечает счётчики `partial`, потому что этого подмножества в нём нет.
 
 **Авто-компакция.** `sessionGuard.autoCompact` (по умолчанию `false`, opt-in)
 просит у хоста одну компакцию через `ctx.session.compact({ sessionID })` при
@@ -1134,13 +1143,16 @@ handoff и уйти в native.
 **Персист счётчиков.** `budgetStop`, `hardStopWarned`, `pendingHardStop`,
 `compactions`, `compactionAttempts`, `compactionRequests`, флаг авто-компакции,
 счётчики блокировок, session-output подмножество (`sessionOutputStop`,
-`toolOutputChars`, `sessionOutputBlocked`, `toolOutputAdvisories`, `stubReads`) и
+`sessionOutputNoteWarned`, `pendingSessionOutputNote`, `toolOutputChars`,
+`sessionOutputBlocked`, `toolOutputAdvisories`, `stubReads`) и
 агрегат usage (с последними 64 снимками сообщений для
 дедупликации при reload) хранятся на сессию (документ `v2`; документ `v1` всё
 ещё загружается, но помечает output-подмножество `partial`). Повторный setup или следующий
 процесс сливает документ по max/OR — reload не сбрасывает `budgetStop` или
-`sessionOutputStop` и не
-удваивает повторное сообщение. Исключение — тройка hard-stop флагов: вместе с
+`sessionOutputStop`, не ставит повторно one-shot заметку бюджета вывода сессии и
+не удваивает повторное сообщение. Session-output подмножество (включая флаги
+заметок) сливается безусловно по max/OR, без гейта по `budgetEpoch`; handoff-сброс
+снимает только prompt-budget stop-флаги. Исключение — тройка hard-stop флагов: вместе с
 ней хранится `budgetEpoch`; документ с **большим** epoch выигрывает (сброс
 после подтверждённой handoff-компакции переживает reload), равные epoch
 сливаются через OR, документ со старым epoch не воскрешает снятый флаг.
