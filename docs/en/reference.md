@@ -116,7 +116,9 @@ runtime without reinstalling the plugin or restarting the server:
   Desktop GUI part (`./gui-experimental` → `gui/plugin.toml`, capability
   `server-rpc`) adds a `Uni · <mode>` composer pill, a "Plugin mode" row in
   Settings › Plugins and a read-only Team tasks panel; it reads the RPC per
-  workspace directory and follows both events. GUI `Server.RpcAsync` calls are
+  workspace directory and follows both events. The pill menu shows each mode's
+  full description on a second line (wide two-line rows via `renderMenu`, with
+  the host `rows` fallback). GUI `Server.RpcAsync` calls are
   bounded (10 s locally and a 10 s request `timeout`, in seconds), so a hung
   mode/Team RPC resets `loading`/`busy`, shows the unavailable error and keeps
   later reloads and clicks working.

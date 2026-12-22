@@ -183,6 +183,13 @@ module.exports = plugin.defineWindow((ctx) => {
       return undefined
     }
   })()
+  const Popover = (() => {
+    try {
+      return ctx.GetService("Popover")
+    } catch {
+      return undefined
+    }
+  })()
   const changed = ctx.CreateSignal()
   /** Per-panel/session/list expanded state; in-memory only, never persisted. */
   const expandedLists = new Set()
@@ -205,6 +212,17 @@ module.exports = plugin.defineWindow((ctx) => {
       }
     } catch {
       // Navigation is best-effort: a host without Tabs keeps the panel readable.
+    }
+  }
+
+  /** Dismiss the composer pill popover through the host service; fail-open. */
+  function closePopover() {
+    try {
+      if (typeof Popover?.Close === "function") {
+        Popover.Close()
+      }
+    } catch {
+      // Dismissal is best-effort: a host without Popover closes the menu itself.
     }
   }
 
@@ -586,6 +604,39 @@ module.exports = plugin.defineWindow((ctx) => {
     })
   }
 
+  /**
+   * Mode menu entries shared by the pill's `rows` fallback and `renderMenu`
+   * content so both views never diverge.
+   * @param {string} directory
+   * @param {{ mode: string; source: string; configuredMode: string }} state
+   */
+  function menuEntries(directory, state) {
+    const entries = MODES.map((mode) => ({
+      id: mode,
+      label: t(`mode.${mode}`),
+      detail: t(`mode.${mode}.detail`),
+      selected: mode === state.mode,
+      run: () => {
+        const entry = entryFor(directory)
+        if (entry.state && entry.state.mode !== mode) {
+          applyMode(directory, "setMode", { mode })
+        }
+      },
+    }))
+    if (state.source === "stored") {
+      entries.push({
+        id: "reset",
+        label: t("menu.reset", { mode: state.configuredMode }),
+        detail: t("menu.resetDetail"),
+        selected: false,
+        run: () => {
+          applyMode(directory, "resetMode", {})
+        },
+      })
+    }
+    return entries
+  }
+
   ctx.AddComposerPill({
     id: "uni",
     order: 10,
@@ -602,27 +653,13 @@ module.exports = plugin.defineWindow((ctx) => {
         return null
       }
       const state = entry.state
-      const rows = MODES.map((mode) => ({
-        id: mode,
-        label: t(`mode.${mode}`),
-        detail: t(`mode.${mode}.detail`),
-        ...(mode === state.mode ? { icon: "circle-check", tone: "success" } : {}),
-        run: () => {
-          if (entry.state && entry.state.mode !== mode) {
-            applyMode(directory, "setMode", { mode })
-          }
-        },
+      const rows = menuEntries(directory, state).map((item) => ({
+        id: item.id,
+        label: item.label,
+        detail: item.detail,
+        ...(item.selected ? { icon: "circle-check", tone: "success" } : {}),
+        run: item.run,
       }))
-      if (state.source === "stored") {
-        rows.push({
-          id: "reset",
-          label: t("menu.reset", { mode: state.configuredMode }),
-          detail: t("menu.resetDetail"),
-          run: () => {
-            applyMode(directory, "resetMode", {})
-          },
-        })
-      }
       return {
         label: t("pill.label", { mode: state.mode }),
         icon: "outline-steer",
@@ -633,6 +670,66 @@ module.exports = plugin.defineWindow((ctx) => {
         }),
         rows,
       }
+    },
+    renderMenu: (view, props) => {
+      const directory = activeDirectory(props?.directory)
+      if (!directory) {
+        return null
+      }
+      const entry = entryFor(directory)
+      if (!entry.loaded && !entry.loading && !entry.state) {
+        loadMode(directory)
+      }
+      if (!entry.state) {
+        return null
+      }
+      const state = entry.state
+      return view.Memo(
+        `uni-menu-${directory}`,
+        `${changed.Version()}:${state.mode}:${state.source}:${state.configuredMode}`,
+        () => {
+          const rows = []
+          for (const item of menuEntries(directory, state)) {
+            if (item.id === "reset") {
+              rows.push(ui.divider({ w: "full" }))
+            }
+            rows.push(
+              ui.row(
+                {
+                  key: item.id,
+                  w: "full",
+                  gap: 8,
+                  align: "center",
+                  pad: 6,
+                  role: "button",
+                  label: item.label,
+                  help: item.detail,
+                  onPress: view.Handler(() => {
+                    closePopover()
+                    item.run()
+                  }),
+                },
+                [
+                  ui.text(item.selected ? "✓" : " ", {
+                    w: 16,
+                    size: 12,
+                    color: "success",
+                    maxLines: 1,
+                  }),
+                  ui.col({ grow: 1, shrink: true, gap: 2 }, [
+                    ui.text(item.label, {
+                      size: 12,
+                      ...(item.selected ? { weight: "semibold" } : {}),
+                    }),
+                    ui.text(item.detail, { size: 11, color: "text-weak" }),
+                  ]),
+                ],
+              ),
+            )
+          }
+          return ui.col({ key: "uni-menu", w: "full", gap: 4, pt: 4, px: 8, pb: 8 }, rows)
+        },
+      )
     },
   })
 

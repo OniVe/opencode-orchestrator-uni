@@ -1505,6 +1505,7 @@ function guiMock(options: {
   const calls: { id: string; method: string; input: unknown; options: unknown }[] = []
   const toasts: unknown[] = []
   const tabsCalls: { sessionId?: unknown }[] = []
+  const popoverCloses: boolean[] = []
   const events: { prefix: string; callback: (event: unknown) => void }[] = []
   const routedCallbacks: ((session: { id: string; directory: string } | undefined) => void)[] = []
   const connectedCallbacks: ((connected: boolean) => void)[] = []
@@ -1521,9 +1522,14 @@ function guiMock(options: {
     deferred[method].push(gate)
     return gate
   }
+  const view = {
+    Memo: (_key: string, _version: string, build: () => GuiNode) => build(),
+    Handler: (callback: (event: unknown) => void) => callback,
+  }
   let pill:
     | {
         show: (props: { sessionId: string; directory: string }) => Record<string, unknown> | null
+        renderMenu?: (menuView: typeof view, props: { sessionId: string; directory: string }) => GuiNode | null
       }
     | undefined
   let setting:
@@ -1689,6 +1695,11 @@ function guiMock(options: {
         tabsCalls.push(input)
       },
     },
+    Popover: {
+      Close: () => {
+        popoverCloses.push(true)
+      },
+    },
   }
   const ctx = {
     GetService: (name: string) => {
@@ -1731,6 +1742,7 @@ function guiMock(options: {
     calls,
     toasts,
     tabsCalls,
+    popoverCloses,
     events,
     routedCallbacks,
     state,
@@ -1776,10 +1788,7 @@ function guiMock(options: {
     setModeEnvelope: (value: "direct" | "deep") => {
       modeEnvelope = value
     },
-    view: {
-      Memo: (_key: string, _version: string, build: () => GuiNode) => build(),
-      Handler: (callback: (event: unknown) => void) => callback,
-    },
+    view,
   }
 }
 
@@ -1963,6 +1972,85 @@ describe("Desktop GUI part", () => {
       })
     expect(mock.pill?.show({ sessionId: "ses_gui", directory })?.label).toBe("Uni · full")
     expect(mock.calls).toHaveLength(before)
+  })
+
+  test("composer pill renderMenu shows full two-line mode descriptions, markers and closes on click", async () => {
+    const directory = path.join(ROOT, "work", "gui-menu")
+    const mock = guiMock({ dictionary, directory })
+    loadGuiPlugin()(mock.ctx)
+    await mock.flush()
+
+    const menu = mock.pill?.renderMenu?.(mock.view, { sessionId: "ses_gui", directory })
+    expect(menu).toBeDefined()
+    if (menu === undefined || menu === null) throw new Error("missing renderMenu output")
+    expect(menu).toMatchObject({ kind: "col", props: { key: "uni-menu", w: "full", gap: 4, pt: 4, px: 8, pb: 8 } })
+
+    const texts = collectNodes(menu, "text")
+    for (const mode of ["light", "team", "full"] as const) {
+      const labelNode = texts.find((node) => node.text === dictionary[`mode.${mode}`])
+      const detailNode = texts.find((node) => node.text === dictionary[`mode.${mode}.detail`])
+      expect(labelNode).toBeDefined()
+      expect(detailNode).toBeDefined()
+      expect(labelNode?.props?.maxLines).toBeUndefined()
+      expect(detailNode?.props?.maxLines).toBeUndefined()
+      expect(detailNode?.props).toMatchObject({ size: 11, color: "text-weak" })
+      // Label and detail are separate text nodes, never one truncated string.
+      expect(
+        texts.some((node) => node.text === `${dictionary[`mode.${mode}`]} ${dictionary[`mode.${mode}.detail`]}`),
+      ).toBe(false)
+    }
+
+    const rows = collectNodes(menu, "row")
+    expect(rows.map((node) => node.props?.key)).toEqual(["light", "team", "full"])
+    const rowFor = (key: string) => rows.find((node) => node.props?.key === key)
+    const markerFor = (key: string) => rowFor(key)?.children?.[0]
+    const labelFor = (key: string) => rowFor(key)?.children?.[1]?.children?.[0]
+    const detailFor = (key: string) => rowFor(key)?.children?.[1]?.children?.[1]
+    expect(markerFor("light")?.text).toBe("✓")
+    expect(markerFor("team")?.text).toBe(" ")
+    expect(markerFor("full")?.text).toBe(" ")
+    expect(labelFor("light")?.props).toMatchObject({ size: 12, weight: "semibold" })
+    expect(labelFor("team")?.props?.weight).toBeUndefined()
+    expect(detailFor("team")?.props?.maxLines).toBeUndefined()
+
+    const beforeCloses = mock.popoverCloses.length
+    const teamPress = rowFor("team")?.props?.onPress
+    expect(typeof teamPress).toBe("function")
+    if (typeof teamPress === "function") teamPress()
+    await mock.flush()
+    expect(mock.calls.at(-1)).toMatchObject({
+      id: "orchestrator.uni",
+      method: "setMode",
+      input: { mode: "team" },
+      options: { directory },
+    })
+    expect(mock.popoverCloses.length).toBe(beforeCloses + 1)
+
+    // Stored state adds a divider and a reset row; clicking it resets and closes.
+    const storedMenu = mock.pill?.renderMenu?.(mock.view, { sessionId: "ses_gui", directory })
+    expect(storedMenu).toBeDefined()
+    if (storedMenu === undefined || storedMenu === null) throw new Error("missing stored renderMenu output")
+    const storedRows = collectNodes(storedMenu, "row")
+    expect(storedRows.map((node) => node.props?.key)).toEqual(["light", "team", "full", "reset"])
+    const storedChildren = storedMenu.children ?? []
+    const resetIndex = storedChildren.findIndex((node) => node.kind === "row" && node.props?.key === "reset")
+    expect(resetIndex).toBeGreaterThan(0)
+    expect(storedChildren[resetIndex - 1]).toMatchObject({ kind: "divider", props: { w: "full" } })
+    const resetRow = storedRows.find((node) => node.props?.key === "reset")
+    expect(collectNodes(resetRow as GuiNode, "text").map((node) => node.text)).toEqual([
+      " ",
+      (dictionary["menu.reset"] ?? "").replace("{{mode}}", "light"),
+      dictionary["menu.resetDetail"],
+    ])
+
+    const beforeResetCloses = mock.popoverCloses.length
+    const resetPress = resetRow?.props?.onPress
+    expect(typeof resetPress).toBe("function")
+    if (typeof resetPress === "function") resetPress()
+    await mock.flush()
+    expect(mock.calls.at(-1)).toMatchObject({ method: "resetMode", input: {}, options: { directory } })
+    expect(mock.popoverCloses.length).toBe(beforeResetCloses + 1)
+    expect(mock.pill?.show({ sessionId: "ses_gui", directory })?.label).toBe("Uni · light")
   })
 
   test("Settings row renders a segmented mode control, switches, resets and shows RPC failures as a toast", async () => {
