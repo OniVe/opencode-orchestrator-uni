@@ -727,8 +727,9 @@ module.exports = plugin.defineWindow((ctx) => {
                   ui.text(item.selected ? "✓" : " ", {
                     w: 16,
                     size: 12,
-                    color: "success",
                     maxLines: 1,
+                    color: item.selected ? "status-success" : "text-weaker",
+                    ...(item.selected ? { weight: "semibold" } : {}),
                   }),
                   ui.col({ grow: 1, shrink: true, gap: 2 }, [
                     ui.text(item.label, {

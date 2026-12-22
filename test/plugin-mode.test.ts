@@ -2034,6 +2034,15 @@ describe("Desktop GUI part", () => {
     expect(markerFor("light")?.text).toBe("✓")
     expect(markerFor("team")?.text).toBe(" ")
     expect(markerFor("full")?.text).toBe(" ")
+    expect(markerFor("light")?.props).toMatchObject({
+      w: 16,
+      size: 12,
+      maxLines: 1,
+      color: "status-success",
+      weight: "semibold",
+    })
+    expect(markerFor("team")?.props).toMatchObject({ color: "text-weaker" })
+    expect(markerFor("team")?.props?.weight).toBeUndefined()
     expect(labelFor("light")?.props).toMatchObject({ size: 12, weight: "semibold" })
     expect(labelFor("team")?.props?.weight).toBeUndefined()
     expect(detailFor("team")?.props?.maxLines).toBeUndefined()
@@ -2057,6 +2066,13 @@ describe("Desktop GUI part", () => {
     if (storedMenu === undefined || storedMenu === null) throw new Error("missing stored renderMenu output")
     const storedRows = collectNodes(storedMenu, "row")
     expect(storedRows.map((node) => node.props?.key)).toEqual(["light", "team", "full", "reset"])
+    const storedRowFor = (key: string) => storedRows.find((node) => node.props?.key === key)
+    const storedTeamMarker = storedRowFor("team")?.children?.[0]
+    expect(storedTeamMarker?.text).toBe("✓")
+    expect(storedTeamMarker?.props).toMatchObject({ color: "status-success", weight: "semibold" })
+    expect(storedRowFor("light")?.children?.[0]?.text).toBe(" ")
+    expect(storedRowFor("light")?.children?.[0]?.props).toMatchObject({ color: "text-weaker" })
+    expect(storedRowFor("light")?.children?.[0]?.props?.weight).toBeUndefined()
     const storedChildren = storedMenu.children ?? []
     const resetIndex = storedChildren.findIndex((node) => node.kind === "row" && node.props?.key === "reset")
     expect(resetIndex).toBeGreaterThan(0)
