@@ -55,7 +55,7 @@ guard и гейт доказательств при завершении зад�
 | Kit-агенты (`agents/<locale>/*.md`)                       | да                                          | да                                  | да                |
 | Reference `audit-kit`                                     | да                                          | да                                  | да                |
 | Read-only инструменты `orch_uni`                          | да                                          | да                                  | да                |
-| Командные инструменты (десять, пространство `orch_uni`)   | нет                                         | да (командный режим off на корне)   | да (командный режим off на корне) |
+| Командные инструменты (десять, пространство `orch_uni`)   | нет                                         | да (командный режим включён для новых корней) | да (командный режим включён для новых корней) |
 | `/agents-md`, `/spec`, `/handoff`, `/uni`                 | да                                          | да                                  | да                |
 | Гигиена сессии (`sessionGuard`, handoff-компакция, `toolOutputGuard`, `costGuard`, `auditBudget`, `sessionJournal`) | да | да             | да                |
 | Переопределения `model` / `agents` / `costPolicy`         | да                                          | да                                  | да                |
@@ -88,9 +88,10 @@ guard и гейт доказательств при завершении зад�
 `protocol: null`; `limits.costPolicy` присутствует в каждом режиме, потому что
 kit-агенты активны везде.
 
-Командный режим (`"team"` или `"full"`) всё равно выключен для конкретной
-корневой сессии, пока её лид не вызовет
-`tools.orch_uni.team_mode({ enabled: true })`; до этого остальные командные
+В режимах `"team"` и `"full"` командный режим включён по умолчанию для новых
+корней без сохранённого выбора; лид может выключить или включить его на корне
+через `tools.orch_uni.team_mode({ enabled })` (`options.team.defaultEnabled:
+false` возвращает opt-in на корне), пока режим выключен, остальные командные
 инструменты отвечают `TEAM_DISABLED`.
 
 `options.mode` — настроенный режим по умолчанию. Активный режим можно
@@ -110,11 +111,15 @@ kit-агенты активны везде.
   изменения публикует `rpc.orchestrator.uni.changed`, а после успешных вызовов
   мутирующих командных инструментов (создание/обновление задачи, send_message,
   wait_agent и запись `team_mode`; read-only инструменты и неудачные вызовы
-  ничего не публикуют) — `rpc.orchestrator.uni.teamChanged`. GUI-часть
+  ничего не публикуют), а также при изменении активности или порядка
+  участников команды (старт, повторный запуск или остановка субагента) —
+  `rpc.orchestrator.uni.teamChanged`. GUI-часть
   Desktop (`./gui-experimental` → `gui/plugin.toml`, capability `server-rpc`)
   добавляет пилюлю `Uni · <mode>` над composer'ом, строку «Режим плагина» в
   Settings › Plugins и read-only панель «Задачи команды»; она читает RPC для
-  каталога рабочей области и следит за обоими событиями. Вызовы
+  каталога рабочей области и следит за обоими событиями. Меню пилюли показывает
+  полное описание режима второй строкой (двухстрочные строки через `renderMenu`,
+  с запасным вариантом `rows`). Вызовы
   `Server.RpcAsync` в GUI ограничены (10 с локально и 10 с в `timeout` запроса —
   в секундах), поэтому зависший mode/Team RPC сбрасывает `loading`/`busy`,
   показывает ошибку недоступности и не ломает последующие перезагрузки и
@@ -130,7 +135,25 @@ kit-агенты активны везде.
   и инструменты); reference, kit-агенты, журнал событий и session index при
   этом живут. Текущий ход доигрывает со старыми регистрациями, следующий
   запрос использует новый режим. Командный режим на корне
-  (`tools.orch_uni.team_mode`) остаётся отдельным переключателем.
+  (`tools.orch_uni.team_mode`) остаётся отдельным выбором, включённым по
+  умолчанию для новых корней.
+- Prompt-cache поверхность: между запросами в одном режиме поверхность
+  prompt-кэша инвариантна — определения инструментов, порядок регистрации,
+  описания и входные схемы, промпты, permissions, description и настроенные
+  модели kit-агентов, а также reference `audit-kit` регистрируются один раз и
+  не мутируют запросом. `/uni` или RPC `setMode` в том же режиме не
+  пересобирает слой режима; реальное переключение заменяет только слой режима
+  (Team-сервис, guard'ы, инструменты), а kit-агенты, reference и модели
+  остаются живыми и прежними. Динамические runtime-заметки добавляются как
+  одно объединённое помеченное метаданными
+  (`{ "orchestrator.uni": "context-note" }`) транзиентное хвостовое
+  `role:"system"`-сообщение, не часть кэшируемого префикса; при добавлении
+  заметки последнее персистентное сообщение перед заметками клонируется с
+  эфемерным `CacheHint` на последней text-части (или последней content-части),
+  чтобы inline-hint провайдеры заякоривали один из четырёх auto-cache
+  breakpoint'ов хоста (`tools` + первый/последний `system` + хвост) на
+  персистентном префиксе диалога, а не на транзиентной заметке (сообщение с уже
+  существующим cache hint не меняется).
 
 ## Защита записи
 
@@ -539,7 +562,7 @@ reload не теряет записи. Чтение хранилища, не о�
     "toolInputCharsByTool": { "shell": 4100, "read": 900, "grep": 200 },
     "toolOutputAdvisories": 1, "toolOutputAdvisoryByTool": { "read": 1 },
     "stubReads": 0, "stubReadByTool": {},
-    "sessionOutputStop": false, "sessionOutputBlocked": 0,
+    "sessionOutputStop": false, "sessionOutputBlocked": 0, "sessionOutputNoteWarned": false,
     "blockedTools": 0, "hardStopUnknown": 0,
     "compactionRequests": 0, "estimatePartial": false,
     "persisted": false, "instanceCount": 1, "partial": false,
@@ -551,7 +574,7 @@ reload не теряет записи. Чтение хранилища, не о�
       "source": "steps", "available": true, "partial": false, "costUsd": 0.1234,
       "tokens": { "input": 250000, "output": 20000, "reasoning": 10000,
                   "cacheRead": 1000000, "cacheWrite": 15000, "total": 1295000 },
-      "cacheHitRate": 0.8, "effectiveUsdPerM": 0.0953,
+      "cacheHitRate": 0.8, "cacheHitRateWarm": 0.9, "effectiveUsdPerM": 0.0953,
       "coldMisses": { "count": 2, "inputTokens": 180000, "costUsd": 0.027 }
     }
   },
@@ -559,7 +582,7 @@ reload не теряет записи. Чтение хранилища, не о�
               "compactionTransfer": "handoff",
               "hardStopMode": "note", "hardStopEnforced": false, "scope": "slice",
               "maxToolOutputChars": 20000,
-              "maxCharsPerSession": 0, "sessionMode": "note", "advisoryChars": 50000,
+              "maxCharsPerSession": 2000000, "sessionMode": "note", "advisoryChars": 50000,
               "sessionOutputStopEnforced": false,
               "costGuard": { "enabled": true, "coldMissInputTokens": 130000,
                              "coldMissCacheTokens": 20000, "coldMissPromptTokens": 150000,
@@ -586,7 +609,7 @@ reload не теряет записи. Чтение хранилища, не о�
   "guard": { "available": true, "hooksRegistered": true, "sessionEnabled": true,
              "toolOutputEnabled": true,
              "toolOutputTools": ["shell", "bash", "webfetch", "grep", "websearch"],
-             "toolOutputMaxCharsPerSession": 0,
+             "toolOutputMaxCharsPerSession": 2000000,
              "toolOutputSessionMode": "note",
              "toolOutputAdvisoryChars": 50000,
              "sessionOutputStopEnforced": false,
@@ -655,10 +678,11 @@ SHA-256; маркер вне safe-алфавита, поэтому такой у
 ни с одним неусечённым и не является собственным кодированием. При reload сохранённые
 `budgetStop`, `hardStopWarned`, `pendingHardStop`, `compactions`,
 `compactionAttempts`, `compactionRequests`, счётчики блокировок,
-`sessionOutputStop`/`toolOutputChars`/`sessionOutputBlocked`/`toolOutputAdvisories`/
-`stubReads` и usage
-сливаются по max/OR (никогда не складываются) до первого хука сессии.
-Per-tool разбивка и one-shot флаги заметок остаются в пределах инстанса.
+`sessionOutputStop`/`sessionOutputNoteWarned`/`pendingSessionOutputNote`/
+`toolOutputChars`/`sessionOutputBlocked`/`toolOutputAdvisories`/`stubReads`
+и usage сливаются по max/OR (никогда не складываются) до первого хука сессии.
+Per-tool разбивка и остальные one-shot флаги заметок (advisory, stub-read, cost)
+остаются в пределах инстанса.
 `persisted` говорит, что слита сохранённая запись; `instanceCount` — число
 инстансов, внёсших вклад (хранятся последние восемь); `partial` — персист
 недоступен или чтение/запись упали, и счётчики тогда только локальны для
@@ -718,7 +742,9 @@ per-tool счётчики включают вложенные вызовы Code 
 инструмент на сессию), `stubReads` / `stubReadByTool` — `read`, открывшие путь,
 урезанный этим guard-ом (по инструменту-источнику), `sessionOutputStop` —
 sticky-флаг достигнутого бюджета `sessionMode: "stop"`, `sessionOutputBlocked` —
-отказы по нему (они же входят в `blockedTools`).
+отказы по нему (они же входят в `blockedTools`). `sessionOutputNoteWarned`
+показывает, что one-shot заметка бюджета вывода сессии уже сработала, и
+персистится в документе сессии.
 `compactions` считает только подтверждённые `session.compaction.ended`;
 `compactionAttempts` — каждый вызов хука `session.compaction`, поэтому на хосте с
 умершим или отсутствующим потоком событий попытки растут, а `compactions` и
@@ -804,9 +830,17 @@ terminal (нет `session.get`, пустой ответ или таймаут), 
 Per-message снимки кумулятивны: guard хранит component-wise max по ключу
 сообщения и добавляет только прирост. Повторная доставка не двоит счёт,
 запоздавший меньший снимок не вычитает, а смешение V1 и V2 по одному id не
-двоит. `cacheHitRate` — доля cache read в prompt-токенах; `effectiveUsdPerM` —
-стоимость на 1M суммарных токенов. Rates всегда finite или `0`, суммы saturating
-до `Number.MAX_SAFE_INTEGER`.
+двоит. `cacheHitRate` — доля cache read в prompt-токенах, включая cold-miss
+шаги; `cacheHitRateWarm` — та же доля только по шагам, не отнесённым к cold
+misses (`0`, если тёплых prompt-токенов нет). `cacheHitRateWarm` считается по
+per-message снимкам шагов и откатывается к lifetime `cacheHitRate`, когда эта
+разбивка недоступна — кумулятивный `source: "session"` snapshot, пустое окно
+сообщений, окно с вытесненными сообщениями или усечённое persisted-окно
+сообщений (перезагрузка хранит только новейшие 64 снимка и помечает окно
+усечённым) — потому что cold-разбиение неизвестно. Legacy-документы без флага
+усечения читаются как неусечённые (точно для ≤64 сообщений; >64 не
+обнаружить). `effectiveUsdPerM` — стоимость на 1M суммарных токенов. Rates
+всегда finite или `0`, суммы saturating до `Number.MAX_SAFE_INTEGER`.
 
 `coldMisses` — диагностика холодных промахов: `count`, `inputTokens`, `costUsd`.
 `fresh = input + cache.write`, `prompt = input + cache.read + cache.write`.
@@ -838,9 +872,21 @@ Runtime-часть — четыре хука (`session.context`, `session.compac
 - `session.context` — оценивает промпт (`system + messages + input.tools`, если
   запись tools имеет объявленную объектную форму; неизвестная форма не входит в
   оценку и помечает `estimatePartial`) и при переходе на новый уровень бюджета
-  добавляет одно короткое напоминание. Напоминание инжектится **один раз при
-  переходе уровня**, а не в каждом запросе; внутри уровня текст стабилен, поэтому
-  префикс-кэш не рвётся. При достижении `hardPromptTokens` (по умолчанию 200k)
+  добавляет одно короткое напоминание. Динамические заметки добавляются как
+  **одно объединённое помеченное метаданными
+  (`{ "orchestrator.uni": "context-note" }`) транзиентное хвостовое
+  `role:"system"`-сообщение в `messages`** (одна text-часть на заметку; хуки в
+  одном запросе дописывают части в него), `system`, tools и история не
+  меняются — prefix cache остаётся целым. При добавлении последнее персистентное
+  сообщение перед заметками клонируется с эфемерным `CacheHint` на последней
+  text-части (или последней content-части, если text-части нет), чтобы
+  inline-hint провайдеры заякоривали один из четырёх auto-cache breakpoint'ов
+  хоста (`tools` + первый/последний `system` + хвост) на персистентном
+  префиксе диалога, а не на транзиентной заметке; сообщение с уже существующим
+  cache hint не меняется. Только legacy-хост без массива `messages`
+  откатывается к части в `system` (без metadata и cache hint). Напоминание
+  инжектится **один раз при переходе уровня**, а не в
+  каждом запросе; внутри уровня текст стабилен. При достижении `hardPromptTokens` (по умолчанию 200k)
   ставится `budgetStop=true` и один раз добавляется жёсткое напоминание:
   остановить сбор, записать handoff/state; при `compactionTransfer: "handoff"`
   следующая компакция перенесёт его в эту же сессию, иначе — lossy/новая
@@ -905,7 +951,8 @@ Runtime-часть — четыре хука (`session.context`, `session.compac
 **Жёсткий бюджет среза.** `sessionGuard.hardPromptTokens` (по умолчанию
 **200k**; `0` выключает) при
 `estimateTokens(system + messages + tools) >= порога` выставляет
-`counters.budgetStop=true` и один раз ставит system-note к следующему запросу.
+`counters.budgetStop=true` и один раз ставит транзиентную хвостовую
+system-заметку к следующему запросу.
 `sessionGuard.scope` (по умолчанию `"slice"`) решает, что измеряет порог:
 `"slice"` суммирует `promptTokensLast` по root-сессии и всем потомкам,
 известным session index (питается событиями `session.created`, не более 64
@@ -963,8 +1010,9 @@ Runtime-часть — четыре хука (`session.context`, `session.compac
 
 Note one-shot на каждый stop: без reset не повторяется; после подтверждённой
 handoff-компакции (prompt-budget reset) новый рост контекста снова ставит note.
-Если push в `system` не удался, pending сохраняется и повторяется на следующем
-контексте, а `budgetStop` уже `true`. «До закрытия среза» для `block`/`handoff`
+Если push хвостового сообщения не удался (замороженный/чужой массив
+`messages`), pending сохраняется и повторяется на следующем контексте, а
+`budgetStop` уже `true`. «До закрытия среза» для `block`/`handoff`
 означает prompt-budget stop до подтверждённого handoff reset; cold-miss stop
 этим reset не снимается. `blockedTools`
 считает отклонённые вызовы. При `sessionGuard.enabled: false` жёсткий note и
@@ -979,19 +1027,22 @@ blocked»), и режим не делает вид, что блокирует. �
 для собственных ошибок.
 
 **Бюджет вывода сессии, advisory и read-back.**
-`toolOutputGuard.maxCharsPerSession` (по умолчанию **0**, выключен;
-рекомендуется 2–4 млн) считает каждый завершённый вывод инструмента — урезанный,
-protected или нет — и при достижении
-`toolOutputChars >= maxCharsPerSession` ставит один system-note к следующему
-запросу. `toolOutputGuard.sessionMode` (по умолчанию `"note"`) задаёт поведение:
+`toolOutputGuard.maxCharsPerSession` (по умолчанию **2 000 000**; `0` выключает)
+считает каждый завершённый вывод инструмента — урезанный, protected или нет —
+целиком до капов и при достижении
+`toolOutputChars >= maxCharsPerSession` ставит одну транзиентную хвостовую
+system-заметку к следующему запросу. `toolOutputGuard.sessionMode` (по умолчанию `"note"`) задаёт поведение:
 `note` только напоминает; `stop` дополнительно включает ту же политику
 `tool.execute.before`, что и жёсткий стоп, поэтому `shell`, `read`, `execute`,
 `subagent`, MCP/browse и не-артефактные записи отклоняются, а `orch_uni.*`,
 `question` и artifact-записи остаются доступны для handoff. `sessionOutputStop`
 sticky, `sessionOutputBlocked` считает отказы (они же входят в `blockedTools`), а
 `limits.sessionOutputStopEnforced` говорит, зарегистрирован ли хук на этом хосте;
-без него режим деградирует до note. Бюджет opt-in: дефолтный конфиг не блокирует
-ни одного вызова.
+без него режим деградирует до note. Дефолтный режим `note` не блокирует ни одного
+вызова и ставит одну advisory-заметку при пересечении порога сессии; у корня и
+детей бюджеты сессий раздельные. Заметка one-shot на сессию:
+`sessionOutputNoteWarned` и `pendingSessionOutputNote` персистятся, поэтому флаг
+переживает reload плагина, и reload выше порога не ставит заметку повторно.
 
 `toolOutputGuard.advisoryChars` (по умолчанию **50 000**, `0` выключает)
 покрывает protected-инструменты `read`, `execute` и `subagent`: вывод выше
@@ -1004,20 +1055,29 @@ limit/offset или более узкую цель») и увеличивает 
 protected/kit-инструмент (`read*`, `orch_uni.*`), отбрасывается с warning.
 Дефолты остаются `shell`, `bash`, `webfetch`, `grep`, `websearch`; `browse_*` и
 MCP включаются только конфигом. Это minor-изменение v0.10.0: `grep`/`websearch`
-теперь получают тот же кап 20k, что `shell`/`bash`/`webfetch`, а бюджет сессии
-остаётся выключенным (`maxCharsPerSession: 0`), `sessionMode` — `"note"`, advisory
-— только note (по умолчанию 50k), если не настроено иное. Путь урезанного вывода запоминается (не больше
+теперь получают тот же кап 20k, что `shell`/`bash`/`webfetch`, `sessionMode` —
+`"note"`, advisory — только note (по умолчанию 50k), если не настроено иное;
+бюджет сессии по умолчанию 2 000 000 символов (одна advisory-заметка, `0`
+выключает). Путь урезанного вывода запоминается (не больше
 128 последних на сессию); если последующий `read` открывает этот путь,
 `stubReads` / `stubReadByTool` растут, и один note сообщает, что полный вывод
 прочитан обратно. Для детекции нужен путь во входе инструмента в after-payload:
 без него guard ничего не делает (fail-open, `not_verified` — путь не выдумывается).
 Все эти note и счётчики fail-open: ошибка метрики/заметки увеличивает `errors` и
 не трогает результат инструмента. Per-tool разбивка, one-shot advisory, окно
-128 путей и one-shot флаги заметок привязаны к инстансу плагина: reload начинает
-их с нуля. Накопительный `toolOutputChars` и sticky `sessionOutputStop` (плюс
-`sessionOutputBlocked`, `toolOutputAdvisories`, `stubReads`) персистятся вместе с
-документом сессии и переживают reload; legacy-документ `v1` помечает счётчики
-`partial`, потому что этого подмножества в нём нет.
+128 путей и остальные instance-scoped флаги заметок привязаны к инстансу
+плагина: reload начинает их с нуля. Накопительный `toolOutputChars`, sticky
+`sessionOutputStop` (плюс `sessionOutputBlocked`, `toolOutputAdvisories`,
+`stubReads`) и one-shot флаги заметки бюджета вывода сессии
+(`sessionOutputNoteWarned`/`pendingSessionOutputNote`) персистятся вместе с
+документом сессии и переживают reload: заметка срабатывает один раз на сессию,
+и reload выше порога не ставит её повторно (заметка, поставленная в очередь до
+reload, доставляется один раз на следующем запросе). Ожидающая заметка
+доставляется только при настроенном бюджете вывода сессии
+(`maxCharsPerSession > 0`); если reload восстановил `pendingSessionOutputNote`
+при выключенном бюджете, latch сбрасывается вместо доставки заметки с
+нулевым лимитом (`sessionOutputStop` остаётся sticky). Legacy-документ `v1`
+помечает счётчики `partial`, потому что этого подмножества в нём нет.
 
 **Авто-компакция.** `sessionGuard.autoCompact` (по умолчанию `false`, opt-in)
 просит у хоста одну компакцию через `ctx.session.compact({ sessionID })` при
@@ -1090,13 +1150,16 @@ handoff и уйти в native.
 **Персист счётчиков.** `budgetStop`, `hardStopWarned`, `pendingHardStop`,
 `compactions`, `compactionAttempts`, `compactionRequests`, флаг авто-компакции,
 счётчики блокировок, session-output подмножество (`sessionOutputStop`,
-`toolOutputChars`, `sessionOutputBlocked`, `toolOutputAdvisories`, `stubReads`) и
+`sessionOutputNoteWarned`, `pendingSessionOutputNote`, `toolOutputChars`,
+`sessionOutputBlocked`, `toolOutputAdvisories`, `stubReads`) и
 агрегат usage (с последними 64 снимками сообщений для
 дедупликации при reload) хранятся на сессию (документ `v2`; документ `v1` всё
 ещё загружается, но помечает output-подмножество `partial`). Повторный setup или следующий
 процесс сливает документ по max/OR — reload не сбрасывает `budgetStop` или
-`sessionOutputStop` и не
-удваивает повторное сообщение. Исключение — тройка hard-stop флагов: вместе с
+`sessionOutputStop`, не ставит повторно one-shot заметку бюджета вывода сессии и
+не удваивает повторное сообщение. Session-output подмножество (включая флаги
+заметок) сливается безусловно по max/OR, без гейта по `budgetEpoch`; handoff-сброс
+снимает только prompt-budget stop-флаги. Исключение — тройка hard-stop флагов: вместе с
 ней хранится `budgetEpoch`; документ с **большим** epoch выигрывает (сброс
 после подтверждённой handoff-компакции переживает reload), равные epoch
 сливаются через OR, документ со старым epoch не воскрешает снятый флаг.
@@ -1133,7 +1196,7 @@ handoff и уйти в native.
           "enabled": true,
           "maxChars": 20000,
           "headChars": 4000,
-          "maxCharsPerSession": 0,
+          "maxCharsPerSession": 2000000,
           "sessionMode": "note",
           "advisoryChars": 50000,
           "tools": ["shell", "bash", "webfetch", "grep", "websearch"],
@@ -1161,7 +1224,8 @@ handoff и уйти в native.
 ```
 
 **Журнал событий** (`options.sessionJournal`) — отдельный fail-open персист
-протокольных фактов: `reminder` (после реального push в системный промпт),
+протокольных фактов: `reminder` (после реальной доставки заметки, а не
+изменения system prompt),
 `compaction` (подтверждённая или неудачная, после дедупликации),
 `command` (слэш-команда отработала), `validation` (валидатор вернул ответ) и
 `cost-note` (однократная подсказка о холодном кэше: `coldMisses`,
@@ -1200,7 +1264,7 @@ snapshot, ревизия и матрица заявок идут в оба пр�
 
 **Мягкий runtime-бюджет.** `options.auditBudget` считает события
 `tool.execute.after` для заданных агентов и на `softToolCalls` (по умолчанию
-**150**) ставит одно системное напоминание к следующему запросу контекста:
+**150**) ставит одно транзиентное хвостовое system-напоминание к следующему запросу контекста:
 «останови сбор, зафиксируй `not_verified`, сдай SGR». Оно доставляется один раз
 на сессию, не требует компакции и работает даже при
 `sessionGuard.enabled = false`; инструменты не блокируются, формат результата не
@@ -1216,8 +1280,8 @@ opt-in и никогда не блокировка. Пустой список о
 true, "coldMissInputTokens": 130000, "coldMissCacheTokens": 20000,
 "coldMissPromptTokens": 150000, "maxColdMisses": 3, "maxColdCostUsd": 0.05 }`)
 классифицирует холодный промах по правилу выше и при достижении
-`maxColdMisses` или `maxColdCostUsd` один раз на сессию ставит system-note к
-следующему `session.context`: «Холодный кэш на большом промпте. Закрой срез по
+`maxColdMisses` или `maxColdCostUsd` один раз на сессию ставит транзиентную
+хвостовую system-заметку к следующему `session.context`: «Холодный кэш на большом промпте. Закрой срез по
 handoff/state и начни новую сессию; не переигрывай всю историю». Перед доставкой
 триггер перепроверяется по текущим `coldMisses`: если промах стал тёплым
 (cold→warm), pending снимается без note, и one-shot не расходуется; при
@@ -1241,7 +1305,7 @@ runtime-warnings. Модель никогда не переписывается:
 `counters.toolCalls`, `counters.requests`, `counters.toolCallsByTool`,
 `counters.promptTokensMax` (плюс `reminders` и урезанные выводы по инструментам) и
 `counters.usage` (`source`, `available`, `costUsd`, `tokens`, `cacheHitRate`,
-`effectiveUsdPerM`, `coldMisses`). `tools.orch_uni.validate_report` даёт долю
+`cacheHitRateWarm`, `effectiveUsdPerM`, `coldMisses`). `tools.orch_uni.validate_report` даёт долю
 `valid` и находки отчёта.
 Цель — медиана ≤150 tool-вызовов у `empiric`/`invariant` **без падения доли valid и
 числа находок**. Сравнивай когорты до/после изменения (тот же проект, тот же тип
@@ -1272,8 +1336,15 @@ requirePair: true, artifactWarnings: true, maxArtifactEntries: 500 }`.
   `orchestrator.uni`; хранятся только счётчики и булевы значения, без путей.
 - Если ход root'а закончился правками в исходники без `audit+fix` (строго по
   умолчанию; `requirePair: false` принимает `audit`), одно предупреждение
-  ставится в очередь и вставляется в **следующий контекст** root'а как
-  system-part, один раз на root. Условие, исчезнувшее до доставки, снимается.
+  ставится в очередь и вставляется в **следующий контекст** root'а как одно
+  объединённое помеченное метаданными (`{ "orchestrator.uni": "context-note" }`)
+  транзиентное хвостовое `role:"system"`-сообщение в `messages`, один раз на
+  root (заметки одного запроса дописываются в него; `system`-части, tools и
+  история не меняются — prefix cache цел, а последнее персистентное сообщение
+  перед заметками получает эфемерный `CacheHint`, чтобы inline-hint
+  провайдеры сохраняли префикс диалога в кэше; legacy-хост без `messages`
+  откатывается к части в `system` без metadata и cache hint). Условие,
+  исчезнувшее до доставки, снимается.
 - Артефактный гейт срабатывает на idle/terminal root'а, когда у root'а есть
   правки или аудит-активность: поверхностно проверяются `handoff-*.md`/`state.md`
   в корне location, `docs/planning/` и первых 20 каталогах `audit-*` (write-guard
@@ -1320,31 +1391,76 @@ requirePair: true, artifactWarnings: true, maxArtifactEntries: 500 }`.
 
 Командное ядро работает в режимах `"team"` и `"full"`. Команда — это живое
 дерево сессий её корневой сессии: корень — лид, каждый проиндексированный
-потомок — участник (`tools.orch_uni.list_agents`). Командный режим включается
-отдельно на корне и хранится в журнале (`tools.orch_uni.team_mode`, только
-лид); потомки следуют за живым корнем; пока режим выключен, остальные
-командные инструменты отвечают `TEAM_DISABLED`. Ядро не добавляет текста в
-системный промпт, поэтому префиксный кэш остаётся стабильным; динамика
-приходит только в результатах инструментов и сообщениях.
+потомок — участник (`tools.orch_uni.list_agents`). Командный режим — выбор на
+корне, хранится в журнале (`tools.orch_uni.team_mode`, только лид), включён по
+умолчанию для новых корней в этих режимах (`options.team.defaultEnabled: false`
+возвращает opt-in); потомки следуют за живым корнем; пока режим выключен,
+остальные командные инструменты отвечают `TEAM_DISABLED`. Ядро не добавляет
+текста в системный промпт, поэтому префиксный кэш остаётся стабильным;
+динамика приходит только в результатах инструментов и сообщениях.
 
 GUI-часть Desktop показывает ту же доску в read-only панели **«Задачи команды»**
 через RPC `getTeam`: до первых 100 задач плюс общее количество, со статусом,
 владельцем, блокерами, готовностью, истечением аренды, доказательствами,
-участниками и телеметрией координации. `available: false` означает, что Team
+участниками (у каждого есть `name`, `sessionID`, `role`, `agent`, `current`,
+живой флаг `active`, `lastActiveAt` и `title` — название сессии, пустая строка,
+если название недоступно) и телеметрией координации. Активность
+участников живёт только в памяти: рабочие события сессии
+(`session.execution.started`, `session.step.started`, `session.step.streamed`)
+ставят `active`; явный повторный запуск (`session.execution.started`) или
+переход inactive → active монотонно обновляет `lastActiveAt` и переносит
+участника в начало очереди, а повторный step уже активного участника — no-op.
+Терминальные/idle-события (`session.execution.succeeded`,
+`session.execution.failed`, `session.execution.interrupted`, `session.idle`,
+`session.deleted`) сбрасывают `active`; карта отслеживания ограничена (512
+сессий, старейшая вытесняется; очищается при cleanup). `boardSnapshot`
+сортирует участников по `lastActiveAt` по убыванию (при равенстве сохраняется
+исходный порядок); отслеживание активности никогда не пишет в журнал.
+`available: false` означает, что Team
 не входит в активный режим (например, `light`), а `enabled: false` — что
-командный режим выключен на корне (тогда задачи и total не читаются; счётчики,
-телеметрия и участники остаются из снимка, а панель показывает подсказку о
-включении). Активный слой Team без хранилища плагина отвечает `team_error`
+командный режим выключен на корне явно или через
+`options.team.defaultEnabled: false` (тогда задачи и total не читаются;
+счётчики, телеметрия и участники остаются из снимка, а панель показывает
+подсказку о включении). Активный слой Team без хранилища плагина отвечает `team_error`
 (`team service is unavailable: plugin storage is missing`) вместо доски.
-Панель обновляется после успешных мутирующих вызовов командных инструментов
-по `rpc.orchestrator.uni.teamChanged` и при смене режима; журнал она никогда не
-изменяет.
+Панель начинается с одной строки из четырёх пилюль телеметрии координации
+(«Коллизии», «Перехваты», «Пробуждения», «Дубли» со значениями; ненулевые
+значения окрашены в danger/warning/accent, нулевые — зелёные) и кнопка
+«Обновить» у правого края. Ниже карточка
+таблицы задач `surface-1` содержит «Задачи: N», заголовки колонок («ID»,
+«Задача», «Владелец», «Статус») и строки, стабильно отсортированные по
+статусу (`in_progress`, `pending`, `completed`, `deleted`), с id, темой,
+владельцем или «не назначен» и статусом; подсказка строки хранит описание,
+владельца, ревизию, область записи, флаги («готова», «аренда истекла»,
+«нужны доказательства»), блокеры и доказательства. Подсказка при наведении
+остаётся на строках списка. Клик по строке задачи открывает карточку задачи
+вместо списка: заголовок задачи, статус, полную тему и описание (выделяемое,
+в ограниченной вертикальной прокрутке), владельца, ревизию, время
+обновления, флаги, `blockedBy`, `writeScopes` и `evidence`, а кнопка
+«К списку задач» возвращает к списку. Выбранный id задачи хранится в памяти
+панели для сессии, переживает живое обновление доски и сбрасывается на
+список, когда задача исчезает. Пустая доска показывает
+«Задачи: 0» и «Задач пока нет». Карточка таблицы участников содержит
+«Участники: N», индикатор агентов в работе при наличии активных, заголовки
+колонок («Метка», «Сессия», «Активность», «Статус») и строки с
+маркером активного `●`/idle `○`, названием сессии (или именем участника,
+если название пустое/недоступно), последней активностью в
+локальном формате `DD.MM.YYYY HH:mm` (`—`, если неизвестна) и статусом
+«в работе»/«в очереди», отсортированные по `lastActiveAt` по убыванию. Оба
+списка показывают первые 10 строк; при большем числе кнопка-призрак
+«Показать ещё N» / «Свернуть» разворачивает или сворачивает остальные строки
+в памяти (без лишнего RPC). Клик по участнику открывает его сессию через
+сервис хоста `Tabs.Open({ sessionId })` (fail-open). Счётчики по-прежнему
+считают только задачи Team, не агентов. Панель обновляется после
+успешных мутирующих вызовов командных инструментов по
+`rpc.orchestrator.uni.teamChanged`, при изменении активности/порядка
+участников и при смене режима; журнал она никогда не изменяет.
 
 ### Командные инструменты
 
 - `tools.orch_uni.team_mode` — прочитать или задать выбор режима на корне
-  (`{ enabled }`, только лид; `options.team.defaultEnabled` покрывает новые
-  корни без сохранённого выбора).
+  (`{ enabled }`, только лид; включён по умолчанию для новых корней в режимах
+  team/full, `options.team.defaultEnabled: false` возвращает opt-in).
 - `tools.orch_uni.team_task_create`, `tools.orch_uni.team_task_list`,
   `tools.orch_uni.team_task_get`, `tools.orch_uni.team_task_update` — общая
   доска задач с compare-and-set. Задача — целый снапшот с монотонной
@@ -1380,6 +1496,56 @@ GUI-часть Desktop показывает ту же доску в read-only п
 бы в одной ссылке вида `snapshot:<sha256>`, `report:<schema>/v1`,
 `test:<name>` или `diff:<ref>`; иначе — `TEAM_EVIDENCE_REQUIRED`.
 
+**Протокол командных задач (team/full).** В режимах `team` и `full`
+root-оркестратор явно ведёт каждую делегированную ветку как командную задачу:
+создаёт её через `tools.orch_uni.team_task_create`, назначает/забирает и
+завершает через `tools.orch_uni.team_task_update` (в `full` `complete`
+требует доказательств, в `team` они необязательны), сверяет доску через
+`tools.orch_uni.team_task_list`/`tools.orch_uni.team_task_get` и держит
+статусы актуальными при смене владельца или состояния. В `light` командные
+задачи не требуются, а командных инструментов нет. Явные задачи — аудируемые
+единицы работы. Кроме того, при включённом командном режиме событийный цикл
+Team-сервиса автоматически ведёт служебные зеркала по событиям хоста (не автоматическое создание задач из вызовов
+`subagent` оркестратором): главную
+задачу корневой сессии (`session.execution.started`, тема из названия сессии
+или `Main task`, внутренний `origin: "main"`) и по задаче на каждую
+делегированную дочернюю сессию (`session.execution.started` создаёт её
+`in_progress` с темой или агентом сессии, а для корня продлевает только
+принадлежащую root/lead `in_progress` main-задачу; тема корневой сессии
+резолвится до открытия транзакции журнала, поэтому `session.get` не ждётся
+внутри storage-lock, `session.idle`/`session.execution.succeeded` переводит в
+`completed`, если только конечная метка `created` события не старше
+запомненной `started.created` этой сессии — переупорядоченное устаревшее
+событие игнорируется, а без меток с любой стороны поведение прежнее,
+`session.renamed` обновляет тему (для корня — тему main-задачи, если она не
+goal-linked и не хранит objective цели), `session.deleted` ставит tombstone).
+`rpc.opencode.goal.changed`
+встроенного плагина `/goal` зеркалирует цель и статус цели в главную задачу
+только при событии от корневой сессии (`sessionID === root`; goal-события дочерних сессий игнорируются):
+`complete` → `completed`, `active` → `in_progress` (переоткрытие завершённой
+задачи), `paused` оставляет статус и аренду без изменений (и не создаёт
+главную задачу, если её ещё нет), смена objective правит тему и описание, а
+очистка цели (`goal: null`) оставляет главную задачу на месте. После первого
+зеркалирования цели main-задача помечается goal-linked, и флаг никогда не
+сбрасывается: root rename сохраняет objective цели даже после
+`complete`/переоткрытия или `goal: null`. Наблюдаются только события, поэтому
+цель, заданная до загрузки плагина, не читается. Решения только для корня
+(главная автозадача, переименование корневой сессии и зеркало `/goal`) требуют
+положительного подтверждения корня: сессия должна разрешаться через
+`session.get` и не иметь непустого `parentID`; неразрешимая сессия
+игнорируется fail-open без записи в журнал (продление auto-started для
+недоступного корня тоже пропускается). Activity-heartbeat'ы
+(`session.step.started|ended|failed`, `session.execution.started`) не являются
+root-only; `session.step.streamed` — activity-only и журнал не трогает: они
+по-прежнему продлевают живую аренду, принадлежащую этому `sessionID`, в уже
+существующем журнале (liveness-сигнал по id сессии), но никогда не создают
+журнал и не воскрешают истёкшую аренду. Автозадачи несут внутренние поля снапшота `origin`
+(`"main"` | `"session"`), `sessionID` и мягкий флаг `goalLinked` (ставится,
+когда main-задача зеркалит `/goal`; декодируется мягко, не показывается в
+инструментах и на доске), имеют `evidenceRequired: false`, пишутся в журнал
+напрямую (без гейта доказательств) и пропускаются при достижении `maxTasks`;
+явные задачи остаются аудируемыми.
+
 ### Состояние и долговечность
 
 - Один append-only журнал на корень в хранилище плагина, ключ
@@ -1395,9 +1561,20 @@ GUI-часть Desktop показывает ту же доску в read-only п
   доску перед повтором»); испорченный или неподдерживаемый документ —
   `TEAM_STATE_CORRUPT`; каждый вызов хранилища и сессии ограничен по времени
   (`TEAM_TIMEOUT`, `TEAM_ABORTED`).
+- После подтверждённой записи журнал один раз перечитывает документ
+  (bounded) и проверяет `writerId`/`epoch`/`seq`; если другой OS-процесс
+  перезаписал его между чтением и записью, транзакция отвечает `TEAM_FENCED`
+  (`expectedSeq`/`actualSeq`, `expectedWriterId`/`actualWriterId`,
+  `expectedEpoch`/`actualEpoch`) вместо тихого успеха, и вызывающий
+  перечитывает доску перед повтором. Неудавшееся верификационное чтение
+  игнорируется (best-effort: сама запись подтверждена `storage.set`), а
+  верификационное чтение, вернувшее отсутствие документа (`undefined`/`null`),
+  тоже считается best-effort успехом (не `TEAM_FENCED`); кросс-процессного
+  CAS по-прежнему нет.
 - Аренды: `claim`, `reassign` и `renew` выдают `leaseMs`; шаговое событие
-  (`session.step.*`, `session.execution.started`) продлевает аренду владельца,
-  когда осталось меньше половины — только пока аренда ещё жива (heartbeat не
+  (`session.step.started|ended|failed`, `session.execution.started`) продлевает
+  аренду владельца, когда осталось меньше половины — `session.step.streamed`
+  activity-only и журнал не трогает; только пока аренда ещё жива (heartbeat не
   воскрешает истёкшую аренду) и без инкремента `revision`, чтобы фоновое
   продление не ломало следующий compare-and-set владельца; после истечения
   другой участник может забрать задачу по CAS. На терминальных событиях решает
@@ -1423,7 +1600,8 @@ GUI-часть Desktop показывает ту же доску в read-only п
   metadata корневой сессии под ключом `orchestrator.uni.team` (bounded,
   fail-open, с сохранением существующей metadata); источник истины — журнал,
   его читает `tools.orch_uni.team_stats`.
-- Опции командного ядра (`options.team`): `defaultEnabled`, `maxTasks`,
+- Опции командного ядра (`options.team`): `defaultEnabled` (по умолчанию
+  `true`; `false` возвращает opt-in на корне), `maxTasks`,
   `leaseMs`, `maxMessageBytes`, `maxPendingMessagesPerMember`,
   `maxMessagesKept`, `waitDefaultMs`, `waitMaxMs`, `requireEvidence`,
   `writerTtlMs`, `maxLogEvents`. Неверные значения дают warning с путём опции и
@@ -1433,7 +1611,8 @@ GUI-часть Desktop показывает ту же доску в read-only п
 
 - Один живой писатель на корень: второй инстанс плагина ограничен, пока не
   истечёт окно claim `writerTtlMs`; кросс-процессной блокировки сверх этого
-  fencing-токена нет.
+  fencing-токена нет; post-write verification ловит обнаруженную перезапись
+  (`TEAM_FENCED`), но остаётся best-effort.
 - Общий checkout: `writeScopes` советные; нет менеджера worktree, авто-merge и
   файловой блокировки.
 - Состав участников выводится из общего индекса сессий (плюс ограниченный
@@ -1549,6 +1728,7 @@ Markdown-файл в `~/.config/opencode/agents/` (либо `.opencode/agents/`)
   делает двойную загрузку безопасной — второй вызывающий делит регистрации
   первого.
 - Поставляются только файлы из `package.json#files`: `index.ts`, `lib/`,
-  `gui/`, `schemas/`, `agents/`, `docs/`, `README.md`, `README.ru.md`, `LICENSE`.
+  `gui/`, `schemas/`, `agents/`, `docs/en`, `docs/ru`, `tools/diff-context.ts`,
+  `README.md`, `README.ru.md`, `LICENSE`.
 
 <p align="right">(<a href="../../README.ru.md">назад в README</a>)</p>

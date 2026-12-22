@@ -38,6 +38,9 @@ export interface TeamBoardMember {
   readonly role: "lead" | "member"
   readonly agent: string
   readonly current: boolean
+  readonly active: boolean
+  readonly lastActiveAt: number
+  readonly title: string
 }
 
 /** Task counts by status of the caller's root. */
@@ -111,13 +114,16 @@ const TASK_JSON_SCHEMA = {
 const MEMBER_JSON_SCHEMA = {
   type: "object",
   additionalProperties: false,
-  required: ["name", "sessionID", "role", "agent", "current"],
+  required: ["name", "sessionID", "role", "agent", "current", "active", "lastActiveAt", "title"],
   properties: {
     name: { type: "string" },
     sessionID: { type: "string" },
     role: { type: "string", enum: ["lead", "member"] },
     agent: { type: "string" },
     current: { type: "boolean" },
+    active: { type: "boolean" },
+    lastActiveAt: { type: "integer" },
+    title: { type: "string" },
   },
 } as const
 
@@ -233,6 +239,10 @@ export async function buildTeamBoard(
     role: member.role,
     agent: member.agent ?? "",
     current: member.current,
+    active: member.active === true,
+    lastActiveAt:
+      typeof member.lastActiveAt === "number" && Number.isFinite(member.lastActiveAt) ? member.lastActiveAt : 0,
+    title: member.title ?? "",
   }))
   const telemetry = snapshot.telemetry
   return {

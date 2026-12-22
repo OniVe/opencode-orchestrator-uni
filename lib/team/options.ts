@@ -12,7 +12,7 @@ type Warn = (message: string) => void
 
 /** Parsed Team configuration (all fields resolved, no optionals). */
 export interface TeamConfig {
-  /** Enable Team mode for new roots without a saved selection (default false). */
+  /** Enable Team mode for new roots without a saved selection (default true; false restores per-root opt-in). */
   readonly defaultEnabled: boolean
   /** Maximum non-deleted tasks per board (default 256, 1..1000). */
   readonly maxTasks: number
@@ -28,7 +28,10 @@ export interface TeamConfig {
   readonly waitDefaultMs: number
   /** Maximum `wait_agent` timeout a caller may request, ms (default 60000). */
   readonly waitMaxMs: number
-  /** Require evidence on `complete` for every task unless a task overrides it. */
+  /**
+   * Require evidence on `complete` when `options.team.requireEvidence` is true; a task's
+   * `evidence_required` can add the requirement but cannot disable this policy.
+   */
   readonly requireEvidence: boolean
   /** A foreign writer's claim is considered live for this long, ms (default 30000). */
   readonly writerTtlMs: number
@@ -37,7 +40,7 @@ export interface TeamConfig {
 }
 
 export const DEFAULT_TEAM_CONFIG: TeamConfig = {
-  defaultEnabled: false,
+  defaultEnabled: true,
   maxTasks: DEFAULT_TEAM_LIMITS.maxTasks,
   leaseMs: 120_000,
   maxMessageBytes: 65_536,

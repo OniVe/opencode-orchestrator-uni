@@ -11,10 +11,13 @@
  * - `session.context`  — estimate the prompt (`system + messages + input.tools`
  *   when the tools record has the declared object shape), keep counters, and,
  *   when the estimate crosses a budget band or a compaction just happened,
- *   append one short reminder to the request's system parts. The reminder text is
- *   constant within a band, so prefix caching is not broken on every turn. At
- *   the first soft-band crossing it may request one host compaction
- *   (`ctx.session.compact`) — the plugin itself makes no LLM call;
+ *   append the short reminder(s) as one transient tail `role:"system"` message
+ *   on `messages` (one text part per note), leaving the `system` parts, tools
+ *   and history untouched for prefix caching; a legacy host without `messages`
+ *   falls back to `system` parts. The reminder text is constant within a band,
+ *   so prefix caching is not broken on every turn. At the first soft-band
+ *   crossing it may request one host compaction (`ctx.session.compact`) — the
+ *   plugin itself makes no LLM call;
  * - `tool.execute.before` — opt-in (`sessionGuard.hardStopMode: "block" |
  *   "handoff"`): after `budgetStop` or the cold-miss limit, refuse expensive
  *   calls (`shell`, `bash`, `read`, `execute`, `subagent`, MCP/browse, writes
@@ -45,8 +48,9 @@
  *   read-only text are capped — `read`, `execute` (Code Mode), edit tools and the
  *   kit's own tools keep their contract: over `advisoryChars` they only get one
  *   advisory note per tool/session, never a cap. The same hook counts every
- *   completed output against an opt-in session budget (`maxCharsPerSession`,
- *   `sessionMode: "note" | "stop"`), tracks per-tool output/input characters and
+ *   completed output against a session budget (`maxCharsPerSession`, default
+ *   2,000,000; `0` disables; `sessionMode: "note" | "stop"`), tracks per-tool
+ *   output/input characters and
  *   detects a `read` that opens a path this guard capped (`stubReads`). The same
  *   hook counts tool calls per auditor and queues one soft-budget note at
  *   `auditBudget.softToolCalls`;
@@ -654,6 +658,7 @@ export async function createSessionBudget(
         stubReadByTool: { ...state.stubReadByTool },
         sessionOutputStop: state.sessionOutputStop,
         sessionOutputBlocked: state.sessionOutputBlocked,
+        sessionOutputNoteWarned: state.sessionOutputNoteWarned,
         blockedTools: state.blockedTools,
         hardStopUnknown: state.hardStopUnknown,
         compactionRequests: state.compactionRequests,

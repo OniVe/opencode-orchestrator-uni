@@ -10,6 +10,7 @@
  * leaves, so the dependency graph stays acyclic.
  */
 import path from "node:path"
+import { appendContextNotes } from "./context-notes"
 import type { SessionGuardEnv } from "./session-budget-contract"
 import {
   ADVISORY_TOOLS,
@@ -151,9 +152,12 @@ interface ExecuteAfterInput {
 
 /**
  * `session.context`: estimate the prompt, keep the counters, deliver the
- * one-shot notes/reminders and, on the first soft-band crossing, ask the host
- * for one compaction. The body is the pre-extraction hook verbatim; only the
- * captured closure variables are now read from `env`.
+ * one-shot notes/reminders as one transient tail `role:"system"` message on
+ * `messages` (the `system` parts stay untouched for prefix caching; a legacy
+ * host without `messages` falls back to a `system` part) and, on the first
+ * soft-band crossing, ask the host for one compaction. The body is the
+ * pre-extraction hook verbatim; only the captured closure variables are now
+ * read from `env`.
  */
 export function createContextHook(env: SessionGuardEnv): (input: ContextHookInput) => Promise<void> {
   const { config, locale, warn, store, flags, journal } = env
@@ -213,7 +217,8 @@ export function createContextHook(env: SessionGuardEnv): (input: ContextHookInpu
       // Tool-output notes are their own policy: they are delivered even when
       // the prompt/compaction guard is disabled. Each one is one-shot.
       const sessionOutputPending = state.pendingSessionOutputNote
-      if (sessionOutputPending) {
+      const sessionOutputDeliver = sessionOutputPending && env.sessionOutputConfigured
+      if (sessionOutputDeliver) {
         parts.push(
           sessionOutputText(
             locale,
@@ -223,6 +228,12 @@ export function createContextHook(env: SessionGuardEnv): (input: ContextHookInpu
             flags.sessionOutputStopEnforced,
           ),
         )
+      }
+      if (sessionOutputPending && !env.sessionOutputConfigured) {
+        // The budget is disabled (maxCharsPerSession 0/unconfigured) after a
+        // reload: drop the stale latch instead of delivering a zero-limit note.
+        state.pendingSessionOutputNote = false
+        persistNeeded = true
       }
       const advisoryPending = [...state.pendingAdvisoryTools]
       for (const tool of advisoryPending) {
@@ -372,10 +383,13 @@ export function createContextHook(env: SessionGuardEnv): (input: ContextHookInpu
         if (persistNeeded) store.requestPersist(sessionID)
         return
       }
-      input.system.push(...parts.map((text) => ({ type: "text" as const, text })))
+      appendContextNotes(input, parts)
       // Marks move only after the reminder was actually delivered to the
-      // request: a host whose `system` array rejects the push (frozen/foreign
-      // array) must not lose the note for this level forever.
+      // request: a host whose `messages` (or legacy `system`) array rejects the
+      // push (frozen/foreign array) must not lose the note for this level
+      // forever. Notes ride as one transient tail `role:"system"` message on
+      // `messages`, so the system prompt prefix, tools and history stay
+      // cacheable.
       if (config.session.enabled) {
         state.band = level
         if (deliveredCompactions > 0) state.pendingConfirmed = 0
@@ -389,7 +403,10 @@ export function createContextHook(env: SessionGuardEnv): (input: ContextHookInpu
       }
       if (auditPending) state.pendingAuditBudget = false
       if (costPending) state.pendingCostNote = false
-      if (sessionOutputPending) state.pendingSessionOutputNote = false
+      if (sessionOutputDeliver) {
+        state.pendingSessionOutputNote = false
+        persistNeeded = true
+      }
       for (const tool of advisoryPending) state.pendingAdvisoryTools.delete(tool)
       if (stubReadPending) state.pendingStubReadNote = false
       state.reminders += parts.length
@@ -628,11 +645,17 @@ export function createExecuteAfterHook(env: SessionGuardEnv): (input: ExecuteAft
       // C1: the session output budget is evaluated on the cumulative count;
       // the note is one-shot and the stop flag is sticky.
       if (env.sessionOutputConfigured && !state.sessionOutputStop && state.toolOutputChars >= env.maxCharsPerSession) {
+        let outputStateChanged = false
         if (!state.sessionOutputNoteWarned) {
           state.sessionOutputNoteWarned = true
           state.pendingSessionOutputNote = true
+          outputStateChanged = true
         }
-        if (env.sessionOutputMode === "stop") state.sessionOutputStop = true
+        if (env.sessionOutputMode === "stop") {
+          state.sessionOutputStop = true
+          outputStateChanged = true
+        }
+        if (outputStateChanged) store.requestPersist(sessionID)
       }
 
       // C2: protected tools are measured, never capped; one advisory per

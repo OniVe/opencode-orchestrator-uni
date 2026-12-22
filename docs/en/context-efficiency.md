@@ -40,6 +40,10 @@ The block order is fixed; dynamic content goes last:
 4. The dynamic case: brief, revision, diff, evidence, FACT-CHECK.
 5. Dates, IDs, branches and paths — at the end or in the artifact, not in the first lines.
 
+Runtime notes from plugin hooks (session-budget reminders, protocol-guard warnings) are appended as one merged metadata-marked (`{ "orchestrator.uni": "context-note" }`) transient tail `role:"system"` message on `messages`, not as system-prompt parts: the system prompt, tools and history stay intact for prefix caching, and same-request hooks merge their notes into the one tail message. When a note is appended, the last persisted message before the notes is cloned with an ephemeral `CacheHint` on its last text part (or last content part) so inline-hint providers keep the conversation prefix cached (the host auto cache policy has four breakpoints: `tools` + first/last `system` + tail); a message that already has a cache hint is left unchanged. A legacy host without `messages` falls back to a system part (no metadata, no cache hint).
+
+Prompt-cache surface invariant: tool definitions, registration order, descriptions and input schemas, kit-agent prompts, permissions and configured models, and the `audit-kit` reference are registered once per mode; the same-mode `/uni` or RPC `setMode` does not rebuild the layer, and a real mode switch replaces only the mode layer (Team service, guards, tools) while kit agents, reference and models survive. Follow-up subagents reuse the saved `sessionID` so a new session does not re-send the static prefix cold.
+
 Process documents are read in a fixed order `call-mechanics.md` → `process-ready-loop.md`; on-demand — only on a trigger (`root-runbook.md`: brief, handoff, parallel `fix-runner`, workspace; `instruction-other-session.md`: another project). Do not put a timestamp/random ID at the start of a prompt and do not change the block order between calls: it breaks the prefix cache.
 
 ## Diff-scoped context (PR/range)

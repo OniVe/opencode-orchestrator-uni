@@ -24,7 +24,7 @@ import {
   type ProtocolGuardRuntime,
   readProtocolGuardOptions,
 } from "../lib/protocol-guard"
-import { DEFAULT_COST_GUARD } from "../lib/session-budget"
+import { createSessionBudget, DEFAULT_COST_GUARD, readSessionBudgetOptions } from "../lib/session-budget"
 import { createHarness, memoryStorage, runTool } from "./support/harness"
 
 const directories: string[] = []
@@ -110,6 +110,7 @@ interface HarnessOptions {
 interface SessionHarness {
   readonly directory: string
   readonly sessionID: string
+  readonly ctx: Plugin.Context
   readonly guard: ProtocolGuard
   readonly journal: EventJournal | undefined
   readonly warnings: string[]
@@ -118,8 +119,27 @@ interface SessionHarness {
   readonly signals: AbortSignal[]
   readonly disposed: () => number
   push(event: unknown): Promise<void>
-  context(sessionID: string): Promise<string[]>
+  context(sessionID: string, payload?: ContextPayload): Promise<string[]>
   dispose(): Promise<void>
+}
+
+interface ContextPayload {
+  readonly system?: { type: "text"; text: string }[]
+  readonly messages?: unknown[]
+  readonly tools?: Record<string, unknown>
+  /** Call the hook as a legacy host: `{ sessionID, system }` with no `messages` key. */
+  readonly legacy?: boolean
+}
+
+/** Text parts of the transient tail `role:"system"` messages appended by the context hook. */
+function tailSystemTexts(messages: readonly unknown[]): string[] {
+  return messages.flatMap((message): string[] => {
+    const entry = message as { readonly role?: unknown; readonly content?: unknown } | null | undefined
+    if (entry?.role !== "system" || !Array.isArray(entry.content)) return []
+    return entry.content
+      .map((part) => (part as { readonly text?: unknown } | null | undefined)?.text)
+      .filter((text): text is string => typeof text === "string")
+  })
 }
 
 function created(
@@ -247,6 +267,7 @@ async function setup(options: HarnessOptions = {}): Promise<SessionHarness> {
   return {
     directory,
     sessionID: "ses_root",
+    ctx: ctx as unknown as Plugin.Context,
     guard,
     journal,
     warnings,
@@ -258,11 +279,25 @@ async function setup(options: HarnessOptions = {}): Promise<SessionHarness> {
       stream.push(event)
       await drain()
     },
-    context: async (sessionID) => {
+    context: async (sessionID, payload) => {
       contextInputs.push(sessionID)
-      const system: { type: "text"; text: string }[] = []
-      for (const hook of contextHooks) await hook({ sessionID, system, messages: [] })
-      return system.map((part) => part.text)
+      const system = payload?.system ?? []
+      const messages = payload?.messages ?? []
+      const tools = payload?.tools
+      if (payload?.legacy === true) {
+        const before = system.length
+        for (const hook of contextHooks) {
+          await hook({ sessionID, system, ...(tools === undefined ? {} : { tools }) })
+        }
+        return system
+          .slice(before)
+          .map((part) => part.text)
+          .filter((text): text is string => typeof text === "string")
+      }
+      for (const hook of contextHooks) {
+        await hook({ sessionID, system, messages, ...(tools === undefined ? {} : { tools }) })
+      }
+      return tailSystemTexts(messages)
     },
     dispose: async () => {
       await guard.cleanup()
@@ -991,6 +1026,7 @@ describe("protocol guard: session_stats protocol field", () => {
       stubReadByTool: {},
       sessionOutputStop: false,
       sessionOutputBlocked: 0,
+      sessionOutputNoteWarned: false,
       blockedTools: 0,
       hardStopUnknown: 0,
       compactionRequests: 0,
@@ -1012,6 +1048,7 @@ describe("protocol guard: session_stats protocol field", () => {
         costUsd: 0,
         tokens: { input: 0, output: 0, reasoning: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
         cacheHitRate: 0,
+        cacheHitRateWarm: 0,
         effectiveUsdPerM: 0,
         coldMisses: { count: 0, inputTokens: 0, costUsd: 0 },
       },
@@ -1173,5 +1210,133 @@ describe("protocol guard: incremental scans", () => {
     // their own delete events, but the loop index no longer points at them.
     expect(after.childLinks).toBe(0)
     expect(await harness.guard.snapshot(harness.sessionID)).toBeUndefined()
+  })
+})
+
+describe("protocol guard: tail system note delivery", () => {
+  async function withPendingLoopWarning(): Promise<SessionHarness> {
+    const harness = await setup({ config: { artifactWarnings: false } })
+    await harness.push(created(harness.sessionID))
+    harness.guard.recordWrite({
+      sessionID: harness.sessionID,
+      agent: "fix-runner",
+      action: "edit",
+      resources: ["src/x.ts"],
+      effect: "allow",
+    })
+    await harness.push(terminal(harness.sessionID))
+    return harness
+  }
+
+  test("a warning rides as one tail system message and leaves system untouched", async () => {
+    const harness = await withPendingLoopWarning()
+    const system: { type: "text"; text: string }[] = [{ type: "text", text: "BASE-SYSTEM" }]
+    const history = [
+      { role: "user", content: [{ type: "text", text: "hello" }] },
+      { role: "assistant", content: [{ type: "text", text: "earlier reply" }] },
+    ]
+    const messages: unknown[] = [...history]
+    const tools = { read: { description: "read", input: { type: "object" } } }
+    const systemSnapshot = structuredClone(system)
+    const historySnapshot = structuredClone(history)
+    const toolsSnapshot = structuredClone(tools)
+
+    const delivered = await harness.context(harness.sessionID, { system, messages, tools })
+    expect(delivered).toHaveLength(1)
+    expect(delivered[0]).toContain("Protocol:")
+    expect(system).toEqual(systemSnapshot)
+    expect(messages).toHaveLength(3)
+    // The last persisted message is cloned with an ephemeral cache hint on its
+    // last text part; other history parts stay untouched and unmutated.
+    expect(history).toEqual(historySnapshot)
+    expect(messages[0]).toEqual(historySnapshot[0])
+    expect(messages[1]).toEqual({
+      ...historySnapshot[1],
+      content: [{ ...historySnapshot[1].content[0], cache: { type: "ephemeral" } }],
+    })
+    expect(messages[1]).not.toBe(history[1])
+    expect(tools).toEqual(toolsSnapshot)
+    const tail = messages[2] as {
+      role?: unknown
+      content?: { type?: unknown; text?: unknown }[]
+      metadata?: unknown
+    }
+    expect(tail.role).toBe("system")
+    expect(tail.content).toHaveLength(1)
+    expect(tail.content?.[0]?.type).toBe("text")
+    expect(tail.content?.[0]?.text).toContain("Protocol:")
+    expect(tail.metadata).toEqual({ "orchestrator.uni": "context-note" })
+    expect((await harness.guard.snapshot(harness.sessionID))?.warnedLoop).toBe(true)
+    expect(await harness.context(harness.sessionID)).toEqual([])
+  })
+
+  test("session-budget and protocol-guard notes share one tail system message", async () => {
+    const harness = await withPendingLoopWarning()
+    const budget = await createSessionBudget(
+      harness.ctx,
+      readSessionBudgetOptions({ sessionGuard: { hardPromptTokens: 0 } }, () => {}),
+      "en",
+    )
+    try {
+      const system: { type: "text"; text: string }[] = [{ type: "text", text: "BASE-SYSTEM" }]
+      const history = [{ role: "user", content: [{ type: "text", text: "x".repeat(600_000) }] }]
+      const messages: unknown[] = [...history]
+      const delivered = await harness.context(harness.sessionID, { system, messages })
+      expect(delivered).toHaveLength(2)
+      expect(delivered[0]).toContain("Protocol:")
+      expect(delivered[1]).toContain("[Session hygiene]")
+      expect(messages).toHaveLength(2)
+      expect(messages[0]).toEqual({
+        ...history[0],
+        content: [{ ...history[0].content[0], cache: { type: "ephemeral" } }],
+      })
+      const tail = messages[1] as {
+        role?: unknown
+        content?: { type?: unknown; text?: unknown }[]
+        metadata?: unknown
+      }
+      expect(tail.role).toBe("system")
+      expect(tail.metadata).toEqual({ "orchestrator.uni": "context-note" })
+      expect(tail.content).toHaveLength(2)
+      expect(tail.content?.[0]?.text).toContain("Protocol:")
+      expect(tail.content?.[1]?.text).toContain("[Session hygiene]")
+      expect(messages.filter((message) => (message as { role?: unknown }).role === "system")).toHaveLength(1)
+    } finally {
+      await budget.cleanup()
+    }
+  })
+
+  test("frozen messages reject delivery, keep the warning pending and deliver it next context", async () => {
+    const harness = await withPendingLoopWarning()
+    const system: { type: "text"; text: string }[] = []
+    const frozen = Object.freeze([]) as unknown as unknown[]
+
+    expect(await harness.context(harness.sessionID, { system, messages: frozen })).toEqual([])
+    // No fallback to system when messages exists but rejects the push.
+    expect(system).toEqual([])
+    expect((await harness.guard.snapshot(harness.sessionID))?.warnedLoop).toBe(false)
+
+    const delivered = await harness.context(harness.sessionID)
+    expect(delivered).toHaveLength(1)
+    expect(delivered[0]).toContain("Protocol:")
+    expect((await harness.guard.snapshot(harness.sessionID))?.warnedLoop).toBe(true)
+  })
+
+  test("a frozen legacy system rejects delivery, keeps the warning pending and delivers it next context", async () => {
+    const harness = await withPendingLoopWarning()
+    const frozen = Object.freeze([]) as unknown as { type: "text"; text: string }[]
+
+    expect(await harness.context(harness.sessionID, { system: frozen, legacy: true })).toEqual([])
+    expect(frozen).toEqual([])
+    expect((await harness.guard.snapshot(harness.sessionID))?.warnedLoop).toBe(false)
+
+    const system: { type: "text"; text: string }[] = []
+    const delivered = await harness.context(harness.sessionID, { system, legacy: true })
+    expect(delivered).toHaveLength(1)
+    expect(delivered[0]).toContain("Protocol:")
+    expect(system).toHaveLength(1)
+    expect(system[0]?.type).toBe("text")
+    expect(system[0]?.text).toContain("Protocol:")
+    expect((await harness.guard.snapshot(harness.sessionID))?.warnedLoop).toBe(true)
   })
 })

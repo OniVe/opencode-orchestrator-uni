@@ -20,6 +20,7 @@ import {
   counterStorage,
   mergePersistedDocuments,
   mergePersistedIntoState,
+  type PersistedSessionState,
   parsePersistedState,
   persistedEqual,
   persistedFromState,
@@ -554,7 +555,17 @@ export function createSessionStateStore(options: SessionStateStoreOptions): Sess
       if (deletedSessions.has(sessionID)) return
       const existing = parsePersistedState(await storage.get(key))
       if (deletedSessions.has(sessionID)) return
-      let document = mergePersistedDocuments(existing, persistedFromState(state, instanceID))
+      // `pendingSessionOutputNote` is a delivery latch, not a monotonic counter:
+      // once this writer has delivered the note (warned && !pending), its cleared
+      // value must override a previously stored pending=true, otherwise every
+      // reload would re-deliver the one-shot note. The pure document merge stays
+      // max/OR for sibling documents; only this live writer settles its own latch.
+      const settleOutputNote = (document: PersistedSessionState): PersistedSessionState => {
+        if (!state.sessionOutputNoteWarned || state.pendingSessionOutputNote) return document
+        if (!document.output.pendingSessionOutputNote) return document
+        return { ...document, output: { ...document.output, pendingSessionOutputNote: false } }
+      }
+      let document = settleOutputNote(mergePersistedDocuments(existing, persistedFromState(state, instanceID)))
       await storage.set(key, document as unknown as Parameters<CounterStorage["set"]>[1])
       // Merge-retry against a stale writer from another process: re-read and
       // merge until the stored document carries every sticky counter this
@@ -563,13 +574,16 @@ export function createSessionStateStore(options: SessionStateStoreOptions): Sess
       for (let attempt = 0; attempt < 2; attempt += 1) {
         const stored = parsePersistedState(await storage.get(key))
         if (stored === undefined) return
-        const merged = mergePersistedDocuments(stored, document)
+        const merged = settleOutputNote(mergePersistedDocuments(stored, document))
         if (persistedEqual(merged, stored)) return
         document = merged
         await storage.set(key, document as unknown as Parameters<CounterStorage["set"]>[1])
       }
       const stored = parsePersistedState(await storage.get(key))
-      if (stored !== undefined && !persistedEqual(mergePersistedDocuments(stored, document), stored)) {
+      if (
+        stored !== undefined &&
+        !persistedEqual(settleOutputNote(mergePersistedDocuments(stored, document)), stored)
+      ) {
         state.partial = true
       }
     })

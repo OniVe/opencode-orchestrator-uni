@@ -56,6 +56,13 @@ export interface SessionUsage {
   readonly tokens: SessionUsageTokens
   /** `cacheRead / (input + cacheRead)`, `0` without prompt tokens. */
   readonly cacheHitRate: number
+  /**
+   * `cacheRead / (fresh + cacheRead)` over non-cold steps, `0` without warm
+   * prompt tokens. Falls back to `cacheHitRate` when the per-step breakdown is
+   * unavailable (`source: "session"`, an empty message window, or evicted
+   * messages), because the cold split is unknown.
+   */
+  readonly cacheHitRateWarm: number
   /** `costUsd` per 1M total tokens, `0` without tokens. */
   readonly effectiveUsdPerM: number
   readonly coldMisses: SessionColdMisses
@@ -111,6 +118,8 @@ export interface SessionBudgetCounters {
   readonly sessionOutputStop: boolean
   /** Calls refused because of the session output stop. */
   readonly sessionOutputBlocked: number
+  /** The one-shot session-output note already fired (persisted, survives a reload). */
+  readonly sessionOutputNoteWarned: boolean
   /** Hard-stop policy refusals (`hardStopMode: "block"|"handoff"`). */
   readonly blockedTools: number
   /** `block`/`handoff` calls allowed fail-open because a write path could not be determined. */
@@ -202,6 +211,8 @@ export interface MutableUsage {
   retiredMessages: Set<string>
   /** Number of message snapshots dropped by the bound. */
   evictedMessages: number
+  /** The persisted message window was truncated or evicted on reload: the warm split is incomplete. */
+  windowTruncated: boolean
 }
 
 /** One handoff checkpoint carried into a compaction; `path` is relative to the session directory. */
@@ -270,8 +281,9 @@ export interface MutableCounters {
   cappedOutputPaths: Map<string, string>
   sessionOutputStop: boolean
   sessionOutputBlocked: number
-  /** The one-shot session-output note already fired. */
+  /** The one-shot session-output note already fired (persisted). */
   sessionOutputNoteWarned: boolean
+  /** The session-output note is waiting for the next context request (persisted). */
   pendingSessionOutputNote: boolean
   /** Protected tool names whose advisory note is waiting for the next context request. */
   pendingAdvisoryTools: Set<string>
@@ -412,6 +424,7 @@ function emptyUsage(): SessionUsage {
     costUsd: 0,
     tokens: { input: 0, output: 0, reasoning: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
     cacheHitRate: 0,
+    cacheHitRateWarm: 0,
     effectiveUsdPerM: 0,
     coldMisses: { count: 0, inputTokens: 0, costUsd: 0 },
   }
@@ -437,12 +450,37 @@ export function emptyMutableUsage(): MutableUsage {
     messages: new Map<string, MutableMessageUsage>(),
     retiredMessages: new Set<string>(),
     evictedMessages: 0,
+    windowTruncated: false,
   }
 }
 
 /** The aggregate may still lack cost or token totals. */
 export function isPartialUsage(usage: MutableUsage): boolean {
-  return usage.sawIncomplete || !usage.hasCost || !usage.hasTokens || usage.evictedMessages > 0
+  return usage.sawIncomplete || !usage.hasCost || !usage.hasTokens || usage.evictedMessages > 0 || usage.windowTruncated
+}
+
+/**
+ * Warm cache hit rate from the per-message window, excluding cold-miss steps.
+ * A session-level snapshot, an empty message window, an evicted window or a
+ * truncated persisted window has no reliable cold split: fall back to the
+ * lifetime rate instead of reporting a partial-window ratio as if it were the
+ * whole session.
+ */
+function warmCacheHitRate(usage: MutableUsage, lifetimeHitRate: number): number {
+  if (usage.source !== "steps" || usage.messages.size === 0 || usage.evictedMessages > 0 || usage.windowTruncated) {
+    return lifetimeHitRate
+  }
+  let warmFresh = 0
+  let warmCacheRead = 0
+  for (const message of usage.messages.values()) {
+    if (message.cold) continue
+    warmFresh = addSaturated(warmFresh, addSaturated(message.input, message.cacheWrite))
+    warmCacheRead = addSaturated(warmCacheRead, message.cacheRead ?? 0)
+  }
+  const warmPrompt = addSaturated(warmFresh, warmCacheRead)
+  if (warmPrompt <= 0) return 0
+  const rate = warmCacheRead / warmPrompt
+  return Number.isFinite(rate) ? rate : 0
 }
 
 /** Read-only view of the mutable aggregate, with derived rates recomputed per call. */
@@ -462,6 +500,7 @@ export function usageView(usage: MutableUsage): SessionUsage {
   }
   const promptTokens = usage.input + usage.cacheRead
   const cacheHitRate = promptTokens > 0 ? usage.cacheRead / promptTokens : 0
+  const lifetimeHitRate = Number.isFinite(cacheHitRate) ? cacheHitRate : 0
   const effectiveUsdPerM = total > 0 ? (usage.costUsd / total) * 1_000_000 : 0
   return {
     source: usage.source,
@@ -469,7 +508,8 @@ export function usageView(usage: MutableUsage): SessionUsage {
     partial: usage.source === "none" ? false : isPartialUsage(usage),
     costUsd: usage.costUsd,
     tokens,
-    cacheHitRate: Number.isFinite(cacheHitRate) ? cacheHitRate : 0,
+    cacheHitRate: lifetimeHitRate,
+    cacheHitRateWarm: warmCacheHitRate(usage, lifetimeHitRate),
     effectiveUsdPerM: Number.isFinite(effectiveUsdPerM) ? effectiveUsdPerM : 0,
     coldMisses: {
       count: usage.coldMissCount,
@@ -710,6 +750,7 @@ export function emptyCounters(sessionID: string, source: CompactionSource): Sess
     stubReadByTool: {},
     sessionOutputStop: false,
     sessionOutputBlocked: 0,
+    sessionOutputNoteWarned: false,
     blockedTools: 0,
     hardStopUnknown: 0,
     compactionRequests: 0,

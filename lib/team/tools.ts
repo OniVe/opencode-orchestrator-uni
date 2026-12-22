@@ -56,7 +56,7 @@ const TEAM_MODE_INPUT = {
   properties: {
     enabled: {
       type: "boolean",
-      description: "Save the Team mode selection for the caller's root session. Omit to read the current selection.",
+      description: "Set Team mode for caller's root; omit to read.",
     },
   },
   additionalProperties: false,
@@ -66,25 +66,26 @@ const TEAM_TASK_CREATE_INPUT = {
   type: "object",
   required: ["subject", "description"],
   properties: {
-    subject: { type: "string", description: "Concise task title (up to 200 characters)." },
+    subject: { type: "string", description: "Task title (max 200 chars)." },
     description: {
       type: "string",
-      description: "Complete task details and acceptance criteria (up to 16384 characters).",
+      description: "Details and acceptance criteria (max 16384 chars).",
     },
     blocked_by: {
       type: "array",
       items: { type: "string" },
-      description: "Task ids that must be completed before this task is claimable.",
+      description: "Blocker task ids; must complete before claim.",
     },
     write_scopes: {
       type: "array",
       items: { type: "string" },
       description:
-        "Advisory workspace-relative file or directory prefixes; no absolute paths, no '..', no globs. Omit or pass [] if no workspace files will be modified.",
+        "Advisory workspace-relative prefixes; no absolute paths, '..' or globs. Omit or [] if no files change.",
     },
     evidence_required: {
       type: "boolean",
-      description: "Require evidence on complete for this task (defaults to the plugin policy).",
+      description:
+        "Require evidence on complete for this task; effective when this flag or options.team.requireEvidence is true (default from the plugin policy).",
     },
   },
   additionalProperties: false,
@@ -96,15 +97,15 @@ const TEAM_TASK_LIST_INPUT = {
     status: {
       type: "string",
       enum: ["pending", "in_progress", "completed", "deleted"],
-      description: "Optional exact status filter; deleted tombstones are listed only when requested explicitly.",
+      description: "Status filter; deleted tombstones only if requested.",
     },
     owner: {
       type: "string",
-      description: "Optional owner filter: member name, 'lead' or session id; cannot be combined with unowned.",
+      description: "Owner filter: member name, 'lead' or session id; cannot combine with unowned.",
     },
-    unowned: { type: "boolean", description: "Filter by whether a task has no owner; cannot be combined with owner." },
-    ready: { type: "boolean", description: "Filter by readiness (pending with all blockers completed)." },
-    cursor: { type: "integer", description: "Zero-based result offset; defaults to 0." },
+    unowned: { type: "boolean", description: "Unowned filter; cannot combine with owner." },
+    ready: { type: "boolean", description: "Filter ready tasks (pending, all blockers completed)." },
+    cursor: { type: "integer", description: "Zero-based offset; default 0." },
     limit: { type: "integer", description: "Page size 1..100; defaults to 50." },
   },
   additionalProperties: false,
@@ -126,37 +127,35 @@ const TEAM_TASK_UPDATE_INPUT = {
     task_id: { type: "string", description: "Shared task id." },
     expected_revision: {
       type: "integer",
-      description: "Current task revision from team_task_get or team_task_list (compare-and-set precondition).",
+      description: "Current revision from team_task_get/list (CAS precondition).",
     },
     action: {
       type: "string",
       enum: ["claim", "release", "renew", "complete", "reopen", "edit", "set_dependencies", "reassign", "delete"],
-      description:
-        "Task transition: claim (pending/ready, or an expired lease), release, renew, complete, reopen, edit, " +
-        "set_dependencies, reassign (lead only), delete.",
+      description: "Transition; claim needs pending/ready or expired lease; reassign is lead only.",
     },
-    subject: { type: "string", description: "Replacement title for edit." },
-    description: { type: "string", description: "Replacement details for edit." },
+    subject: { type: "string", description: "New title for edit." },
+    description: { type: "string", description: "New details for edit." },
     blocked_by: {
       type: "array",
       items: { type: "string" },
-      description: "Complete blocker list for set_dependencies (or edit).",
+      description: "Full blocker list for set_dependencies (or edit).",
     },
     write_scopes: {
       type: "array",
       items: { type: "string" },
-      description: "Replacement advisory write scopes for edit; [] clears them. Omit to keep current scopes.",
+      description: "New advisory write scopes for edit; [] clears, omit keeps.",
     },
-    evidence_required: { type: "boolean", description: "Replacement evidence gate flag for edit." },
+    evidence_required: { type: "boolean", description: "New evidence gate flag for edit." },
     evidence: {
       type: "array",
       items: { type: "string" },
       description:
-        "Evidence references for complete: 'snapshot:<sha256>', 'report:<schema>/v1', 'test:<name>' or 'diff:<ref>'.",
+        "Evidence refs for complete: 'snapshot:<sha256>', 'report:<schema>/v1', 'test:<name>' or 'diff:<ref>'.",
     },
     owner: {
       type: "string",
-      description: "Agent name (or 'lead'/session id) for root-only reassign; omit to unassign the task.",
+      description: "Agent name, 'lead' or session id for reassign; omit to unassign.",
     },
   },
   additionalProperties: false,
@@ -166,12 +165,11 @@ const SEND_MESSAGE_INPUT = {
   type: "object",
   required: ["to", "text"],
   properties: {
-    to: { type: "string", description: "Recipient: a member name from list_agents, 'lead', or a session id." },
-    text: { type: "string", description: "Message text (bounded by the configured byte limit)." },
+    to: { type: "string", description: "Recipient: member name from list_agents, 'lead' or session id." },
+    text: { type: "string", description: "Message text (byte-bounded)." },
     request_id: {
       type: "string",
-      description:
-        "Optional idempotency key ([a-zA-Z0-9._:-]{1,128}); repeating it with the same text does not resend.",
+      description: "Idempotency key ([a-zA-Z0-9._:-]{1,128}); same key+text does not resend.",
     },
   },
   additionalProperties: false,
@@ -184,7 +182,7 @@ const WAIT_AGENT_INPUT = {
   properties: {
     timeout_ms: {
       type: "integer",
-      description: "Maximum wait in ms (default 10000, capped by options.team.waitMaxMs).",
+      description: "Max wait in ms (default 10000, capped by options.team.waitMaxMs).",
     },
   },
   additionalProperties: false,
@@ -210,10 +208,11 @@ export function teamToolDefinitions(service: TeamService): TeamToolDefinition[] 
     {
       name: "team_mode",
       description:
-        "Canonical call: tools.orch_uni.team_mode({ enabled: true }) from the root session, or team_mode({}) to read the selection. " +
-        "Agent Teams is opt-in per root session: while it is off every other team tool answers TEAM_DISABLED (code). " +
-        "Only the lead (root) session may change the selection; descendants follow the live root. " +
-        "Returns JSON {ok, root, enabled, selection, defaultEnabled} or a typed code (TEAM_FORBIDDEN|TEAM_INVALID_ARGUMENT|TEAM_UNAVAILABLE|TEAM_TIMEOUT|TEAM_UNCONFIRMED).",
+        "Canonical call: tools.orch_uni.team_mode({ enabled: true }) from the root session, or team_mode({}) to read it. " +
+        "Team mode is enabled by default for new roots in team/full modes; only the lead (root) may disable or enable it " +
+        "per root, and descendants follow the live root. While disabled every other team tool answers TEAM_DISABLED; set " +
+        "options.team.defaultEnabled:false for opt-in. Returns {ok, root, enabled, selection, defaultEnabled} or typed " +
+        "codes TEAM_FORBIDDEN|TEAM_INVALID_ARGUMENT|TEAM_UNAVAILABLE|TEAM_TIMEOUT|TEAM_UNCONFIRMED.",
       input: TEAM_MODE_INPUT,
       execute: (input, context) =>
         run(async () => {
@@ -230,11 +229,11 @@ export function teamToolDefinitions(service: TeamService): TeamToolDefinition[] 
       name: "team_task_create",
       description:
         'Canonical call: tools.orch_uni.team_task_create({ subject: "...", description: "..." }). ' +
-        "Create one unowned pending task on the shared Team task board of the caller's root session (Team mode must be enabled). " +
-        "Optional blocked_by (task ids that must complete first), write_scopes (advisory workspace-relative prefixes, never a lock) " +
-        "and evidence_required. Any member may create tasks. Returns JSON {ok, task} where task is the new view (id task-<n>, " +
-        "revision 1, status pending, ready, writeScopeWarnings) or a typed code (TEAM_DISABLED|TEAM_INVALID_ARGUMENT|" +
-        "TEAM_TASK_NOT_FOUND|TEAM_TASK_LIMIT|TEAM_TASK_DEPENDENCY_CYCLE|TEAM_UNAVAILABLE|TEAM_TIMEOUT|TEAM_UNCONFIRMED).",
+        "Create an unowned pending task on the caller's shared Team board (Team mode enabled); any member may create. " +
+        "Optional blocked_by, write_scopes (advisory workspace-relative prefixes, never a lock), evidence_required. " +
+        "Returns {ok, task} (new view with id task-<n>, revision 1, ready, writeScopeWarnings) or typed codes " +
+        "TEAM_DISABLED|TEAM_INVALID_ARGUMENT|TEAM_TASK_NOT_FOUND|TEAM_TASK_LIMIT|TEAM_TASK_DEPENDENCY_CYCLE|" +
+        "TEAM_UNAVAILABLE|TEAM_TIMEOUT|TEAM_UNCONFIRMED.",
       input: TEAM_TASK_CREATE_INPUT,
       execute: (input, context) =>
         run(async () => ({ task: await service.createTask(context.sessionID, input, context.signal) })),
@@ -243,10 +242,10 @@ export function teamToolDefinitions(service: TeamService): TeamToolDefinition[] 
       name: "team_task_list",
       description:
         "Canonical call: tools.orch_uni.team_task_list({}). " +
-        "List the shared Team task board in creation order: current views with readiness, owner, revision, blockers and " +
-        "advisory writeScopeWarnings. Filters: status, owner|unowned, ready; paging cursor (offset) and limit (1..100, default 50). " +
-        "Deleted tombstones are hidden unless status:'deleted' is requested. Read-only. Returns JSON {ok, tasks, total, nextCursor?} " +
-        "or a typed code (TEAM_DISABLED|TEAM_INVALID_ARGUMENT|TEAM_NOT_FOUND|TEAM_UNAVAILABLE|TEAM_TIMEOUT|TEAM_ABORTED).",
+        "List the shared Team board in creation order with readiness, owner, revision, blockers and advisory " +
+        "writeScopeWarnings. Filters: status, owner|unowned, ready; cursor and limit (1..100, default 50). Deleted tombstones " +
+        "are hidden unless status:'deleted' is requested. Read-only. Returns {ok, tasks, total, nextCursor?} or typed codes " +
+        "TEAM_DISABLED|TEAM_INVALID_ARGUMENT|TEAM_NOT_FOUND|TEAM_UNAVAILABLE|TEAM_TIMEOUT|TEAM_ABORTED.",
       input: TEAM_TASK_LIST_INPUT,
       execute: (input, context) =>
         run(async () => {
@@ -262,7 +261,7 @@ export function teamToolDefinitions(service: TeamService): TeamToolDefinition[] 
       name: "team_task_get",
       description:
         'Canonical call: tools.orch_uni.team_task_get({ task_id: "task-1" }). ' +
-        "Read the complete latest value of one shared task (including a deleted tombstone). Read-only. " +
+        "Read the complete latest value of one shared task, including a deleted tombstone. Read-only. " +
         "Returns JSON {ok, task} or a typed code (TEAM_DISABLED|TEAM_INVALID_ARGUMENT|TEAM_TASK_NOT_FOUND|TEAM_UNAVAILABLE|TEAM_TIMEOUT).",
       input: TEAM_TASK_GET_INPUT,
       execute: (input, context) =>
@@ -275,14 +274,12 @@ export function teamToolDefinitions(service: TeamService): TeamToolDefinition[] 
       name: "team_task_update",
       description:
         'Canonical call: tools.orch_uni.team_task_update({ task_id: "task-1", expected_revision: 1, action: "claim" }). ' +
-        "Compare-and-set task transition. Actions: claim (pending and ready, or reclaim a lease that expired on CAS), release, " +
-        "renew (owner extends the lease), complete (owner/lead; evidence is required when the task or `full` policy demands it), " +
-        "reopen, edit, set_dependencies, reassign (lead only; omit owner to unassign), delete (owner/lead; tombstone). " +
-        "A stale expected_revision answers TEAM_TASK_STALE_REVISION with currentRevision — re-read with team_task_get first. " +
-        "Task changes do not wake anyone: send_message is the explicit wake. Returns JSON {ok, task} or a typed code " +
-        "(TEAM_DISABLED|TEAM_INVALID_ARGUMENT|TEAM_TASK_NOT_FOUND|TEAM_TASK_STALE_REVISION|TEAM_TASK_BLOCKED|" +
-        "TEAM_TASK_INVALID_STATE|TEAM_TASK_DEPENDENCY_CYCLE|TEAM_FORBIDDEN|TEAM_EVIDENCE_REQUIRED|TEAM_NOT_FOUND|" +
-        "TEAM_UNAVAILABLE|TEAM_TIMEOUT|TEAM_UNCONFIRMED).",
+        "CAS transition. Actions: claim (pending/ready or expired lease), release, renew, complete (owner/lead; evidence " +
+        "when task or policy demands it), reopen, edit, set_dependencies, reassign (lead only; omit owner to unassign), " +
+        "delete (owner/lead; tombstone). Stale expected_revision answers " +
+        "TEAM_TASK_STALE_REVISION with currentRevision; re-read via team_task_get. Task changes do not wake: send_message " +
+        "is the explicit wake. Returns {ok, task} or typed TEAM_* codes (notably TEAM_TASK_STALE_REVISION, " +
+        "TEAM_TASK_BLOCKED, TEAM_TASK_INVALID_STATE, TEAM_EVIDENCE_REQUIRED, TEAM_FORBIDDEN, TEAM_DISABLED).",
       input: TEAM_TASK_UPDATE_INPUT,
       execute: (input, context) =>
         run(async () => ({ task: await service.updateTask(context.sessionID, input, context.signal) })),
@@ -291,12 +288,12 @@ export function teamToolDefinitions(service: TeamService): TeamToolDefinition[] 
       name: "send_message",
       description:
         'Canonical call: tools.orch_uni.send_message({ to: "<member name>", text: "..." }). ' +
-        "Send one direct message to another member of the caller's Team (to: a name from list_agents, 'lead' or a session id). " +
-        "The message is queued in the durable ledger first, then delivered to the target session (steer); a delivery failure " +
-        "marks the message failed without losing it. request_id makes the send idempotent: repeating the same id and text " +
-        "returns the existing message (deduplicated:true, no second dispatch); different text answers TEAM_REQUEST_CONFLICT. " +
-        "Returns JSON {ok, message, deduplicated, delivered} or a typed code (TEAM_DISABLED|TEAM_INVALID_ARGUMENT|TEAM_NOT_FOUND|" +
-        "TEAM_REQUEST_CONFLICT|TEAM_MESSAGE_LIMIT|TEAM_UNAVAILABLE|TEAM_TIMEOUT|TEAM_UNCONFIRMED).",
+        "Send one message to another Team member (to: name from list_agents, 'lead' or session id). Queued in the durable " +
+        "ledger then delivered (steer); delivery failure marks it failed, never lost. request_id is idempotent: same " +
+        "id+text returns the existing message (deduplicated:true); different text is TEAM_REQUEST_CONFLICT. Returns " +
+        "{ok, message, deduplicated, delivered} or typed codes (TEAM_DISABLED|" +
+        "TEAM_INVALID_ARGUMENT|TEAM_NOT_FOUND|TEAM_REQUEST_CONFLICT|TEAM_MESSAGE_LIMIT|TEAM_UNAVAILABLE|TEAM_TIMEOUT|" +
+        "TEAM_UNCONFIRMED).",
       input: SEND_MESSAGE_INPUT,
       execute: (input, context) =>
         run(async () => {
@@ -308,10 +305,10 @@ export function teamToolDefinitions(service: TeamService): TeamToolDefinition[] 
       name: "list_agents",
       description:
         "Canonical call: tools.orch_uni.list_agents({}). " +
-        "List the members of the caller's Team derived from the live session tree: the lead (the root session) plus " +
-        "indexed descendants, each with {name, sessionID, role, agent?, parentID?, current}. Names are what send_message, " +
-        "team_task_list(owner) and interrupt_agent accept; session ids also work. Read-only; works without Team mode. " +
-        "Returns JSON {ok, teamRoot, members}.",
+        "List the caller Team members from the live session tree: lead (root) plus indexed descendants, each " +
+        "{name, sessionID, role, agent?, parentID?, title?, current}. Names are accepted by send_message, " +
+        "team_task_list(owner) and interrupt_agent; session ids also work. Read-only; works without Team mode. " +
+        "Returns {ok, teamRoot, members}.",
       input: LIST_AGENTS_INPUT,
       execute: (_input, context) =>
         run(async () => {
@@ -323,10 +320,10 @@ export function teamToolDefinitions(service: TeamService): TeamToolDefinition[] 
       name: "wait_agent",
       description:
         "Canonical call: tools.orch_uni.wait_agent({ timeout_ms: 10000 }). " +
-        "Wait up to timeout_ms (default 10000, capped by options.team.waitMaxMs) for the caller's own unread inbox: returns " +
-        "the queued/accepted messages addressed to the calling session and marks them read. Only inbox input ends the wait — " +
-        "task changes and mode changes never wake or end it. Returns JSON {ok, timedOut, messages} or a typed code " +
-        "(TEAM_DISABLED|TEAM_INVALID_ARGUMENT|TEAM_UNAVAILABLE|TEAM_TIMEOUT|TEAM_ABORTED).",
+        "Wait up to timeout_ms (default 10000, capped by options.team.waitMaxMs) for the caller's unread inbox: returns " +
+        "messages addressed to the caller and marks them read. Only inbox input ends the wait; task/mode " +
+        "changes never wake it. Returns {ok, timedOut, messages} or typed codes " +
+        "TEAM_DISABLED|TEAM_INVALID_ARGUMENT|TEAM_UNAVAILABLE|TEAM_TIMEOUT|TEAM_ABORTED.",
       input: WAIT_AGENT_INPUT,
       execute: (input, context) =>
         run(async () => {
@@ -338,10 +335,10 @@ export function teamToolDefinitions(service: TeamService): TeamToolDefinition[] 
       name: "interrupt_agent",
       description:
         'Canonical call: tools.orch_uni.interrupt_agent({ agent: "<descendant name>" }). ' +
-        "Stop the current turn of a descendant: only an ancestor (the lead or a parent) may interrupt, never self or a sibling; " +
-        "the call returns when the host accepted the stop, not when the target is quiet. Queued messages and task ownership " +
-        "are unchanged. Returns JSON {ok, sessionID, name} or a typed code (TEAM_INVALID_ARGUMENT|TEAM_NOT_FOUND|" +
-        "TEAM_FORBIDDEN|TEAM_UNAVAILABLE|TEAM_TIMEOUT|TEAM_ABORTED).",
+        "Stop a descendant's current turn: only an ancestor (lead or parent) may interrupt, never self or a sibling; " +
+        "returns when the host accepted the stop, not when the target is quiet. Queues and ownership unchanged. " +
+        "Returns {ok, sessionID, name} or typed codes " +
+        "TEAM_INVALID_ARGUMENT|TEAM_NOT_FOUND|TEAM_FORBIDDEN|TEAM_UNAVAILABLE|TEAM_TIMEOUT|TEAM_ABORTED.",
       input: INTERRUPT_AGENT_INPUT,
       execute: (input, context) =>
         run(async () => {
@@ -353,13 +350,11 @@ export function teamToolDefinitions(service: TeamService): TeamToolDefinition[] 
       name: "team_stats",
       description:
         "Canonical call: tools.orch_uni.team_stats({}). " +
-        "Read-only coordination telemetry of the caller's team root derived from the durable ledger: task counts by " +
-        "status and {claimCollisions, staleLeaseReclaims, wakes, duplicateWakes, duplicateWakeRate}. claimCollisions " +
-        "counts claim attempts rejected on another member's live lease; staleLeaseReclaims counts expired-lease tasks " +
-        "reclaimed on CAS; wakes counts delivered peer messages (accepted|read); duplicateWakes counts delivered " +
-        "messages repeating the same sender, recipient and text while an earlier copy was still unread. Works while " +
-        "Team mode is off. Returns JSON {ok, root, enabled, tasks, telemetry} or a typed code " +
-        "(TEAM_INVALID_ARGUMENT|TEAM_UNAVAILABLE|TEAM_TIMEOUT|TEAM_ABORTED).",
+        "Read-only coordination telemetry of the caller root from the durable ledger: task counts by status and " +
+        "{claimCollisions, staleLeaseReclaims, wakes, duplicateWakes, duplicateWakeRate}: claims rejected on a live lease, " +
+        "expired-lease claims, delivered messages, repeated unread sender/recipient/text. Works while Team mode is off. " +
+        "Returns {ok, root, enabled, tasks, telemetry} or typed codes " +
+        "TEAM_INVALID_ARGUMENT|TEAM_UNAVAILABLE|TEAM_TIMEOUT|TEAM_ABORTED.",
       input: TEAM_STATS_INPUT,
       execute: (input, context) =>
         run(async () => {

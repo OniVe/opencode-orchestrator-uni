@@ -55,7 +55,7 @@ case-insensitive; an invalid value warns and falls back to `"light"`.
 | Kit agents (`agents/<locale>/*.md`)                       | yes                                         | yes                                 | yes               |
 | `audit-kit` reference                                     | yes                                         | yes                                 | yes               |
 | Read-only `orch_uni` tools                                | yes                                         | yes                                 | yes               |
-| Team tools (ten, `orch_uni` namespace)                    | no                                          | yes (Team mode off per root)        | yes (Team mode off per root) |
+| Team tools (ten, `orch_uni` namespace)                    | no                                          | yes (Team mode on for new roots)    | yes (Team mode on for new roots) |
 | `/agents-md`, `/spec`, `/handoff`, `/uni`                 | yes                                         | yes                                 | yes               |
 | Session hygiene (`sessionGuard`, handoff compaction, `toolOutputGuard`, `costGuard`, `auditBudget`, `sessionJournal`) | yes | yes               | yes               |
 | `model` / `agents` / `costPolicy` option overrides        | yes                                         | yes                                 | yes               |
@@ -88,9 +88,11 @@ In `"light"` and `"team"` modes `tools.orch_uni.session_stats` reports
 `protocol: null`; `limits.costPolicy` is present in every mode because the kit
 agents are active everywhere.
 
-Team mode (`"team"` or `"full"`) is still off for a concrete root session
-until its lead calls `tools.orch_uni.team_mode({ enabled: true })`; every
-other Team tool answers `TEAM_DISABLED` until then.
+In `"team"` and `"full"` modes Team mode is enabled by default for new roots
+without a saved selection; the lead can disable or re-enable it per root with
+`tools.orch_uni.team_mode({ enabled })` (set `options.team.defaultEnabled: false`
+to restore per-root opt-in), and while disabled every other Team tool answers
+`TEAM_DISABLED`.
 
 `options.mode` is the configured default. The active mode can be switched at
 runtime without reinstalling the plugin or restarting the server:
@@ -109,11 +111,14 @@ runtime without reinstalling the plugin or restarting the server:
   `rpc.orchestrator.uni.changed` after each effective change and
   `rpc.orchestrator.uni.teamChanged` after successful mutating Team tool calls
   (task create/update, send_message, wait_agent and a `team_mode` write;
-  read-only tools and failed calls emit nothing). The
+  read-only tools and failed calls emit nothing) and whenever a Team member's
+  live activity or queue order changes (subagent start, restart or stop). The
   Desktop GUI part (`./gui-experimental` → `gui/plugin.toml`, capability
   `server-rpc`) adds a `Uni · <mode>` composer pill, a "Plugin mode" row in
   Settings › Plugins and a read-only Team tasks panel; it reads the RPC per
-  workspace directory and follows both events. GUI `Server.RpcAsync` calls are
+  workspace directory and follows both events. The pill menu shows each mode's
+  full description on a second line (wide two-line rows via `renderMenu`, with
+  the host `rows` fallback). GUI `Server.RpcAsync` calls are
   bounded (10 s locally and a 10 s request `timeout`, in seconds), so a hung
   mode/Team RPC resets `loading`/`busy`, shows the unavailable error and keeps
   later reloads and clicks working.
@@ -127,7 +132,23 @@ runtime without reinstalling the plugin or restarting the server:
   the tools); the reference, the kit agents, the event journal and the session
   index stay live. The in-flight turn finishes with the old registrations and
   the next request uses the new mode. Team mode per root
-  (`tools.orch_uni.team_mode`) remains a separate switch.
+  (`tools.orch_uni.team_mode`) remains a separate per-root selection, enabled
+  by default for new roots.
+- Prompt-cache surface: between requests in one mode the prompt-cache surface
+  is invariant — tool definitions, registration order, descriptions and input
+  schemas, kit-agent prompts, permissions, descriptions and configured models,
+  and the `audit-kit` reference are registered once and never mutated by a
+  request. The same-mode `/uni` or RPC `setMode` does not rebuild the mode
+  layer; a real mode switch replaces only the mode layer (Team service, guards,
+  tools) while the kit agents, reference and models survive identical. Dynamic
+  runtime notes are appended as one merged metadata-marked
+  (`{ "orchestrator.uni": "context-note" }`) transient tail `role:"system"`
+  message, not part of the cached prefix; when a note is appended, the last
+  persisted message before the notes is cloned with an ephemeral `CacheHint`
+  on its last text part (or last content part) so inline-hint providers anchor
+  one of the four host auto-cache breakpoints (`tools` + first/last `system` +
+  tail) on the persisted conversation prefix instead of the transient note (a
+  message that already has a cache hint is left unchanged).
 
 ## Write Guard
 
@@ -540,7 +561,7 @@ answers `{items: [...]}` is never reported as an authoritative empty list.
     "toolInputCharsByTool": { "shell": 4100, "read": 900, "grep": 200 },
     "toolOutputAdvisories": 1, "toolOutputAdvisoryByTool": { "read": 1 },
     "stubReads": 0, "stubReadByTool": {},
-    "sessionOutputStop": false, "sessionOutputBlocked": 0,
+    "sessionOutputStop": false, "sessionOutputBlocked": 0, "sessionOutputNoteWarned": false,
     "blockedTools": 0, "hardStopUnknown": 0,
     "compactionRequests": 0, "estimatePartial": false,
     "persisted": false, "instanceCount": 1, "partial": false,
@@ -552,7 +573,7 @@ answers `{items: [...]}` is never reported as an authoritative empty list.
       "source": "steps", "available": true, "partial": false, "costUsd": 0.1234,
       "tokens": { "input": 250000, "output": 20000, "reasoning": 10000,
                   "cacheRead": 1000000, "cacheWrite": 15000, "total": 1295000 },
-      "cacheHitRate": 0.8, "effectiveUsdPerM": 0.0953,
+      "cacheHitRate": 0.8, "cacheHitRateWarm": 0.9, "effectiveUsdPerM": 0.0953,
       "coldMisses": { "count": 2, "inputTokens": 180000, "costUsd": 0.027 }
     }
   },
@@ -560,7 +581,7 @@ answers `{items: [...]}` is never reported as an authoritative empty list.
               "compactionTransfer": "handoff",
               "hardStopMode": "note", "hardStopEnforced": false, "scope": "slice",
               "maxToolOutputChars": 20000,
-              "maxCharsPerSession": 0, "sessionMode": "note", "advisoryChars": 50000,
+              "maxCharsPerSession": 2000000, "sessionMode": "note", "advisoryChars": 50000,
               "sessionOutputStopEnforced": false,
               "costGuard": { "enabled": true, "coldMissInputTokens": 130000,
                              "coldMissCacheTokens": 20000, "coldMissPromptTokens": 150000,
@@ -587,7 +608,7 @@ answers `{items: [...]}` is never reported as an authoritative empty list.
   "guard": { "available": true, "hooksRegistered": true, "sessionEnabled": true,
              "toolOutputEnabled": true,
              "toolOutputTools": ["shell", "bash", "webfetch", "grep", "websearch"],
-             "toolOutputMaxCharsPerSession": 0,
+             "toolOutputMaxCharsPerSession": 2000000,
              "toolOutputSessionMode": "note",
              "toolOutputAdvisoryChars": 50000,
              "sessionOutputStopEnforced": false,
@@ -654,10 +675,11 @@ encoded form exceeds 400 characters is bounded to a `~`-marked head plus a
 truncated key cannot alias an untruncated one and is not its own encoding. On a reload the
 stored `budgetStop`, `hardStopWarned`, `pendingHardStop`, `compactions`,
 `compactionAttempts`, `compactionRequests`, blocked/unknown counters,
-`sessionOutputStop`/`toolOutputChars`/`sessionOutputBlocked`/`toolOutputAdvisories`/
-`stubReads` and usage are
-merged with max/OR semantics (never added twice) before the first hook of that
-session. The per-tool breakdown and the one-shot note flags stay instance-scoped.
+`sessionOutputStop`/`sessionOutputNoteWarned`/`pendingSessionOutputNote`/
+`toolOutputChars`/`sessionOutputBlocked`/`toolOutputAdvisories`/`stubReads`
+and usage are merged with max/OR semantics (never added twice) before the first
+hook of that session. The per-tool breakdown and the other one-shot note flags
+(advisory, stub-read, cost) stay instance-scoped.
 `persisted` says a stored record was merged, `instanceCount` is the
 number of plugin instances that contributed (the last eight are kept), and
 `partial` means persistence was unavailable or a read/write failed — the
@@ -718,7 +740,8 @@ tool per session), `stubReads` / `stubReadByTool` count `read` calls that opened
 a path this guard capped (by the producing tool), `sessionOutputStop` is the
 sticky flag of a reached `sessionMode: "stop"` budget, and
 `sessionOutputBlocked` counts calls refused because of it (they also increment
-`blockedTools`). `compactions` counts confirmed
+`blockedTools`). `sessionOutputNoteWarned` says the one-shot session-output note
+already fired and is persisted with the session document. `compactions` counts confirmed
 `session.compaction.ended` events only; `compactionAttempts` counts every
 `session.compaction` hook call, so on a host with a dead or absent event stream
 attempts keep growing while `compactions` and `compactionLimitReached` stay put (a
@@ -807,7 +830,16 @@ through such a terminal completion. It costs no extra LLM calls.
 Per-message snapshots are cumulative: the guard keeps a component-wise maximum
 per message key and adds only the growth. A redelivery never double counts, a
 late smaller snapshot never subtracts, and mixing V1 and V2 for one id does not
-double count. `cacheHitRate` is the cache read share of the prompt tokens;
+double count. `cacheHitRate` is the cache read share of the prompt tokens,
+including cold-miss steps; `cacheHitRateWarm` is the same share over steps that
+are not classified as cold misses (`0` when no warm prompt tokens are observed).
+`cacheHitRateWarm` is computed from per-message step snapshots and falls back to
+the lifetime `cacheHitRate` when that breakdown is unavailable — a cumulative
+`source: "session"` snapshot, an empty message window, an evicted window, or a
+truncated persisted message window (a reload keeps only the newest 64 message
+snapshots and marks the window truncated) — because the cold split is unknown.
+Legacy persisted documents without the truncation flag read as untruncated
+(exact for ≤64 messages; >64 cannot be detected).
 `effectiveUsdPerM` is the cost per 1M total tokens. Rates are always finite or
 `0`; sums saturate at `Number.MAX_SAFE_INTEGER`.
 
@@ -841,9 +873,19 @@ plus a compaction-event subscription:
 - `session.context` — estimates the prompt (`system + messages + input.tools`,
   when the tools record has the declared object shape; an unknown shape is left
   out and marks `estimatePartial`) and, when it crosses a budget level, adds one
-  short reminder. The reminder is injected **once, when a new level is crossed**,
-  not on every request; within a level the text is stable, so the prefix cache is
-  not broken. Reaching `hardPromptTokens` (default 200k) sets `budgetStop=true`
+  short reminder. Dynamic notes are appended as **one merged metadata-marked
+  (`{ "orchestrator.uni": "context-note" }`) transient tail `role:"system"`
+  message on `messages`** (one text part per note; same-request hooks merge
+  into it), leaving `system`, tools and history untouched for prefix caching.
+  When appending, the last persisted message before the notes is cloned with an
+  ephemeral `CacheHint` on its last text part (or last content part when there
+  is no text part), so inline-hint providers anchor one of the four host
+  auto-cache breakpoints (`tools` + first/last `system` + tail) on the persisted
+  conversation prefix instead of the transient note; a message that already has
+  a cache hint is left unchanged. Only a legacy host without a `messages` array
+  falls back to a `system` part (no metadata, no cache hint). The reminder is
+  injected **once, when a new level is crossed**, not on every request; within a
+  level the text is stable. Reaching `hardPromptTokens` (default 200k) sets `budgetStop=true`
   and adds one hard note: stop collecting, write handoff/state; with
   `compactionTransfer: "handoff"` the next compaction transfers it into this same
   session, otherwise lossy/new session. `budgetStop` stays sticky until a
@@ -908,8 +950,8 @@ plus a compaction-event subscription:
 
 **Hard slice budget.** `sessionGuard.hardPromptTokens` (default **200k**; `0`
 disables it) sets `counters.budgetStop=true` when
-`estimateTokens(system + messages + tools) >= threshold` and queues one system
-note for the next request. `sessionGuard.scope` (default `"slice"`) decides what
+`estimateTokens(system + messages + tools) >= threshold` and queues one
+transient tail system note for the next request. `sessionGuard.scope` (default `"slice"`) decides what
 the threshold measures: `"slice"` sums `promptTokensLast` over the root session
 and every descendant known to the session index (fed by `session.created`
 events, at most 64 members per aggregation), so the hard note and the
@@ -968,8 +1010,9 @@ picks the behaviour:
 
 The note is one-shot per stop: without a reset it never repeats; after a
 confirmed handoff compaction (prompt-budget reset) a new context growth queues it
-again. If the `system` push fails, pending is kept and retried on
-the next context, while `budgetStop` is already `true`. "Until the slice is
+again. If the tail-message push fails (a frozen/foreign `messages` array),
+pending is kept and retried on the next context, while `budgetStop` is already
+`true`. "Until the slice is
 closed" for `block`/`handoff` means the prompt-budget stop until a confirmed
 handoff reset; the cold-miss stop is not cleared by that reset. `blockedTools` counts
 refused calls. With `sessionGuard.enabled: false` the hard note and `budgetStop`
@@ -983,18 +1026,26 @@ host that aborts the call; the guard still writes the block/unknown counters and
 stays fail-open on its own errors.
 
 **Session output budget, advisories and read-backs.**
-`toolOutputGuard.maxCharsPerSession` (default **0**, off; recommended 2–4 million)
-counts every completed tool result — capped, protected or untouched — and queues
-one system note on the next request when the cumulative
-`toolOutputChars >= maxCharsPerSession`. `toolOutputGuard.sessionMode` (default
+`toolOutputGuard.maxCharsPerSession` (default **2,000,000**; `0` disables)
+counts every completed tool result — capped, protected or untouched — in full
+before caps and queues one transient tail system note on the next request when
+the cumulative `toolOutputChars >= maxCharsPerSession`. `toolOutputGuard.sessionMode` (default
 `"note"`) picks the behaviour: `note` only reminds; `stop` also arms the same
 `tool.execute.before` policy as the hard stop, so `shell`, `read`, `execute`,
 `subagent`, MCP/browse and non-artifact writes are refused while `orch_uni.*`,
 `question` and artifact writes stay available for a handoff. `sessionOutputStop`
 is sticky, `sessionOutputBlocked` counts the refusals (they also increment
 `blockedTools`), and `limits.sessionOutputStopEnforced` says whether this host
-could register the hook; without it the mode degrades to the note. The budget is
-opt-in: the default config leaves every tool call allowed.
+could register the hook; without it the mode degrades to the note. The default
+`note` mode leaves every tool call allowed and emits one advisory note once the
+session total is crossed; roots and children have separate session budgets. The
+note is one-shot per session: `sessionOutputNoteWarned` and
+`pendingSessionOutputNote` are persisted, so the flag survives a plugin reload
+and a reload above the threshold cannot re-queue the note. A pending note is
+delivered only while the session-output budget is configured
+(`maxCharsPerSession > 0`); if a reload restores `pendingSessionOutputNote`
+with the budget disabled, the pending latch is cleared instead of delivering a
+zero-limit note (`sessionOutputStop` stays sticky).
 
 `toolOutputGuard.advisoryChars` (default **50 000**, `0` off) covers the protected
 tools `read`, `execute` and `subagent`: an output above the threshold queues one
@@ -1007,20 +1058,24 @@ rejected, and a pattern that resolves to a protected or kit tool (`read*`,
 `orch_uni.*`) is refused with a warning. The defaults remain `shell`, `bash`,
 `webfetch`, `grep`, `websearch`; `browse_*` and MCP tools are opt-in through the
 config. This is a v0.10.0 minor change: `grep`/`websearch` now share the 20k
-per-call cap with `shell`/`bash`/`webfetch`, while the session budget stays off
-(`maxCharsPerSession: 0`), `sessionMode` stays `"note"` and the advisory is
-note-only (default 50k) unless configured. When a tool result is capped, its path is remembered (bounded, 128 newest
+per-call cap with `shell`/`bash`/`webfetch`, `sessionMode` stays `"note"` and the
+advisory is note-only (default 50k) unless configured; the session budget default
+is 2,000,000 chars (one advisory note, `0` disables). When a tool result is capped, its path is remembered (bounded, 128 newest
 per session); if a later `read` opens that path, `stubReads` /
 `stubReadByTool` grow and one note says the full output was read back. Detection
 needs the tool input path in the after-hook payload: without it the guard does
 nothing (fail-open, `not_verified` — no path is invented). All of these notes and
 counters are fail-open: a metric or note error increments `errors` and leaves the
 tool result untouched. The per-tool breakdown, advisory one-shots, the 128-path
-window and the one-shot note flags are instance-scoped: a plugin reload starts
-them from zero. The cumulative `toolOutputChars` and the sticky
+window and the other instance-scoped note flags are instance-scoped: a plugin
+reload starts them from zero. The cumulative `toolOutputChars`, the sticky
 `sessionOutputStop` (plus `sessionOutputBlocked`, `toolOutputAdvisories`,
-`stubReads`) are persisted with the session document and survive a reload; a
-legacy `v1` document marks the counters `partial` because that subset is absent.
+`stubReads`) and the session-output note's one-shot flags
+(`sessionOutputNoteWarned`/`pendingSessionOutputNote`) are persisted with the
+session document and survive a reload: the note fires once per session, and a
+reload above the threshold cannot re-queue it (a note queued before the reload
+is delivered once on the next request). A legacy `v1` document marks the
+counters `partial` because that subset is absent.
 
 **Auto-compaction.** `sessionGuard.autoCompact` (default `false`, opt-in)
 requests one host compaction via `ctx.session.compact({ sessionID })` when the
@@ -1094,13 +1149,17 @@ other 2.x hosts were not checked.
 **Persisted counters.** `budgetStop`, `hardStopWarned`, `pendingHardStop`,
 `compactions`, `compactionAttempts`, `compactionRequests`, the auto-compaction
 flag, blocked/unknown counters, the session-output subset
-(`sessionOutputStop`, `toolOutputChars`, `sessionOutputBlocked`,
-`toolOutputAdvisories`, `stubReads`) and the usage aggregate (with the last 64
+(`sessionOutputStop`, `sessionOutputNoteWarned`, `pendingSessionOutputNote`,
+`toolOutputChars`, `sessionOutputBlocked`, `toolOutputAdvisories`, `stubReads`)
+and the usage aggregate (with the last 64
 message snapshots for reload deduplication) are stored per session (document
 `v2`; a `v1` document still loads but marks the output subset `partial`). A
 repeat setup or a
 later process merges the document with max/OR — a reload cannot reset
-`budgetStop` or `sessionOutputStop`, nor double count a repeated message. The
+`budgetStop` or `sessionOutputStop`, re-queue the one-shot session-output note,
+nor double count a repeated message. The session-output subset (including the
+note flags) merges unconditionally by max/OR, not gated by `budgetEpoch`; a
+handoff reset clears only the prompt-budget stop flags. The
 hard-stop flag triple is the exception: it is stored with `budgetEpoch`; a
 document with a **higher** epoch wins outright (a reset after a confirmed
 handoff compaction survives a reload), equal epochs merge with OR, and an older
@@ -1139,7 +1198,7 @@ part can be disabled with its `enabled` flag:
           "enabled": true,
           "maxChars": 20000,
           "headChars": 4000,
-          "maxCharsPerSession": 0,
+          "maxCharsPerSession": 2000000,
           "sessionMode": "note",
           "advisoryChars": 50000,
           "tools": ["shell", "bash", "webfetch", "grep", "websearch"],
@@ -1167,7 +1226,8 @@ part can be disabled with its `enabled` flag:
 ```
 
 The **event journal** (`options.sessionJournal`) is a separate, fail-open
-persistence of protocol facts: `reminder` (after a real system-prompt push),
+persistence of protocol facts: `reminder` (after a real note delivery, not a
+system-prompt change),
 `compaction` (confirmed or failed, after deduplication), `command` (a slash command
 ran), `validation` (the validator returned) and `cost-note` (the one-shot
 cold-cache note: `coldMisses`, `coldMissInputTokens`, `coldMissCostMicroUsd`). It
@@ -1206,7 +1266,7 @@ prompts.
 
 **Soft runtime budget.** `options.auditBudget` counts `tool.execute.after` events
 for the configured agents and, at `softToolCalls` (default **150**), queues one
-system note for the next context request: "stop collecting, mark `not_verified`,
+transient tail system note for the next context request: "stop collecting, mark `not_verified`,
 submit the SGR". It is delivered once per session, needs no compaction and works
 even with `sessionGuard.enabled = false`; it never blocks a tool call and never
 changes the result shape. Configuration: `{ "enabled": true, "softToolCalls": 150,
@@ -1221,7 +1281,7 @@ back to the default with a warning.
 "coldMissInputTokens": 130000, "coldMissCacheTokens": 20000,
 "coldMissPromptTokens": 150000, "maxColdMisses": 3, "maxColdCostUsd": 0.05 }`)
 classifies a cold miss by the rule above and, on reaching `maxColdMisses` or
-`maxColdCostUsd`, queues one system note for the next `session.context`: "Cold
+`maxColdCostUsd`, queues one transient tail system note for the next `session.context`: "Cold
 cache on a large prompt. Close the slice via handoff/state and start a new
 session; do not replay the whole history." Before delivery the trigger is
 re-checked against the current `coldMisses`: a cold→warm transition drops the
@@ -1246,7 +1306,7 @@ model it asked for. Default:
 `counters.toolCalls`, `counters.requests`, `counters.toolCallsByTool`,
 `counters.promptTokensMax` (plus `reminders` and per-tool capped outputs) and
 `counters.usage` (`source`, `available`, `costUsd`, `tokens`, `cacheHitRate`,
-`effectiveUsdPerM`, `coldMisses`). `tools.orch_uni.validate_report` gives the
+`cacheHitRateWarm`, `effectiveUsdPerM`, `coldMisses`). `tools.orch_uni.validate_report` gives the
 report's `valid` share and its findings. The target: a median of ≤150 tool calls
 for `empiric`/`invariant` **without a drop in the valid share or the findings
 count**. Compare cohorts from before and after the change (same project, same
@@ -1276,7 +1336,13 @@ maxArtifactEntries: 500 }`.
   `orchestrator.uni`; only counters and booleans are stored, never paths.
 - When a root turn ends with source writes but no `audit+fix` (strict by
   default; `requirePair: false` accepts `audit`), one warning is queued and
-  injected into the root's **next context** as a system part, once per root. A
+  injected into the root's **next context** as one merged metadata-marked
+  (`{ "orchestrator.uni": "context-note" }`) transient tail `role:"system"`
+  message on `messages`, once per root (same-request notes merge into it; the
+  `system` parts stay untouched for prefix caching and the last persisted
+  message before the notes receives an ephemeral `CacheHint` so inline-hint
+  providers keep the conversation prefix cached — a legacy host without
+  `messages` falls back to a `system` part without metadata or cache hint). A
   condition that disappears before delivery is dropped.
 - The artifact gate runs on a root idle/terminal when the root has writes or
   audit activity: it shallowly checks `handoff-*.md`/`state.md` in the location
@@ -1325,29 +1391,70 @@ maxArtifactEntries: 500 }`.
 
 The Team core runs in `"team"` and `"full"` modes. A Team is the live session
 tree of its root Session: the root is the lead, every indexed descendant is a
-member (`tools.orch_uni.list_agents`). Team mode is a per-root opt-in selection
-saved in the ledger (`tools.orch_uni.team_mode`, lead only); descendants follow
-the live root; with Team mode off every other Team tool answers
-`TEAM_DISABLED`. The core adds no system-prompt text, so the prefix cache stays
-stable; dynamic facts arrive only in tool results and peer messages.
+member (`tools.orch_uni.list_agents`). Team mode is a per-root selection saved
+in the ledger (`tools.orch_uni.team_mode`, lead only), enabled by default for
+new roots in these modes (`options.team.defaultEnabled: false` restores
+opt-in); descendants follow the live root; while disabled every other Team tool
+answers `TEAM_DISABLED`. The core adds no system-prompt text, so the prefix
+cache stays stable; dynamic facts arrive only in tool results and peer messages.
 
 The Desktop GUI part shows the same board in a read-only **Team tasks** panel
 fed by the `getTeam` RPC: up to the first 100 tasks plus the total, with status,
-owner, blockers, readiness, lease expiry, evidence, members and coordination
-telemetry. `available: false` means Team is not part of the active mode (for
+owner, blockers, readiness, lease expiry, evidence, members (each carries
+`name`, `sessionID`, `role`, `agent`, `current`, the live `active` flag,
+`lastActiveAt` and `title` — the session title, empty when unavailable) and
+coordination telemetry. Member activity is in-memory only:
+working session events (`session.execution.started`, `session.step.started`,
+`session.step.streamed`) set `active`; an explicit restart (`session.execution.started`)
+or an inactive → active transition updates `lastActiveAt` monotonically and
+moves the member to the front of the queue, while a repeated step of an
+already active member is a no-op. Terminal/idle events
+(`session.execution.succeeded`, `session.execution.failed`,
+`session.execution.interrupted`, `session.idle`, `session.deleted`) clear
+`active`; the tracked map is bounded (512 sessions, oldest evicted; cleared on
+cleanup). `boardSnapshot` sorts members by `lastActiveAt` descending (stable
+ties keep the original order); activity tracking never writes the ledger.
+`available: false` means Team is not part of the active mode (for
 example `light`), while `enabled: false` means Team mode is off for the root
-(tasks and total are not read then; counts, telemetry and members stay from the
-snapshot and the panel shows the enable hint). An active Team layer without
-plugin storage answers `team_error` (`team service is unavailable: plugin
-storage is missing`) instead of a board. The panel refreshes after successful
-mutating Team tool calls through `rpc.orchestrator.uni.teamChanged` and on mode
-changes; it never mutates the ledger.
+(explicitly disabled or `options.team.defaultEnabled: false`; tasks and total
+are not read then, counts, telemetry and members stay from the snapshot and the
+panel shows the enable hint). An active Team layer without plugin storage
+answers `team_error` (`team service is unavailable: plugin storage is missing`)
+instead of a board. The panel opens with a single row of four coordination
+telemetry pills (`Collisions`, `Reclaims`, `Wakes`, `Duplicates` with their
+values; non-zero values use danger/warning/accent tones and zero is green) and
+the Refresh button at the right edge.
+Below it, a `surface-1` tasks table card shows `Tasks: N`, column headers
+(`ID`, `Task`, `Owner`, `Status`) and rows sorted stably by status
+(`in_progress`, `pending`, `completed`, `deleted`) with id, subject, owner or
+`unassigned`, and status; the row tooltip carries the description, owner,
+revision, write scopes, flags (`ready`, `lease expired`, `evidence required`),
+blockers and evidence. The hover tooltip stays on list rows. Clicking a task
+row opens the task card in place of the list: it shows the task title, status,
+the full subject and description (selectable, in a bounded vertical scroll),
+owner, revision, update time, flags, `blockedBy`, `writeScopes` and `evidence`,
+with a `Back to tasks` button. The selected task id is in memory per panel
+session, survives live refreshes of the board and resets to the list when the
+task disappears. An empty board shows `Tasks: 0` and `No tasks yet`. The
+members table card shows `Members: N`, the working-agents indicator when any
+member is active, column headers (`Mark`, `Session`, `Last active`, `Status`)
+and rows with active marker `●`/idle `○`, the session title (or the member
+name when the title is unavailable), last activity formatted
+locally as `DD.MM.YYYY HH:mm` (`—` when unknown) and `working`/`queued` status,
+sorted by `lastActiveAt` descending. Both lists preview the first 10 rows; with
+more rows a `Show N more` / `Collapse` ghost button expands or collapses the
+rest in memory (no extra RPC). Clicking a member opens its session through the
+host `Tabs.Open({ sessionId })` service (fail-open). Task counts keep counting
+Team tasks only, never agents. The panel refreshes after
+successful mutating Team tool calls through `rpc.orchestrator.uni.teamChanged`,
+on member activity/order changes and on mode changes; it never mutates the
+ledger.
 
 ### Team tools
 
 - `tools.orch_uni.team_mode` — read or set the per-root selection (`{ enabled }`,
-  lead only; `options.team.defaultEnabled` covers new roots without a saved
-  selection).
+  lead only; enabled by default for new roots in team/full modes,
+  `options.team.defaultEnabled: false` restores opt-in).
 - `tools.orch_uni.team_task_create`, `tools.orch_uni.team_task_list`,
   `tools.orch_uni.team_task_get`, `tools.orch_uni.team_task_update` — the shared
   compare-and-set task board. Tasks are whole snapshots with a monotonic
@@ -1383,6 +1490,56 @@ never block a claim and are not a lock or a sandbox. When the task or the policy
 `snapshot:<sha256>`, `report:<schema>/v1`, `test:<name>` or `diff:<ref>`;
 otherwise it answers `TEAM_EVIDENCE_REQUIRED`.
 
+**Team task protocol (team/full).** In `team` and `full` modes the root
+orchestrator explicitly tracks every delegated workstream as a Team task: it
+creates the task with `tools.orch_uni.team_task_create`, assigns/claims and
+completes it with `tools.orch_uni.team_task_update` (`full` requires evidence
+on `complete`, `team` keeps it optional), reviews the board with
+`tools.orch_uni.team_task_list`/`tools.orch_uni.team_task_get`, and keeps
+statuses current as ownership or state changes. In `light` no Team tasks are
+required and no Team tools are available. Explicit tasks are the audited work
+items. In addition, when Team mode is enabled the Team service event loop
+auto-creates bookkeeping mirrors from host session events (not automatic task creation from
+`subagent` calls by the orchestrator): a main task for the root
+session (`session.execution.started`, subject from the session title or
+`Main task`, internal `origin: "main"`) and one task per delegated child
+session (`session.execution.started` creates it `in_progress` with the session
+title or agent and renews only a root/lead-owned `in_progress` main for the
+root; the root session title is resolved before the ledger transaction opens,
+so no `session.get` awaits inside the storage lock, `session.idle`/
+`session.execution.succeeded` marks it `completed` unless the event's finite
+`created` timestamp is older than the remembered `started.created` of that
+session — a reordered stale event is ignored, and without timestamps on either
+side behavior is unchanged, `session.renamed` updates its subject (for the
+root it updates the main task subject unless that main is goal-linked and
+keeps the goal objective), `session.deleted` tombstones it).
+`rpc.opencode.goal.changed` from the built-in `/goal` plugin
+mirrors the goal objective and status into the main task only when the event
+comes from the root session (`sessionID === root`; child session goal events
+are ignored): `complete` →
+`completed`, `active` → `in_progress` (reopening a completed task), `paused`
+leaves status and lease unchanged (and does not create a main task when none
+exists), an objective edit updates subject and description, and clearing the
+goal (`goal: null`) leaves the main task in place. Once a main task mirrors a
+goal it is marked goal-linked and the flag is never reset: root renames keep
+the goal objective even after `complete`/reopen or `goal: null`. Only events
+are observed, so a goal set before this plugin loaded is not read. Root-only
+decisions (the main auto task, root session rename and `/goal` mirroring)
+require a positively confirmed root: the
+session must resolve through `session.get` and have no non-empty `parentID`;
+an unresolvable session is ignored fail-open without writing a ledger
+(auto-started renewal for an unreachable root is skipped too). Activity
+heartbeats (`session.step.started|ended|failed`, `session.execution.started`)
+are not root-only; `session.step.streamed` is activity-only and never touches
+the ledger: they still renew a live lease owned by that `sessionID` in an
+already existing ledger (a liveness signal by session id), but never create a
+ledger and never resurrect an expired lease. Auto tasks carry internal
+`origin` (`"main"` | `"session"`), `sessionID` and a lenient `goalLinked`
+snapshot flag (set when a main task mirrors a `/goal`; decoded leniently, never
+exposed in tools or the board), have `evidenceRequired: false`, are written
+directly to the ledger (no evidence gate) and are skipped when `maxTasks` is
+reached; explicit tasks remain the audited work items.
+
 ### Team state and durability
 
 - One append-only ledger per root in plugin storage, key
@@ -1397,9 +1554,19 @@ otherwise it answers `TEAM_EVIDENCE_REQUIRED`.
   `TEAM_UNCONFIRMED` ("read the board before retrying"); a corrupt or
   unsupported document answers `TEAM_STATE_CORRUPT`; every storage and session
   call is bounded (`TEAM_TIMEOUT`, `TEAM_ABORTED`).
+- After a confirmed write the ledger re-reads the document once (bounded) and
+  verifies `writerId`/`epoch`/`seq`; if another OS process overwrote it in
+  between, the transaction answers `TEAM_FENCED` (`expectedSeq`/`actualSeq`,
+  `expectedWriterId`/`actualWriterId`, `expectedEpoch`/`actualEpoch`) instead
+  of a silent success, and the caller re-reads the board before retrying. A
+  failed verification read is ignored (best-effort: the write itself was
+  confirmed by `storage.set`), and a verification read that returns no
+  document (`undefined`/`null`) is also treated as best-effort success (not
+  `TEAM_FENCED`); there is still no cross-process CAS.
 - Leases: `claim`, `reassign` and `renew` grant `leaseMs`; a step event
-  (`session.step.*`, `session.execution.started`) renews an owned lease when
-  less than half remains — only while the lease is still live (a heartbeat never
+  (`session.step.started|ended|failed`, `session.execution.started`) renews an
+  owned lease when less than half remains — `session.step.streamed` is
+  activity-only and never transacts the ledger; only while the lease is still live (a heartbeat never
   resurrects an expired lease) and without incrementing `revision`, so a
   background heartbeat never invalidates the owner's next compare-and-set
   action. After expiry another member may claim the task on CAS.
@@ -1423,7 +1590,8 @@ otherwise it answers `TEAM_EVIDENCE_REQUIRED`.
   committed mutation the block is mirrored into root session metadata under
   `orchestrator.uni.team` (bounded, fail-open, merged with existing metadata);
   the ledger stays authoritative and `tools.orch_uni.team_stats` reads it.
-- Team options (`options.team`): `defaultEnabled`, `maxTasks`, `leaseMs`,
+- Team options (`options.team`): `defaultEnabled` (default `true`; `false`
+  restores per-root opt-in), `maxTasks`, `leaseMs`,
   `maxMessageBytes`, `maxPendingMessagesPerMember`, `maxMessagesKept`,
   `waitDefaultMs`, `waitMaxMs`, `requireEvidence`, `writerTtlMs`, `maxLogEvents`.
   Invalid values warn with the option path and fall back to the default.
@@ -1432,7 +1600,8 @@ otherwise it answers `TEAM_EVIDENCE_REQUIRED`.
 
 - One live writer per root: a second plugin instance is fenced until its
   `writerTtlMs` claim window expires; there is no cross-process lock beyond
-  that fencing token.
+  that fencing token; post-write verification catches a detected overwrite
+  (`TEAM_FENCED`) but stays best-effort.
 - A shared checkout: `writeScopes` are advisory; there is no worktree manager,
   no auto-merge and no filesystem lock.
 - Membership is discovered from the shared session index (plus a bounded
@@ -1543,6 +1712,7 @@ overriding the plugin-provided definitions.
   same module; the singleton setup (location directory + plugin id) makes a
   double load harmless — the second caller shares the first registrations.
 - Ships only the files listed in `package.json#files`: `index.ts`, `lib/`,
-  `gui/`, `schemas/`, `agents/`, `docs/`, `README.md`, `README.ru.md`, `LICENSE`.
+  `gui/`, `schemas/`, `agents/`, `docs/en`, `docs/ru`, `tools/diff-context.ts`,
+  `README.md`, `README.ru.md`, `LICENSE`.
 
 <p align="right">(<a href="../../README.md">back to README</a>)</p>

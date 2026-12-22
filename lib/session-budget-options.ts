@@ -10,8 +10,9 @@ import { asRecord } from "./util"
 
 /**
  * How a reached hard slice budget is handled: `note` keeps the v0.9 behaviour
- * (one system note, tools stay usable); `block` also refuses expensive tool
- * calls until the slice is closed; `handoff` is `block` with a stronger note.
+ * (one tail system note on the next context, tools stay usable); `block` also
+ * refuses expensive tool calls until the slice is closed; `handoff` is `block`
+ * with a stronger note.
  * `block`/`handoff` are opt-in and degrade to `note` when the host has no
  * `tool.execute.before` hook.
  */
@@ -26,8 +27,9 @@ export type HardStopMode = "note" | "block" | "handoff"
 export type SessionGuardScope = "session" | "slice"
 
 /**
- * How a reached session output budget is handled: `note` queues one system note
- * and keeps every tool usable; `stop` additionally refuses expensive tools
+ * How a reached session output budget is handled: `note` queues one tail system
+ * note on the next context and keeps every tool usable; `stop` additionally
+ * refuses expensive tools
  * through the same `tool.execute.before` policy as the hard stop (`orch_uni.*`,
  * `question` and artifact writes stay available). `stop` is opt-in.
  */
@@ -56,16 +58,17 @@ export const DEFAULT_SESSION_GUARD = {
 
 /**
  * Tool-output guard defaults: cap read-only text tools at 20k chars (4k head
- * kept), count every completed tool result against a session budget that is off
- * by default (`maxCharsPerSession: 0`), and warn once per protected tool whose
- * output exceeds 50k chars. `grep`/`websearch` are capped by default; `read`,
- * `execute` and `subagent` stay protected and only receive the advisory.
+ * kept), count every completed tool result against a session budget of
+ * 2,000,000 chars (`maxCharsPerSession`; `0` disables) that queues one advisory
+ * note when reached, and warn once per protected tool whose output exceeds 50k
+ * chars. `grep`/`websearch` are capped by default; `read`, `execute` and
+ * `subagent` stay protected and only receive the advisory.
  */
 export const DEFAULT_TOOL_OUTPUT_GUARD = {
   enabled: true,
   maxChars: 20_000,
   headChars: 4_000,
-  maxCharsPerSession: 0,
+  maxCharsPerSession: 2_000_000,
   sessionMode: "note",
   advisoryChars: 50_000,
   tools: ["shell", "bash", "webfetch", "grep", "websearch"],
@@ -128,8 +131,8 @@ export interface ToolOutputGuardConfig {
   readonly maxChars: number
   readonly headChars: number
   /**
-   * Cumulative completed-output characters after which the session budget fires;
-   * `0` (default) keeps the budget off. Recommended 2–4 million.
+   * Cumulative completed-output characters after which the session budget fires
+   * one advisory note (`sessionMode: "note"`). Default 2,000,000; `0` disables.
    */
   readonly maxCharsPerSession: number
   /** `note` (default) or `stop` (refuse expensive tools once the budget is reached). */

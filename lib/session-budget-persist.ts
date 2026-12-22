@@ -66,12 +66,20 @@ export interface PersistedUsage {
   readonly hasTokens: boolean
   readonly sawIncomplete: boolean
   readonly source: SessionUsageSource
+  /**
+   * The stored message window was truncated or evicted before persistence, so
+   * the warm cold-split is incomplete. Legacy documents without the field read
+   * as `false` (exact for ≤64 messages; >64 cannot be detected).
+   */
+  readonly messagesTruncated: boolean
   readonly messages: ReadonlyArray<readonly [string, PersistedMessageUsage]>
 }
 
 /** Session-output counters persisted for a reload (the per-tool breakdown stays instance-scoped). */
 export interface PersistedOutput {
   readonly sessionOutputStop: boolean
+  readonly sessionOutputNoteWarned: boolean
+  readonly pendingSessionOutputNote: boolean
   readonly toolOutputChars: number
   readonly sessionOutputBlocked: number
   readonly toolOutputAdvisories: number
@@ -157,6 +165,7 @@ function persistedUsage(value: unknown): PersistedUsage {
     hasTokens: persistedBoolean(record?.hasTokens),
     sawIncomplete: persistedBoolean(record?.sawIncomplete),
     source,
+    messagesTruncated: persistedBoolean(record?.messagesTruncated) || messages.length > MAX_PERSISTED_MESSAGES,
     messages: messages.slice(-MAX_PERSISTED_MESSAGES),
   }
 }
@@ -192,6 +201,8 @@ export function parsePersistedState(raw: unknown): PersistedSessionState | undef
     hardStopUnknown: nonNegative(record.hardStopUnknown) ?? 0,
     output: {
       sessionOutputStop: persistedBoolean(output?.sessionOutputStop),
+      sessionOutputNoteWarned: persistedBoolean(output?.sessionOutputNoteWarned),
+      pendingSessionOutputNote: persistedBoolean(output?.pendingSessionOutputNote),
       toolOutputChars: nonNegative(output?.toolOutputChars) ?? 0,
       sessionOutputBlocked: nonNegative(output?.sessionOutputBlocked) ?? 0,
       toolOutputAdvisories: nonNegative(output?.toolOutputAdvisories) ?? 0,
@@ -265,6 +276,8 @@ export function mergePersistedIntoState(state: MutableCounters, doc: PersistedSe
   state.blockedTools = Math.max(state.blockedTools, doc.blockedTools)
   state.hardStopUnknown = Math.max(state.hardStopUnknown, doc.hardStopUnknown)
   state.sessionOutputStop = state.sessionOutputStop || doc.output.sessionOutputStop
+  state.sessionOutputNoteWarned = state.sessionOutputNoteWarned || doc.output.sessionOutputNoteWarned
+  state.pendingSessionOutputNote = state.pendingSessionOutputNote || doc.output.pendingSessionOutputNote
   state.toolOutputChars = Math.max(state.toolOutputChars, doc.output.toolOutputChars)
   state.sessionOutputBlocked = Math.max(state.sessionOutputBlocked, doc.output.sessionOutputBlocked)
   state.toolOutputAdvisories = Math.max(state.toolOutputAdvisories, doc.output.toolOutputAdvisories)
@@ -292,6 +305,8 @@ export function mergePersistedIntoState(state: MutableCounters, doc: PersistedSe
   usage.hasCost = usage.hasCost || stored.hasCost
   usage.hasTokens = usage.hasTokens || stored.hasTokens
   usage.sawIncomplete = usage.sawIncomplete || stored.sawIncomplete
+  usage.windowTruncated =
+    usage.windowTruncated || stored.messagesTruncated || stored.messages.length > MAX_PERSISTED_MESSAGES
   if (stored.source !== "none") {
     // A stored aggregate ends at the previous unload: new step events must add
     // their growth, and a terminal event must reconcile it with `session.get`.
@@ -357,6 +372,8 @@ export function persistedFromState(state: MutableCounters, instanceID: string): 
     hardStopUnknown: state.hardStopUnknown,
     output: {
       sessionOutputStop: state.sessionOutputStop,
+      sessionOutputNoteWarned: state.sessionOutputNoteWarned,
+      pendingSessionOutputNote: state.pendingSessionOutputNote,
       toolOutputChars: state.toolOutputChars,
       sessionOutputBlocked: state.sessionOutputBlocked,
       toolOutputAdvisories: state.toolOutputAdvisories,
@@ -378,6 +395,10 @@ export function persistedFromState(state: MutableCounters, instanceID: string): 
       hasTokens: state.usage.hasTokens,
       sawIncomplete: state.usage.sawIncomplete,
       source: state.usage.source,
+      messagesTruncated:
+        state.usage.windowTruncated ||
+        state.usage.evictedMessages > 0 ||
+        state.usage.messages.size > MAX_PERSISTED_MESSAGES,
       messages: messages.slice(-MAX_PERSISTED_MESSAGES),
     },
   }
@@ -409,6 +430,7 @@ export function mergePersistedUsage(base: PersistedUsage, next: PersistedUsage):
       cold: previous.cold || snapshot.cold,
     })
   }
+  const mergedMessages = [...messages.entries()]
   return {
     costUsd: Math.max(base.costUsd, next.costUsd),
     input: Math.max(base.input, next.input),
@@ -431,7 +453,9 @@ export function mergePersistedUsage(base: PersistedUsage, next: PersistedUsage):
         : base.source === "steps" || next.source === "steps"
           ? "steps"
           : "none",
-    messages: [...messages.entries()].slice(-MAX_PERSISTED_MESSAGES),
+    messagesTruncated:
+      base.messagesTruncated || next.messagesTruncated || mergedMessages.length > MAX_PERSISTED_MESSAGES,
+    messages: mergedMessages.slice(-MAX_PERSISTED_MESSAGES),
   }
 }
 
@@ -468,6 +492,8 @@ export function mergePersistedDocuments(
     hardStopUnknown: Math.max(base.hardStopUnknown, next.hardStopUnknown),
     output: {
       sessionOutputStop: base.output.sessionOutputStop || next.output.sessionOutputStop,
+      sessionOutputNoteWarned: base.output.sessionOutputNoteWarned || next.output.sessionOutputNoteWarned,
+      pendingSessionOutputNote: base.output.pendingSessionOutputNote || next.output.pendingSessionOutputNote,
       toolOutputChars: Math.max(base.output.toolOutputChars, next.output.toolOutputChars),
       sessionOutputBlocked: Math.max(base.output.sessionOutputBlocked, next.output.sessionOutputBlocked),
       toolOutputAdvisories: Math.max(base.output.toolOutputAdvisories, next.output.toolOutputAdvisories),

@@ -5,6 +5,7 @@
  * ./artifacts, ./persist).
  */
 import type { Plugin } from "@opencode/plugin"
+import { appendContextNotes } from "../context-notes"
 import { asyncIteratorOf } from "../session-budget"
 import { errorMessage } from "../util"
 import { ArtifactScanCache, artifactSignature } from "./artifacts"
@@ -522,10 +523,10 @@ export async function createProtocolGuard(
     await classifyRoot(sessionID)
   }
 
-  /** Inject queued warnings into the root's next context, as one system part. */
+  /** Inject queued warnings into the root's next context as one transient tail system message. */
   const onContext = async (input: unknown): Promise<void> => {
     const payload = input as
-      | { readonly sessionID?: unknown; readonly system?: Array<{ type: "text"; text: string }> }
+      | { readonly sessionID?: unknown; readonly system?: unknown; readonly messages?: unknown }
       | null
       | undefined
     if (payload === null || payload === undefined) return
@@ -546,12 +547,12 @@ export async function createProtocolGuard(
       if (state.pendingLoop) parts.push(loopWarningText(locale, state.writes))
       if (state.pendingArtifacts) parts.push(artifactWarningText(locale))
       if (parts.length === 0) return
-      const system = payload.system
-      if (!Array.isArray(system)) return
-      // All warnings in one part: one text block, one delivery point.
-      system.push({ type: "text", text: parts.join("\n") })
-      // Flags move only after the push succeeded: a rejected push keeps the
-      // warning queued for the next request.
+      // All warnings in one note: one text block, one delivery point, appended
+      // as a transient tail `role:"system"` message so the system prompt prefix
+      // stays cacheable; a legacy host without `messages` falls back to `system`.
+      appendContextNotes(payload, [parts.join("\n")])
+      // Flags move only after the append succeeded: a rejected push (frozen
+      // messages/system) keeps the warning queued for the next request.
       if (state.pendingLoop) {
         state.pendingLoop = false
         state.warnedLoop = true

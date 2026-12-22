@@ -96,10 +96,13 @@ the number of small steps.
   never changed.
 - `read`, `write`, `edit` and the kit's own tools are not capped: they have their
   own contract, and losing content breaks the work.
-- The **session output budget** (`toolOutputGuard.maxCharsPerSession`, default 0
-  = off) counts every completed tool result. `sessionMode: "note"` queues one
-  note; `"stop"` also refuses expensive tools until the slice is closed. The
-  default config stays note-only and off.
+- The **session output budget** (`toolOutputGuard.maxCharsPerSession`, default
+  2,000,000 chars; `0` = off) counts every completed tool result in full before
+  caps and queues one transient advisory note when the session total crosses the
+  limit. The note is one-shot per session and its flag survives a plugin reload,
+  so a reload above the threshold does not re-queue it. `sessionMode: "note"`
+  (default) does not block; `"stop"` also refuses expensive tools until the
+  slice is closed. Root and child sessions have separate budgets.
 - Reading a cap file back into context is counted (`stubReads`): prefer
   `limit`/`offset` or the original tool with a filter.
 
@@ -107,7 +110,8 @@ the number of small steps.
 
 - `handoff` — the required output of a slice (template below); default path
   `docs/planning/handoff-<YYYY-MM-DD>.md`, the project root when the directory
-  does not exist.
+  does not exist. `/handoff` closes the slice and suggests starting the next
+  slice in a new session from the handoff/state.
 - `decisions` — decisions and reasons; one decision per entry; default path
   `docs/planning/decisions-<YYYY-MM-DD>.md`.
 - `state` — branch, gates, open risks, the next three steps; refreshed before a
@@ -163,9 +167,18 @@ The guard is a set of plugin hooks plus a compaction-event subscription, not a
 set of bans:
 
 - `session.context` — estimates the prompt and adds one short reminder when it
-  crosses a budget level. The reminder is injected once at a level transition,
-  not on every request; within a level the text is stable, so the prefix cache is
-  not broken.
+  crosses a budget level. Notes are appended as one merged metadata-marked
+  (`{ "orchestrator.uni": "context-note" }`) transient tail `role:"system"`
+  message on `messages` (one text part per note; same-request hooks merge into
+  it), leaving the system prompt, tools and history untouched for prefix
+  caching. When appending, the last persisted message before the notes is
+  cloned with an ephemeral `CacheHint` on its last text part (or last content
+  part) so inline-hint providers keep one of the four host auto-cache
+  breakpoints (`tools` + first/last `system` + tail) on the conversation prefix
+  instead of the transient note; a message that already has a cache hint is
+  left unchanged. Only a legacy host without `messages` falls back to a
+  `system` part (no metadata, no cache hint). The reminder is injected once at
+  a level transition, not on every request; within a level the text is stable.
 - compaction events — the `session.compaction` hook is registered on every host:
   it counts attempts (`compactionAttempts`) and sends a tentative note to the
   nearest request when the terminal event is delayed; the note names no
@@ -258,7 +271,7 @@ Configuration (defaults):
     "enabled": true,
     "maxChars": 20000,
     "headChars": 4000,
-    "maxCharsPerSession": 0,
+    "maxCharsPerSession": 2000000,
     "sessionMode": "note",
     "advisoryChars": 50000,
     "tools": ["shell", "bash", "webfetch", "grep", "websearch"]

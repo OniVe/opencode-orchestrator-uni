@@ -1,0 +1,209 @@
+{
+  "schema": "cache-smoke/v1",
+  "createdAt": "2026-12-22T02:50:16.212Z",
+  "head": "110309d082dbc1183390a6164199f2ec33df6aa8",
+  "opencodeVersion": "2.6.6",
+  "model": "deepseek/deepseek-flash",
+  "config": {
+    "mode": "light",
+    "locale": "en",
+    "sessionGuard": {
+      "promptTokensSoft": 1000,
+      "hardPromptTokens": 0,
+      "autoCompact": false
+    }
+  },
+  "usageSource": "assistant-messages",
+  "thresholds": {
+    "coldMissInputTokens": 130000,
+    "coldMissCacheTokens": 20000,
+    "coldMissPromptTokens": 150000
+  },
+  "seedPromptChars": 80073,
+  "turns": [
+    {
+      "name": "seed",
+      "expected": "SEED-OK",
+      "promptChars": 80073,
+      "summary": {
+        "steps": 1,
+        "promptTokens": 23280,
+        "freshInput": 20976,
+        "cacheRead": 2304,
+        "cacheWrite": 0,
+        "output": 5,
+        "costUsd": 0.003257712,
+        "hitRate": 0.09896907216494845,
+        "warmHitRate": 0.09896907216494845,
+        "coldMisses": 0,
+        "coldMissInputTokens": 0
+      },
+      "steps": [
+        {
+          "id": "msg_29ba80748001OrecUlq7Xfhed3",
+          "text": "SEED-OK",
+          "usage": {
+            "input": 20976,
+            "cacheRead": 2304,
+            "cacheWrite": 0,
+            "output": 5,
+            "costUsd": 0.003257712
+          },
+          "fresh": 20976,
+          "prompt": 23280,
+          "cold": false
+        }
+      ]
+    },
+    {
+      "name": "turn-1",
+      "expected": "TURN-1-OK",
+      "promptChars": 64,
+      "summary": {
+        "steps": 1,
+        "promptTokens": 23392,
+        "freshInput": 224,
+        "cacheRead": 23168,
+        "cacheWrite": 0,
+        "output": 7,
+        "costUsd": 0.000107304,
+        "hitRate": 0.9904240766073872,
+        "warmHitRate": 0.9904240766073872,
+        "coldMisses": 0,
+        "coldMissInputTokens": 0
+      },
+      "steps": [
+        {
+          "id": "msg_29ba80f68001fMk2kerg4SZMqC",
+          "text": "TURN-1-OK",
+          "usage": {
+            "input": 224,
+            "cacheRead": 23168,
+            "cacheWrite": 0,
+            "output": 7,
+            "costUsd": 0.000107304
+          },
+          "fresh": 224,
+          "prompt": 23392,
+          "cold": false
+        }
+      ]
+    },
+    {
+      "name": "turn-2",
+      "expected": "TURN-2-OK",
+      "promptChars": 64,
+      "summary": {
+        "steps": 1,
+        "promptTokens": 23421,
+        "freshInput": 253,
+        "cacheRead": 23168,
+        "cacheWrite": 0,
+        "output": 7,
+        "costUsd": 0.000111654,
+        "hitRate": 0.9891977285342214,
+        "warmHitRate": 0.9891977285342214,
+        "coldMisses": 0,
+        "coldMissInputTokens": 0
+      },
+      "steps": [
+        {
+          "id": "msg_29ba81422001PGugx7FKbMWSfq",
+          "text": "TURN-2-OK",
+          "usage": {
+            "input": 253,
+            "cacheRead": 23168,
+            "cacheWrite": 0,
+            "output": 7,
+            "costUsd": 0.000111654
+          },
+          "fresh": 253,
+          "prompt": 23421,
+          "cold": false
+        }
+      ]
+    },
+    {
+      "name": "turn-3",
+      "expected": "TURN-3-OK",
+      "promptChars": 64,
+      "summary": {
+        "steps": 1,
+        "promptTokens": 23450,
+        "freshInput": 154,
+        "cacheRead": 23296,
+        "cacheWrite": 0,
+        "output": 7,
+        "costUsd": 0.000097188,
+        "hitRate": 0.9934328358208955,
+        "warmHitRate": 0.9934328358208955,
+        "coldMisses": 0,
+        "coldMissInputTokens": 0
+      },
+      "steps": [
+        {
+          "id": "msg_29ba81785001rZQIsSQcSXcZlE",
+          "text": "TURN-3-OK",
+          "usage": {
+            "input": 154,
+            "cacheRead": 23296,
+            "cacheWrite": 0,
+            "output": 7,
+            "costUsd": 0.000097188
+          },
+          "fresh": 154,
+          "prompt": 23450,
+          "cold": false
+        }
+      ]
+    },
+    {
+      "name": "turn-4",
+      "expected": "TURN-4-OK",
+      "promptChars": 64,
+      "summary": {
+        "steps": 1,
+        "promptTokens": 23479,
+        "freshInput": 183,
+        "cacheRead": 23296,
+        "cacheWrite": 0,
+        "output": 7,
+        "costUsd": 0.00010153800000000002,
+        "hitRate": 0.9922058009284893,
+        "warmHitRate": 0.9922058009284893,
+        "coldMisses": 0,
+        "coldMissInputTokens": 0
+      },
+      "steps": [
+        {
+          "id": "msg_29ba81b44001lNOfFLwk9ZoFrt",
+          "text": "TURN-4-OK",
+          "usage": {
+            "input": 183,
+            "cacheRead": 23296,
+            "cacheWrite": 0,
+            "output": 7,
+            "costUsd": 0.00010153800000000002
+          },
+          "fresh": 183,
+          "prompt": 23479,
+          "cold": false
+        }
+      ]
+    }
+  ],
+  "summary": {
+    "steps": 5,
+    "promptTokens": 117022,
+    "freshInput": 21790,
+    "cacheRead": 95232,
+    "cacheWrite": 0,
+    "output": 33,
+    "costUsd": 0.003675396,
+    "hitRate": 0.8137956965356942,
+    "warmHitRate": 0.8137956965356942,
+    "coldMisses": 0,
+    "coldMissInputTokens": 0
+  },
+  "warmHitPercent": 81.37956965356942
+}

@@ -30,6 +30,14 @@ import {
 import { tmpdir } from "node:os"
 import path from "node:path"
 import type { Plugin } from "@opencode/plugin"
+import {
+  CACHE_COLD_MISS_DEFAULTS,
+  evaluateMinWarmHitGate,
+  stepCacheMetrics,
+  summarizeCacheSteps,
+  summarizeSteadyTurns,
+} from "../lib/cache-metrics"
+import { appendContextNotes } from "../lib/context-notes"
 import { EventJournal } from "../lib/event-journal"
 import {
   AUDIT_HOST_AGENTS,
@@ -302,6 +310,18 @@ function contextInput(sessionID: string, chars: number) {
     system: [] as { type: "text"; text: string }[],
     messages: [{ role: "user", content: [{ type: "text", text: "x".repeat(chars) }] }],
   }
+}
+
+/** Text parts of the transient tail `role:"system"` messages appended by the context hook. */
+function contextNotes(input: { readonly messages?: unknown }): string[] {
+  if (!Array.isArray(input.messages)) return []
+  return input.messages.flatMap((message): string[] => {
+    const entry = message as { readonly role?: unknown; readonly content?: unknown } | null | undefined
+    if (entry?.role !== "system" || !Array.isArray(entry.content)) return []
+    return entry.content
+      .map((part) => (part as { readonly text?: unknown } | null | undefined)?.text)
+      .filter((text): text is string => typeof text === "string")
+  })
 }
 
 /** The compaction hook payload: `result` is the mutable field the host applies. */
@@ -661,21 +681,21 @@ describe("audit budget", () => {
     await callAuditTools(tool, s, "empiric", 149)
     const before = contextInput(s, 100)
     await context(before)
-    expect(before.system).toHaveLength(0)
+    expect(contextNotes(before)).toHaveLength(0)
 
     await callAuditTools(tool, s, "empiric", 1)
     const at = contextInput(s, 100)
     await context(at)
-    expect(at.system).toHaveLength(1)
-    expect(at.system[0]?.text).toContain("[Бюджет аудита]")
-    expect(at.system[0]?.text).toContain("150")
-    expect(at.system[0]?.text).toContain("not_verified")
-    expect(at.system[0]!.text.length).toBeLessThanOrEqual(300)
+    expect(contextNotes(at)).toHaveLength(1)
+    expect(contextNotes(at)[0]).toContain("[Бюджет аудита]")
+    expect(contextNotes(at)[0]).toContain("150")
+    expect(contextNotes(at)[0]).toContain("not_verified")
+    expect(contextNotes(at)[0]!.length).toBeLessThanOrEqual(300)
 
     await callAuditTools(tool, s, "empiric", 1)
     const after = contextInput(s, 100)
     await context(after)
-    expect(after.system).toHaveLength(0)
+    expect(contextNotes(after)).toHaveLength(0)
     expect(budget.stats(s).toolCalls).toBe(151)
     expect(budget.stats(s).reminders).toBe(1)
   })
@@ -696,22 +716,22 @@ describe("audit budget", () => {
     await callAuditTools(tool, prefixed, "audit-empiric", 150)
     const first = contextInput(prefixed, 100)
     await context(first)
-    expect(first.system).toHaveLength(1)
-    expect(first.system[0]?.text).toContain("[Audit budget]")
-    expect(first.system[0]?.text).toContain("not_verified")
+    expect(contextNotes(first)).toHaveLength(1)
+    expect(contextNotes(first)[0]).toContain("[Audit budget]")
+    expect(contextNotes(first)[0]).toContain("not_verified")
 
     const suffixed = sessionFor("audit_suffixed")
     await callAuditTools(tool, suffixed, "AUDIT-invariant-d", 150)
     const second = contextInput(suffixed, 100)
     await context(second)
-    expect(second.system).toHaveLength(1)
+    expect(contextNotes(second)).toHaveLength(1)
 
     for (const agent of ["fix-runner", "meta", "build"]) {
       const other = sessionFor("audit_other")
       await callAuditTools(tool, other, agent, 160)
       const quiet = contextInput(other, 100)
       await context(quiet)
-      expect(quiet.system, agent).toHaveLength(0)
+      expect(contextNotes(quiet), agent).toHaveLength(0)
     }
     expect(budget.stats(prefixed).reminders).toBe(1)
   })
@@ -726,7 +746,7 @@ describe("audit budget", () => {
     await callAuditTools(tool, s, "empiric", 160)
     const input = contextInput(s, 100)
     await context(input)
-    expect(input.system).toHaveLength(0)
+    expect(contextNotes(input)).toHaveLength(0)
   })
 
   test("the note is delivered even when sessionGuard is disabled", async () => {
@@ -743,8 +763,8 @@ describe("audit budget", () => {
     await callAuditTools(tool, s, "invariant", 150)
     const input = contextInput(s, 600_000)
     await context(input)
-    expect(input.system).toHaveLength(1)
-    expect(input.system[0]?.text).toContain("[Бюджет аудита]")
+    expect(contextNotes(input)).toHaveLength(1)
+    expect(contextNotes(input)[0]).toContain("[Бюджет аудита]")
     expect(budget.stats(s).band).toBe(0)
   })
 })
@@ -842,6 +862,208 @@ function terminalEvent(sessionID: string, type = "session.idle") {
 }
 
 describe("cost telemetry", () => {
+  test("cache metrics: step classification and summary separate warm and cold", () => {
+    expect(CACHE_COLD_MISS_DEFAULTS).toEqual({
+      coldMissInputTokens: 130_000,
+      coldMissCacheTokens: 20_000,
+      coldMissPromptTokens: 150_000,
+    })
+    const empty = summarizeCacheSteps([])
+    expect(empty).toEqual({
+      steps: 0,
+      promptTokens: 0,
+      freshInput: 0,
+      cacheRead: 0,
+      cacheWrite: 0,
+      output: 0,
+      costUsd: 0,
+      hitRate: 0,
+      warmHitRate: 0,
+      coldMisses: 0,
+      coldMissInputTokens: 0,
+    })
+
+    // Absent cacheRead is never cold, even with a huge fresh prompt; cacheWrite counts as fresh.
+    const noCache = stepCacheMetrics({ input: 200_000, output: 5 })
+    expect(noCache.cacheRead).toBeUndefined()
+    expect(noCache.fresh).toBe(200_000)
+    expect(noCache.prompt).toBe(200_000)
+    expect(noCache.cold).toBe(false)
+    const writeHeavy = stepCacheMetrics({ input: 100_000, cacheWrite: 60_000, cacheRead: 1000 })
+    expect(writeHeavy.fresh).toBe(160_000)
+    expect(writeHeavy.prompt).toBe(161_000)
+    expect(writeHeavy.cold).toBe(true)
+
+    // Custom thresholds are honored; hostile numbers are sanitized.
+    expect(
+      stepCacheMetrics(
+        { input: 1000, cacheRead: 0 },
+        { coldMissInputTokens: 1000, coldMissCacheTokens: 0, coldMissPromptTokens: 1000 },
+      ).cold,
+    ).toBe(true)
+    expect(
+      stepCacheMetrics(
+        { input: 1000, cacheRead: 0 },
+        { coldMissInputTokens: 1001, coldMissCacheTokens: 0, coldMissPromptTokens: 1000 },
+      ).cold,
+    ).toBe(false)
+    expect(
+      stepCacheMetrics({
+        input: -5,
+        cacheRead: Number.NaN,
+        cacheWrite: -1,
+        output: Number.POSITIVE_INFINITY,
+        costUsd: -2,
+      }),
+    ).toEqual({
+      input: 0,
+      cacheRead: undefined,
+      cacheWrite: 0,
+      output: 0,
+      costUsd: 0,
+      fresh: 0,
+      prompt: 0,
+      cold: false,
+    })
+
+    const summary = summarizeCacheSteps([
+      { input: 160_000, cacheRead: 1000, output: 10, costUsd: 0.04 },
+      { input: 500, cacheRead: 180_000, output: 10, costUsd: 0.005 },
+      { input: 50_000, cacheRead: 1000, output: 10, costUsd: 0.002 },
+    ])
+    expect(summary.steps).toBe(3)
+    expect(summary.freshInput).toBe(210_500)
+    expect(summary.cacheRead).toBe(182_000)
+    expect(summary.promptTokens).toBe(392_500)
+    expect(summary.cacheWrite).toBe(0)
+    expect(summary.output).toBe(30)
+    expect(summary.costUsd).toBeCloseTo(0.047)
+    expect(summary.hitRate).toBeCloseTo(182_000 / 392_500)
+    expect(summary.warmHitRate).toBeCloseTo(181_000 / 231_500)
+    expect(summary.coldMisses).toBe(1)
+    expect(summary.coldMissInputTokens).toBe(160_000)
+
+    // A single cold step leaves no warm data: warmHitRate is 0, lifetime is 0.
+    const onlyCold = summarizeCacheSteps([{ input: 200_000, cacheRead: 0 }])
+    expect(onlyCold.hitRate).toBe(0)
+    expect(onlyCold.warmHitRate).toBe(0)
+    expect(onlyCold.coldMisses).toBe(1)
+    expect(onlyCold.coldMissInputTokens).toBe(200_000)
+  })
+
+  test("cache metrics: steady-state warm hit excludes the first (seed) turn", () => {
+    // Baseline-like turns: seed + 4 short turns with cache read.
+    const turns = [
+      [{ input: 20_976, cacheRead: 2_304 }],
+      [{ input: 224, cacheRead: 23_168 }],
+      [{ input: 253, cacheRead: 23_168 }],
+      [{ input: 154, cacheRead: 23_296 }],
+      [{ input: 183, cacheRead: 23_296 }],
+    ]
+    const summary = summarizeCacheSteps(turns.flat())
+    expect(summary.hitRate).toBeCloseTo(95_232 / 117_022)
+    expect(summary.warmHitRate).toBeCloseTo(95_232 / 117_022)
+    const steady = summarizeSteadyTurns(turns)
+    expect(steady.steps).toBe(4)
+    expect(steady.freshInput).toBe(814)
+    expect(steady.cacheRead).toBe(92_928)
+    expect(steady.hitRate).toBeCloseTo(92_928 / 93_742)
+    expect(steady.warmHitRate).toBeCloseTo(92_928 / 93_742)
+    // Fewer than two turns has no steady-state window: consistent empty summary (rates 0).
+    expect(summarizeSteadyTurns([])).toEqual(summarizeCacheSteps([]))
+    const single = summarizeSteadyTurns([[{ input: 100, cacheRead: 900 }]])
+    expect(single).toEqual(summarizeCacheSteps([]))
+    expect(single.warmHitRate).toBe(0)
+  })
+
+  test("min-warm-hit gate compares steady-state warm hit, not the lifetime summary", () => {
+    const turns = [
+      [{ input: 20_976, cacheRead: 2_304 }],
+      [{ input: 224, cacheRead: 23_168 }],
+      [{ input: 253, cacheRead: 23_168 }],
+      [{ input: 154, cacheRead: 23_296 }],
+      [{ input: 183, cacheRead: 23_296 }],
+    ]
+    const summary = summarizeCacheSteps(turns.flat())
+    const steady = summarizeSteadyTurns(turns)
+    const steadyPercent = steady.warmHitRate * 100
+    const summaryPercent = summary.warmHitRate * 100
+    expect(steadyPercent).toBeCloseTo(99.1317, 3)
+    expect(summaryPercent).toBeCloseTo(81.3796, 3)
+    // (a) steady 99.13% passes --min-warm-hit 99 even though the summary warm is 81.38%.
+    expect(
+      evaluateMinWarmHitGate({ steadyWarmPercent: steadyPercent, summaryWarmPercent: summaryPercent, minWarmHit: 99 })
+        .pass,
+    ).toBe(true)
+    // (b) steady below the threshold fails and reports both percents.
+    const failed = evaluateMinWarmHitGate({
+      steadyWarmPercent: 98.9,
+      summaryWarmPercent: summaryPercent,
+      minWarmHit: 99,
+    })
+    expect(failed.pass).toBe(false)
+    expect(failed.message).toContain("steady-state warm hit 98.90%")
+    expect(failed.message).toContain("summary warm incl. seed: 81.38%")
+    // (c) no threshold always passes.
+    expect(evaluateMinWarmHitGate({ steadyWarmPercent: 0, summaryWarmPercent: 0 }).pass).toBe(true)
+    // (d) fewer than two turns: steady is 0 and fails any positive threshold.
+    const oneTurn = summarizeSteadyTurns([[{ input: 100, cacheRead: 900 }]])
+    expect(oneTurn.warmHitRate * 100).toBe(0)
+    expect(
+      evaluateMinWarmHitGate({
+        steadyWarmPercent: oneTurn.warmHitRate * 100,
+        summaryWarmPercent: 90,
+        minWarmHit: 99,
+      }).pass,
+    ).toBe(false)
+  })
+
+  test("cacheHitRateWarm excludes cold misses while lifetime cacheHitRate includes them", async () => {
+    const harness = createBudgetHarness({ events: true })
+    const budget = await createSessionBudget(harness.ctx, config(), "ru")
+    const s = sessionFor("usage_warm")
+
+    harness.events.push(usageEvent(s, "msg_cold", { cost: 0.04, input: 160_000, output: 10, cacheRead: 1000 }))
+    harness.events.push(usageEvent(s, "msg_warm", { cost: 0.005, input: 500, output: 10, cacheRead: 180_000 }))
+    await drain(harness)
+
+    const usage = budget.stats(s).usage
+    expect(usage.coldMisses).toEqual({ count: 1, inputTokens: 160_000, costUsd: 0.04 })
+    expect(usage.cacheHitRate).toBeCloseTo(181_000 / (160_500 + 181_000))
+    expect(usage.cacheHitRateWarm).toBeCloseTo(180_000 / 180_500)
+    await budget.cleanup()
+  })
+
+  test("cacheHitRateWarm falls back to lifetime for snapshot-only and evicted step windows", async () => {
+    const snapshotHarness = createBudgetHarness({ events: true })
+    const snapshotBudget = await createSessionBudget(snapshotHarness.ctx, config(), "ru")
+    const s = sessionFor("usage_warm_snapshot")
+    snapshotHarness.events.push(usageUpdatedEvent(s, { cost: 0.05, input: 5000, cacheRead: 20_000, cacheWrite: 200 }))
+    snapshotHarness.events.push(terminalEvent(s))
+    await drain(snapshotHarness)
+    await waitFor(() => snapshotBudget.stats(s).usage.source === "session", "session snapshot usage")
+    const snapshot = snapshotBudget.stats(s).usage
+    expect(snapshot.cacheHitRate).toBeCloseTo(20_000 / 25_000)
+    expect(snapshot.cacheHitRateWarm).toBeCloseTo(snapshot.cacheHitRate)
+    await snapshotBudget.cleanup()
+
+    const evictedHarness = createBudgetHarness({ events: true })
+    const evictedBudget = await createSessionBudget(evictedHarness.ctx, config(), "en", () => {}, {
+      bounds: { maxSessions: 10, maxMessagesPerSession: 1, maxDeletedSessions: 10 },
+    })
+    const e = sessionFor("usage_warm_evicted")
+    evictedHarness.events.push(usageEvent(e, "msg_cold", { cost: 0.04, input: 160_000, cacheRead: 0 }))
+    evictedHarness.events.push(usageEvent(e, "msg_warm", { cost: 0.005, input: 100, cacheRead: 10_000 }))
+    await drain(evictedHarness)
+    const evicted = evictedBudget.stats(e)
+    expect(evicted.evictedMessages).toBe(1)
+    // The remaining window holds only the warm message; falling back to lifetime
+    // keeps the cold step in the denominator instead of reporting 99%.
+    expect(evicted.usage.cacheHitRate).toBeCloseTo(10_000 / 170_100)
+    expect(evicted.usage.cacheHitRateWarm).toBeCloseTo(evicted.usage.cacheHitRate)
+    await evictedBudget.cleanup()
+  })
+
   test("assistant usage is aggregated with derived rates", async () => {
     const harness = createBudgetHarness({ events: true })
     const budget = await createSessionBudget(harness.ctx, config(), "ru")
@@ -951,22 +1173,22 @@ describe("cost telemetry", () => {
 
     const first = contextInput(s, 100)
     await context(first)
-    expect(first.system).toHaveLength(1)
-    expect(first.system[0]?.text).toContain("Холодный кэш на большом промпте")
-    expect(first.system[0]?.text).toContain("промахов 1")
-    expect(first.system[0]?.text).toContain("handoff/state")
+    expect(contextNotes(first)).toHaveLength(1)
+    expect(contextNotes(first)[0]).toContain("Холодный кэш на большом промпте")
+    expect(contextNotes(first)[0]).toContain("промахов 1")
+    expect(contextNotes(first)[0]).toContain("handoff/state")
 
     // The note is one-shot: a second context request carries nothing.
     const second = contextInput(s, 100)
     await context(second)
-    expect(second.system).toHaveLength(0)
+    expect(contextNotes(second)).toHaveLength(0)
 
     // Another cold miss raises the counter but never repeats the note.
     harness.events.push(usageEvent(s, "msg_cold_2", { cost: 0.04, input: 160_000, cacheRead: 1000 }))
     await drain(harness)
     const third = contextInput(s, 100)
     await context(third)
-    expect(third.system).toHaveLength(0)
+    expect(contextNotes(third)).toHaveLength(0)
     expect(budget.stats(s).usage.coldMisses).toMatchObject({ count: 2, inputTokens: 320_000 })
 
     await journal.flush()
@@ -1004,7 +1226,7 @@ describe("cost telemetry", () => {
 
     const input = contextInput(s, 100)
     await context(input)
-    expect(input.system).toHaveLength(0)
+    expect(contextNotes(input)).toHaveLength(0)
     await journal.flush()
     expect((await journal.read(s)).counts["cost-note"]).toBeUndefined()
     await budget.cleanup()
@@ -1790,7 +2012,7 @@ describe("cost telemetry", () => {
     expect(budget.stats(s).usage.coldMisses).toMatchObject({ count: 1, inputTokens: 160_000 })
     const quiet = contextInput(s, 100)
     await context(quiet)
-    expect(quiet.system).toHaveLength(0)
+    expect(contextNotes(quiet)).toHaveLength(0)
     await budget.cleanup()
   })
 
@@ -1957,7 +2179,7 @@ describe("cost telemetry", () => {
 
     const revoked = contextInput(s, 100)
     await context(revoked)
-    expect(revoked.system).toHaveLength(0)
+    expect(contextNotes(revoked)).toHaveLength(0)
     expect(budget.stats(s).usage.coldMisses.count).toBe(0)
 
     // A fresh cold miss triggers the note again: the one-shot was not spent.
@@ -1965,12 +2187,12 @@ describe("cost telemetry", () => {
     await drain(harness)
     const retriggered = contextInput(s, 100)
     await context(retriggered)
-    expect(retriggered.system).toHaveLength(1)
-    expect(retriggered.system[0]?.text).toContain("Холодный кэш")
+    expect(contextNotes(retriggered)).toHaveLength(1)
+    expect(contextNotes(retriggered)[0]).toContain("Холодный кэш")
     await budget.cleanup()
   })
 
-  test("a frozen system push keeps the pending cost note for the next context", async () => {
+  test("a frozen messages push keeps the pending cost note for the next context", async () => {
     const harness = createBudgetHarness({ events: true })
     const budget = await createSessionBudget(
       harness.ctx,
@@ -1983,17 +2205,18 @@ describe("cost telemetry", () => {
     harness.events.push(usageEvent(s, "msg_cold", { cost: 0.04, input: 160_000, cacheRead: 0 }))
     await drain(harness)
 
+    const base = contextInput(s, 100)
     const frozen = {
-      ...contextInput(s, 100),
-      system: Object.freeze([]) as unknown as { type: "text"; text: string }[],
+      ...base,
+      messages: Object.freeze([...base.messages]) as unknown as unknown[],
     }
     await context(frozen)
     expect(budget.stats(s)).toMatchObject({ errors: 1, reminders: 0 })
 
     const retry = contextInput(s, 100)
     await context(retry)
-    expect(retry.system).toHaveLength(1)
-    expect(retry.system[0]?.text).toContain("Холодный кэш")
+    expect(contextNotes(retry)).toHaveLength(1)
+    expect(contextNotes(retry)[0]).toContain("Холодный кэш")
     expect(budget.stats(s).reminders).toBe(1)
     await budget.cleanup()
   })
@@ -2011,7 +2234,7 @@ describe("cost telemetry", () => {
     await drain(noTriggers)
     const quiet = contextInput(sNone, 100)
     await contextNone(quiet)
-    expect(quiet.system).toHaveLength(0)
+    expect(contextNotes(quiet)).toHaveLength(0)
     await none.cleanup()
 
     const costOnly = createBudgetHarness({ events: true })
@@ -2026,7 +2249,7 @@ describe("cost telemetry", () => {
     await drain(costOnly)
     const note = contextInput(sCost, 100)
     await contextCost(note)
-    expect(note.system).toHaveLength(1)
+    expect(contextNotes(note)).toHaveLength(1)
     await byCost.cleanup()
   })
 
@@ -2111,6 +2334,196 @@ describe("cost telemetry", () => {
   })
 })
 
+describe("appendContextNotes", () => {
+  test("empty notes are a no-op; non-empty notes validate input and keep order", () => {
+    expect(() => appendContextNotes(null, [])).not.toThrow()
+    expect(() => appendContextNotes(null, ["x"])).toThrow(TypeError)
+
+    const system: { type: "text"; text: string }[] = []
+    expect(() => appendContextNotes({ messages: Object.freeze([]), system }, ["x"])).toThrow(TypeError)
+    expect(system).toEqual([])
+
+    appendContextNotes({ system }, ["a", "b"])
+    expect(system).toEqual([
+      { type: "text", text: "a" },
+      { type: "text", text: "b" },
+    ])
+
+    const messages: unknown[] = []
+    appendContextNotes({ messages }, ["a"])
+    expect(messages).toEqual([
+      {
+        role: "system",
+        content: [{ type: "text", text: "a" }],
+        metadata: { "orchestrator.uni": "context-note" },
+      },
+    ])
+  })
+
+  test("persisted anchor gets an ephemeral cache hint and repeated notes merge into one marked tail", () => {
+    const user = { role: "user", content: [{ type: "text", text: "question" }] }
+    const assistant = {
+      role: "assistant",
+      content: [
+        { type: "text", text: "thinking" },
+        { type: "tool-call", id: "call_1", name: "read", input: {} },
+        { type: "text", text: "answer" },
+      ],
+    }
+    const messages: unknown[] = [user, assistant]
+    const userSnapshot = structuredClone(user)
+    const assistantSnapshot = structuredClone(assistant)
+    const cacheParts = (items: readonly unknown[]) =>
+      items.flatMap((message) => {
+        const content = (message as { content?: unknown }).content
+        return Array.isArray(content) ? content.filter((part) => (part as { cache?: unknown }).cache !== undefined) : []
+      })
+
+    appendContextNotes({ messages }, ["first note"])
+    expect(messages).toHaveLength(3)
+    expect(messages[0]).toBe(user)
+    expect(messages[1]).not.toBe(assistant)
+    expect(user).toEqual(userSnapshot)
+    expect(assistant).toEqual(assistantSnapshot)
+    expect(messages[1]).toEqual({
+      ...assistantSnapshot,
+      content: [
+        assistantSnapshot.content[0],
+        assistantSnapshot.content[1],
+        { ...assistantSnapshot.content[2], cache: { type: "ephemeral" } },
+      ],
+    })
+    expect(messages[2]).toEqual({
+      role: "system",
+      content: [{ type: "text", text: "first note" }],
+      metadata: { "orchestrator.uni": "context-note" },
+    })
+    expect(cacheParts(messages)).toHaveLength(1)
+
+    appendContextNotes({ messages }, ["second note", "third note"])
+    expect(messages).toHaveLength(3)
+    expect(messages[2]).toEqual({
+      role: "system",
+      content: [
+        { type: "text", text: "first note" },
+        { type: "text", text: "second note" },
+        { type: "text", text: "third note" },
+      ],
+      metadata: { "orchestrator.uni": "context-note" },
+    })
+    expect(messages.filter((message) => (message as { role?: unknown }).role === "system")).toHaveLength(1)
+    expect(cacheParts(messages)).toHaveLength(1)
+
+    // Trailing marked notes are skipped when locating the persisted anchor.
+    const fresh = { role: "user", content: [{ type: "text", text: "fresh" }] }
+    const trailingNote = {
+      role: "system",
+      content: [{ type: "text", text: "old note" }],
+      metadata: { "orchestrator.uni": "context-note" },
+    }
+    const withTrailing: unknown[] = [fresh, trailingNote]
+    appendContextNotes({ messages: withTrailing }, ["merged note"])
+    expect(withTrailing).toHaveLength(2)
+    expect(withTrailing[0]).toEqual({
+      ...fresh,
+      content: [{ ...fresh.content[0], cache: { type: "ephemeral" } }],
+    })
+    expect(withTrailing[1]).toEqual({
+      role: "system",
+      content: [
+        { type: "text", text: "old note" },
+        { type: "text", text: "merged note" },
+      ],
+      metadata: { "orchestrator.uni": "context-note" },
+    })
+    expect(fresh).toEqual({ role: "user", content: [{ type: "text", text: "fresh" }] })
+
+    // An existing cache hint is preserved; no second breakpoint is added.
+    const hinted = {
+      role: "assistant",
+      content: [
+        { type: "text", text: "already hinted", cache: { type: "persistent" } },
+        { type: "text", text: "later text" },
+      ],
+    }
+    const hintedMessages: unknown[] = [hinted]
+    appendContextNotes({ messages: hintedMessages }, ["note"])
+    expect(hintedMessages[0]).toBe(hinted)
+    expect(hintedMessages[0]).toEqual({
+      role: "assistant",
+      content: [
+        { type: "text", text: "already hinted", cache: { type: "persistent" } },
+        { type: "text", text: "later text" },
+      ],
+    })
+
+    // Without a text part, the last content part carries the hint.
+    const toolOnly = {
+      role: "tool",
+      content: [{ type: "tool-result", id: "call_1", name: "read", result: { type: "text", value: "ok" } }],
+    }
+    const toolMessages: unknown[] = [toolOnly]
+    appendContextNotes({ messages: toolMessages }, ["note"])
+    expect(toolMessages[0]).toEqual({
+      ...toolOnly,
+      content: [{ ...toolOnly.content[0], cache: { type: "ephemeral" } }],
+    })
+    expect(toolOnly).toEqual({
+      role: "tool",
+      content: [{ type: "tool-result", id: "call_1", name: "read", result: { type: "text", value: "ok" } }],
+    })
+
+    // Only transient notes, no persisted history: merged without any hint.
+    const notesOnly: unknown[] = []
+    appendContextNotes({ messages: notesOnly }, ["a"])
+    appendContextNotes({ messages: notesOnly }, ["b"])
+    expect(notesOnly).toEqual([
+      {
+        role: "system",
+        content: [
+          { type: "text", text: "a" },
+          { type: "text", text: "b" },
+        ],
+        metadata: { "orchestrator.uni": "context-note" },
+      },
+    ])
+    expect(cacheParts(notesOnly)).toHaveLength(0)
+
+    // A marked note whose content is not an array falls back to a new tail.
+    const oddNote = {
+      role: "system",
+      content: "not-an-array",
+      metadata: { "orchestrator.uni": "context-note" },
+    }
+    const oddMessages: unknown[] = [oddNote]
+    appendContextNotes({ messages: oddMessages }, ["fresh"])
+    expect(oddMessages).toEqual([
+      oddNote,
+      {
+        role: "system",
+        content: [{ type: "text", text: "fresh" }],
+        metadata: { "orchestrator.uni": "context-note" },
+      },
+    ])
+
+    // Frozen messages reject before any change, keeping the caller's state.
+    const persisted = { role: "user", content: [{ type: "text", text: "frozen history" }] }
+    const frozenMessages = Object.freeze([persisted]) as unknown as unknown[]
+    expect(() => appendContextNotes({ messages: frozenMessages }, ["blocked"])).toThrow(TypeError)
+    expect(frozenMessages).toEqual([persisted])
+    expect(persisted).toEqual({ role: "user", content: [{ type: "text", text: "frozen history" }] })
+
+    const frozenTail = {
+      role: "system",
+      content: [{ type: "text", text: "kept" }],
+      metadata: { "orchestrator.uni": "context-note" },
+    }
+    const frozenTailMessages = Object.freeze([frozenTail]) as unknown as unknown[]
+    expect(() => appendContextNotes({ messages: frozenTailMessages }, ["blocked"])).toThrow(TypeError)
+    expect(frozenTailMessages).toEqual([frozenTail])
+  })
+})
+
 describe("hooks", () => {
   test("one reminder per budget band, none below the budget", async () => {
     const harness = createBudgetHarness()
@@ -2123,22 +2536,22 @@ describe("hooks", () => {
 
     const quiet = contextInput("ses_a", 1000)
     await hook(quiet)
-    expect(quiet.system).toHaveLength(0)
+    expect(contextNotes(quiet)).toHaveLength(0)
 
     const first = contextInput("ses_a", 600_000)
     await hook(first)
-    expect(first.system).toHaveLength(1)
-    expect(first.system[0]?.text).toContain("Гигиена сессии")
-    expect(first.system[0]?.text).toContain("уровень 1×150k")
+    expect(contextNotes(first)).toHaveLength(1)
+    expect(contextNotes(first)[0]).toContain("Гигиена сессии")
+    expect(contextNotes(first)[0]).toContain("уровень 1×150k")
 
     const sameBand = contextInput("ses_a", 620_000)
     await hook(sameBand)
-    expect(sameBand.system).toHaveLength(0)
+    expect(contextNotes(sameBand)).toHaveLength(0)
 
     const secondBand = contextInput("ses_a", 1_100_000)
     await hook(secondBand)
-    expect(secondBand.system).toHaveLength(1)
-    expect(secondBand.system[0]?.text).toContain("уровень 2×150k")
+    expect(contextNotes(secondBand)).toHaveLength(1)
+    expect(contextNotes(secondBand)[0]).toContain("уровень 2×150k")
 
     expect(budget.stats("ses_a").reminders).toBe(2)
     expect(budget.stats("ses_a").band).toBe(2)
@@ -2153,16 +2566,26 @@ describe("hooks", () => {
 
     const first = contextInput(s, 700_000)
     await hook(first)
-    const hardParts = first.system.filter((part) => part.text.includes("Жёсткий бюджет среза"))
+    // The hard note and the soft-band note ride in one tail system message,
+    // one text part per note in delivery order.
+    expect(first.messages).toHaveLength(2)
+    const tail = first.messages[1] as { role?: unknown; content?: { type?: unknown; text?: unknown }[] }
+    expect(tail.role).toBe("system")
+    expect(tail.content).toHaveLength(2)
+    expect(tail.content?.[0]?.type).toBe("text")
+    expect(tail.content?.[0]?.text).toContain("Жёсткий бюджет среза")
+    expect(tail.content?.[1]?.type).toBe("text")
+    expect(tail.content?.[1]?.text).toContain("уровень 1×150k")
+    const hardParts = contextNotes(first).filter((entry) => entry.includes("Жёсткий бюджет среза"))
     expect(hardParts).toHaveLength(1)
     // The soft band is not swallowed by the hard note.
-    expect(first.system.some((part) => part.text.includes("уровень 1×150k"))).toBe(true)
+    expect(contextNotes(first).some((entry) => entry.includes("уровень 1×150k"))).toBe(true)
     expect(budget.stats(s).budgetStop).toBe(true)
     expect(budget.stats(s).reminders).toBe(2)
 
     const second = contextInput(s, 700_000)
     await hook(second)
-    expect(second.system).toHaveLength(0)
+    expect(contextNotes(second)).toHaveLength(0)
     expect(budget.stats(s).budgetStop).toBe(true)
     expect(budget.stats(s).reminders).toBe(2)
     await budget.cleanup()
@@ -2180,8 +2603,8 @@ describe("hooks", () => {
 
     const input = contextInput(s, 700_000)
     await hook(input)
-    expect(input.system.some((part) => part.text.includes("Жёсткий бюджет среза"))).toBe(false)
-    expect(input.system.some((part) => part.text.includes("уровень 1×150k"))).toBe(true)
+    expect(contextNotes(input).some((entry) => entry.includes("Жёсткий бюджет среза"))).toBe(false)
+    expect(contextNotes(input).some((entry) => entry.includes("уровень 1×150k"))).toBe(true)
     expect(budget.stats(s).budgetStop).toBe(false)
     await budget.cleanup()
   })
@@ -2195,8 +2618,8 @@ describe("hooks", () => {
     // ~181k tokens: above the 150k soft band, below the 200k hard stop.
     const input = contextInput(s, 600_000)
     await hook(input)
-    expect(input.system.some((part) => part.text.includes("Жёсткий бюджет среза"))).toBe(false)
-    expect(input.system.some((part) => part.text.includes("уровень 1×150k"))).toBe(true)
+    expect(contextNotes(input).some((entry) => entry.includes("Жёсткий бюджет среза"))).toBe(false)
+    expect(contextNotes(input).some((entry) => entry.includes("уровень 1×150k"))).toBe(true)
     expect(budget.stats(s).budgetStop).toBe(false)
     await budget.cleanup()
   })
@@ -2207,9 +2630,10 @@ describe("hooks", () => {
     const hook = harness.hooks.get("session.context") as HookCallback
     const s = sessionFor("hard_frozen")
 
+    const base = contextInput(s, 700_000)
     const frozen = {
-      ...contextInput(s, 700_000),
-      system: Object.freeze([]) as unknown as { type: "text"; text: string }[],
+      ...base,
+      messages: Object.freeze([...base.messages]) as unknown as unknown[],
     }
     await hook(frozen)
     expect(budget.stats(s)).toMatchObject({ errors: 1, budgetStop: true, reminders: 0 })
@@ -2218,14 +2642,14 @@ describe("hooks", () => {
     // must be delivered even though this context no longer crosses 200k.
     const retry = contextInput(s, 1000)
     await hook(retry)
-    expect(retry.system.some((part) => part.text.includes("Жёсткий бюджет среза"))).toBe(true)
+    expect(contextNotes(retry).some((entry) => entry.includes("Жёсткий бюджет среза"))).toBe(true)
     expect(budget.stats(s).budgetStop).toBe(true)
     expect(budget.stats(s).reminders).toBeGreaterThan(0)
 
     // One-shot: a third context stays silent.
     const third = contextInput(s, 1000)
     await hook(third)
-    expect(third.system).toHaveLength(0)
+    expect(contextNotes(third)).toHaveLength(0)
     await budget.cleanup()
   })
 
@@ -2241,7 +2665,7 @@ describe("hooks", () => {
 
     const input = contextInput(s, 700_000)
     await hook(input)
-    expect(input.system.some((part) => part.text.includes("Жёсткий бюджет среза"))).toBe(false)
+    expect(contextNotes(input).some((entry) => entry.includes("Жёсткий бюджет среза"))).toBe(false)
     expect(budget.stats(s)).toMatchObject({ budgetStop: false, band: 0 })
     await budget.cleanup()
   })
@@ -2255,12 +2679,12 @@ describe("hooks", () => {
     // 659990 chars estimate 199999 tokens; 659991 estimate exactly 200000.
     const below = contextInput(s, 659_990)
     await hook(below)
-    expect(below.system.some((part) => part.text.includes("Жёсткий бюджет среза"))).toBe(false)
+    expect(contextNotes(below).some((entry) => entry.includes("Жёсткий бюджет среза"))).toBe(false)
     expect(budget.stats(s).budgetStop).toBe(false)
 
     const exact = contextInput(s, 659_991)
     await hook(exact)
-    expect(exact.system.some((part) => part.text.includes("Жёсткий бюджет среза"))).toBe(true)
+    expect(contextNotes(exact).some((entry) => entry.includes("Жёсткий бюджет среза"))).toBe(true)
     expect(budget.stats(s).budgetStop).toBe(true)
     await budget.cleanup()
   })
@@ -2277,7 +2701,7 @@ describe("hooks", () => {
 
     const low = contextInput(s, 1000)
     await hook(low)
-    expect(low.system).toHaveLength(0)
+    expect(contextNotes(low)).toHaveLength(0)
     expect(budget.stats(s).budgetStop).toBe(true)
     await budget.cleanup()
   })
@@ -2295,13 +2719,13 @@ describe("hooks", () => {
     // ~118184 tokens: below 120k.
     const below = contextInput(s, 390_000)
     await hook(below)
-    expect(below.system.some((part) => part.text.includes("Жёсткий бюджет среза"))).toBe(false)
+    expect(contextNotes(below).some((entry) => entry.includes("Жёсткий бюджет среза"))).toBe(false)
     expect(budget.stats(s).budgetStop).toBe(false)
 
     // ~121215 tokens: above 120k.
     const above = contextInput(s, 400_000)
     await hook(above)
-    expect(above.system.some((part) => part.text.includes("Жёсткий бюджет среза"))).toBe(true)
+    expect(contextNotes(above).some((entry) => entry.includes("Жёсткий бюджет среза"))).toBe(true)
     expect(budget.stats(s).budgetStop).toBe(true)
     await budget.cleanup()
   })
@@ -2320,12 +2744,12 @@ describe("hooks", () => {
     const atSoft = contextInput("ses_band", 1000)
     expect(estimateTokens(atSoft.system) + estimateTokens(atSoft.messages)).toBe(soft)
     await hook(atSoft)
-    expect(atSoft.system).toHaveLength(0)
+    expect(contextNotes(atSoft)).toHaveLength(0)
 
     const above = contextInput("ses_band", 1004)
     expect(estimateTokens(above.system) + estimateTokens(above.messages)).toBeGreaterThan(soft)
     await hook(above)
-    expect(above.system).toHaveLength(1)
+    expect(contextNotes(above)).toHaveLength(1)
     await budget.cleanup()
   })
 
@@ -2335,25 +2759,135 @@ describe("hooks", () => {
     const context = harness.hooks.get("session.context") as HookCallback
     const s = sessionFor("frozen_system")
 
-    // A frozen `system` array rejects the push: the request is unharmed, the error
-    // is counted, but the level must not move — the reminder is still owed.
+    // A frozen `messages` array rejects the push: the request is unharmed, the
+    // error is counted, but the level must not move — the reminder is still owed.
+    const base = contextInput(s, 600_000)
     const frozen = {
-      ...contextInput(s, 600_000),
-      system: Object.freeze([]) as unknown as { type: "text"; text: string }[],
+      ...base,
+      messages: Object.freeze([...base.messages]) as unknown as unknown[],
     }
     await context(frozen)
     expect(budget.stats(s)).toMatchObject({ errors: 1, band: 0, reminders: 0 })
 
     const retry = contextInput(s, 600_000)
     await context(retry)
-    expect(retry.system).toHaveLength(1)
-    expect(retry.system[0]?.text).toContain("уровень 1×150k")
+    expect(contextNotes(retry)).toHaveLength(1)
+    expect(contextNotes(retry)[0]).toContain("уровень 1×150k")
     expect(budget.stats(s)).toMatchObject({ errors: 1, band: 1, reminders: 1 })
 
     // Delivered once per level: the next request in the same band stays silent.
     const sameBand = contextInput(s, 620_000)
     await context(sameBand)
-    expect(sameBand.system).toHaveLength(0)
+    expect(contextNotes(sameBand)).toHaveLength(0)
+    expect(budget.stats(s).reminders).toBe(1)
+    await budget.cleanup()
+  })
+
+  test("notes ride as one tail system message and leave the system prefix untouched", async () => {
+    const harness = createBudgetHarness()
+    const budget = await createSessionBudget(harness.ctx, config(), "ru")
+    const hook = harness.hooks.get("session.context") as HookCallback
+    const s = sessionFor("tail_note")
+    const baseSystem = [{ type: "text" as const, text: "BASE-SYSTEM" }]
+    const history: { role: string; content: { type: string; text: string; cache?: { type: string } }[] }[] = [
+      { role: "user", content: [{ type: "text", text: "x".repeat(600_000) }] },
+      { role: "assistant", content: [{ type: "text", text: "prior reply" }] },
+    ]
+    const tools = { read: { description: "read", input: { type: "object" } } }
+    const systemSnapshot = structuredClone(baseSystem)
+    const historySnapshot = structuredClone(history)
+    const toolsSnapshot = structuredClone(tools)
+
+    const first = { sessionID: s, system: [...baseSystem], messages: [...history], tools }
+    await hook(first)
+    expect(first.system).toEqual(systemSnapshot)
+    expect(first.messages).toHaveLength(3)
+    // The last persisted message is cloned with an ephemeral cache hint on its
+    // last text part; other history parts stay untouched and unmutated.
+    expect(history).toEqual(historySnapshot)
+    expect(first.messages[0]).toEqual(historySnapshot[0])
+    expect(first.messages[1]).toEqual({
+      ...historySnapshot[1],
+      content: [{ ...historySnapshot[1].content[0], cache: { type: "ephemeral" } }],
+    })
+    expect(first.messages[1]).not.toBe(history[1])
+    expect(first.tools).toEqual(toolsSnapshot)
+    const tail = first.messages[2] as {
+      role?: unknown
+      content?: { type?: unknown; text?: unknown }[]
+      metadata?: unknown
+    }
+    expect(tail.role).toBe("system")
+    expect(tail.content).toHaveLength(1)
+    expect(tail.content?.[0]?.type).toBe("text")
+    expect(tail.content?.[0]?.text).toContain("уровень 1×150k")
+    expect(tail.metadata).toEqual({ "orchestrator.uni": "context-note" })
+    expect(contextNotes(first)).toHaveLength(1)
+
+    // Same band: the next request adds nothing and leaves the base prefix alone.
+    const secondTools = structuredClone(tools)
+    const second = { sessionID: s, system: [...baseSystem], messages: [...history], tools: secondTools }
+    await hook(second)
+    expect(second.system).toEqual(systemSnapshot)
+    expect(second.messages).toEqual(historySnapshot)
+    expect(second.tools).toEqual(toolsSnapshot)
+    expect(contextNotes(second)).toHaveLength(0)
+    await budget.cleanup()
+  })
+
+  test("a legacy host without messages still gets notes via the system parts fallback", async () => {
+    const harness = createBudgetHarness()
+    const budget = await createSessionBudget(harness.ctx, config(), "ru")
+    const context = harness.hooks.get("session.context") as HookCallback
+    const s = sessionFor("legacy_system_fallback")
+    const base = { type: "text" as const, text: "BASE-SYSTEM" }
+    const legacy: {
+      sessionID: string
+      system: { type: string; text: string }[]
+      messages?: unknown
+    } = {
+      sessionID: s,
+      system: [base, { type: "text", text: "x".repeat(600_000) }],
+    }
+    await context(legacy)
+    expect(legacy.messages).toBeUndefined()
+    expect(legacy.system).toHaveLength(3)
+    expect(legacy.system[0]).toEqual(base)
+    expect(legacy.system[2]?.text).toContain("уровень 1×150k")
+    await budget.cleanup()
+  })
+
+  test("a frozen legacy system keeps the pending audit note for a mutable legacy retry", async () => {
+    const harness = createBudgetHarness()
+    const budget = await createSessionBudget(
+      harness.ctx,
+      config({ auditBudget: { ...DEFAULT_AUDIT_BUDGET, enabled: true } }),
+      "en",
+    )
+    const context = harness.hooks.get("session.context") as HookCallback
+    const tool = harness.hooks.get("tool.execute.after") as HookCallback
+    const s = sessionFor("legacy_frozen_audit")
+    await callAuditTools(tool, s, "empiric", 150)
+
+    const frozen: { sessionID: string; system: readonly { type: "text"; text: string }[] } = {
+      sessionID: s,
+      system: Object.freeze([{ type: "text", text: "BASE" }]),
+    }
+    await context(frozen)
+    expect(budget.stats(s)).toMatchObject({ errors: 1, reminders: 0 })
+    expect((frozen as { messages?: unknown }).messages).toBeUndefined()
+
+    const legacy = { sessionID: s, system: [{ type: "text", text: "BASE" }] }
+    await context(legacy)
+    expect(legacy.system).toHaveLength(2)
+    expect(legacy.system[0]).toEqual({ type: "text", text: "BASE" })
+    expect(legacy.system[1]?.text).toContain("[Audit budget]")
+    expect(legacy.system[1]?.text).toContain("not_verified")
+    expect(budget.stats(s).reminders).toBe(1)
+
+    const third = { sessionID: s, system: [{ type: "text", text: "BASE" }] }
+    await context(third)
+    expect(third.system).toHaveLength(1)
     expect(budget.stats(s).reminders).toBe(1)
     await budget.cleanup()
   })
@@ -2389,7 +2923,7 @@ describe("hooks", () => {
     )
     const input = contextInput("ses_format", 6000)
     await (harness.hooks.get("session.context") as HookCallback)(input)
-    expect(input.system[0]?.text).toContain("уровень 1×1.5k")
+    expect(contextNotes(input)[0]).toContain("уровень 1×1.5k")
     await budget.cleanup()
   })
 
@@ -2415,15 +2949,15 @@ describe("hooks", () => {
     // names no compaction number and claims no limit.
     const after = contextInput(s, 100)
     await context(after)
-    expect(after.system).toHaveLength(1)
-    expect(after.system[0]?.text).toContain("подтверждение ожидается")
-    expect(after.system[0]?.text).not.toContain("Лимит исчерпан")
-    expect(after.system[0]?.text).not.toContain("Компакция #")
+    expect(contextNotes(after)).toHaveLength(1)
+    expect(contextNotes(after)[0]).toContain("подтверждение ожидается")
+    expect(contextNotes(after)[0]).not.toContain("Лимит исчерпан")
+    expect(contextNotes(after)[0]).not.toContain("Компакция #")
 
     // One-shot: the next request carries nothing.
     const next = contextInput(s, 100)
     await context(next)
-    expect(next.system).toHaveLength(0)
+    expect(contextNotes(next)).toHaveLength(0)
 
     expect(budget.guard()).toMatchObject({
       available: true,
@@ -2458,14 +2992,14 @@ describe("hooks", () => {
 
     const after = contextInput(s, 100)
     await (harness.hooks.get("session.context") as HookCallback)(after)
-    expect(after.system).toHaveLength(1)
-    expect(after.system[0]?.text).toContain("Компакция #1")
-    expect(after.system[0]?.text).toContain("Лимит исчерпан")
+    expect(contextNotes(after)).toHaveLength(1)
+    expect(contextNotes(after)[0]).toContain("Компакция #1")
+    expect(contextNotes(after)[0]).toContain("Лимит исчерпан")
 
     // The note is one-shot: the next request carries no compaction text.
     const next = contextInput(s, 100)
     await (harness.hooks.get("session.context") as HookCallback)(next)
-    expect(next.system).toHaveLength(0)
+    expect(contextNotes(next)).toHaveLength(0)
 
     await budget.cleanup()
     expect(harness.aborted()).toBe(true)
@@ -2508,10 +3042,10 @@ describe("hooks", () => {
 
     const race = contextInput(s, 100)
     await (harness.hooks.get("session.context") as HookCallback)(race)
-    expect(race.system).toHaveLength(1)
-    expect(race.system[0]?.text).toContain("подтверждение ожидается")
-    expect(race.system[0]?.text).not.toContain("Компакция #")
-    expect(race.system[0]?.text).not.toContain("Лимит исчерпан")
+    expect(contextNotes(race)).toHaveLength(1)
+    expect(contextNotes(race)[0]).toContain("подтверждение ожидается")
+    expect(contextNotes(race)[0]).not.toContain("Компакция #")
+    expect(contextNotes(race)[0]).not.toContain("Лимит исчерпан")
 
     // The event confirms the compaction; the next request carries the real note.
     harness.events.push({ id: "evt_race", type: "session.compaction.ended", data: { sessionID: s } })
@@ -2519,8 +3053,8 @@ describe("hooks", () => {
     expect(budget.stats(s)).toMatchObject({ compactionAttempts: 1, compactions: 1 })
     const confirmed = contextInput(s, 100)
     await (harness.hooks.get("session.context") as HookCallback)(confirmed)
-    expect(confirmed.system).toHaveLength(1)
-    expect(confirmed.system[0]?.text).toContain("Компакция #1")
+    expect(contextNotes(confirmed)).toHaveLength(1)
+    expect(contextNotes(confirmed)[0]).toContain("Компакция #1")
     await budget.cleanup()
   })
 
@@ -2539,7 +3073,7 @@ describe("hooks", () => {
 
     const after = contextInput(s, 100)
     await (harness.hooks.get("session.context") as HookCallback)(after)
-    expect(after.system).toHaveLength(0)
+    expect(contextNotes(after)).toHaveLength(0)
     expect(compactionLimitReached(budget.config, stats.compactions)).toBe(false)
     await budget.cleanup()
   })
@@ -2560,7 +3094,7 @@ describe("hooks", () => {
 
       const input = contextInput(s, 100)
       await (harness.hooks.get("session.context") as HookCallback)(input)
-      const note = input.system[0]?.text ?? ""
+      const note = contextNotes(input)[0] ?? ""
       expect(note).toContain(pending)
       expect(note).not.toContain(limit)
       expect(note).not.toContain(compaction)
@@ -2587,7 +3121,7 @@ describe("hooks", () => {
     expect(budget.stats(s)).toMatchObject({ compactions: 0, compactionFailures: 1 })
     const after = contextInput(s, 100)
     await context(after)
-    expect(after.system).toHaveLength(0)
+    expect(contextNotes(after)).toHaveLength(0)
     await budget.cleanup()
   })
 
@@ -2600,7 +3134,7 @@ describe("hooks", () => {
 
     const input = contextInput(s, 100)
     await (harness.hooks.get("session.context") as HookCallback)(input)
-    const note = input.system[0]?.text ?? ""
+    const note = contextNotes(input)[0] ?? ""
     expect(note).toContain("Компакция #1")
     expect(note).toContain("Лимит исчерпан")
     expect(compactionLimitReached(budget.config, budget.stats(s).compactions)).toBe(true)
@@ -2620,7 +3154,7 @@ describe("hooks", () => {
 
     const input = contextInput(s, 100)
     await (harness.hooks.get("session.context") as HookCallback)(input)
-    expect(input.system[0]?.text).toContain("Компакция #1")
+    expect(contextNotes(input)[0]).toContain("Компакция #1")
     await budget.cleanup()
   })
 
@@ -2634,12 +3168,12 @@ describe("hooks", () => {
 
     const input = contextInput(s, 100)
     await (harness.hooks.get("session.context") as HookCallback)(input)
-    expect(input.system[0]?.text).toContain("Компакция #1")
-    expect(input.system[0]?.text).not.toContain("Компакция #2")
+    expect(contextNotes(input)[0]).toContain("Компакция #1")
+    expect(contextNotes(input)[0]).not.toContain("Компакция #2")
 
     const next = contextInput(s, 100)
     await (harness.hooks.get("session.context") as HookCallback)(next)
-    expect(next.system).toHaveLength(0)
+    expect(contextNotes(next)).toHaveLength(0)
     await budget.cleanup()
   })
 
@@ -2656,7 +3190,7 @@ describe("hooks", () => {
 
     const input = contextInput(s, 100)
     await (harness.hooks.get("session.context") as HookCallback)(input)
-    expect(input.system[0]?.text).toContain("Компакция #1")
+    expect(contextNotes(input)[0]).toContain("Компакция #1")
     expect(budget.stats(s).errors).toBe(0)
     await budget.cleanup()
   })
@@ -2688,9 +3222,9 @@ describe("hooks", () => {
       expect(compactionLimitReached(budget.config, stats.compactions)).toBe(false)
       const input = contextInput(s, 100)
       await (harness.hooks.get("session.context") as HookCallback)(input)
-      expect(input.system).toHaveLength(1)
-      expect(input.system[0]?.text).toContain("подтверждение ожидается")
-      expect(input.system[0]?.text).not.toContain("Лимит исчерпан")
+      expect(contextNotes(input)).toHaveLength(1)
+      expect(contextNotes(input)[0]).toContain("подтверждение ожидается")
+      expect(contextNotes(input)[0]).not.toContain("Лимит исчерпан")
       await budget.cleanup()
     }
   })
@@ -2708,7 +3242,7 @@ describe("hooks", () => {
 
     const input = contextInput("ses_zero", 100)
     await (harness.hooks.get("session.context") as HookCallback)(input)
-    const note = input.system[0]?.text ?? ""
+    const note = contextNotes(input)[0] ?? ""
     expect(note).toContain("лимит отключён")
     expect(note).not.toContain("Лимит исчерпан")
     expect(compactionLimitReached(budget.config, budget.stats("ses_zero").compactions)).toBe(false)
@@ -2761,7 +3295,7 @@ describe("hooks", () => {
       // The note is delivered once and names the verbatim checkpoint.
       const note = contextInput(s, 100)
       await context(note)
-      const text = note.system.find((part) => part.text.includes("Компакция перенесена"))?.text ?? ""
+      const text = contextNotes(note).find((entry) => entry.includes("Компакция перенесена")) ?? ""
       expect(text).toContain("docs/planning/handoff-2026-12-11.md")
       expect(text).toContain("не пересказ")
       expect(text).toContain("этой же сессии")
@@ -2769,7 +3303,7 @@ describe("hooks", () => {
 
       const again = contextInput(s, 100)
       await context(again)
-      expect(again.system).toHaveLength(0)
+      expect(contextNotes(again)).toHaveLength(0)
     } finally {
       await budget.cleanup()
       await rm(directory, { recursive: true, force: true })
@@ -2849,7 +3383,7 @@ describe("hooks", () => {
 
         const note = contextInput(s, 100)
         await context(note)
-        const text = note.system.map((part) => part.text).join("\n")
+        const text = contextNotes(note).join("\n")
         expect(text).toContain("Компакция #1")
         expect(text).toContain("Лимит исчерпан")
       } finally {
@@ -3489,7 +4023,7 @@ describe("hooks", () => {
       sessionEnabled: true,
       toolOutputEnabled: false,
       toolOutputTools: [...DEFAULT_TOOL_OUTPUT_GUARD.tools],
-      toolOutputMaxCharsPerSession: 0,
+      toolOutputMaxCharsPerSession: 2_000_000,
       toolOutputSessionMode: "note",
       toolOutputAdvisoryChars: 50_000,
       sessionOutputStopEnforced: false,
@@ -3529,7 +4063,7 @@ describe("hooks", () => {
 
     const input = contextInput(s, 600_000)
     await (harness.hooks.get("session.context") as HookCallback)(input)
-    expect(input.system).toHaveLength(0)
+    expect(contextNotes(input)).toHaveLength(0)
 
     const result: Record<string, unknown> = { content: "q".repeat(50_000) }
     await (harness.hooks.get("tool.execute.after") as HookCallback)(toolCall(s, "call_5", "shell", result))
@@ -3548,7 +4082,7 @@ describe("hooks", () => {
       sessionEnabled: false,
       toolOutputEnabled: false,
       toolOutputTools: [...DEFAULT_TOOL_OUTPUT_GUARD.tools],
-      toolOutputMaxCharsPerSession: 0,
+      toolOutputMaxCharsPerSession: 2_000_000,
       toolOutputSessionMode: "note",
       toolOutputAdvisoryChars: 50_000,
       sessionOutputStopEnforced: false,
@@ -3685,7 +4219,7 @@ describe("v0.12.1: handoff-ended classification", () => {
 
       const note = contextInput(s, 100)
       await context(note)
-      const text = note.system.map((part) => part.text).join("\n")
+      const text = contextNotes(note).join("\n")
       expect(text).toContain("Компакция #1")
       expect(text).not.toContain("Компакция перенесена")
     } finally {
@@ -3730,7 +4264,7 @@ describe("v0.12.1: handoff-ended classification", () => {
 
       const note = contextInput(s, 100)
       await context(note)
-      const text = note.system.map((part) => part.text).join("\n")
+      const text = contextNotes(note).join("\n")
       expect(text).toContain("Компакция #1")
       expect(text).not.toContain("Компакция перенесена")
 
@@ -3824,7 +4358,7 @@ describe("v0.12.1: handoff-ended classification", () => {
       expect(budget.stats(withPending)).toMatchObject({ handoffCompactions: 1, compactions: 0 })
       const pendingNote = contextInput(withPending, 100)
       await context(pendingNote)
-      const pendingText = pendingNote.system.map((part) => part.text).join("\n")
+      const pendingText = contextNotes(pendingNote).join("\n")
       expect(pendingText).toContain("docs/planning/handoff-safe.md")
       expect(pendingText).not.toContain("LEAK")
       expect(pendingText.length).toBeLessThan(2000)
@@ -3842,7 +4376,7 @@ describe("v0.12.1: handoff-ended classification", () => {
       expect(budget.stats(withoutPending)).toMatchObject({ handoffCompactions: 0, compactions: 1 })
       const lossyNote = contextInput(withoutPending, 100)
       await context(lossyNote)
-      const lossyText = lossyNote.system.map((part) => part.text).join("\n")
+      const lossyText = contextNotes(lossyNote).join("\n")
       expect(lossyText).toContain("Компакция #1")
       expect(lossyText).not.toContain("LEAK")
       expect(lossyText.length).toBeLessThan(2000)
@@ -3874,7 +4408,7 @@ describe("v0.12.1: handoff-ended classification", () => {
       await drain(harness)
       const note = contextInput(s, 100)
       await context(note)
-      const text = note.system.map((part) => part.text).join("\n")
+      const text = contextNotes(note).join("\n")
       expect(text).toContain("summary усечён до 20k")
       expect(text).toContain("полный файл — docs/planning/handoff-cut.md")
     } finally {
@@ -3906,7 +4440,7 @@ describe("v0.12.1: handoff-ended classification", () => {
       await drain(harness)
       const note = contextInput(s, 100)
       await context(note)
-      const text = note.system.map((part) => part.text).join("\n")
+      const text = contextNotes(note).join("\n")
       expect(text).toContain("summary усечён до 20k")
       // The state body was the one cut: the warning must name state.md, not the
       // primary handoff.
@@ -4013,7 +4547,7 @@ describe("v0.12.1: a confirmed handoff compaction resets the hard stop", () => {
         // shell/read/execute/MCP are allowed again in this same session.
         const small = contextInput(s, 100)
         await context(small)
-        const smallText = small.system.map((part) => part.text).join("\n")
+        const smallText = contextNotes(small).join("\n")
         expect(smallText).toContain("Компакция перенесена")
         expect(smallText).toContain("Продолжай этот же срез в этой же сессии")
         for (const tool of ["shell", "read", "execute", "mcp.server.tool"]) {
@@ -4136,7 +4670,7 @@ describe("v0.12.1: a confirmed handoff compaction resets the hard stop", () => {
       expect(harness.hooks.has("tool.execute.before")).toBe(false)
       const note = contextInput(s, 100)
       await context(note)
-      expect(note.system.map((part) => part.text).join("\n")).toContain("Компакция перенесена")
+      expect(contextNotes(note).join("\n")).toContain("Компакция перенесена")
     } finally {
       await budget.cleanup()
       await rm(directory, { recursive: true, force: true })
@@ -4189,7 +4723,7 @@ describe("v0.12.1: a confirmed handoff compaction resets the hard stop", () => {
       expect(budget.stats(s)).toMatchObject({ budgetStop: false, handoffCompactions: 1, compactions: 0 })
       const note = contextInput(s, 100)
       await context(note)
-      const text = note.system.map((part) => part.text).join("\n")
+      const text = contextNotes(note).join("\n")
       expect(text).toContain("another stop (cold-miss/cost")
       expect(text).toContain("start a new session")
       expect(text).not.toContain("Continue this same slice")
@@ -4244,7 +4778,7 @@ describe("v0.12.1: a confirmed handoff compaction resets the hard stop", () => {
       await drain(harness)
       const note = contextInput(s, 100)
       await context(note)
-      const handoffNote = note.system.find((part) => part.text.includes("Компакция перенесена"))?.text ?? ""
+      const handoffNote = contextNotes(note).find((entry) => entry.includes("Компакция перенесена")) ?? ""
       expect(handoffNote).toContain("Продолжай этот же срез")
       expect(handoffNote).not.toContain("заблокированы")
       expect(handoffNote).not.toContain("другой stop")
@@ -4285,10 +4819,10 @@ describe("v0.12.1: a confirmed handoff compaction resets the hard stop", () => {
       const big = contextInput(s, 10_000)
       await context(big)
       expect(budget.stats(s).budgetStop).toBe(true)
-      const handoffNote = big.system.find((part) => part.text.includes("Compaction carried the handoff"))?.text ?? ""
+      const handoffNote = contextNotes(big).find((entry) => entry.includes("Compaction carried the handoff")) ?? ""
       expect(handoffNote).toContain("another stop")
       expect(handoffNote).not.toContain("Continue this same slice")
-      expect(big.system.some((part) => part.text.includes("Hard slice budget reached"))).toBe(true)
+      expect(contextNotes(big).some((entry) => entry.includes("Hard slice budget reached"))).toBe(true)
       await expect(before({ sessionID: s, tool: "shell", input: {} })).rejects.toThrow(/blocked/)
     } finally {
       await budget.cleanup()
@@ -4335,10 +4869,10 @@ describe("v0.12.1: a confirmed handoff compaction resets the hard stop", () => {
       // the handoff note must not promise a same-session continuation.
       const note = contextInput(root, 100)
       await context(note)
-      const handoffNote = note.system.find((part) => part.text.includes("Compaction carried the handoff"))?.text ?? ""
+      const handoffNote = contextNotes(note).find((entry) => entry.includes("Compaction carried the handoff")) ?? ""
       expect(handoffNote).toContain("another stop")
       expect(handoffNote).not.toContain("Continue this same slice")
-      expect(note.system.some((part) => part.text.includes("Hard slice budget reached"))).toBe(true)
+      expect(contextNotes(note).some((entry) => entry.includes("Hard slice budget reached"))).toBe(true)
       await expect(before({ sessionID: root, tool: "shell", input: {} })).rejects.toThrow(/blocked/)
     } finally {
       await budget.cleanup()
@@ -4380,7 +4914,7 @@ describe("v0.12.1: a confirmed handoff compaction resets the hard stop", () => {
       await drain(harness)
       const note = contextInput(s, 100)
       await context(note)
-      const handoffNote = note.system.find((part) => part.text.includes("Compaction carried the handoff"))?.text ?? ""
+      const handoffNote = contextNotes(note).find((entry) => entry.includes("Compaction carried the handoff")) ?? ""
       expect(handoffNote).toContain("session-output")
       expect(handoffNote).not.toContain("Continue this same slice")
     } finally {
@@ -5025,6 +5559,7 @@ describe("orch_uni_session_stats", () => {
     stubReadByTool: {},
     sessionOutputStop: false,
     sessionOutputBlocked: 0,
+    sessionOutputNoteWarned: false,
     blockedTools: 0,
     hardStopUnknown: 0,
     compactionRequests: 0,
@@ -5053,6 +5588,7 @@ describe("orch_uni_session_stats", () => {
         total: 1_168_000,
       },
       cacheHitRate: 900_000 / 1_150_000,
+      cacheHitRateWarm: 0.9,
       effectiveUsdPerM: (0.1234 / 1_168_000) * 1_000_000,
       coldMisses: { count: 2, inputTokens: 180_000, costUsd: 0.027 },
     },
@@ -5125,6 +5661,7 @@ describe("orch_uni_session_stats", () => {
       stubReads: 0,
       sessionOutputStop: false,
       sessionOutputBlocked: 0,
+      sessionOutputNoteWarned: false,
       compactionSource: "event",
       compactionAttempts: 1,
       toolCallsByTool: { shell: 5, read: 4 },
@@ -5143,6 +5680,7 @@ describe("orch_uni_session_stats", () => {
           total: 1_168_000,
         },
         cacheHitRate: 900_000 / 1_150_000,
+        cacheHitRateWarm: 0.9,
         coldMisses: { count: 2, inputTokens: 180_000, costUsd: 0.027 },
       },
     })
@@ -5170,6 +5708,22 @@ describe("orch_uni_session_stats", () => {
       evicted: 0,
       partial: false,
     })
+    harness.dispose()
+  })
+
+  test("usage reports cacheHitRateWarm next to lifetime cacheHitRate", async () => {
+    const warm = report({
+      stats: (sessionID) => ({
+        ...counters,
+        sessionID,
+        usage: { ...counters.usage, cacheHitRate: 0.6, cacheHitRateWarm: 0.99 },
+      }),
+    })
+    const harness = await createHarness({ sessionBudget: warm })
+    const body = await runTool(harness, "orch_uni_session_stats", { sessionID: "ses_test" })
+    const usage = (body.counters as Record<string, unknown>).usage as Record<string, unknown>
+    expect(usage.cacheHitRate).toBeCloseTo(0.6)
+    expect(usage.cacheHitRateWarm).toBeCloseTo(0.99)
     harness.dispose()
   })
 
@@ -5529,7 +6083,7 @@ describe("v0.10 hardening: A1 hard-stop modes", () => {
 
     const input = contextInput(s, 10_000)
     await (harness.hooks.get("session.context") as HookCallback)(input)
-    expect(input.system.some((part) => part.text.includes("Hard slice budget reached"))).toBe(true)
+    expect(contextNotes(input).some((entry) => entry.includes("Hard slice budget reached"))).toBe(true)
     expect(budget.stats(s).budgetStop).toBe(true)
     expect(budget.stats(s).blockedTools).toBe(0)
     expect(budget.hardStop?.()).toEqual({ mode: "note", enforced: false })
@@ -5660,7 +6214,7 @@ describe("v0.10 hardening: A1 hard-stop modes", () => {
     const s = sessionFor("hardstop_handoff")
     const input = contextInput(s, 10_000)
     await (harness.hooks.get("session.context") as HookCallback)(input)
-    expect(input.system.some((part) => part.text.includes("Close the slice now"))).toBe(true)
+    expect(contextNotes(input).some((entry) => entry.includes("Close the slice now"))).toBe(true)
     const before = harness.hooks.get("tool.execute.before") as HookCallback
     await expect(before({ sessionID: s, tool: "shell", input: {} })).rejects.toThrow(/\(handoff\)/)
     await budget.cleanup()
@@ -5710,7 +6264,7 @@ describe("v0.10 hardening: A1 hard-stop modes", () => {
     expect(budget.hardStop?.()).toEqual({ mode: "block", enforced: false })
     const input = contextInput(sessionFor("hardstop_nohook"), 10_000)
     await (harness.hooks.get("session.context") as HookCallback)(input)
-    expect(input.system.some((part) => part.text.includes("Hard slice budget reached"))).toBe(true)
+    expect(contextNotes(input).some((entry) => entry.includes("Hard slice budget reached"))).toBe(true)
     expect(harness.hooks.has("tool.execute.before")).toBe(false)
     await budget.cleanup()
   })
@@ -5956,7 +6510,7 @@ describe("v0.10 hardening: A3 auto-compaction", () => {
     await (harness.hooks.get("session.context") as HookCallback)(input)
     await Promise.resolve()
     expect(requested).toEqual([])
-    expect(input.system.some((part) => part.text.includes("level 1×1k"))).toBe(true)
+    expect(contextNotes(input).some((entry) => entry.includes("level 1×1k"))).toBe(true)
     expect(budget.stats(s).compactionRequests).toBe(0)
     expect(budget.autoCompact?.()).toEqual({ enabled: false, available: true })
     await budget.cleanup()
@@ -5993,7 +6547,7 @@ describe("v0.10 hardening: A3 auto-compaction", () => {
     await hook(first)
     await Promise.resolve()
     expect(requested).toEqual([s])
-    expect(first.system.some((part) => part.text.includes("level 1×1k"))).toBe(true)
+    expect(contextNotes(first).some((entry) => entry.includes("level 1×1k"))).toBe(true)
     expect(budget.stats(s).compactionRequests).toBe(1)
     expect(budget.autoCompact?.()).toEqual({ enabled: true, available: true })
 
@@ -6040,7 +6594,7 @@ describe("v0.10 hardening: A3 auto-compaction", () => {
     expect(requested).toEqual([])
     expect(budget.stats(s).compactionRequests).toBe(0)
     // The close-the-slice reminder is still delivered; only the host request is withheld.
-    expect(input.system.some((part) => part.text.includes("level 1×1k"))).toBe(true)
+    expect(contextNotes(input).some((entry) => entry.includes("level 1×1k"))).toBe(true)
     await budget.cleanup()
   })
 
@@ -6056,7 +6610,7 @@ describe("v0.10 hardening: A3 auto-compaction", () => {
     )
     const input = contextInput(s, 5000)
     await (harness.hooks.get("session.context") as HookCallback)(input)
-    expect(input.system.some((part) => part.text.includes("level 1×1k"))).toBe(true)
+    expect(contextNotes(input).some((entry) => entry.includes("level 1×1k"))).toBe(true)
     expect(budget.stats(s).compactionRequests).toBe(0)
     expect(budget.autoCompact?.()).toEqual({ enabled: true, available: false })
     await budget.cleanup()
@@ -6282,7 +6836,7 @@ describe("v0.10 hardening: A5 host-agent policies", () => {
     for (let index = 0; index < 20; index += 1) await includedTool(call(includedSession, index))
     const includedContext = contextInput(includedSession, 100)
     await (included.hooks.get("session.context") as HookCallback)(includedContext)
-    expect(includedContext.system.some((part) => part.text.includes("[Audit budget]"))).toBe(true)
+    expect(contextNotes(includedContext).some((entry) => entry.includes("[Audit budget]"))).toBe(true)
     await includedBudget.cleanup()
 
     const excluded = createBudgetHarness()
@@ -6292,7 +6846,7 @@ describe("v0.10 hardening: A5 host-agent policies", () => {
     for (let index = 0; index < 20; index += 1) await excludedTool(call(excludedSession, index))
     const excludedContext = contextInput(excludedSession, 100)
     await (excluded.hooks.get("session.context") as HookCallback)(excludedContext)
-    expect(excludedContext.system.some((part) => part.text.includes("[Audit budget]"))).toBe(false)
+    expect(contextNotes(excludedContext).some((entry) => entry.includes("[Audit budget]"))).toBe(false)
     await excludedBudget.cleanup()
   })
 
@@ -6366,6 +6920,7 @@ describe("v0.10 hardening: session_stats contract", () => {
     stubReadByTool: {},
     sessionOutputStop: false,
     sessionOutputBlocked: 0,
+    sessionOutputNoteWarned: false,
     blockedTools: 3,
     hardStopUnknown: 1,
     compactionRequests: 1,
@@ -6387,6 +6942,7 @@ describe("v0.10 hardening: session_stats contract", () => {
       costUsd: 0.01,
       tokens: { input: 100, output: 10, reasoning: 0, cacheRead: 0, cacheWrite: 0, total: 110 },
       cacheHitRate: 0,
+      cacheHitRateWarm: 0,
       effectiveUsdPerM: 0,
       coldMisses: { count: 0, inputTokens: 0, costUsd: 0 },
     },
@@ -6444,12 +7000,12 @@ describe("v0.10 hardening: session_stats contract", () => {
 })
 
 describe("v0.10 hardening: C1 session output budget", () => {
-  test("C1: off by default, but every completed output is counted per tool", async () => {
+  test("C1: enabled by default at 2M, and every completed output is counted per tool", async () => {
     const harness = createBudgetHarness()
     const budget = await createSessionBudget(harness.ctx, config(), "en")
     const hook = harness.hooks.get("tool.execute.after") as HookCallback
     const s = sessionFor("c1_default")
-    expect(budget.config.toolOutput.maxCharsPerSession).toBe(0)
+    expect(budget.config.toolOutput.maxCharsPerSession).toBe(2_000_000)
     expect(budget.config.toolOutput.sessionMode).toBe("note")
 
     const shell = { content: "a".repeat(5000), metadata: {} }
@@ -6468,8 +7024,44 @@ describe("v0.10 hardening: C1 session output budget", () => {
 
     const input = contextInput(s, 100)
     await (harness.hooks.get("session.context") as HookCallback)(input)
-    expect(input.system).toHaveLength(0)
+    expect(contextNotes(input)).toHaveLength(0)
     expect(harness.hooks.has("tool.execute.before")).toBe(false)
+    await budget.cleanup()
+  })
+
+  test("C1: the default 2M session budget queues one advisory note without blocking", async () => {
+    const harness = createBudgetHarness()
+    const budget = await createSessionBudget(harness.ctx, config(), "en")
+    const hook = harness.hooks.get("tool.execute.after") as HookCallback
+    const s = sessionFor("c1_default_budget")
+    expect(budget.guard()).toMatchObject({
+      toolOutputMaxCharsPerSession: 2_000_000,
+      toolOutputSessionMode: "note",
+      sessionOutputStopEnforced: false,
+    })
+
+    const result = { content: "r".repeat(2_000_000) }
+    await hook(toolCall(s, "c1_default_big", "read", result))
+    // Protected output is untouched and counted in full before any cap.
+    expect(result.content).toHaveLength(2_000_000)
+    expect(budget.stats(s).toolOutputChars).toBe(2_000_000)
+    expect(budget.stats(s).sessionOutputStop).toBe(false)
+    expect(harness.hooks.has("tool.execute.before")).toBe(false)
+
+    const input = contextInput(s, 100)
+    await (harness.hooks.get("session.context") as HookCallback)(input)
+    const notes = contextNotes(input)
+    expect(
+      notes.some((entry) => entry.includes("Tool output this session reached 2000000 chars (limit 2000000)")),
+    ).toBe(true)
+    // The one-shot does not repeat, and a child session keeps its own budget.
+    const input2 = contextInput(s, 100)
+    await (harness.hooks.get("session.context") as HookCallback)(input2)
+    expect(contextNotes(input2)).toHaveLength(0)
+    const child = sessionFor("c1_default_child")
+    await hook(toolCall(child, "c1_default_child_call", "read", { content: "x".repeat(1000) }))
+    expect(budget.stats(child).toolOutputChars).toBe(1000)
+    expect(budget.stats(s).toolOutputChars).toBe(2_000_000)
     await budget.cleanup()
   })
 
@@ -6489,7 +7081,7 @@ describe("v0.10 hardening: C1 session output budget", () => {
     await hook(toolCall(s, "c1_n2", "shell", { content: "b".repeat(399) }))
     let input = contextInput(s, 100)
     await (harness.hooks.get("session.context") as HookCallback)(input)
-    expect(input.system).toHaveLength(0)
+    expect(contextNotes(input)).toHaveLength(0)
     expect(budget.stats(s).toolOutputChars).toBe(999)
 
     // Exactly the limit fires (inclusive, like the hard prompt budget).
@@ -6497,14 +7089,14 @@ describe("v0.10 hardening: C1 session output budget", () => {
     expect(budget.stats(s).toolOutputChars).toBe(1000)
     input = contextInput(s, 100)
     await (harness.hooks.get("session.context") as HookCallback)(input)
-    expect(input.system).toHaveLength(1)
-    expect(input.system[0]?.text).toContain("Tool output this session reached 1000 chars (limit 1000)")
+    expect(contextNotes(input)).toHaveLength(1)
+    expect(contextNotes(input)[0]).toContain("Tool output this session reached 1000 chars (limit 1000)")
 
     // The one-shot does not repeat, even after more output.
     await hook(toolCall(s, "c1_n4", "shell", { content: "d".repeat(500) }))
     input = contextInput(s, 100)
     await (harness.hooks.get("session.context") as HookCallback)(input)
-    expect(input.system).toHaveLength(0)
+    expect(contextNotes(input)).toHaveLength(0)
     expect(budget.stats(s).sessionOutputStop).toBe(false)
     expect(budget.guard()).toMatchObject({
       toolOutputMaxCharsPerSession: 1000,
@@ -6512,6 +7104,132 @@ describe("v0.10 hardening: C1 session output budget", () => {
       sessionOutputStopEnforced: false,
     })
     await budget.cleanup()
+  })
+
+  test("C1: the one-shot note flag survives a reload and cannot re-queue", async () => {
+    const storage = new Map<string, unknown>()
+    const cfg = config({
+      toolOutput: { ...DEFAULT_TOOL_OUTPUT_GUARD, maxCharsPerSession: 1000, sessionMode: "note" },
+    })
+    const s = sessionFor("c1_note_reload")
+    const before = createBudgetHarness({ storage })
+    const first = await createSessionBudget(before.ctx, cfg, "en")
+    const afterHook = before.hooks.get("tool.execute.after") as HookCallback
+    const contextHook = before.hooks.get("session.context") as HookCallback
+    await afterHook(toolCall(s, "c1_nr_1", "read", { content: "a".repeat(1000) }))
+    expect(first.stats(s).sessionOutputNoteWarned).toBe(true)
+    const input = contextInput(s, 100)
+    await contextHook(input)
+    expect(contextNotes(input).filter((entry) => entry.includes("Tool output this session reached 1000"))).toHaveLength(
+      1,
+    )
+    await first.flush?.()
+    const stored = parsePersistedState(storage.get(`${SESSION_STATE_KEY_PREFIX}${s}`))
+    expect(stored?.output.sessionOutputNoteWarned).toBe(true)
+    expect(stored?.output.pendingSessionOutputNote).toBe(false)
+    await first.cleanup()
+
+    const after = createBudgetHarness({ storage })
+    const second = await createSessionBudget(after.ctx, cfg, "en")
+    await second.ensureLoaded?.(s)
+    expect(second.stats(s).sessionOutputNoteWarned).toBe(true)
+    await (after.hooks.get("tool.execute.after") as HookCallback)(
+      toolCall(s, "c1_nr_2", "read", { content: "b".repeat(200) }),
+    )
+    const next = contextInput(s, 100)
+    await (after.hooks.get("session.context") as HookCallback)(next)
+    expect(contextNotes(next)).toHaveLength(0)
+    expect(second.stats(s).sessionOutputNoteWarned).toBe(true)
+    await second.cleanup()
+  })
+
+  test("C1: a queued session-output note survives a reload and is delivered once", async () => {
+    const storage = new Map<string, unknown>()
+    const cfg = config({
+      toolOutput: { ...DEFAULT_TOOL_OUTPUT_GUARD, maxCharsPerSession: 1000, sessionMode: "note" },
+    })
+    const s = sessionFor("c1_note_pending_reload")
+    const before = createBudgetHarness({ storage })
+    const first = await createSessionBudget(before.ctx, cfg, "en")
+    await (before.hooks.get("tool.execute.after") as HookCallback)(
+      toolCall(s, "c1_np_1", "read", { content: "a".repeat(1000) }),
+    )
+    await first.flush?.()
+    const stored = parsePersistedState(storage.get(`${SESSION_STATE_KEY_PREFIX}${s}`))
+    expect(stored?.output.sessionOutputNoteWarned).toBe(true)
+    expect(stored?.output.pendingSessionOutputNote).toBe(true)
+    await first.cleanup()
+
+    const after = createBudgetHarness({ storage })
+    const second = await createSessionBudget(after.ctx, cfg, "en")
+    await second.ensureLoaded?.(s)
+    expect(second.stats(s).sessionOutputNoteWarned).toBe(true)
+    const firstRequest = contextInput(s, 100)
+    await (after.hooks.get("session.context") as HookCallback)(firstRequest)
+    expect(
+      contextNotes(firstRequest).filter((entry) => entry.includes("Tool output this session reached 1000")),
+    ).toHaveLength(1)
+    const secondRequest = contextInput(s, 100)
+    await (after.hooks.get("session.context") as HookCallback)(secondRequest)
+    expect(contextNotes(secondRequest)).toHaveLength(0)
+    await second.flush?.()
+    await second.cleanup()
+
+    const thirdHarness = createBudgetHarness({ storage })
+    const third = await createSessionBudget(thirdHarness.ctx, cfg, "en")
+    await third.ensureLoaded?.(s)
+    await (thirdHarness.hooks.get("tool.execute.after") as HookCallback)(
+      toolCall(s, "c1_np_2", "read", { content: "b".repeat(200) }),
+    )
+    const thirdRequest = contextInput(s, 100)
+    await (thirdHarness.hooks.get("session.context") as HookCallback)(thirdRequest)
+    expect(contextNotes(thirdRequest)).toHaveLength(0)
+    expect(third.stats(s).sessionOutputNoteWarned).toBe(true)
+    await third.cleanup()
+  })
+
+  test("C1: a persisted pending session-output note is dropped when the budget is disabled after reload", async () => {
+    const storage = new Map<string, unknown>()
+    const enabledConfig = config({
+      toolOutput: { ...DEFAULT_TOOL_OUTPUT_GUARD, maxCharsPerSession: 1000, sessionMode: "note" },
+    })
+    const s = sessionFor("c1_note_pending_disabled")
+    const before = createBudgetHarness({ storage })
+    const first = await createSessionBudget(before.ctx, enabledConfig, "en")
+    await (before.hooks.get("tool.execute.after") as HookCallback)(
+      toolCall(s, "c1_npd_1", "read", { content: "a".repeat(1000) }),
+    )
+    await first.flush?.()
+    const stored = parsePersistedState(storage.get(`${SESSION_STATE_KEY_PREFIX}${s}`))
+    expect(stored?.output.sessionOutputNoteWarned).toBe(true)
+    expect(stored?.output.pendingSessionOutputNote).toBe(true)
+    await first.cleanup()
+
+    // Reload with maxCharsPerSession: 0 (budget disabled): no note text, latch cleared.
+    const disabledConfig = config({
+      toolOutput: { ...DEFAULT_TOOL_OUTPUT_GUARD, maxCharsPerSession: 0, sessionMode: "note" },
+    })
+    const after = createBudgetHarness({ storage })
+    const second = await createSessionBudget(after.ctx, disabledConfig, "en")
+    await second.ensureLoaded?.(s)
+    expect(second.stats(s).sessionOutputNoteWarned).toBe(true)
+    const input = contextInput(s, 100)
+    await (after.hooks.get("session.context") as HookCallback)(input)
+    expect(contextNotes(input)).toHaveLength(0)
+    await second.flush?.()
+    const settled = parsePersistedState(storage.get(`${SESSION_STATE_KEY_PREFIX}${s}`))
+    expect(settled?.output.pendingSessionOutputNote).toBe(false)
+    expect(settled?.output.sessionOutputNoteWarned).toBe(true)
+    await second.cleanup()
+
+    // Re-enabling the budget later does not deliver the dropped note.
+    const reenabled = createBudgetHarness({ storage })
+    const third = await createSessionBudget(reenabled.ctx, enabledConfig, "en")
+    await third.ensureLoaded?.(s)
+    const thirdInput = contextInput(s, 100)
+    await (reenabled.hooks.get("session.context") as HookCallback)(thirdInput)
+    expect(contextNotes(thirdInput)).toHaveLength(0)
+    await third.cleanup()
   })
 
   test("C1: stop blocks shell/read but allows orch_uni, question and artifact writes", async () => {
@@ -6549,7 +7267,7 @@ describe("v0.10 hardening: C1 session output budget", () => {
 
     const input = contextInput(s, 100)
     await (harness.hooks.get("session.context") as HookCallback)(input)
-    expect(input.system.some((part) => part.text.includes("Expensive tools are blocked"))).toBe(true)
+    expect(contextNotes(input).some((entry) => entry.includes("Expensive tools are blocked"))).toBe(true)
     // Sticky: the stop is still armed after the note was delivered.
     await expect(before({ sessionID: s, tool: "shell", input: {} })).rejects.toThrow(/Session output budget/)
     expect(budget.stats(s).sessionOutputStop).toBe(true)
@@ -6592,7 +7310,7 @@ describe("v0.10 hardening: C1 session output budget", () => {
       { toolOutputGuard: { maxCharsPerSession: -1, sessionMode: "block", advisoryChars: -5 } },
       (message) => warnings.push(message),
     )
-    expect(parsed.toolOutput.maxCharsPerSession).toBe(0)
+    expect(parsed.toolOutput.maxCharsPerSession).toBe(2_000_000)
     expect(parsed.toolOutput.sessionMode).toBe("note")
     expect(parsed.toolOutput.advisoryChars).toBe(50_000)
     expect(warnings).toHaveLength(3)
@@ -6618,7 +7336,9 @@ describe("v0.10 hardening: C1 session output budget", () => {
     expect(stats.toolOutputCharsByTool).toEqual({ read: 600, execute: 500, open: 100 })
     const input = contextInput(s, 100)
     await (harness.hooks.get("session.context") as HookCallback)(input)
-    expect(input.system.some((part) => part.text.includes("Tool output this session reached 1200 chars"))).toBe(true)
+    expect(contextNotes(input).some((entry) => entry.includes("Tool output this session reached 1200 chars"))).toBe(
+      true,
+    )
     await budget.cleanup()
   })
 
@@ -6645,7 +7365,7 @@ describe("v0.10 hardening: C1 session output budget", () => {
     )
     const input = contextInput(s, 100)
     await (harness.hooks.get("session.context") as HookCallback)(input)
-    expect(input.system.some((part) => part.text.includes("This host cannot block tools"))).toBe(true)
+    expect(contextNotes(input).some((entry) => entry.includes("This host cannot block tools"))).toBe(true)
     await budget.cleanup()
   })
 
@@ -6695,7 +7415,7 @@ describe("v0.10 hardening: C2 protected-tool advisory", () => {
 
     const input = contextInput(s, 100)
     await (harness.hooks.get("session.context") as HookCallback)(input)
-    const notes = input.system.map((part) => part.text).filter((text) => text.startsWith("[Tool output]"))
+    const notes = contextNotes(input).filter((text) => text.startsWith("[Tool output]"))
     expect(notes).toHaveLength(3)
     expect(notes.some((text) => text.includes('"read"'))).toBe(true)
     expect(notes.some((text) => text.includes('"execute"'))).toBe(true)
@@ -6703,7 +7423,7 @@ describe("v0.10 hardening: C2 protected-tool advisory", () => {
 
     const input2 = contextInput(s, 100)
     await (harness.hooks.get("session.context") as HookCallback)(input2)
-    expect(input2.system).toHaveLength(0)
+    expect(contextNotes(input2)).toHaveLength(0)
 
     const tools = await createHarness({ sessionBudget: budget })
     const body = await runTool(tools, "orch_uni_session_stats", { sessionID: s })
@@ -6726,7 +7446,7 @@ describe("v0.10 hardening: C2 protected-tool advisory", () => {
     expect(budget.stats(s).toolOutputAdvisories).toBe(0)
     const input = contextInput(s, 100)
     await (harness.hooks.get("session.context") as HookCallback)(input)
-    expect(input.system).toHaveLength(0)
+    expect(contextNotes(input)).toHaveLength(0)
     expect(budget.guard().toolOutputAdvisoryChars).toBe(0)
     await budget.cleanup()
   })
@@ -6841,13 +7561,13 @@ describe("v0.10 hardening: C5 stub read-back", () => {
 
     let input = contextInput(s, 100)
     await (harness.hooks.get("session.context") as HookCallback)(input)
-    expect(input.system.some((part) => part.text.includes("read back in full"))).toBe(true)
+    expect(contextNotes(input).some((entry) => entry.includes("read back in full"))).toBe(true)
 
     await hook(toolCall(s, "c5_read_2", "read", { content: "c".repeat(5000) }, "completed", { filePath: file }))
     expect(budget.stats(s).stubReads).toBe(2)
     input = contextInput(s, 100)
     await (harness.hooks.get("session.context") as HookCallback)(input)
-    expect(input.system).toHaveLength(0)
+    expect(contextNotes(input)).toHaveLength(0)
 
     // No input path in the payload: fail-open, not verified, no invented match.
     await hook(toolCall(s, "c5_read_3", "read", { content: "c".repeat(5000) }))
@@ -7029,7 +7749,7 @@ describe("R2 hardening", () => {
     )
     const fallbackInput = contextInput(sessionFor("r2_note_fallback"), 10_000)
     await (fallbackHarness.hooks.get("session.context") as HookCallback)(fallbackInput)
-    const fallbackNote = fallbackInput.system.map((part) => part.text).join("\n")
+    const fallbackNote = contextNotes(fallbackInput).join("\n")
     expect(fallbackNote).toContain("Hard slice budget reached")
     expect(fallbackNote).not.toContain("Expensive tools are blocked")
     expect(fallbackNote).toContain("cannot block tools")
@@ -7044,7 +7764,7 @@ describe("R2 hardening", () => {
     )
     const enforcedInput = contextInput(sessionFor("r2_note_enforced"), 10_000)
     await (enforcedHarness.hooks.get("session.context") as HookCallback)(enforcedInput)
-    const enforcedNote = enforcedInput.system.map((part) => part.text).join("\n")
+    const enforcedNote = contextNotes(enforcedInput).join("\n")
     expect(enforcedNote).toContain("Expensive tools are blocked")
     expect(enforced.hardStop?.()).toEqual({ mode: "block", enforced: true })
     await enforced.cleanup()
@@ -7327,7 +8047,7 @@ describe("R2 hardening", () => {
       enabled: true,
       maxChars: 20_000,
       headChars: 4_000,
-      maxCharsPerSession: 0,
+      maxCharsPerSession: 2_000_000,
       sessionMode: "note",
       advisoryChars: 50_000,
       tools: ["shell", "bash", "webfetch", "grep", "websearch"],
@@ -7509,8 +8229,8 @@ describe("slice budget: root + descendants", () => {
   // ~70k estimated tokens per request: each session is far below the 200k
   // hard stop, while the three-session sum is above it.
   const highChars = 230_000
-  const hardNote = (input: { readonly system: { readonly text: string }[] }): boolean =>
-    input.system.some((part) => part.text.includes("Жёсткий бюджет среза"))
+  const hardNote = (input: { readonly messages?: unknown }): boolean =>
+    contextNotes(input).some((entry) => entry.includes("Жёсткий бюджет среза"))
 
   test("the hard note fires when the slice total crosses the threshold, once per session", async () => {
     const harness = createBudgetHarness()
