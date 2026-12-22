@@ -224,6 +224,7 @@ function handoffPrompt(locale: CommandLocale, goal: string): string {
       "4. Ничего не додумывай: неизвестное помечай «не проверено»; секреты и токены в handoff не переноси.",
       "5. Покажи путь файла, краткий diff и открытые вопросы; канонические документы не меняй без подтверждения.",
       "6. Если дерево грязное — предложи коммит по правилам проекта; не коммить без подтверждения владельца.",
+      "7. После записи handoff предложи владельцу начать следующий срез в новой сессии с опорой на handoff/state, не продолжать раздувшуюся сессию.",
     ].join("\n")
   }
   return [
@@ -237,6 +238,7 @@ function handoffPrompt(locale: CommandLocale, goal: string): string {
     "4. Do not invent facts: mark the unknown as `unverified`; never copy secrets or tokens into the handoff.",
     "5. Show the file path, a short diff and open questions; do not change canonical documents without approval.",
     "6. If the working tree is dirty, propose a commit per the project rules; do not commit without the owner's approval.",
+    "7. After writing the handoff, suggest starting the next slice in a new session from the handoff/state; do not continue the bloated session.",
   ].join("\n")
 }
 

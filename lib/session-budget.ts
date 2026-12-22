@@ -48,8 +48,9 @@
  *   read-only text are capped — `read`, `execute` (Code Mode), edit tools and the
  *   kit's own tools keep their contract: over `advisoryChars` they only get one
  *   advisory note per tool/session, never a cap. The same hook counts every
- *   completed output against an opt-in session budget (`maxCharsPerSession`,
- *   `sessionMode: "note" | "stop"`), tracks per-tool output/input characters and
+ *   completed output against a session budget (`maxCharsPerSession`, default
+ *   2,000,000; `0` disables; `sessionMode: "note" | "stop"`), tracks per-tool
+ *   output/input characters and
  *   detects a `read` that opens a path this guard capped (`stubReads`). The same
  *   hook counts tool calls per auditor and queues one soft-budget note at
  *   `auditBudget.softToolCalls`;

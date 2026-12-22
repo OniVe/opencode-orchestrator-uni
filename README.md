@@ -98,7 +98,7 @@ All agents ship without a model (configure one or inherit the session model). �
 | --- | --- |
 | `/agents-md` | Draft or audit `AGENTS.md`: token-efficiency template, `context_lint`, `context-lint`, approval before writing |
 | `/spec` | Draft or audit `SPEC.md`: brief, clarifying questions, EARS/acceptance criteria/traceability, approval before writing |
-| `/handoff` | Close a slice with session and working-tree facts; writes `docs/planning/handoff-<YYYY-MM-DD>.md` |
+| `/handoff` | Close a slice with session and working-tree facts; writes `docs/planning/handoff-<YYYY-MM-DD>.md` and suggests starting the next slice in a new session |
 | `/uni` | Show or switch the runtime mode: `/uni`, `/uni light`, `/uni team`, `/uni full`, `/uni reset` |
 
 In `full`, the write guard denies `edit` to the orchestrator and only allows artifact paths inside the session directory (`reports/`, `docs/planning/**/*.md`, `audit-*`, root artifacts such as `state.md`, `handoff-*`, `risks-*`). Known source roots (`src`, `lib`, `test`, `agents`, `tools`, …) stay denied.
@@ -138,7 +138,7 @@ All options are optional on the plugin entry. Invalid values warn with `[orchest
 - `model` / `agents` — default model and per-agent overrides, as `"provider/model[#variant]"` or `{ providerID, model, variant }`. Without options, kit agents keep no model and subagents inherit the session model. The primary `orchestrator` runs on the session model. Your own `agents` config or Markdown agent files win over kit definitions — remove old copied agent files if you migrated to the plugin.
 - `sessionGuard` — prompt-budget reminders, the 200k hard-stop note and compaction policy. Defaults: `compactionTransfer: "handoff"`, `hardStopMode: "note"`, `autoCompact: false`, `scope: "slice"`.
 - `costPolicy` — warning-only model-variant policy. Default: `{ enabled: true, maxVariantAgents: ["orchestrator", "arbiter", "redteam"] }`.
-- `toolOutputGuard` — caps large tool output, counts completed outputs against an optional session char budget (`maxCharsPerSession: 0` = off, `sessionMode: "note"`) and queues one advisory above 50000 chars.
+- `toolOutputGuard` — caps large tool output, counts completed outputs against a session char budget (`maxCharsPerSession`, default `2000000`: one advisory note when the session total crosses it; `0` = off; `sessionMode: "note"`) and queues one advisory above 50000 chars.
 - `auditBudget` — one soft reminder to `empiric`/`invariant` at 150 tool calls; it never blocks a tool. Default: `{ enabled: true, softToolCalls: 150, agents: ["empiric", "invariant"], includeHostAgents: false }`.
 - `costGuard` — cost and cache telemetry from assistant step events, plus one cold-cache note; reports cost, does not enforce a USD cap.
 - `sessionJournal` — persists protocol events (reminders, compactions, commands, validations, snapshots, cold-cache notes) in plugin storage; enabled by default, newest 200 events per session.
@@ -157,7 +157,7 @@ npm run verify:kit
 npm run check:locales
 ```
 
-`npm test` runs **1216 tests in 40 files**. `npm run verify:kit` runs locale parity, release truth, tests, the test-count guard, Biome and TypeScript (6/6). `npm run check:locales` checks that RU/EN agents and docs mirror each other. Optional live smokes (`npm run smoke:live`, `smoke:team`, `smoke:mode`, and other scripts in `package.json`) need an authenticated OpenCode CLI; exit code 2 means skipped, not passed.
+`npm test` runs **1218 tests in 40 files**. `npm run verify:kit` runs locale parity, release truth, tests, the test-count guard, Biome and TypeScript (6/6). `npm run check:locales` checks that RU/EN agents and docs mirror each other. Optional live smokes (`npm run smoke:live`, `smoke:team`, `smoke:mode`, and other scripts in `package.json`) need an authenticated OpenCode CLI; exit code 2 means skipped, not passed.
 
 Contributions are welcome: read [CONTRIBUTING.md](https://github.com/OniVe/opencode-orchestrator-uni/blob/main/CONTRIBUTING.md), fork, branch, use [Conventional Commits](https://www.conventionalcommits.org/) and open a PR. `ru` is the reference locale and `en` must mirror it: run `npm run check:locales` after agent/docs edits and `npm test` after README edits (heading and fence parity are checked). The project has one maintainer; review time is not guaranteed.
 

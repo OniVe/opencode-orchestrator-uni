@@ -58,16 +58,17 @@ export const DEFAULT_SESSION_GUARD = {
 
 /**
  * Tool-output guard defaults: cap read-only text tools at 20k chars (4k head
- * kept), count every completed tool result against a session budget that is off
- * by default (`maxCharsPerSession: 0`), and warn once per protected tool whose
- * output exceeds 50k chars. `grep`/`websearch` are capped by default; `read`,
- * `execute` and `subagent` stay protected and only receive the advisory.
+ * kept), count every completed tool result against a session budget of
+ * 2,000,000 chars (`maxCharsPerSession`; `0` disables) that queues one advisory
+ * note when reached, and warn once per protected tool whose output exceeds 50k
+ * chars. `grep`/`websearch` are capped by default; `read`, `execute` and
+ * `subagent` stay protected and only receive the advisory.
  */
 export const DEFAULT_TOOL_OUTPUT_GUARD = {
   enabled: true,
   maxChars: 20_000,
   headChars: 4_000,
-  maxCharsPerSession: 0,
+  maxCharsPerSession: 2_000_000,
   sessionMode: "note",
   advisoryChars: 50_000,
   tools: ["shell", "bash", "webfetch", "grep", "websearch"],
@@ -130,8 +131,8 @@ export interface ToolOutputGuardConfig {
   readonly maxChars: number
   readonly headChars: number
   /**
-   * Cumulative completed-output characters after which the session budget fires;
-   * `0` (default) keeps the budget off. Recommended 2–4 million.
+   * Cumulative completed-output characters after which the session budget fires
+   * one advisory note (`sessionMode: "note"`). Default 2,000,000; `0` disables.
    */
   readonly maxCharsPerSession: number
   /** `note` (default) or `stop` (refuse expensive tools once the budget is reached). */

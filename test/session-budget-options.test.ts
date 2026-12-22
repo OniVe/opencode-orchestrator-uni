@@ -32,8 +32,23 @@ describe("session-budget-options", () => {
     expect(DEFAULT_CONFIG.session).toEqual(DEFAULT_SESSION_GUARD)
     expect(DEFAULT_CONFIG.toolOutput).toEqual(DEFAULT_TOOL_OUTPUT_GUARD)
     expect(DEFAULT_CONFIG.session.scope).toBe("slice")
-    expect(DEFAULT_CONFIG.toolOutput.maxCharsPerSession).toBe(0)
+    expect(DEFAULT_CONFIG.toolOutput.maxCharsPerSession).toBe(2_000_000)
     expect(parse(undefined).config).toEqual(DEFAULT_CONFIG)
+  })
+
+  test("session output budget defaults to 2M in note mode; negative falls back and 0 disables", () => {
+    expect(parse(undefined).config.toolOutput).toMatchObject({
+      maxCharsPerSession: 2_000_000,
+      sessionMode: "note",
+    })
+    const negative = parse({ toolOutputGuard: { maxCharsPerSession: -1 } })
+    expect(negative.config.toolOutput.maxCharsPerSession).toBe(2_000_000)
+    expect(negative.warnings).toEqual([
+      "options.toolOutputGuard.maxCharsPerSession: expected a number >= 0, got -1, using 2000000",
+    ])
+    const off = parse({ toolOutputGuard: { maxCharsPerSession: 0 } })
+    expect(off.config.toolOutput.maxCharsPerSession).toBe(0)
+    expect(off.warnings).toEqual([])
   })
 
   test("compactionTransfer: valid values pass, an invalid one warns and falls back to handoff", () => {

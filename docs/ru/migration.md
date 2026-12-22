@@ -6,7 +6,8 @@
 OpenCode на финальном HEAD пока не выполнен. Для HEAD доступен
 `bun tools/live-smoke.ts` (rc=2 = skip); в проверку 0.10.0 он не входил. Всё
 ниже аддитивно, если не помечено обратное; конфигурация по умолчанию сохраняет
-поведение v0.9, кроме `sessionGuard.scope` (по умолчанию `"slice"`, см. ниже).
+поведение v0.9, кроме `sessionGuard.scope` (по умолчанию `"slice"`, см. ниже) и
+`toolOutputGuard.maxCharsPerSession` (по умолчанию `2000000`, см. «Конфигурация»).
 
 ## Конфигурация
 
@@ -15,10 +16,12 @@ OpenCode на финальном HEAD пока не выполнен. Для HEA
   с упавшей регистрацией) деградирует в `note` с одним warning, и note говорит,
   что хост не умеет блокировать инструменты. Истину отдаёт
   `limits.hardStopEnforced`.
-- `toolOutputGuard.maxCharsPerSession` (по умолчанию `0`, выключен) и
+- `toolOutputGuard.maxCharsPerSession` (по умолчанию `2000000`; `0` выключает) и
   `sessionMode` (`note` по умолчанию, `stop` — opt-in) независимы от
-  `sessionGuard`. `stop` использует ту же политику before-hook и оставляет
-  доступными `orch_uni.*`, `question` и запись artifact-путей.
+  `sessionGuard`. В режиме `note` по умолчанию при пересечении порога сессии
+  ставится одна advisory-заметка, вызовы инструментов не блокируются. `stop`
+  использует ту же политику before-hook и оставляет доступными `orch_uni.*`,
+  `question` и запись artifact-путей.
 - `toolOutputGuard.headChars` по-прежнему `4000`, `maxChars` — `20000`,
   `advisoryChars` — `50000`; значения закреплены литеральными тестами, поэтому
   менять их нужно вместе с документацией и тестами.

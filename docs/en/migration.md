@@ -6,7 +6,8 @@ tags and GitHub Releases point at 0.10.0. Live OpenCode smoke on the final HEAD
 remains outstanding. For HEAD, `bun tools/live-smoke.ts` is available (rc=2 =
 skip); it was not part of the 0.10.0 verification. Everything below is additive
 unless marked otherwise; the default configuration keeps the v0.9 behaviour,
-except `sessionGuard.scope` (default `"slice"`, see below).
+except `sessionGuard.scope` (default `"slice"`, see below) and
+`toolOutputGuard.maxCharsPerSession` (default `2000000`, see Configuration).
 
 ## Configuration
 
@@ -14,9 +15,11 @@ except `sessionGuard.scope` (default `"slice"`, see below).
   `block`/`handoff` register `tool.execute.before`; a host without that hook (or
   with a failing registration) degrades to `note` with one warning, and the note
   says the host cannot block tools. `limits.hardStopEnforced` reports the truth.
-- `toolOutputGuard.maxCharsPerSession` (default `0`, off) and `sessionMode`
-  (`note` default, `stop` opt-in) are independent of `sessionGuard`. `stop` shares
-  the before-hook policy and keeps `orch_uni.*`, `question` and artifact writes
+- `toolOutputGuard.maxCharsPerSession` (default `2000000`; `0` disables) and
+  `sessionMode` (`note` default, `stop` opt-in) are independent of
+  `sessionGuard`. In the default `note` mode one advisory note is queued when the
+  session total crosses the limit and no tool call is blocked. `stop` shares the
+  before-hook policy and keeps `orch_uni.*`, `question` and artifact writes
   available.
 - `toolOutputGuard.headChars` is still `4000`, `maxChars` `20000`,
   `advisoryChars` `50000`; these values are now pinned by literal tests, so a

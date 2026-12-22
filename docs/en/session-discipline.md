@@ -96,10 +96,12 @@ the number of small steps.
   never changed.
 - `read`, `write`, `edit` and the kit's own tools are not capped: they have their
   own contract, and losing content breaks the work.
-- The **session output budget** (`toolOutputGuard.maxCharsPerSession`, default 0
-  = off) counts every completed tool result. `sessionMode: "note"` queues one
-  note; `"stop"` also refuses expensive tools until the slice is closed. The
-  default config stays note-only and off.
+- The **session output budget** (`toolOutputGuard.maxCharsPerSession`, default
+  2,000,000 chars; `0` = off) counts every completed tool result in full before
+  caps and queues one transient advisory note when the session total crosses the
+  limit. `sessionMode: "note"` (default) does not block; `"stop"` also refuses
+  expensive tools until the slice is closed. Root and child sessions have
+  separate budgets.
 - Reading a cap file back into context is counted (`stubReads`): prefer
   `limit`/`offset` or the original tool with a filter.
 
@@ -107,7 +109,8 @@ the number of small steps.
 
 - `handoff` — the required output of a slice (template below); default path
   `docs/planning/handoff-<YYYY-MM-DD>.md`, the project root when the directory
-  does not exist.
+  does not exist. `/handoff` closes the slice and suggests starting the next
+  slice in a new session from the handoff/state.
 - `decisions` — decisions and reasons; one decision per entry; default path
   `docs/planning/decisions-<YYYY-MM-DD>.md`.
 - `state` — branch, gates, open risks, the next three steps; refreshed before a
@@ -267,7 +270,7 @@ Configuration (defaults):
     "enabled": true,
     "maxChars": 20000,
     "headChars": 4000,
-    "maxCharsPerSession": 0,
+    "maxCharsPerSession": 2000000,
     "sessionMode": "note",
     "advisoryChars": 50000,
     "tools": ["shell", "bash", "webfetch", "grep", "websearch"]

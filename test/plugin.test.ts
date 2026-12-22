@@ -1319,7 +1319,7 @@ describe("opencode-orchestrator-uni", () => {
   })
 
   for (const locale of ["ru", "en"] as const) {
-    test(`/handoff writes the canonical path and asks before committing (${locale})`, async () => {
+    test(`/handoff writes the canonical path, asks before committing and points to a new session (${locale})`, async () => {
       const { commands, prompts } = await runSetup({ locale })
       await commands.get("handoff")!.execute({
         sessionID: "ses_test",
@@ -1330,6 +1330,11 @@ describe("opencode-orchestrator-uni", () => {
       expect(text).toContain("docs/planning/handoff-<YYYY-MM-DD>.md")
       expect(text).toMatch(/коммит|commit/i)
       expect(text).toContain(locale === "ru" ? "не коммить без подтверждения" : "do not commit without the owner")
+      expect(text).toContain(
+        locale === "ru"
+          ? "начать следующий срез в новой сессии с опорой на handoff/state"
+          : "starting the next slice in a new session from the handoff/state",
+      )
     })
   }
 

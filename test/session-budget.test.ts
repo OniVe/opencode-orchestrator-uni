@@ -3950,7 +3950,7 @@ describe("hooks", () => {
       sessionEnabled: true,
       toolOutputEnabled: false,
       toolOutputTools: [...DEFAULT_TOOL_OUTPUT_GUARD.tools],
-      toolOutputMaxCharsPerSession: 0,
+      toolOutputMaxCharsPerSession: 2_000_000,
       toolOutputSessionMode: "note",
       toolOutputAdvisoryChars: 50_000,
       sessionOutputStopEnforced: false,
@@ -4009,7 +4009,7 @@ describe("hooks", () => {
       sessionEnabled: false,
       toolOutputEnabled: false,
       toolOutputTools: [...DEFAULT_TOOL_OUTPUT_GUARD.tools],
-      toolOutputMaxCharsPerSession: 0,
+      toolOutputMaxCharsPerSession: 2_000_000,
       toolOutputSessionMode: "note",
       toolOutputAdvisoryChars: 50_000,
       sessionOutputStopEnforced: false,
@@ -6924,12 +6924,12 @@ describe("v0.10 hardening: session_stats contract", () => {
 })
 
 describe("v0.10 hardening: C1 session output budget", () => {
-  test("C1: off by default, but every completed output is counted per tool", async () => {
+  test("C1: enabled by default at 2M, and every completed output is counted per tool", async () => {
     const harness = createBudgetHarness()
     const budget = await createSessionBudget(harness.ctx, config(), "en")
     const hook = harness.hooks.get("tool.execute.after") as HookCallback
     const s = sessionFor("c1_default")
-    expect(budget.config.toolOutput.maxCharsPerSession).toBe(0)
+    expect(budget.config.toolOutput.maxCharsPerSession).toBe(2_000_000)
     expect(budget.config.toolOutput.sessionMode).toBe("note")
 
     const shell = { content: "a".repeat(5000), metadata: {} }
@@ -6950,6 +6950,42 @@ describe("v0.10 hardening: C1 session output budget", () => {
     await (harness.hooks.get("session.context") as HookCallback)(input)
     expect(contextNotes(input)).toHaveLength(0)
     expect(harness.hooks.has("tool.execute.before")).toBe(false)
+    await budget.cleanup()
+  })
+
+  test("C1: the default 2M session budget queues one advisory note without blocking", async () => {
+    const harness = createBudgetHarness()
+    const budget = await createSessionBudget(harness.ctx, config(), "en")
+    const hook = harness.hooks.get("tool.execute.after") as HookCallback
+    const s = sessionFor("c1_default_budget")
+    expect(budget.guard()).toMatchObject({
+      toolOutputMaxCharsPerSession: 2_000_000,
+      toolOutputSessionMode: "note",
+      sessionOutputStopEnforced: false,
+    })
+
+    const result = { content: "r".repeat(2_000_000) }
+    await hook(toolCall(s, "c1_default_big", "read", result))
+    // Protected output is untouched and counted in full before any cap.
+    expect(result.content).toHaveLength(2_000_000)
+    expect(budget.stats(s).toolOutputChars).toBe(2_000_000)
+    expect(budget.stats(s).sessionOutputStop).toBe(false)
+    expect(harness.hooks.has("tool.execute.before")).toBe(false)
+
+    const input = contextInput(s, 100)
+    await (harness.hooks.get("session.context") as HookCallback)(input)
+    const notes = contextNotes(input)
+    expect(
+      notes.some((entry) => entry.includes("Tool output this session reached 2000000 chars (limit 2000000)")),
+    ).toBe(true)
+    // The one-shot does not repeat, and a child session keeps its own budget.
+    const input2 = contextInput(s, 100)
+    await (harness.hooks.get("session.context") as HookCallback)(input2)
+    expect(contextNotes(input2)).toHaveLength(0)
+    const child = sessionFor("c1_default_child")
+    await hook(toolCall(child, "c1_default_child_call", "read", { content: "x".repeat(1000) }))
+    expect(budget.stats(child).toolOutputChars).toBe(1000)
+    expect(budget.stats(s).toolOutputChars).toBe(2_000_000)
     await budget.cleanup()
   })
 
@@ -7072,7 +7108,7 @@ describe("v0.10 hardening: C1 session output budget", () => {
       { toolOutputGuard: { maxCharsPerSession: -1, sessionMode: "block", advisoryChars: -5 } },
       (message) => warnings.push(message),
     )
-    expect(parsed.toolOutput.maxCharsPerSession).toBe(0)
+    expect(parsed.toolOutput.maxCharsPerSession).toBe(2_000_000)
     expect(parsed.toolOutput.sessionMode).toBe("note")
     expect(parsed.toolOutput.advisoryChars).toBe(50_000)
     expect(warnings).toHaveLength(3)
@@ -7809,7 +7845,7 @@ describe("R2 hardening", () => {
       enabled: true,
       maxChars: 20_000,
       headChars: 4_000,
-      maxCharsPerSession: 0,
+      maxCharsPerSession: 2_000_000,
       sessionMode: "note",
       advisoryChars: 50_000,
       tools: ["shell", "bash", "webfetch", "grep", "websearch"],

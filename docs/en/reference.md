@@ -581,7 +581,7 @@ answers `{items: [...]}` is never reported as an authoritative empty list.
               "compactionTransfer": "handoff",
               "hardStopMode": "note", "hardStopEnforced": false, "scope": "slice",
               "maxToolOutputChars": 20000,
-              "maxCharsPerSession": 0, "sessionMode": "note", "advisoryChars": 50000,
+              "maxCharsPerSession": 2000000, "sessionMode": "note", "advisoryChars": 50000,
               "sessionOutputStopEnforced": false,
               "costGuard": { "enabled": true, "coldMissInputTokens": 130000,
                              "coldMissCacheTokens": 20000, "coldMissPromptTokens": 150000,
@@ -608,7 +608,7 @@ answers `{items: [...]}` is never reported as an authoritative empty list.
   "guard": { "available": true, "hooksRegistered": true, "sessionEnabled": true,
              "toolOutputEnabled": true,
              "toolOutputTools": ["shell", "bash", "webfetch", "grep", "websearch"],
-             "toolOutputMaxCharsPerSession": 0,
+             "toolOutputMaxCharsPerSession": 2000000,
              "toolOutputSessionMode": "note",
              "toolOutputAdvisoryChars": 50000,
              "sessionOutputStopEnforced": false,
@@ -1021,18 +1021,19 @@ host that aborts the call; the guard still writes the block/unknown counters and
 stays fail-open on its own errors.
 
 **Session output budget, advisories and read-backs.**
-`toolOutputGuard.maxCharsPerSession` (default **0**, off; recommended 2–4 million)
-counts every completed tool result — capped, protected or untouched — and queues
-one transient tail system note on the next request when the cumulative
-`toolOutputChars >= maxCharsPerSession`. `toolOutputGuard.sessionMode` (default
+`toolOutputGuard.maxCharsPerSession` (default **2,000,000**; `0` disables)
+counts every completed tool result — capped, protected or untouched — in full
+before caps and queues one transient tail system note on the next request when
+the cumulative `toolOutputChars >= maxCharsPerSession`. `toolOutputGuard.sessionMode` (default
 `"note"`) picks the behaviour: `note` only reminds; `stop` also arms the same
 `tool.execute.before` policy as the hard stop, so `shell`, `read`, `execute`,
 `subagent`, MCP/browse and non-artifact writes are refused while `orch_uni.*`,
 `question` and artifact writes stay available for a handoff. `sessionOutputStop`
 is sticky, `sessionOutputBlocked` counts the refusals (they also increment
 `blockedTools`), and `limits.sessionOutputStopEnforced` says whether this host
-could register the hook; without it the mode degrades to the note. The budget is
-opt-in: the default config leaves every tool call allowed.
+could register the hook; without it the mode degrades to the note. The default
+`note` mode leaves every tool call allowed and emits one advisory note once the
+session total is crossed; roots and children have separate session budgets.
 
 `toolOutputGuard.advisoryChars` (default **50 000**, `0` off) covers the protected
 tools `read`, `execute` and `subagent`: an output above the threshold queues one
@@ -1045,9 +1046,9 @@ rejected, and a pattern that resolves to a protected or kit tool (`read*`,
 `orch_uni.*`) is refused with a warning. The defaults remain `shell`, `bash`,
 `webfetch`, `grep`, `websearch`; `browse_*` and MCP tools are opt-in through the
 config. This is a v0.10.0 minor change: `grep`/`websearch` now share the 20k
-per-call cap with `shell`/`bash`/`webfetch`, while the session budget stays off
-(`maxCharsPerSession: 0`), `sessionMode` stays `"note"` and the advisory is
-note-only (default 50k) unless configured. When a tool result is capped, its path is remembered (bounded, 128 newest
+per-call cap with `shell`/`bash`/`webfetch`, `sessionMode` stays `"note"` and the
+advisory is note-only (default 50k) unless configured; the session budget default
+is 2,000,000 chars (one advisory note, `0` disables). When a tool result is capped, its path is remembered (bounded, 128 newest
 per session); if a later `read` opens that path, `stubReads` /
 `stubReadByTool` grow and one note says the full output was read back. Detection
 needs the tool input path in the after-hook payload: without it the guard does
@@ -1177,7 +1178,7 @@ part can be disabled with its `enabled` flag:
           "enabled": true,
           "maxChars": 20000,
           "headChars": 4000,
-          "maxCharsPerSession": 0,
+          "maxCharsPerSession": 2000000,
           "sessionMode": "note",
           "advisoryChars": 50000,
           "tools": ["shell", "bash", "webfetch", "grep", "websearch"],

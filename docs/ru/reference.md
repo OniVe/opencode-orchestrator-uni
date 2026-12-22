@@ -582,7 +582,7 @@ reload не теряет записи. Чтение хранилища, не о�
               "compactionTransfer": "handoff",
               "hardStopMode": "note", "hardStopEnforced": false, "scope": "slice",
               "maxToolOutputChars": 20000,
-              "maxCharsPerSession": 0, "sessionMode": "note", "advisoryChars": 50000,
+              "maxCharsPerSession": 2000000, "sessionMode": "note", "advisoryChars": 50000,
               "sessionOutputStopEnforced": false,
               "costGuard": { "enabled": true, "coldMissInputTokens": 130000,
                              "coldMissCacheTokens": 20000, "coldMissPromptTokens": 150000,
@@ -609,7 +609,7 @@ reload не теряет записи. Чтение хранилища, не о�
   "guard": { "available": true, "hooksRegistered": true, "sessionEnabled": true,
              "toolOutputEnabled": true,
              "toolOutputTools": ["shell", "bash", "webfetch", "grep", "websearch"],
-             "toolOutputMaxCharsPerSession": 0,
+             "toolOutputMaxCharsPerSession": 2000000,
              "toolOutputSessionMode": "note",
              "toolOutputAdvisoryChars": 50000,
              "sessionOutputStopEnforced": false,
@@ -1021,9 +1021,9 @@ blocked»), и режим не делает вид, что блокирует. �
 для собственных ошибок.
 
 **Бюджет вывода сессии, advisory и read-back.**
-`toolOutputGuard.maxCharsPerSession` (по умолчанию **0**, выключен;
-рекомендуется 2–4 млн) считает каждый завершённый вывод инструмента — урезанный,
-protected или нет — и при достижении
+`toolOutputGuard.maxCharsPerSession` (по умолчанию **2 000 000**; `0` выключает)
+считает каждый завершённый вывод инструмента — урезанный, protected или нет —
+целиком до капов и при достижении
 `toolOutputChars >= maxCharsPerSession` ставит одну транзиентную хвостовую
 system-заметку к следующему запросу. `toolOutputGuard.sessionMode` (по умолчанию `"note"`) задаёт поведение:
 `note` только напоминает; `stop` дополнительно включает ту же политику
@@ -1032,8 +1032,9 @@ system-заметку к следующему запросу. `toolOutputGuard.s
 `question` и artifact-записи остаются доступны для handoff. `sessionOutputStop`
 sticky, `sessionOutputBlocked` считает отказы (они же входят в `blockedTools`), а
 `limits.sessionOutputStopEnforced` говорит, зарегистрирован ли хук на этом хосте;
-без него режим деградирует до note. Бюджет opt-in: дефолтный конфиг не блокирует
-ни одного вызова.
+без него режим деградирует до note. Дефолтный режим `note` не блокирует ни одного
+вызова и ставит одну advisory-заметку при пересечении порога сессии; у корня и
+детей бюджеты сессий раздельные.
 
 `toolOutputGuard.advisoryChars` (по умолчанию **50 000**, `0` выключает)
 покрывает protected-инструменты `read`, `execute` и `subagent`: вывод выше
@@ -1046,9 +1047,10 @@ limit/offset или более узкую цель») и увеличивает 
 protected/kit-инструмент (`read*`, `orch_uni.*`), отбрасывается с warning.
 Дефолты остаются `shell`, `bash`, `webfetch`, `grep`, `websearch`; `browse_*` и
 MCP включаются только конфигом. Это minor-изменение v0.10.0: `grep`/`websearch`
-теперь получают тот же кап 20k, что `shell`/`bash`/`webfetch`, а бюджет сессии
-остаётся выключенным (`maxCharsPerSession: 0`), `sessionMode` — `"note"`, advisory
-— только note (по умолчанию 50k), если не настроено иное. Путь урезанного вывода запоминается (не больше
+теперь получают тот же кап 20k, что `shell`/`bash`/`webfetch`, `sessionMode` —
+`"note"`, advisory — только note (по умолчанию 50k), если не настроено иное;
+бюджет сессии по умолчанию 2 000 000 символов (одна advisory-заметка, `0`
+выключает). Путь урезанного вывода запоминается (не больше
 128 последних на сессию); если последующий `read` открывает этот путь,
 `stubReads` / `stubReadByTool` растут, и один note сообщает, что полный вывод
 прочитан обратно. Для детекции нужен путь во входе инструмента в after-payload:
@@ -1175,7 +1177,7 @@ handoff и уйти в native.
           "enabled": true,
           "maxChars": 20000,
           "headChars": 4000,
-          "maxCharsPerSession": 0,
+          "maxCharsPerSession": 2000000,
           "sessionMode": "note",
           "advisoryChars": 50000,
           "tools": ["shell", "bash", "webfetch", "grep", "websearch"],

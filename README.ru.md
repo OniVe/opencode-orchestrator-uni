@@ -98,7 +98,7 @@ opencode service restart
 | --- | --- |
 | `/agents-md` | Черновик или аудит `AGENTS.md`: шаблон token-эффективности, `context_lint`, `context-lint`, подтверждение перед записью |
 | `/spec` | Черновик или аудит `SPEC.md`: бриф, уточняющие вопросы, EARS/критерии приёмки/трассировка, подтверждение перед записью |
-| `/handoff` | Закрывает срез с фактами сессии и рабочего дерева; пишет `docs/planning/handoff-<YYYY-MM-DD>.md` |
+| `/handoff` | Закрывает срез с фактами сессии и рабочего дерева; пишет `docs/planning/handoff-<YYYY-MM-DD>.md` и предлагает начать следующий срез в новой сессии |
 | `/uni` | Показывает или переключает режим на лету: `/uni`, `/uni light`, `/uni team`, `/uni full`, `/uni reset` |
 
 В `full` write guard запрещает `edit` оркестратору и разрешает только артефактные пути внутри каталога сессии (`reports/`, `docs/planning/**/*.md`, `audit-*`, корневые артефакты вроде `state.md`, `handoff-*`, `risks-*`). Известные корни исходников (`src`, `lib`, `test`, `agents`, `tools`, …) остаются запрещены.
@@ -138,7 +138,7 @@ Team — это живое дерево сессий корня: корень �
 - `model` / `agents` — модель по умолчанию и переопределения по агентам в форме `"provider/model[#variant]"` или `{ providerID, model, variant }`. Без опций kit-агенты остаются без модели, и субагенты наследуют модель сессии. Основной `orchestrator` работает на модели сессии. Ваши `agents`-конфиг или Markdown-файлы агентов перекрывают определения комплекта — удалите старые скопированные файлы агентов, если переехали на плагин.
 - `sessionGuard` — напоминания о бюджете промпта, жёсткий стоп на 200k и политика компакций. По умолчанию: `compactionTransfer: "handoff"`, `hardStopMode: "note"`, `autoCompact: false`, `scope: "slice"`.
 - `costPolicy` — warning-only политика вариантов модели. По умолчанию: `{ enabled: true, maxVariantAgents: ["orchestrator", "arbiter", "redteam"] }`.
-- `toolOutputGuard` — урезает большие выводы инструментов, считает завершённые выводы в опциональном бюджете символов сессии (`maxCharsPerSession: 0` = выключен, `sessionMode: "note"`) и ставит один advisory выше 50000 символов.
+- `toolOutputGuard` — урезает большие выводы инструментов, считает завершённые выводы в бюджете символов сессии (`maxCharsPerSession`, по умолчанию `2000000`: одна advisory-заметка при пересечении порога сессии; `0` = выключен; `sessionMode: "note"`) и ставит один advisory выше 50000 символов.
 - `auditBudget` — одно мягкое напоминание `empiric`/`invariant` на 150 tool-вызовов; инструменты не блокирует. По умолчанию: `{ enabled: true, softToolCalls: 150, agents: ["empiric", "invariant"], includeHostAgents: false }`.
 - `costGuard` — телеметрия стоимости и кэша по step-событиям ассистента плюс одно напоминание о холодном кэше; сообщает стоимость, но не вводит лимит в USD.
 - `sessionJournal` — персистит протокольные события (напоминания, компакции, команды, валидации, снимки, cold-cache заметки) в хранилище плагина; включён по умолчанию, последние 200 событий на сессию.
@@ -157,7 +157,7 @@ npm run verify:kit
 npm run check:locales
 ```
 
-`npm test` запускает **1216 тестов в 40 файлах**. `npm run verify:kit` прогоняет parity локалей, release truth, тесты, test-count guard, Biome и TypeScript (6/6). `npm run check:locales` проверяет, что RU/EN агенты и docs зеркальны. Опциональные live smoke (`npm run smoke:live`, `smoke:team`, `smoke:mode` и другие скрипты в `package.json`) требуют авторизованного OpenCode CLI; код выхода 2 означает пропуск, а не успех.
+`npm test` запускает **1218 тестов в 40 файлах**. `npm run verify:kit` прогоняет parity локалей, release truth, тесты, test-count guard, Biome и TypeScript (6/6). `npm run check:locales` проверяет, что RU/EN агенты и docs зеркальны. Опциональные live smoke (`npm run smoke:live`, `smoke:team`, `smoke:mode` и другие скрипты в `package.json`) требуют авторизованного OpenCode CLI; код выхода 2 означает пропуск, а не успех.
 
 Участие приветствуется: прочитайте [CONTRIBUTING.md](https://github.com/OniVe/opencode-orchestrator-uni/blob/main/CONTRIBUTING.md), сделайте fork, ветку, используйте [Conventional Commits](https://www.conventionalcommits.org/) и откройте PR. `ru` — эталонная локаль, `en` должен её зеркалить: запускайте `npm run check:locales` после правок агентов/docs и `npm test` после правок README (проверяется совпадение заголовков и fences). У проекта один maintainer; время ревью не гарантируется.
 
