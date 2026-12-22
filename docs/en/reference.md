@@ -138,8 +138,14 @@ runtime without reinstalling the plugin or restarting the server:
   request. The same-mode `/uni` or RPC `setMode` does not rebuild the mode
   layer; a real mode switch replaces only the mode layer (Team service, guards,
   tools) while the kit agents, reference and models survive identical. Dynamic
-  runtime notes are transient tail `role:"system"` messages, not part of the
-  cached prefix.
+  runtime notes are appended as one merged metadata-marked
+  (`{ "orchestrator.uni": "context-note" }`) transient tail `role:"system"`
+  message, not part of the cached prefix; when a note is appended, the last
+  persisted message before the notes is cloned with an ephemeral `CacheHint`
+  on its last text part (or last content part) so inline-hint providers anchor
+  one of the four host auto-cache breakpoints (`tools` + first/last `system` +
+  tail) on the persisted conversation prefix instead of the transient note (a
+  message that already has a cache hint is left unchanged).
 
 ## Write Guard
 
@@ -853,10 +859,17 @@ plus a compaction-event subscription:
 - `session.context` — estimates the prompt (`system + messages + input.tools`,
   when the tools record has the declared object shape; an unknown shape is left
   out and marks `estimatePartial`) and, when it crosses a budget level, adds one
-  short reminder. Dynamic notes are appended as **one transient tail
-  `role:"system"` message on `messages`** (one text part per note), leaving
-  `system`, tools and history untouched for prefix caching; only a legacy host
-  without a `messages` array falls back to a `system` part. The reminder is
+  short reminder. Dynamic notes are appended as **one merged metadata-marked
+  (`{ "orchestrator.uni": "context-note" }`) transient tail `role:"system"`
+  message on `messages`** (one text part per note; same-request hooks merge
+  into it), leaving `system`, tools and history untouched for prefix caching.
+  When appending, the last persisted message before the notes is cloned with an
+  ephemeral `CacheHint` on its last text part (or last content part when there
+  is no text part), so inline-hint providers anchor one of the four host
+  auto-cache breakpoints (`tools` + first/last `system` + tail) on the persisted
+  conversation prefix instead of the transient note; a message that already has
+  a cache hint is left unchanged. Only a legacy host without a `messages` array
+  falls back to a `system` part (no metadata, no cache hint). The reminder is
   injected **once, when a new level is crossed**, not on every request; within a
   level the text is stable. Reaching `hardPromptTokens` (default 200k) sets `budgetStop=true`
   and adds one hard note: stop collecting, write handoff/state; with
@@ -1293,10 +1306,14 @@ maxArtifactEntries: 500 }`.
   `orchestrator.uni`; only counters and booleans are stored, never paths.
 - When a root turn ends with source writes but no `audit+fix` (strict by
   default; `requirePair: false` accepts `audit`), one warning is queued and
-  injected into the root's **next context** as one transient tail
-  `role:"system"` message on `messages`, once per root (the `system` parts stay
-  untouched for prefix caching; a legacy host without `messages` falls back to a
-  `system` part). A condition that disappears before delivery is dropped.
+  injected into the root's **next context** as one merged metadata-marked
+  (`{ "orchestrator.uni": "context-note" }`) transient tail `role:"system"`
+  message on `messages`, once per root (same-request notes merge into it; the
+  `system` parts stay untouched for prefix caching and the last persisted
+  message before the notes receives an ephemeral `CacheHint` so inline-hint
+  providers keep the conversation prefix cached — a legacy host without
+  `messages` falls back to a `system` part without metadata or cache hint). A
+  condition that disappears before delivery is dropped.
 - The artifact gate runs on a root idle/terminal when the root has writes or
   audit activity: it shallowly checks `handoff-*.md`/`state.md` in the location
   root, `docs/planning/` and the first 20 `audit-*` directories (the write guard

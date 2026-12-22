@@ -2142,7 +2142,176 @@ describe("appendContextNotes", () => {
 
     const messages: unknown[] = []
     appendContextNotes({ messages }, ["a"])
-    expect(messages).toEqual([{ role: "system", content: [{ type: "text", text: "a" }] }])
+    expect(messages).toEqual([
+      {
+        role: "system",
+        content: [{ type: "text", text: "a" }],
+        metadata: { "orchestrator.uni": "context-note" },
+      },
+    ])
+  })
+
+  test("persisted anchor gets an ephemeral cache hint and repeated notes merge into one marked tail", () => {
+    const user = { role: "user", content: [{ type: "text", text: "question" }] }
+    const assistant = {
+      role: "assistant",
+      content: [
+        { type: "text", text: "thinking" },
+        { type: "tool-call", id: "call_1", name: "read", input: {} },
+        { type: "text", text: "answer" },
+      ],
+    }
+    const messages: unknown[] = [user, assistant]
+    const userSnapshot = structuredClone(user)
+    const assistantSnapshot = structuredClone(assistant)
+    const cacheParts = (items: readonly unknown[]) =>
+      items.flatMap((message) => {
+        const content = (message as { content?: unknown }).content
+        return Array.isArray(content) ? content.filter((part) => (part as { cache?: unknown }).cache !== undefined) : []
+      })
+
+    appendContextNotes({ messages }, ["first note"])
+    expect(messages).toHaveLength(3)
+    expect(messages[0]).toBe(user)
+    expect(messages[1]).not.toBe(assistant)
+    expect(user).toEqual(userSnapshot)
+    expect(assistant).toEqual(assistantSnapshot)
+    expect(messages[1]).toEqual({
+      ...assistantSnapshot,
+      content: [
+        assistantSnapshot.content[0],
+        assistantSnapshot.content[1],
+        { ...assistantSnapshot.content[2], cache: { type: "ephemeral" } },
+      ],
+    })
+    expect(messages[2]).toEqual({
+      role: "system",
+      content: [{ type: "text", text: "first note" }],
+      metadata: { "orchestrator.uni": "context-note" },
+    })
+    expect(cacheParts(messages)).toHaveLength(1)
+
+    appendContextNotes({ messages }, ["second note", "third note"])
+    expect(messages).toHaveLength(3)
+    expect(messages[2]).toEqual({
+      role: "system",
+      content: [
+        { type: "text", text: "first note" },
+        { type: "text", text: "second note" },
+        { type: "text", text: "third note" },
+      ],
+      metadata: { "orchestrator.uni": "context-note" },
+    })
+    expect(messages.filter((message) => (message as { role?: unknown }).role === "system")).toHaveLength(1)
+    expect(cacheParts(messages)).toHaveLength(1)
+
+    // Trailing marked notes are skipped when locating the persisted anchor.
+    const fresh = { role: "user", content: [{ type: "text", text: "fresh" }] }
+    const trailingNote = {
+      role: "system",
+      content: [{ type: "text", text: "old note" }],
+      metadata: { "orchestrator.uni": "context-note" },
+    }
+    const withTrailing: unknown[] = [fresh, trailingNote]
+    appendContextNotes({ messages: withTrailing }, ["merged note"])
+    expect(withTrailing).toHaveLength(2)
+    expect(withTrailing[0]).toEqual({
+      ...fresh,
+      content: [{ ...fresh.content[0], cache: { type: "ephemeral" } }],
+    })
+    expect(withTrailing[1]).toEqual({
+      role: "system",
+      content: [
+        { type: "text", text: "old note" },
+        { type: "text", text: "merged note" },
+      ],
+      metadata: { "orchestrator.uni": "context-note" },
+    })
+    expect(fresh).toEqual({ role: "user", content: [{ type: "text", text: "fresh" }] })
+
+    // An existing cache hint is preserved; no second breakpoint is added.
+    const hinted = {
+      role: "assistant",
+      content: [
+        { type: "text", text: "already hinted", cache: { type: "persistent" } },
+        { type: "text", text: "later text" },
+      ],
+    }
+    const hintedMessages: unknown[] = [hinted]
+    appendContextNotes({ messages: hintedMessages }, ["note"])
+    expect(hintedMessages[0]).toBe(hinted)
+    expect(hintedMessages[0]).toEqual({
+      role: "assistant",
+      content: [
+        { type: "text", text: "already hinted", cache: { type: "persistent" } },
+        { type: "text", text: "later text" },
+      ],
+    })
+
+    // Without a text part, the last content part carries the hint.
+    const toolOnly = {
+      role: "tool",
+      content: [{ type: "tool-result", id: "call_1", name: "read", result: { type: "text", value: "ok" } }],
+    }
+    const toolMessages: unknown[] = [toolOnly]
+    appendContextNotes({ messages: toolMessages }, ["note"])
+    expect(toolMessages[0]).toEqual({
+      ...toolOnly,
+      content: [{ ...toolOnly.content[0], cache: { type: "ephemeral" } }],
+    })
+    expect(toolOnly).toEqual({
+      role: "tool",
+      content: [{ type: "tool-result", id: "call_1", name: "read", result: { type: "text", value: "ok" } }],
+    })
+
+    // Only transient notes, no persisted history: merged without any hint.
+    const notesOnly: unknown[] = []
+    appendContextNotes({ messages: notesOnly }, ["a"])
+    appendContextNotes({ messages: notesOnly }, ["b"])
+    expect(notesOnly).toEqual([
+      {
+        role: "system",
+        content: [
+          { type: "text", text: "a" },
+          { type: "text", text: "b" },
+        ],
+        metadata: { "orchestrator.uni": "context-note" },
+      },
+    ])
+    expect(cacheParts(notesOnly)).toHaveLength(0)
+
+    // A marked note whose content is not an array falls back to a new tail.
+    const oddNote = {
+      role: "system",
+      content: "not-an-array",
+      metadata: { "orchestrator.uni": "context-note" },
+    }
+    const oddMessages: unknown[] = [oddNote]
+    appendContextNotes({ messages: oddMessages }, ["fresh"])
+    expect(oddMessages).toEqual([
+      oddNote,
+      {
+        role: "system",
+        content: [{ type: "text", text: "fresh" }],
+        metadata: { "orchestrator.uni": "context-note" },
+      },
+    ])
+
+    // Frozen messages reject before any change, keeping the caller's state.
+    const persisted = { role: "user", content: [{ type: "text", text: "frozen history" }] }
+    const frozenMessages = Object.freeze([persisted]) as unknown as unknown[]
+    expect(() => appendContextNotes({ messages: frozenMessages }, ["blocked"])).toThrow(TypeError)
+    expect(frozenMessages).toEqual([persisted])
+    expect(persisted).toEqual({ role: "user", content: [{ type: "text", text: "frozen history" }] })
+
+    const frozenTail = {
+      role: "system",
+      content: [{ type: "text", text: "kept" }],
+      metadata: { "orchestrator.uni": "context-note" },
+    }
+    const frozenTailMessages = Object.freeze([frozenTail]) as unknown as unknown[]
+    expect(() => appendContextNotes({ messages: frozenTailMessages }, ["blocked"])).toThrow(TypeError)
+    expect(frozenTailMessages).toEqual([frozenTail])
   })
 })
 
@@ -2411,7 +2580,7 @@ describe("hooks", () => {
     const hook = harness.hooks.get("session.context") as HookCallback
     const s = sessionFor("tail_note")
     const baseSystem = [{ type: "text" as const, text: "BASE-SYSTEM" }]
-    const history = [
+    const history: { role: string; content: { type: string; text: string; cache?: { type: string } }[] }[] = [
       { role: "user", content: [{ type: "text", text: "x".repeat(600_000) }] },
       { role: "assistant", content: [{ type: "text", text: "prior reply" }] },
     ]
@@ -2424,13 +2593,26 @@ describe("hooks", () => {
     await hook(first)
     expect(first.system).toEqual(systemSnapshot)
     expect(first.messages).toHaveLength(3)
-    expect(first.messages.slice(0, 2)).toEqual(historySnapshot)
+    // The last persisted message is cloned with an ephemeral cache hint on its
+    // last text part; other history parts stay untouched and unmutated.
+    expect(history).toEqual(historySnapshot)
+    expect(first.messages[0]).toEqual(historySnapshot[0])
+    expect(first.messages[1]).toEqual({
+      ...historySnapshot[1],
+      content: [{ ...historySnapshot[1].content[0], cache: { type: "ephemeral" } }],
+    })
+    expect(first.messages[1]).not.toBe(history[1])
     expect(first.tools).toEqual(toolsSnapshot)
-    const tail = first.messages[2] as { role?: unknown; content?: { type?: unknown; text?: unknown }[] }
+    const tail = first.messages[2] as {
+      role?: unknown
+      content?: { type?: unknown; text?: unknown }[]
+      metadata?: unknown
+    }
     expect(tail.role).toBe("system")
     expect(tail.content).toHaveLength(1)
     expect(tail.content?.[0]?.type).toBe("text")
     expect(tail.content?.[0]?.text).toContain("уровень 1×150k")
+    expect(tail.metadata).toEqual({ "orchestrator.uni": "context-note" })
     expect(contextNotes(first)).toHaveLength(1)
 
     // Same band: the next request adds nothing and leaves the base prefix alone.

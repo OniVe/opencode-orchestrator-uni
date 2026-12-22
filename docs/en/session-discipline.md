@@ -163,12 +163,18 @@ The guard is a set of plugin hooks plus a compaction-event subscription, not a
 set of bans:
 
 - `session.context` — estimates the prompt and adds one short reminder when it
-  crosses a budget level. Notes are appended as one transient tail
-  `role:"system"` message on `messages` (one text part per note), leaving the
-  system prompt, tools and history untouched for prefix caching; only a legacy
-  host without `messages` falls back to a `system` part. The reminder is
-  injected once at a level transition, not on every request; within a level the
-  text is stable.
+  crosses a budget level. Notes are appended as one merged metadata-marked
+  (`{ "orchestrator.uni": "context-note" }`) transient tail `role:"system"`
+  message on `messages` (one text part per note; same-request hooks merge into
+  it), leaving the system prompt, tools and history untouched for prefix
+  caching. When appending, the last persisted message before the notes is
+  cloned with an ephemeral `CacheHint` on its last text part (or last content
+  part) so inline-hint providers keep one of the four host auto-cache
+  breakpoints (`tools` + first/last `system` + tail) on the conversation prefix
+  instead of the transient note; a message that already has a cache hint is
+  left unchanged. Only a legacy host without `messages` falls back to a
+  `system` part (no metadata, no cache hint). The reminder is injected once at
+  a level transition, not on every request; within a level the text is stable.
 - compaction events — the `session.compaction` hook is registered on every host:
   it counts attempts (`compactionAttempts`) and sends a tentative note to the
   nearest request when the terminal event is delayed; the note names no

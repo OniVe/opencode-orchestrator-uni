@@ -24,7 +24,7 @@ import {
   type ProtocolGuardRuntime,
   readProtocolGuardOptions,
 } from "../lib/protocol-guard"
-import { DEFAULT_COST_GUARD } from "../lib/session-budget"
+import { createSessionBudget, DEFAULT_COST_GUARD, readSessionBudgetOptions } from "../lib/session-budget"
 import { createHarness, memoryStorage, runTool } from "./support/harness"
 
 const directories: string[] = []
@@ -110,6 +110,7 @@ interface HarnessOptions {
 interface SessionHarness {
   readonly directory: string
   readonly sessionID: string
+  readonly ctx: Plugin.Context
   readonly guard: ProtocolGuard
   readonly journal: EventJournal | undefined
   readonly warnings: string[]
@@ -266,6 +267,7 @@ async function setup(options: HarnessOptions = {}): Promise<SessionHarness> {
   return {
     directory,
     sessionID: "ses_root",
+    ctx: ctx as unknown as Plugin.Context,
     guard,
     journal,
     warnings,
@@ -1242,15 +1244,64 @@ describe("protocol guard: tail system note delivery", () => {
     expect(delivered[0]).toContain("Protocol:")
     expect(system).toEqual(systemSnapshot)
     expect(messages).toHaveLength(3)
-    expect(messages.slice(0, 2)).toEqual(historySnapshot)
+    // The last persisted message is cloned with an ephemeral cache hint on its
+    // last text part; other history parts stay untouched and unmutated.
+    expect(history).toEqual(historySnapshot)
+    expect(messages[0]).toEqual(historySnapshot[0])
+    expect(messages[1]).toEqual({
+      ...historySnapshot[1],
+      content: [{ ...historySnapshot[1].content[0], cache: { type: "ephemeral" } }],
+    })
+    expect(messages[1]).not.toBe(history[1])
     expect(tools).toEqual(toolsSnapshot)
-    const tail = messages[2] as { role?: unknown; content?: { type?: unknown; text?: unknown }[] }
+    const tail = messages[2] as {
+      role?: unknown
+      content?: { type?: unknown; text?: unknown }[]
+      metadata?: unknown
+    }
     expect(tail.role).toBe("system")
     expect(tail.content).toHaveLength(1)
     expect(tail.content?.[0]?.type).toBe("text")
     expect(tail.content?.[0]?.text).toContain("Protocol:")
+    expect(tail.metadata).toEqual({ "orchestrator.uni": "context-note" })
     expect((await harness.guard.snapshot(harness.sessionID))?.warnedLoop).toBe(true)
     expect(await harness.context(harness.sessionID)).toEqual([])
+  })
+
+  test("session-budget and protocol-guard notes share one tail system message", async () => {
+    const harness = await withPendingLoopWarning()
+    const budget = await createSessionBudget(
+      harness.ctx,
+      readSessionBudgetOptions({ sessionGuard: { hardPromptTokens: 0 } }, () => {}),
+      "en",
+    )
+    try {
+      const system: { type: "text"; text: string }[] = [{ type: "text", text: "BASE-SYSTEM" }]
+      const history = [{ role: "user", content: [{ type: "text", text: "x".repeat(600_000) }] }]
+      const messages: unknown[] = [...history]
+      const delivered = await harness.context(harness.sessionID, { system, messages })
+      expect(delivered).toHaveLength(2)
+      expect(delivered[0]).toContain("Protocol:")
+      expect(delivered[1]).toContain("[Session hygiene]")
+      expect(messages).toHaveLength(2)
+      expect(messages[0]).toEqual({
+        ...history[0],
+        content: [{ ...history[0].content[0], cache: { type: "ephemeral" } }],
+      })
+      const tail = messages[1] as {
+        role?: unknown
+        content?: { type?: unknown; text?: unknown }[]
+        metadata?: unknown
+      }
+      expect(tail.role).toBe("system")
+      expect(tail.metadata).toEqual({ "orchestrator.uni": "context-note" })
+      expect(tail.content).toHaveLength(2)
+      expect(tail.content?.[0]?.text).toContain("Protocol:")
+      expect(tail.content?.[1]?.text).toContain("[Session hygiene]")
+      expect(messages.filter((message) => (message as { role?: unknown }).role === "system")).toHaveLength(1)
+    } finally {
+      await budget.cleanup()
+    }
   })
 
   test("frozen messages reject delivery, keep the warning pending and deliver it next context", async () => {
