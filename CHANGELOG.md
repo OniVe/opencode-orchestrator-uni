@@ -1,3 +1,44 @@
+# [0.20.0](https://github.com/OniVe/opencode-orchestrator-uni/compare/v0.19.0...v0.20.0) (2026-12-22)
+
+
+### Bug Fixes
+
+* **cache:** close redteam findings R1-R4 ([c418a38](https://github.com/OniVe/opencode-orchestrator-uni/commit/c418a38102e6d6a76d8e7ea4c8f73f6ffa0c7195))
+* **cache:** persist one-shot session output note flag ([2dcfdd1](https://github.com/OniVe/opencode-orchestrator-uni/commit/2dcfdd1bb9dbdc7e3f590d6b9c0572fc88fd41a8))
+* **gui:** add vertical scroll and panel padding ([4ce4117](https://github.com/OniVe/opencode-orchestrator-uni/commit/4ce4117fc1607cd91c6c45633318b5261202cd10))
+* **gui:** clarify reset-to-default mode wording ([110309d](https://github.com/OniVe/opencode-orchestrator-uni/commit/110309d082dbc1183390a6164199f2ec33df6aa8))
+* **gui:** render selected mode marker with a valid status color ([86ca2df](https://github.com/OniVe/opencode-orchestrator-uni/commit/86ca2dfec9e64834ede37ad334c1c91a7014b897))
+* **gui:** show full mode descriptions in the pill menu ([6242fc2](https://github.com/OniVe/opencode-orchestrator-uni/commit/6242fc220b118dbbc5d5f17f6ecc62e96b03c736))
+* **gui:** wrap mode popover descriptions inside the row width ([38d24ed](https://github.com/OniVe/opencode-orchestrator-uni/commit/38d24ed4ca94ba929495d5e08a1cd448f9f7555f))
+* **prompt-cache:** deliver runtime notes as tail system messages ([e2b522f](https://github.com/OniVe/opencode-orchestrator-uni/commit/e2b522ff47fcfd1403fbeba16aa7ea4c22c9748e))
+* **prompt-cache:** strengthen notes and surface review witnesses ([bb83275](https://github.com/OniVe/opencode-orchestrator-uni/commit/bb8327574379e377e0fa9853a187830b428f2cf2))
+* **team:** close acceptance findings C1-C7 ([2777124](https://github.com/OniVe/opencode-orchestrator-uni/commit/277712482da1dd72068b024401f063d047ad2f12))
+* **team:** close acceptance NITs E4-I5 ([dd3eb91](https://github.com/OniVe/opencode-orchestrator-uni/commit/dd3eb91edf8d234aa3a8d9d7ee313c5222d185af))
+* **team:** close engineering items 6-8 (auto tasks, timeout lock, ledger verify) ([4e1cff4](https://github.com/OniVe/opencode-orchestrator-uni/commit/4e1cff40fc8d992653379acfb4b9919206ff7bfe))
+* **team:** close final acceptance NITs R5-I6 ([68ba3b5](https://github.com/OniVe/opencode-orchestrator-uni/commit/68ba3b5ac4060c266a8b50c8a9da7398403d2b54))
+* **team:** close round-6 findings E6/E7/I7/R6/R7 ([e0c6491](https://github.com/OniVe/opencode-orchestrator-uni/commit/e0c64918c436cbe72ef0c40d23868f852313fb33))
+* **team:** enable Team mode by default in team/full modes ([10bbf92](https://github.com/OniVe/opencode-orchestrator-uni/commit/10bbf92271303dce8d44dbb5aee8ca5b659442a8))
+
+
+### Features
+
+* **cache:** enable 2M output budget default and /handoff new-session hint ([2430feb](https://github.com/OniVe/opencode-orchestrator-uni/commit/2430febcce957b58059a44df3c7d510c843faa2c))
+* **cache:** live cache smoke, warm hit rate and baseline ([553fb29](https://github.com/OniVe/opencode-orchestrator-uni/commit/553fb2934ab0ccbb2cf86f24043e2e8c8794cc5e))
+* **gui:** align Team panel with status/coordination header and member table ([89337c3](https://github.com/OniVe/opencode-orchestrator-uni/commit/89337c37f9dbd0c2ad5510590b49dc10988e874f))
+* **gui:** open Team task details from the task list ([7a66e14](https://github.com/OniVe/opencode-orchestrator-uni/commit/7a66e1444f4f000dc7768c42fd3cf007a4aa7309))
+* **gui:** redesign Team tasks panel ([46ffe27](https://github.com/OniVe/opencode-orchestrator-uni/commit/46ffe27beb800d7613a388f1a1227c503bed053a))
+* **gui:** render tasks as a table and telemetry as pills ([e4cf954](https://github.com/OniVe/opencode-orchestrator-uni/commit/e4cf9547ec3611a31ba9f0799cf89325bae58e00))
+* **prompt-cache:** anchor cache breakpoint on persisted messages ([9b3f0c5](https://github.com/OniVe/opencode-orchestrator-uni/commit/9b3f0c52d780188e1154006e482b8cafc3dbe035))
+* **prompt-cache:** pin cache-stable surface and session reuse rule ([741fbc0](https://github.com/OniVe/opencode-orchestrator-uni/commit/741fbc0a48fa2e73889c9ae75623a672eefb045d))
+* **team:** auto-create Team tasks for root, delegates and /goal ([03b2f47](https://github.com/OniVe/opencode-orchestrator-uni/commit/03b2f473931de40b14a5e8d5c4c0e797b9a6bb42))
+* **team:** show active subagents in the Team panel ([b015f33](https://github.com/OniVe/opencode-orchestrator-uni/commit/b015f33c3f923288b6a9fca3e1f14027de42efaf))
+* **team:** show session titles in Team panel members ([a4e9712](https://github.com/OniVe/opencode-orchestrator-uni/commit/a4e9712f2403f30b513ba5ce21af2c85ff1fa480))
+
+
+### Performance Improvements
+
+* **prompt-cache:** trim tool descriptions and schemas ([e66ec7f](https://github.com/OniVe/opencode-orchestrator-uni/commit/e66ec7f79a251b9457428264ff15fd607453e29f))
+
 # [0.19.0](https://github.com/OniVe/opencode-orchestrator-uni/compare/v0.18.0...v0.19.0) (2026-12-21)
 
 
