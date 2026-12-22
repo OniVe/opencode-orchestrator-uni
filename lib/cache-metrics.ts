@@ -153,3 +153,29 @@ export function summarizeSteadyTurns(
     thresholds,
   )
 }
+
+/** Input of the `--min-warm-hit` gate decision. */
+export interface MinWarmHitGateInput {
+  /** Steady-state warm percent (turns 2..N): the only value the gate compares. */
+  readonly steadyWarmPercent: number
+  /** Summary warm percent including the seed by the cold rule: diagnostics only. */
+  readonly summaryWarmPercent: number
+  readonly minWarmHit?: number
+}
+
+export interface MinWarmHitGateResult {
+  readonly pass: boolean
+  readonly message?: string
+}
+
+/** Decide the `--min-warm-hit` gate: compare only steady-state warm percent with the threshold. */
+export function evaluateMinWarmHitGate(input: MinWarmHitGateInput): MinWarmHitGateResult {
+  const { steadyWarmPercent, summaryWarmPercent, minWarmHit } = input
+  if (minWarmHit === undefined || steadyWarmPercent >= minWarmHit) return { pass: true }
+  return {
+    pass: false,
+    message:
+      `live-cache-smoke: FAIL steady-state warm hit ${steadyWarmPercent.toFixed(2)}% (turns 2..N) is below ` +
+      `--min-warm-hit ${minWarmHit}% (summary warm incl. seed: ${summaryWarmPercent.toFixed(2)}%)`,
+  }
+}

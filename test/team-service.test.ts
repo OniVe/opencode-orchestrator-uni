@@ -1723,4 +1723,41 @@ describe("team service: auto tasks from session events", () => {
     expect(rootState.tasks).toHaveLength(1)
     expect(rootState.tasks[0]).toMatchObject({ origin: "session", ownerId: "ses_a" })
   })
+
+  test("activity heartbeats still renew a live lease in a pre-existing ledger for an unresolvable session", async () => {
+    let clock = 5_000
+    const h = await host({
+      sessions: { ...TREE, ses_ghost: { id: "ses_ghost", agent: "build" } },
+      index: INDEX,
+      config: { defaultEnabled: true, leaseMs: 1_000 },
+      now: () => clock,
+    })
+    await h.service.handleEvent({ type: "session.execution.started", data: { sessionID: "ses_ghost" } })
+    expect((await h.service.ledger!.read("ses_ghost")).tasks[0]).toMatchObject({
+      origin: "main",
+      status: "in_progress",
+      ownerId: "ses_ghost",
+      leaseUntil: 6_000,
+      revision: 1,
+    })
+    // The session becomes unresolvable: session.get now throws.
+    h.sessions.delete("ses_ghost")
+
+    // A live lease with less than half remaining is renewed by the heartbeat; revision is unchanged.
+    clock = 5_600
+    await h.service.handleEvent({ type: "session.step.started", data: { sessionID: "ses_ghost" } })
+    expect((await h.service.ledger!.read("ses_ghost")).tasks[0]).toMatchObject({
+      status: "in_progress",
+      leaseUntil: 6_600,
+      revision: 1,
+    })
+    // An expired lease is not resurrected by a heartbeat.
+    clock = 7_000
+    await h.service.handleEvent({ type: "session.step.started", data: { sessionID: "ses_ghost" } })
+    expect((await h.service.ledger!.read("ses_ghost")).tasks[0]).toMatchObject({
+      status: "in_progress",
+      leaseUntil: 6_600,
+      revision: 1,
+    })
+  })
 })

@@ -1514,7 +1514,11 @@ a goal set before this plugin loaded is not read. Root-only decisions (the
 main auto task and `/goal` mirroring) require a positively confirmed root: the
 session must resolve through `session.get` and have no non-empty `parentID`;
 an unresolvable session is ignored fail-open without writing a ledger
-(renewals for an unreachable root are skipped too). Auto tasks carry internal
+(auto-started renewal for an unreachable root is skipped too). Activity
+heartbeats (`session.step.*`, `session.execution.started`) are not root-only:
+they still renew a live lease owned by that `sessionID` in an already existing
+ledger (a liveness signal by session id), but never create a ledger and never
+resurrect an expired lease. Auto tasks carry internal
 `origin` (`"main"` | `"session"`) and
 `sessionID` snapshot fields (decoded leniently, never exposed in tools or the
 board), have `evidenceRequired: false`, are written directly to the ledger (no

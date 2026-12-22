@@ -32,6 +32,7 @@ import path from "node:path"
 import type { Plugin } from "@opencode/plugin"
 import {
   CACHE_COLD_MISS_DEFAULTS,
+  evaluateMinWarmHitGate,
   stepCacheMetrics,
   summarizeCacheSteps,
   summarizeSteadyTurns,
@@ -973,6 +974,48 @@ describe("cost telemetry", () => {
     const single = summarizeSteadyTurns([[{ input: 100, cacheRead: 900 }]])
     expect(single).toEqual(summarizeCacheSteps([]))
     expect(single.warmHitRate).toBe(0)
+  })
+
+  test("min-warm-hit gate compares steady-state warm hit, not the lifetime summary", () => {
+    const turns = [
+      [{ input: 20_976, cacheRead: 2_304 }],
+      [{ input: 224, cacheRead: 23_168 }],
+      [{ input: 253, cacheRead: 23_168 }],
+      [{ input: 154, cacheRead: 23_296 }],
+      [{ input: 183, cacheRead: 23_296 }],
+    ]
+    const summary = summarizeCacheSteps(turns.flat())
+    const steady = summarizeSteadyTurns(turns)
+    const steadyPercent = steady.warmHitRate * 100
+    const summaryPercent = summary.warmHitRate * 100
+    expect(steadyPercent).toBeCloseTo(99.1317, 3)
+    expect(summaryPercent).toBeCloseTo(81.3796, 3)
+    // (a) steady 99.13% passes --min-warm-hit 99 even though the summary warm is 81.38%.
+    expect(
+      evaluateMinWarmHitGate({ steadyWarmPercent: steadyPercent, summaryWarmPercent: summaryPercent, minWarmHit: 99 })
+        .pass,
+    ).toBe(true)
+    // (b) steady below the threshold fails and reports both percents.
+    const failed = evaluateMinWarmHitGate({
+      steadyWarmPercent: 98.9,
+      summaryWarmPercent: summaryPercent,
+      minWarmHit: 99,
+    })
+    expect(failed.pass).toBe(false)
+    expect(failed.message).toContain("steady-state warm hit 98.90%")
+    expect(failed.message).toContain("summary warm incl. seed: 81.38%")
+    // (c) no threshold always passes.
+    expect(evaluateMinWarmHitGate({ steadyWarmPercent: 0, summaryWarmPercent: 0 }).pass).toBe(true)
+    // (d) fewer than two turns: steady is 0 and fails any positive threshold.
+    const oneTurn = summarizeSteadyTurns([[{ input: 100, cacheRead: 900 }]])
+    expect(oneTurn.warmHitRate * 100).toBe(0)
+    expect(
+      evaluateMinWarmHitGate({
+        steadyWarmPercent: oneTurn.warmHitRate * 100,
+        summaryWarmPercent: 90,
+        minWarmHit: 99,
+      }).pass,
+    ).toBe(false)
   })
 
   test("cacheHitRateWarm excludes cold misses while lifetime cacheHitRate includes them", async () => {

@@ -44,6 +44,7 @@ import {
   type CacheStepMetrics,
   type CacheStepUsage,
   type CacheSummary,
+  evaluateMinWarmHitGate,
   stepCacheMetrics,
   summarizeCacheSteps,
   summarizeSteadyTurns,
@@ -902,11 +903,13 @@ async function main(): Promise<number> {
       console.log(`live-cache-smoke: raw ${rawPath}`)
     }
 
-    if (options.minWarmHit !== undefined && steadyWarmPercent < options.minWarmHit) {
-      console.error(
-        `live-cache-smoke: FAIL steady-state warm hit ${steadyWarmPercent.toFixed(2)}% (turns 2..N) is below ` +
-          `--min-warm-hit ${options.minWarmHit}% (summary warm incl. seed: ${warmPercent.toFixed(2)}%)`,
-      )
+    const gate = evaluateMinWarmHitGate({
+      steadyWarmPercent,
+      summaryWarmPercent: warmPercent,
+      minWarmHit: options.minWarmHit,
+    })
+    if (!gate.pass) {
+      console.error(gate.message ?? "live-cache-smoke: FAIL --min-warm-hit")
       code = 1
     } else {
       code = 0
