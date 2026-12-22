@@ -27,3 +27,8 @@
 ## SHIP-условие
 
 SHIP ⟺ новый `meta.gate=pass` на Xn `e0c6491` ∧ `closing_list` пуст/закрыт ∧ **owner-level** coverage_gaps (#1–8 выше) приняты владельцем + решение владельца о merge/publish. Ветка не запушена; push/merge не выполнялись.
+
+## Принятие владельцем (2026-12-22)
+
+- Владелец: «1, 2 - принимаю, да» — **owner-level coverage_gaps #1–8 приняты**; разрешены **push ветки `fix/cache-notes-1` и создание PR** (base `main`). Артефактный коммит после meta (этот файл/PR-описание) не меняет код Xn `e0c6491` (tree `6c98ff03…`); `meta.gate=pass` относится к коду Xn.
+- SHIP-условия выполнены: `meta.gate=pass` ∧ `closing_list` пуст ∧ coverage_gaps приняты. PR создаётся; merge/release — отдельное решение владельца (не выполнялись этим шагом).
