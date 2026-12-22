@@ -28,6 +28,8 @@ import {
   EVIDENCE_SNAPSHOT,
   inboxFor,
   isLeaseExpired,
+  MAX_DESCRIPTION,
+  MAX_SUBJECT,
   planMessage,
   projectTaskView,
   type TeamLimits,
@@ -91,6 +93,11 @@ const MAX_MEMBERS = 128
 const MAX_ACTIVE_SESSIONS = 512
 const MAX_TREE_DEPTH = 32
 const WAIT_POLL_MS = 150
+const AUTO_MAIN_DESCRIPTION = "Auto-created main task for the root session (team mode)."
+
+function clampText(value: string, max: number): string {
+  return value.length <= max ? value : value.slice(0, max)
+}
 
 export interface TeamModeReport {
   readonly root: string
@@ -1107,6 +1114,307 @@ export async function createTeamService(ctx: Plugin.Context, options: TeamServic
     if (released !== undefined) await publishTelemetry(rootId, released)
   }
 
+  const activeTaskCount = (state: TeamState): number => state.tasks.filter((task) => task.status !== "deleted").length
+
+  const autoAgent = (info: Record<string, unknown> | undefined): string | undefined => {
+    const agent = info?.agent
+    return typeof agent === "string" && agent.trim() !== "" ? agent.trim() : undefined
+  }
+
+  const childOwnerName = (sessionID: string, info: Record<string, unknown> | undefined): string =>
+    `${autoAgent(info) ?? "member"}-${sessionID.slice(-4)}`
+
+  /** Publish telemetry and tell observers (Desktop panel) that auto tasks changed. */
+  const publishAutoState = async (rootId: string, state: TeamState | undefined): Promise<void> => {
+    if (state === undefined) return
+    await publishTelemetry(rootId, state)
+    notifyActivity(rootId)
+  }
+
+  /**
+   * Auto bookkeeping task for a started session: one main task for the root,
+   * one task per delegated child session. Bookkeeping mirrors never require
+   * evidence and are written directly (bypassing the audited task actions).
+   */
+  const handleAutoStarted = async (sessionID: string): Promise<void> => {
+    const rootId = await rootOf(sessionID)
+    const state = await ledger.read(rootId)
+    if (!isEnabled(state)) return
+    if (rootId === sessionID) {
+      if (state.tasks.some((task) => task.origin === "main" && task.status !== "deleted")) return
+      const info = await sessionInfo(rootId)
+      const subject = clampText(sessionTitle(info) ?? "Main task", MAX_SUBJECT)
+      let committed: TeamState | undefined
+      await ledger.transact(rootId, (tx) => {
+        if (!isEnabled(tx.state)) return
+        if (tx.state.tasks.some((task) => task.origin === "main" && task.status !== "deleted")) return
+        if (activeTaskCount(tx.state) >= limits.maxTasks) return
+        const next: TeamTaskSnapshot = {
+          id: `task-${tx.state.nextTaskNumber}`,
+          revision: 1,
+          subject,
+          description: AUTO_MAIN_DESCRIPTION,
+          status: "in_progress",
+          ownerId: rootId,
+          ownerName: "lead",
+          blockedBy: [],
+          writeScopes: [],
+          evidenceRequired: false,
+          evidence: [],
+          leaseUntil: tx.now + limits.leaseMs,
+          generation: 1,
+          createdAt: tx.now,
+          updatedAt: tx.now,
+          origin: "main",
+        }
+        const event: TeamEvent = { kind: "task", task: next }
+        tx.append(event)
+        committed = applyEvent(tx.state, event, config.maxMessagesKept)
+      })
+      await publishAutoState(rootId, committed)
+      return
+    }
+    const info = await sessionInfo(sessionID)
+    const agent = autoAgent(info)
+    const subject = clampText(sessionTitle(info) ?? agent ?? `Session ${sessionID.slice(-4)}`, MAX_SUBJECT)
+    const ownerName = childOwnerName(sessionID, info)
+    const description = `Auto task for delegated session ${sessionID} (agent ${agent ?? "unknown"}).`
+    let committed: TeamState | undefined
+    await ledger.transact(rootId, (tx) => {
+      if (!isEnabled(tx.state)) return
+      const existing = tx.state.tasks.find((task) => task.origin === "session" && task.sessionID === sessionID)
+      if (existing?.status === "deleted") return
+      const leaseUntil = tx.now + limits.leaseMs
+      if (existing === undefined) {
+        if (activeTaskCount(tx.state) >= limits.maxTasks) return
+        const next: TeamTaskSnapshot = {
+          id: `task-${tx.state.nextTaskNumber}`,
+          revision: 1,
+          subject,
+          description,
+          status: "in_progress",
+          ownerId: sessionID,
+          ownerName,
+          blockedBy: [],
+          writeScopes: [],
+          evidenceRequired: false,
+          evidence: [],
+          leaseUntil,
+          generation: 1,
+          createdAt: tx.now,
+          updatedAt: tx.now,
+          origin: "session",
+          sessionID,
+        }
+        const event: TeamEvent = { kind: "task", task: next }
+        tx.append(event)
+        committed = applyEvent(tx.state, event, config.maxMessagesKept)
+        return
+      }
+      if (existing.status === "in_progress") {
+        // Renewal only extends the lease and never bumps the CAS revision.
+        if (existing.leaseUntil !== undefined && existing.leaseUntil >= leaseUntil) return
+        const next: TeamTaskSnapshot = { ...existing, leaseUntil, updatedAt: tx.now }
+        const event: TeamEvent = { kind: "task", task: next }
+        tx.append(event)
+        committed = applyEvent(tx.state, event, config.maxMessagesKept)
+        return
+      }
+      // A completed or released (pending after failure) auto task resumes on a new run.
+      const next: TeamTaskSnapshot = {
+        ...existing,
+        status: "in_progress",
+        ownerId: sessionID,
+        ownerName,
+        leaseUntil,
+        evidence: [],
+        generation: existing.generation + 1,
+        revision: existing.revision + 1,
+        updatedAt: tx.now,
+      }
+      const event: TeamEvent = { kind: "task", task: next }
+      tx.append(event)
+      committed = applyEvent(tx.state, event, config.maxMessagesKept)
+    })
+    await publishAutoState(rootId, committed)
+  }
+
+  /** Complete the child session's auto task on idle/success (no evidence gate). */
+  const handleAutoFinished = async (sessionID: string): Promise<void> => {
+    const rootId = await rootOf(sessionID)
+    const state = await ledger.read(rootId)
+    if (!isEnabled(state)) return
+    const existing = state.tasks.find((task) => task.origin === "session" && task.sessionID === sessionID)
+    if (existing === undefined || existing.status !== "in_progress") return
+    let committed: TeamState | undefined
+    await ledger.transact(rootId, (tx) => {
+      if (!isEnabled(tx.state)) return
+      const current = tx.state.tasks.find((task) => task.origin === "session" && task.sessionID === sessionID)
+      if (current === undefined || current.status !== "in_progress") return
+      const { leaseUntil: _leaseUntil, ...rest } = current
+      const next: TeamTaskSnapshot = {
+        ...rest,
+        status: "completed",
+        revision: current.revision + 1,
+        updatedAt: tx.now,
+      }
+      const event: TeamEvent = { kind: "task", task: next }
+      tx.append(event)
+      committed = applyEvent(tx.state, event, config.maxMessagesKept)
+    })
+    await publishAutoState(rootId, committed)
+  }
+
+  /** Mirror a session rename into the child auto task subject. */
+  const handleAutoRenamed = async (sessionID: string, rawTitle: unknown): Promise<void> => {
+    if (typeof rawTitle !== "string") return
+    const trimmed = rawTitle.trim()
+    if (trimmed === "") return
+    const subject = clampText(trimmed, MAX_SUBJECT)
+    const rootId = await rootOf(sessionID)
+    const state = await ledger.read(rootId)
+    if (!isEnabled(state)) return
+    const existing = state.tasks.find((task) => task.origin === "session" && task.sessionID === sessionID)
+    if (existing === undefined || existing.status === "deleted" || existing.subject === subject) return
+    let committed: TeamState | undefined
+    await ledger.transact(rootId, (tx) => {
+      if (!isEnabled(tx.state)) return
+      const current = tx.state.tasks.find((task) => task.origin === "session" && task.sessionID === sessionID)
+      if (current === undefined || current.status === "deleted" || current.subject === subject) return
+      const next: TeamTaskSnapshot = {
+        ...current,
+        subject,
+        revision: current.revision + 1,
+        updatedAt: tx.now,
+      }
+      const event: TeamEvent = { kind: "task", task: next }
+      tx.append(event)
+      committed = applyEvent(tx.state, event, config.maxMessagesKept)
+    })
+    await publishAutoState(rootId, committed)
+  }
+
+  /** Tombstone the deleted session's auto task (after terminal release handling). */
+  const handleAutoDeleted = async (sessionID: string): Promise<void> => {
+    const rootId = await rootOf(sessionID)
+    const state = await ledger.read(rootId)
+    if (!isEnabled(state)) return
+    const existing = state.tasks.find((task) => task.origin === "session" && task.sessionID === sessionID)
+    if (existing === undefined || existing.status === "deleted") return
+    let committed: TeamState | undefined
+    await ledger.transact(rootId, (tx) => {
+      if (!isEnabled(tx.state)) return
+      const current = tx.state.tasks.find((task) => task.origin === "session" && task.sessionID === sessionID)
+      if (current === undefined || current.status === "deleted") return
+      const { ownerId: _ownerId, ownerName: _ownerName, leaseUntil: _leaseUntil, ...rest } = current
+      const next: TeamTaskSnapshot = {
+        ...rest,
+        status: "deleted",
+        revision: current.revision + 1,
+        updatedAt: tx.now,
+      }
+      const event: TeamEvent = { kind: "task", task: next }
+      tx.append(event)
+      committed = applyEvent(tx.state, event, config.maxMessagesKept)
+    })
+    await publishAutoState(rootId, committed)
+  }
+
+  /**
+   * Mirror the built-in `/goal` plugin into the root's main task. Only
+   * `rpc.opencode.goal.changed` events are observed; a goal set before this
+   * plugin loaded is not read.
+   */
+  const handleGoalChanged = async (sessionID: string, rawGoal: unknown): Promise<void> => {
+    const goal = asRecord(rawGoal)
+    if (goal === undefined) return
+    if (typeof goal.objective !== "string") return
+    const objective = goal.objective.trim()
+    if (objective === "") return
+    const status = goal.status
+    if (status !== "active" && status !== "paused" && status !== "complete") return
+    const rootId = await rootOf(sessionID)
+    const state = await ledger.read(rootId)
+    if (!isEnabled(state)) return
+    const subject = clampText(objective, MAX_SUBJECT)
+    const description = clampText(`Goal: ${objective}`, MAX_DESCRIPTION)
+    let committed: TeamState | undefined
+    await ledger.transact(rootId, (tx) => {
+      if (!isEnabled(tx.state)) return
+      const existing = tx.state.tasks.find((task) => task.origin === "main" && task.status !== "deleted")
+      const at = tx.now
+      const leaseUntil = at + limits.leaseMs
+      if (existing === undefined) {
+        if (activeTaskCount(tx.state) >= limits.maxTasks) return
+        const completed = status === "complete"
+        const next: TeamTaskSnapshot = {
+          id: `task-${tx.state.nextTaskNumber}`,
+          revision: 1,
+          subject,
+          description,
+          status: completed ? "completed" : "in_progress",
+          ownerId: rootId,
+          ownerName: "lead",
+          blockedBy: [],
+          writeScopes: [],
+          evidenceRequired: false,
+          evidence: [],
+          ...(completed ? {} : { leaseUntil }),
+          generation: 1,
+          createdAt: at,
+          updatedAt: at,
+          origin: "main",
+        }
+        const event: TeamEvent = { kind: "task", task: next }
+        tx.append(event)
+        committed = applyEvent(tx.state, event, config.maxMessagesKept)
+        return
+      }
+      let next: TeamTaskSnapshot = existing
+      let changed = false
+      if (next.subject !== subject) {
+        next = { ...next, subject }
+        changed = true
+      }
+      if (next.description !== description) {
+        next = { ...next, description }
+        changed = true
+      }
+      if (status === "complete") {
+        if (next.status !== "completed") {
+          next = { ...next, status: "completed" }
+          changed = true
+        }
+        if (next.leaseUntil !== undefined) {
+          const { leaseUntil: _leaseUntil, ...rest } = next
+          next = rest
+          changed = true
+        }
+      } else if (status === "active") {
+        if (next.status !== "in_progress") {
+          next = { ...next, status: "in_progress" }
+          changed = true
+        }
+        if (next.ownerId !== rootId || next.ownerName !== "lead") {
+          next = { ...next, ownerId: rootId, ownerName: "lead" }
+          changed = true
+        }
+        // Keep a live lease; grant one when reopening or when it is missing/expired.
+        if (next.leaseUntil === undefined || next.leaseUntil <= at) {
+          next = { ...next, leaseUntil }
+          changed = true
+        }
+      }
+      // "paused" leaves status and lease as-is; only objective edits apply.
+      if (!changed) return
+      next = { ...next, revision: existing.revision + 1, updatedAt: at }
+      const event: TeamEvent = { kind: "task", task: next }
+      tx.append(event)
+      committed = applyEvent(tx.state, event, config.maxMessagesKept)
+    })
+    await publishAutoState(rootId, committed)
+  }
+
   const handleEvent = async (event: unknown): Promise<void> => {
     const record = asRecord(event)
     if (record === undefined) return
@@ -1127,6 +1435,15 @@ export async function createTeamService(ctx: Plugin.Context, options: TeamServic
     } catch {
       // The event stream is best-effort: a failed heartbeat or release must
       // never break session execution; the lease TTL remains the backstop.
+    }
+    try {
+      if (type === "session.execution.started") await handleAutoStarted(sessionID)
+      else if (type === "session.idle" || type === "session.execution.succeeded") await handleAutoFinished(sessionID)
+      else if (type === "session.renamed") await handleAutoRenamed(sessionID, data?.title)
+      else if (type === "session.deleted") await handleAutoDeleted(sessionID)
+      else if (type === "rpc.opencode.goal.changed") await handleGoalChanged(sessionID, data?.goal)
+    } catch {
+      // Auto-task bookkeeping is fail-open: it must never break session execution.
     }
   }
 

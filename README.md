@@ -159,7 +159,18 @@ reclaims, wakes, duplicate wakes), mirrors them into root session metadata
 Team tools add no system-prompt text. Orchestration protocol: in `team`/`full`
 modes the root orchestrator tracks every delegated workstream as a Team task
 via `team_task_create`, `team_task_update` (claim/complete; evidence required
-in `full`) and `team_task_list`; `light` skips Team tasks.
+in `full`) and `team_task_list`; `light` skips Team tasks. Tasks are created
+both explicitly by these tools and automatically by the Team service event
+loop: a main task for the root session when it starts in team/full mode with
+Team enabled (subject from the session title), and one task per delegated child
+session (created `in_progress` on `session.execution.started`, subject from the
+session title or agent, completed on `session.idle`/`session.execution.succeeded`,
+renamed on `session.renamed`, tombstoned on `session.deleted`). The built-in
+`/goal` plugin is mirrored from `rpc.opencode.goal.changed` into the main task
+(objective and status; `complete` → `completed`; clearing the goal leaves the
+task in place; a goal set before the plugin loaded is not read). Auto tasks are
+bookkeeping mirrors without the evidence gate (`evidenceRequired: false`);
+explicit tasks remain the audited work items.
 
 ### Commands
 
@@ -437,7 +448,7 @@ npm run eval -- --cases merge-intervals --gate --allow-stale-provenance --baseli
 npm run eval -- --cases merge-intervals --model empiric=deepseek/deepseek-v4-pro --model invariant=deepseek/deepseek-v4-pro --gate --allow-stale-provenance --baseline eval/baselines/merge-v4pro-2026-12-10.json
 ```
 
-- `npm test` scans only `./test/` and runs **1204 tests in 40 files** — 1202 pass
+- `npm test` scans only `./test/` and runs **1210 tests in 40 files** — 1208 pass
   and 2 skip. A bare `bun test` from the root is red by design: it also picks up
   intentionally failing fixtures under `eval/cases/` and drafts under `lab/`;
   use `npm test`.

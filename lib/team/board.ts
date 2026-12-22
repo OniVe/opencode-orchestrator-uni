@@ -848,6 +848,11 @@ function decodeTask(value: unknown): TeamTaskSnapshot | undefined {
   if (record.ownerId !== undefined && typeof record.ownerId !== "string") return undefined
   if (record.ownerName !== undefined && typeof record.ownerName !== "string") return undefined
   if (record.leaseUntil !== undefined && !isFiniteNumber(record.leaseUntil)) return undefined
+  // Internal auto-task markers are decoded leniently: unknown/invalid values are
+  // treated as absent so old or future ledger documents stay readable.
+  const origin =
+    record.origin === "main" || record.origin === "session" ? (record.origin as "main" | "session") : undefined
+  const sessionID = typeof record.sessionID === "string" && record.sessionID !== "" ? record.sessionID : undefined
   return {
     id: record.id,
     revision: record.revision,
@@ -864,6 +869,8 @@ function decodeTask(value: unknown): TeamTaskSnapshot | undefined {
     generation: record.generation,
     createdAt: record.createdAt,
     updatedAt: record.updatedAt,
+    ...(origin === undefined ? {} : { origin }),
+    ...(sessionID === undefined ? {} : { sessionID }),
   }
 }
 

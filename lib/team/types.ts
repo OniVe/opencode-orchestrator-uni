@@ -20,6 +20,13 @@ export const TEAM_LEDGER_VERSION = 1
 /** Durable task lifecycle. Deleted tasks stay as tombstones in the ledger. */
 export type TeamTaskStatus = "pending" | "in_progress" | "completed" | "deleted"
 
+/**
+ * Internal provenance of an auto-created task: `"main"` is the root session's
+ * main task (mirrors `/goal`), `"session"` is one delegated child session's
+ * task. Never exposed in tool views or the board projection.
+ */
+export type TeamTaskOrigin = "main" | "session"
+
 /** Task transitions accepted by `team_task_update`. */
 export type TeamTaskAction =
   | "claim"
@@ -111,6 +118,10 @@ export interface TeamTaskSnapshot {
   readonly generation: number
   readonly createdAt: number
   readonly updatedAt: number
+  /** Internal origin marker; absent on explicitly created tasks. */
+  readonly origin?: TeamTaskOrigin
+  /** Internal child session id for `origin: "session"` tasks. */
+  readonly sessionID?: string
 }
 
 /** Task view returned to tools: snapshot fields plus derived readiness/warnings. */

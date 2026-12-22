@@ -163,7 +163,19 @@ DAG зависимостей, арендами и гейтом доказате�
 оркестрации: в режимах `team`/`full` root-оркестратор ведёт каждую
 делегированную ветку как Team-задачу через `team_task_create`,
 `team_task_update` (claim/complete; в `full` нужны доказательства) и
-`team_task_list`; в `light` Team-задачи пропускаются.
+`team_task_list`; в `light` Team-задачи пропускаются. Задачи создаются и явно
+этими инструментами, и автоматически событийным циклом Team-сервиса: главная
+задача корневой сессии при её запуске в team/full с включённым Team (тема из
+названия сессии) и по задаче на каждую делегированную дочернюю сессию
+(создаётся `in_progress` на `session.execution.started`, тема из названия
+сессии или агента, завершается на `session.idle`/`session.execution.succeeded`,
+переименовывается на `session.renamed`, получает tombstone на
+`session.deleted`). Встроенный плагин `/goal` зеркалируется из
+`rpc.opencode.goal.changed` в главную задачу (цель и статус; `complete` →
+`completed`; очистка цели оставляет задачу; цель, заданная до загрузки
+плагина, не читается). Автозадачи — служебные зеркала без гейта доказательств
+(`evidenceRequired: false`); явные задачи остаются аудируемыми единицами
+работы.
 
 ### Команды
 
@@ -451,7 +463,7 @@ npm run eval -- --cases merge-intervals --gate --allow-stale-provenance --baseli
 npm run eval -- --cases merge-intervals --model empiric=deepseek/deepseek-v4-pro --model invariant=deepseek/deepseek-v4-pro --gate --allow-stale-provenance --baseline eval/baselines/merge-v4pro-2026-12-10.json
 ```
 
-- `npm test` сканирует только `./test/` и насчитывает **1204 тестов в 40 файлах** — 1202 проходят, 2 пропущены. Голый `bun test` из корня красный по
+- `npm test` сканирует только `./test/` и насчитывает **1210 тестов в 40 файлах** — 1208 проходят, 2 пропущены. Голый `bun test` из корня красный по
   замыслу: он подхватывает и специально падающие фикстуры в `eval/cases/`, и
   черновики в `lab/`; используйте `npm test`.
 - `npm run verify:kit` прогоняет locale parity, release truth, тесты и их

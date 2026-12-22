@@ -1464,10 +1464,26 @@ completes it with `tools.orch_uni.team_task_update` (`full` requires evidence
 on `complete`, `team` keeps it optional), reviews the board with
 `tools.orch_uni.team_task_list`/`tools.orch_uni.team_task_get`, and keeps
 statuses current as ownership or state changes. In `light` no Team tasks are
-required and no Team tools are available. This is an orchestration protocol
-(explicit task tracking by the lead), not automatic task creation from
-`subagent` calls: a delegated workstream has a Team task only when the
-orchestrator creates one.
+required and no Team tools are available. Explicit tasks are the audited work
+items. In addition, when Team mode is enabled the Team service event loop
+auto-creates bookkeeping mirrors from host session events (not automatic task creation from
+`subagent` calls by the orchestrator): a main task for the root
+session (`session.execution.started`, subject from the session title or
+`Main task`, internal `origin: "main"`) and one task per delegated child
+session (`session.execution.started` creates it `in_progress` with the session
+title or agent, `session.idle`/`session.execution.succeeded` marks it
+`completed`, `session.renamed` updates its subject, `session.deleted`
+tombstones it). `rpc.opencode.goal.changed` from the built-in `/goal` plugin
+mirrors the goal objective and status into the main task: `complete` →
+`completed`, `active` → `in_progress` (reopening a completed task), `paused`
+leaves status and lease unchanged, an objective edit updates subject and
+description, and clearing the goal (`goal: null`) leaves the main task in
+place. Only events are observed, so a goal set before this plugin loaded is not
+read. Auto tasks carry internal `origin` (`"main"` | `"session"`) and
+`sessionID` snapshot fields (decoded leniently, never exposed in tools or the
+board), have `evidenceRequired: false`, are written directly to the ledger (no
+evidence gate) and are skipped when `maxTasks` is reached; explicit tasks
+remain the audited work items.
 
 ### Team state and durability
 

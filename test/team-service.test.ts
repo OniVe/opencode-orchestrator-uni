@@ -887,7 +887,8 @@ describe("team service: board snapshot", () => {
     const initialOrder = initial.map((member) => member.sessionID)
 
     await service.handleEvent({ type: "session.execution.started", data: { sessionID: "ses_a" } })
-    expect(activityChanges).toEqual(["ses_a"])
+    // The member becomes active, then the auto child task mutation refreshes the root panel.
+    expect(activityChanges).toEqual(["ses_a", "ses_root"])
     expect(await memberOf("ses_a")).toMatchObject({ active: true, lastActiveAt: 5_000 })
     expect(await memberOf("ses_root")).toMatchObject({ active: false, lastActiveAt: 0 })
     expect((await members())[0]?.sessionID).toBe("ses_a")
@@ -895,7 +896,7 @@ describe("team service: board snapshot", () => {
     // A repeated step of an already active member is a no-op (no timestamp, no event).
     await service.handleEvent({ type: "session.step.started", data: { sessionID: "ses_a" } })
     await service.handleEvent({ type: "session.step.streamed", data: { sessionID: "ses_a" } })
-    expect(activityChanges).toEqual(["ses_a"])
+    expect(activityChanges).toEqual(["ses_a", "ses_root"])
     expect(await memberOf("ses_a")).toMatchObject({ active: true, lastActiveAt: 5_000 })
 
     // An activity-only event never reads or writes the ledger; the stamp is monotonic.
@@ -906,7 +907,7 @@ describe("team service: board snapshot", () => {
       return await originalGet(key)
     }
     await service.handleEvent({ type: "session.step.streamed", data: { sessionID: "ses_b" } })
-    expect(activityChanges).toEqual(["ses_a", "ses_b"])
+    expect(activityChanges).toEqual(["ses_a", "ses_root", "ses_b"])
     expect(gets).toBe(0)
     h.storageApi.get = originalGet
     expect(await memberOf("ses_b")).toMatchObject({ active: true, lastActiveAt: 5_001 })
@@ -915,24 +916,24 @@ describe("team service: board snapshot", () => {
     // A restart (even with a backwards clock) bumps lastActiveAt and moves the member to the front.
     clock = 4_000
     await service.handleEvent({ type: "session.execution.started", data: { sessionID: "ses_a" } })
-    expect(activityChanges).toEqual(["ses_a", "ses_b", "ses_a"])
+    expect(activityChanges).toEqual(["ses_a", "ses_root", "ses_b", "ses_a"])
     expect(await memberOf("ses_a")).toMatchObject({ active: true, lastActiveAt: 5_002 })
     expect((await members()).map((member) => member.sessionID).slice(0, 2)).toEqual(["ses_a", "ses_b"])
     await service.handleEvent({ type: "session.step.started", data: { sessionID: "ses_a" } })
-    expect(activityChanges).toHaveLength(3)
+    expect(activityChanges).toHaveLength(4)
     expect(await memberOf("ses_a")).toMatchObject({ active: true, lastActiveAt: 5_002 })
 
     // Terminal events clear active once and keep lastActiveAt for queue ordering.
     await service.handleEvent({ type: "session.execution.succeeded", data: { sessionID: "ses_a" } })
-    expect(activityChanges).toEqual(["ses_a", "ses_b", "ses_a", "ses_a"])
+    expect(activityChanges).toEqual(["ses_a", "ses_root", "ses_b", "ses_a", "ses_a", "ses_root"])
     expect(await memberOf("ses_a")).toMatchObject({ active: false, lastActiveAt: 5_002 })
     await service.handleEvent({ type: "session.execution.succeeded", data: { sessionID: "ses_a" } })
-    expect(activityChanges).toHaveLength(4)
+    expect(activityChanges).toHaveLength(6)
 
     await service.handleEvent({ type: "session.idle", data: { sessionID: "ses_b" } })
     expect(await memberOf("ses_b")).toMatchObject({ active: false, lastActiveAt: 5_001 })
     await service.handleEvent({ type: "session.idle", data: { sessionID: "ses_b" } })
-    expect(activityChanges).toEqual(["ses_a", "ses_b", "ses_a", "ses_a", "ses_b"])
+    expect(activityChanges).toEqual(["ses_a", "ses_root", "ses_b", "ses_a", "ses_a", "ses_root", "ses_b"])
 
     await service.handleEvent({ type: "session.step.started", data: { sessionID: "ses_c" } })
     expect(await memberOf("ses_c")).toMatchObject({ active: true, lastActiveAt: 5_003 })
@@ -1000,5 +1001,414 @@ describe("team service: board snapshot", () => {
     await expect(buildTeamBoard(h.service, "ses_root")).rejects.toThrow(
       "team service is unavailable: plugin storage is missing",
     )
+  })
+})
+
+describe("team service: auto tasks from session events", () => {
+  test("root execution.started creates one main task; repeat is a no-op; disabled root gets none; internals stay hidden", async () => {
+    const h = await host({
+      sessions: TREE,
+      index: INDEX,
+      config: { defaultEnabled: true, leaseMs: 1_000 },
+      now: () => 5_000,
+    })
+    const { service, storage } = h
+    await service.handleEvent({ type: "session.execution.started", data: { sessionID: "ses_root" } })
+    const listed = await service.listTasks("ses_root", {})
+    expect(listed.total).toBe(1)
+    expect(listed.tasks[0]).toMatchObject({
+      id: "task-1",
+      revision: 1,
+      subject: "Root goal",
+      description: "Auto-created main task for the root session (team mode).",
+      status: "in_progress",
+      owner: "lead",
+      ownerId: "ses_root",
+      ownerName: "lead",
+      evidenceRequired: false,
+      evidence: [],
+      blockedBy: [],
+      writeScopes: [],
+      leaseUntil: 6_000,
+      generation: 1,
+      createdAt: 5_000,
+      updatedAt: 5_000,
+    })
+    for (const view of listed.tasks) {
+      expect(Object.hasOwn(view, "origin")).toBe(false)
+      expect(Object.hasOwn(view, "sessionID")).toBe(false)
+    }
+    const board = await service.boardSnapshot("ses_root", 100)
+    expect(board.total).toBe(1)
+    expect(board.tasks[0]?.subject).toBe("Root goal")
+    expect(Object.hasOwn(board.tasks[0] ?? {}, "origin")).toBe(false)
+    expect(Object.hasOwn(board.tasks[0] ?? {}, "sessionID")).toBe(false)
+    const raw = (await service.ledger!.read("ses_root")).tasks[0]
+    expect(raw?.origin).toBe("main")
+    expect(raw?.sessionID).toBeUndefined()
+
+    const seqBefore = (storage.get(`${TEAM_LEDGER_KEY_PREFIX}ses_root`) as { seq: number }).seq
+    await service.handleEvent({ type: "session.execution.started", data: { sessionID: "ses_root" } })
+    expect((await service.listTasks("ses_root", {})).total).toBe(1)
+    expect((storage.get(`${TEAM_LEDGER_KEY_PREFIX}ses_root`) as { seq: number }).seq).toBe(seqBefore)
+
+    // A root without a title falls back to "Main task".
+    const untitled = await host({ sessions: TREE, index: INDEX, config: { defaultEnabled: true } })
+    await untitled.service.handleEvent({ type: "session.execution.started", data: { sessionID: "ses_other" } })
+    expect((await untitled.service.listTasks("ses_other", {})).tasks[0]?.subject).toBe("Main task")
+
+    // Team disabled for the root: no auto task is created.
+    const disabled = await host({ sessions: TREE, index: INDEX, config: { defaultEnabled: true } })
+    await disabled.service.mode("ses_root", { enabled: false })
+    await disabled.service.handleEvent({ type: "session.execution.started", data: { sessionID: "ses_root" } })
+    expect((await disabled.service.ledger!.read("ses_root")).tasks).toEqual([])
+  })
+
+  test("child auto task lifecycle: create, lease renew without revision bump, complete, resume; works with requireEvidence", async () => {
+    let clock = 5_000
+    const h = await host({
+      sessions: TREE,
+      index: INDEX,
+      config: { defaultEnabled: true, requireEvidence: true, leaseMs: 1_000 },
+      now: () => clock,
+    })
+    const { service } = h
+    const taskOf = async (status?: string) =>
+      (await service.listTasks("ses_root", status === undefined ? {} : { status })).tasks
+
+    await service.handleEvent({ type: "session.execution.started", data: { sessionID: "ses_a" } })
+    let tasks = await taskOf()
+    expect(tasks).toHaveLength(1)
+    expect(tasks[0]).toMatchObject({
+      id: "task-1",
+      subject: "Fix parser",
+      description: "Auto task for delegated session ses_a (agent empiric).",
+      status: "in_progress",
+      owner: "empiric-es_a",
+      ownerId: "ses_a",
+      ownerName: "empiric-es_a",
+      evidenceRequired: false,
+      evidence: [],
+      revision: 1,
+      generation: 1,
+      leaseUntil: 6_000,
+      createdAt: 5_000,
+      updatedAt: 5_000,
+    })
+    const raw = (await service.ledger!.read("ses_root")).tasks[0]
+    expect(raw?.origin).toBe("session")
+    expect(raw?.sessionID).toBe("ses_a")
+
+    // Repeat started: same task, lease extended, revision unchanged.
+    clock = 5_500
+    await service.handleEvent({ type: "session.execution.started", data: { sessionID: "ses_a" } })
+    tasks = await taskOf()
+    expect(tasks).toHaveLength(1)
+    expect(tasks[0]).toMatchObject({ id: "task-1", revision: 1, generation: 1, leaseUntil: 6_500 })
+
+    // Idle completes without evidence even though requireEvidence is on.
+    clock = 5_700
+    await service.handleEvent({ type: "session.idle", data: { sessionID: "ses_a" } })
+    tasks = await taskOf()
+    expect(tasks).toHaveLength(1)
+    expect(tasks[0]).toMatchObject({ status: "completed", revision: 2, evidence: [] })
+    expect(tasks[0]?.leaseUntil).toBeUndefined()
+
+    // A second execution resumes the completed task with revision and generation bumps.
+    clock = 6_000
+    await service.handleEvent({ type: "session.execution.started", data: { sessionID: "ses_a" } })
+    tasks = await taskOf()
+    expect(tasks[0]).toMatchObject({
+      status: "in_progress",
+      revision: 3,
+      generation: 2,
+      ownerId: "ses_a",
+      leaseUntil: 7_000,
+    })
+
+    // execution.succeeded completes it too.
+    clock = 6_100
+    await service.handleEvent({ type: "session.execution.succeeded", data: { sessionID: "ses_a" } })
+    tasks = await taskOf()
+    expect(tasks[0]).toMatchObject({ status: "completed", revision: 4 })
+
+    // A failed session releases the auto task to pending (terminal cleanup), and
+    // the next start resumes it from pending with the child as owner again.
+    h.sessions.set("ses_a", { ...TREE.ses_a, outcome: "failed" })
+    clock = 6_200
+    await service.handleEvent({ type: "session.execution.started", data: { sessionID: "ses_a" } })
+    tasks = await taskOf()
+    expect(tasks[0]).toMatchObject({ status: "in_progress", revision: 5, generation: 3 })
+    clock = 6_300
+    await service.handleEvent({ type: "session.execution.failed", data: { sessionID: "ses_a" } })
+    tasks = await taskOf()
+    expect(tasks[0]).toMatchObject({ status: "pending", revision: 6, generation: 3 })
+    expect(tasks[0]?.owner).toBeUndefined()
+    expect(tasks[0]?.leaseUntil).toBeUndefined()
+    clock = 6_400
+    await service.handleEvent({ type: "session.execution.started", data: { sessionID: "ses_b" } })
+    expect((await taskOf()).map((task) => task.id).sort()).toEqual(["task-1", "task-2"])
+    clock = 6_500
+    await service.handleEvent({ type: "session.execution.started", data: { sessionID: "ses_a" } })
+    const resumed = (await taskOf()).find((task) => task.ownerId === "ses_a")
+    expect(resumed).toMatchObject({
+      id: "task-1",
+      status: "in_progress",
+      owner: "empiric-es_a",
+      revision: 7,
+      generation: 4,
+      leaseUntil: 7_500,
+    })
+  })
+
+  test("session.renamed updates the child auto task subject and session.deleted tombstones it", async () => {
+    let clock = 1_000
+    const h = await host({
+      sessions: TREE,
+      index: INDEX,
+      config: { defaultEnabled: true, leaseMs: 5_000 },
+      now: () => clock,
+    })
+    const { service, storage } = h
+    await service.handleEvent({ type: "session.execution.started", data: { sessionID: "ses_a" } })
+    clock = 1_100
+    await service.handleEvent({ type: "session.renamed", data: { sessionID: "ses_a", title: "  Renamed work  " } })
+    const tasks = (await service.listTasks("ses_root", {})).tasks
+    expect(tasks[0]).toMatchObject({ subject: "Renamed work", revision: 2, updatedAt: 1_100 })
+
+    // Blank and identical titles do not write.
+    const seqBefore = (storage.get(`${TEAM_LEDGER_KEY_PREFIX}ses_root`) as { seq: number }).seq
+    clock = 1_200
+    await service.handleEvent({ type: "session.renamed", data: { sessionID: "ses_a", title: "   " } })
+    await service.handleEvent({ type: "session.renamed", data: { sessionID: "ses_a", title: "Renamed work" } })
+    expect((storage.get(`${TEAM_LEDGER_KEY_PREFIX}ses_root`) as { seq: number }).seq).toBe(seqBefore)
+    expect((await service.listTasks("ses_root", {})).tasks[0]).toMatchObject({ revision: 2, subject: "Renamed work" })
+
+    // Very long titles are clamped to 200 characters.
+    await service.handleEvent({ type: "session.renamed", data: { sessionID: "ses_a", title: "x".repeat(250) } })
+    expect((await service.listTasks("ses_root", {})).tasks[0]?.subject).toBe("x".repeat(200))
+
+    // session.deleted tombstones the auto task after terminal handling (not pending).
+    clock = 1_300
+    await service.handleEvent({ type: "session.deleted", data: { sessionID: "ses_a" } })
+    const raw = (await service.ledger!.read("ses_root")).tasks[0]
+    expect(raw).toMatchObject({ status: "deleted", origin: "session", sessionID: "ses_a" })
+    expect(raw?.ownerId).toBeUndefined()
+    expect(raw?.ownerName).toBeUndefined()
+    expect(raw?.leaseUntil).toBeUndefined()
+    expect((await service.listTasks("ses_root", {})).total).toBe(0)
+    const deleted = await service.listTasks("ses_root", { status: "deleted" })
+    expect(deleted.tasks).toHaveLength(1)
+    expect(deleted.tasks[0]).toMatchObject({ id: "task-1", status: "deleted", revision: 5 })
+    expect(Object.hasOwn(deleted.tasks[0] ?? {}, "origin")).toBe(false)
+    expect(Object.hasOwn(deleted.tasks[0] ?? {}, "sessionID")).toBe(false)
+
+    // A started event for a tombstoned auto task does not recreate or revive it.
+    clock = 1_400
+    await service.handleEvent({ type: "session.execution.started", data: { sessionID: "ses_a" } })
+    const state = await service.ledger!.read("ses_root")
+    expect(state.tasks).toHaveLength(1)
+    expect(state.tasks[0]?.status).toBe("deleted")
+  })
+
+  test("nested child session auto task belongs to the root ledger", async () => {
+    const h = await host({
+      sessions: TREE,
+      index: INDEX,
+      config: { defaultEnabled: true },
+      now: () => 2_000,
+    })
+    await h.service.handleEvent({ type: "session.execution.started", data: { sessionID: "ses_c" } })
+    const raw = await h.service.ledger!.read("ses_root")
+    expect(raw.tasks).toHaveLength(1)
+    expect(raw.tasks[0]).toMatchObject({
+      subject: "empiric",
+      description: "Auto task for delegated session ses_c (agent empiric).",
+      status: "in_progress",
+      ownerId: "ses_c",
+      ownerName: "empiric-es_c",
+      origin: "session",
+      sessionID: "ses_c",
+      generation: 1,
+      revision: 1,
+    })
+    const keys = [...h.storage.keys()].filter((key) => key.startsWith(TEAM_LEDGER_KEY_PREFIX))
+    expect(keys).toEqual([`${TEAM_LEDGER_KEY_PREFIX}ses_root`])
+    // ses_x is absent from the index; session.get resolves its parent to ses_root.
+    await h.service.handleEvent({ type: "session.execution.started", data: { sessionID: "ses_x" } })
+    const board = await h.service.boardSnapshot("ses_root", 100)
+    expect(board.tasks.map((task) => task.id).sort()).toEqual(["task-1", "task-2"])
+    expect(board.tasks.find((task) => task.ownerId === "ses_x")).toMatchObject({
+      subject: "build",
+      owner: "build-es_x",
+      status: "in_progress",
+    })
+  })
+
+  test("goal events mirror objective and status into the main task", async () => {
+    let clock = 1_000
+    const h = await host({
+      sessions: TREE,
+      index: INDEX,
+      config: { defaultEnabled: true, leaseMs: 1_000 },
+      now: () => clock,
+    })
+    const { service } = h
+    const go = async (goal: unknown, sessionID = "ses_root") =>
+      await service.handleEvent({ type: "rpc.opencode.goal.changed", data: { sessionID, goal } })
+    const mainTask = async () => (await service.ledger!.read("ses_root")).tasks.find((task) => task.origin === "main")
+
+    await go({ id: "g1", objective: "Ship X", status: "active" })
+    let task = await mainTask()
+    expect(task).toMatchObject({
+      id: "task-1",
+      subject: "Ship X",
+      description: "Goal: Ship X",
+      status: "in_progress",
+      ownerId: "ses_root",
+      ownerName: "lead",
+      evidenceRequired: false,
+      revision: 1,
+      generation: 1,
+      leaseUntil: 2_000,
+      origin: "main",
+    })
+
+    // Repeated identical goal (live lease) does not write or bump revision.
+    const seq = (h.storage.get(`${TEAM_LEDGER_KEY_PREFIX}ses_root`) as { seq: number }).seq
+    clock = 1_100
+    await go({ id: "g1", objective: "Ship X", status: "active" })
+    expect((h.storage.get(`${TEAM_LEDGER_KEY_PREFIX}ses_root`) as { seq: number }).seq).toBe(seq)
+    expect(await mainTask()).toMatchObject({ revision: 1 })
+    expect((await service.ledger!.read("ses_root")).tasks).toHaveLength(1)
+
+    // Clearing the goal and invalid/missing payloads are ignored (task stays).
+    await go(null)
+    await go({ id: "g1", objective: "  ", status: "active" })
+    await go({ id: "g1", objective: "Ship X", status: "unknown" })
+    await go({ id: "g1", status: "active" })
+    expect((await service.ledger!.read("ses_root")).tasks).toHaveLength(1)
+    expect((h.storage.get(`${TEAM_LEDGER_KEY_PREFIX}ses_root`) as { seq: number }).seq).toBe(seq)
+
+    // Objective edit updates subject and description.
+    clock = 1_200
+    await go({ id: "g1", objective: "Ship Y", status: "active" })
+    expect(await mainTask()).toMatchObject({
+      subject: "Ship Y",
+      description: "Goal: Ship Y",
+      status: "in_progress",
+      revision: 2,
+    })
+
+    // complete → completed, lease cleared; repeated complete is a no-op.
+    clock = 1_300
+    await go({ id: "g1", objective: "Ship Y", status: "complete" })
+    task = await mainTask()
+    expect(task).toMatchObject({ status: "completed", revision: 3 })
+    expect(task?.leaseUntil).toBeUndefined()
+    const seqComplete = (h.storage.get(`${TEAM_LEDGER_KEY_PREFIX}ses_root`) as { seq: number }).seq
+    await go({ id: "g1", objective: "Ship Y", status: "complete" })
+    expect((h.storage.get(`${TEAM_LEDGER_KEY_PREFIX}ses_root`) as { seq: number }).seq).toBe(seqComplete)
+
+    // active reopens the completed task with a fresh lease.
+    clock = 1_500
+    await go({ id: "g1", objective: "Ship Y", status: "active" })
+    expect(await mainTask()).toMatchObject({
+      status: "in_progress",
+      ownerName: "lead",
+      leaseUntil: 2_500,
+      revision: 4,
+    })
+
+    // paused leaves status/lease as-is but still applies an objective edit.
+    clock = 1_600
+    await go({ id: "g1", objective: "Ship Z", status: "paused" })
+    expect(await mainTask()).toMatchObject({
+      subject: "Ship Z",
+      description: "Goal: Ship Z",
+      status: "in_progress",
+      leaseUntil: 2_500,
+      revision: 5,
+    })
+    const seqPaused = (h.storage.get(`${TEAM_LEDGER_KEY_PREFIX}ses_root`) as { seq: number }).seq
+    await go({ id: "g1", objective: "Ship Z", status: "paused" })
+    expect((h.storage.get(`${TEAM_LEDGER_KEY_PREFIX}ses_root`) as { seq: number }).seq).toBe(seqPaused)
+
+    // Long objectives are clamped: subject to 200 chars, description to 16384.
+    await go({ id: "g2", objective: "y".repeat(20_000), status: "active" })
+    task = await mainTask()
+    expect(task?.subject).toBe("y".repeat(200))
+    expect(task?.description.length).toBe(16_384)
+    expect(task?.description.startsWith("Goal: ")).toBe(true)
+
+    // A main task created earlier from session.execution.started is patched, not duplicated.
+    const fromStarted = await host({
+      sessions: TREE,
+      index: INDEX,
+      config: { defaultEnabled: true, leaseMs: 1_000 },
+      now: () => 4_000,
+    })
+    await fromStarted.service.handleEvent({ type: "session.execution.started", data: { sessionID: "ses_root" } })
+    expect((await fromStarted.service.ledger!.read("ses_root")).tasks[0]).toMatchObject({
+      id: "task-1",
+      subject: "Root goal",
+      origin: "main",
+    })
+    await fromStarted.service.handleEvent({
+      type: "rpc.opencode.goal.changed",
+      data: { sessionID: "ses_root", goal: { id: "g1", objective: "Ship W", status: "active" } },
+    })
+    const patched = await fromStarted.service.ledger!.read("ses_root")
+    expect(patched.tasks).toHaveLength(1)
+    expect(patched.tasks[0]).toMatchObject({
+      id: "task-1",
+      subject: "Ship W",
+      description: "Goal: Ship W",
+      status: "in_progress",
+      revision: 2,
+    })
+
+    // Disabled root: goal events are ignored.
+    const disabled = await host({ sessions: TREE, index: INDEX, config: { defaultEnabled: true } })
+    await disabled.service.mode("ses_root", { enabled: false })
+    await disabled.service.handleEvent({
+      type: "rpc.opencode.goal.changed",
+      data: { sessionID: "ses_root", goal: { id: "g1", objective: "Ship X", status: "active" } },
+    })
+    expect((await disabled.service.ledger!.read("ses_root")).tasks).toEqual([])
+  })
+
+  test("auto mutations notify onActivityChange with the root and stay silent on no-ops", async () => {
+    const h = await host({
+      sessions: TREE,
+      index: INDEX,
+      config: { defaultEnabled: true, leaseMs: 1_000 },
+      now: () => 5_000,
+    })
+    const { service, activityChanges } = h
+    await service.handleEvent({ type: "session.execution.started", data: { sessionID: "ses_a" } })
+    expect(activityChanges).toEqual(["ses_a", "ses_root"])
+    await service.handleEvent({ type: "session.idle", data: { sessionID: "ses_a" } })
+    expect(activityChanges).toEqual(["ses_a", "ses_root", "ses_a", "ses_root"])
+    await service.handleEvent({ type: "session.renamed", data: { sessionID: "ses_a", title: "Renamed" } })
+    expect(activityChanges).toEqual(["ses_a", "ses_root", "ses_a", "ses_root", "ses_root"])
+    const afterRename = activityChanges.length
+    await service.handleEvent({ type: "session.renamed", data: { sessionID: "ses_a", title: "Renamed" } })
+    expect(activityChanges).toHaveLength(afterRename)
+    await service.handleEvent({
+      type: "rpc.opencode.goal.changed",
+      data: { sessionID: "ses_root", goal: { id: "g1", objective: "Ship X", status: "active" } },
+    })
+    expect(activityChanges.at(-1)).toBe("ses_root")
+    expect(activityChanges).toHaveLength(afterRename + 1)
+    // A repeated unchanged goal is not a mutation: no callback.
+    await service.handleEvent({
+      type: "rpc.opencode.goal.changed",
+      data: { sessionID: "ses_root", goal: { id: "g1", objective: "Ship X", status: "active" } },
+    })
+    expect(activityChanges).toHaveLength(afterRename + 1)
+    await service.handleEvent({ type: "session.deleted", data: { sessionID: "ses_a" } })
+    expect(activityChanges.at(-1)).toBe("ses_root")
+    expect(activityChanges).toHaveLength(afterRename + 2)
   })
 })
