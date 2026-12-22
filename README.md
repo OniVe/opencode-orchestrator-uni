@@ -69,7 +69,7 @@ Requirements:
 
 Every mode registers the same kit agents, the `audit-kit` reference, core read-only tools, commands, session hygiene and model/locale/cost-policy options. `options.mode` is the configured default. An explicit `/uni` or Desktop choice is saved per workspace directory and wins; `/uni reset` removes it. Switching profiles rebuilds the mode layer (Team service, guards, tools) for the next request without restarting the server or reinstalling the plugin; an in-flight turn finishes with the previous layer. Team mode itself is a separate per-root switch (`team_mode`), on by default for new roots in `team`/`full`.
 
-In OpenCode Desktop the same mode also appears in Settings › Plugins as a **Plugin mode** row with a segmented `light | team | full` control, a reset button and the mode source (`options.mode` or explicit `/uni` choice). The composer pill `Uni · <mode>` opens a popover with a full two-line description of each mode, marks the current one and offers reset. Desktop GUI plugins are experimental (OpenCode Desktop 2.6.6); Desktop asks once to enable the plugin and confirm its capability.
+In OpenCode Desktop the same mode also appears in Settings › Plugins as a **Plugin mode** row with a segmented `light | team | full` control, a restore-default button and the mode source (`options.mode` or explicit `/uni` choice). The composer pill `Uni · <mode>` opens a popover with a full two-line description of each mode, marks the current one and offers restoring the default mode. Desktop GUI plugins are experimental (OpenCode Desktop 2.6.6); Desktop asks once to enable the plugin and confirm its capability.
 
 ## What you get
 

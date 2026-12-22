@@ -2101,7 +2101,7 @@ describe("Desktop GUI part", () => {
     const stored = mock.setting?.render(mock.view) as GuiNode
     expect(findNode(stored, "segmented")?.props).toMatchObject({ value: "team" })
     const resetButton = findNode(stored, "button")
-    expect(resetButton?.props).toMatchObject({ text: "Reset" })
+    expect(resetButton?.props).toMatchObject({ text: "Use default" })
     const onReset = resetButton?.props?.onPress
     expect(typeof onReset).toBe("function")
     if (typeof onReset === "function") onReset()
