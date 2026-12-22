@@ -13,7 +13,7 @@ import {
   persistedEqual,
   persistedFromState,
 } from "../lib/session-budget-persist"
-import { emptyMutableUsage, type MutableCounters } from "../lib/session-budget-state"
+import { emptyMutableUsage, isPartialUsage, type MutableCounters, usageView } from "../lib/session-budget-state"
 
 function mutableState(sessionID = "s"): MutableCounters {
   return {
@@ -425,5 +425,139 @@ describe("session-budget-persist", () => {
     expect(merged.usage.messages).toEqual([
       ["m", { costUsd: 2, input: 10, output: 0, reasoning: 0, cacheRead: 2, cacheWrite: 0, cold: true }],
     ])
+  })
+
+  test("a truncated persisted message window falls back cacheHitRateWarm to lifetime after reload", () => {
+    const state = mutableState()
+    const snapshot = (input: number, cacheRead: number) => ({
+      costUsd: 0.001,
+      input,
+      output: 0,
+      reasoning: 0,
+      cacheRead,
+      cacheWrite: 0,
+      cold: false,
+    })
+    let inputSum = 0
+    let cacheReadSum = 0
+    for (let i = 0; i < 200; i += 1) {
+      state.usage.messages.set(`warm_lo_${i}`, snapshot(800, 200))
+      inputSum += 800
+      cacheReadSum += 200
+    }
+    for (let i = 0; i < 100; i += 1) {
+      state.usage.messages.set(`warm_hi_${i}`, snapshot(1, 999))
+      inputSum += 1
+      cacheReadSum += 999
+    }
+    Object.assign(state.usage, {
+      costUsd: 1,
+      input: inputSum,
+      cacheRead: cacheReadSum,
+      hasNumbers: true,
+      hasCost: true,
+      hasTokens: true,
+      source: "steps",
+    })
+    const before = usageView(state.usage)
+    expect(before.cacheHitRate).toBeCloseTo(cacheReadSum / (inputSum + cacheReadSum))
+    expect(before.cacheHitRateWarm).toBeCloseTo(before.cacheHitRate)
+    expect(before.partial).toBe(false)
+
+    // Only the newest 64 snapshots are persisted (all high-warm ones), so the
+    // stored window alone would report ~99.9% instead of the session's 46.6%.
+    const document = persistedFromState(state, "i1")
+    expect(document.usage.messages).toHaveLength(64)
+    expect(document.usage.messagesTruncated).toBe(true)
+    const parsed = parsePersistedState(JSON.parse(JSON.stringify(document)))
+    expect(parsed?.usage.messages).toHaveLength(64)
+    expect(parsed?.usage.messagesTruncated).toBe(true)
+
+    const restored = mutableState()
+    mergePersistedIntoState(restored, parsed!, 512)
+    expect(restored.usage.messages.size).toBe(64)
+    expect(restored.usage.evictedMessages).toBe(0)
+    expect(restored.usage.windowTruncated).toBe(true)
+    const after = usageView(restored.usage)
+    expect(after.cacheHitRate).toBeCloseTo(before.cacheHitRate)
+    expect(after.cacheHitRateWarm).toBeCloseTo(after.cacheHitRate)
+    expect(after.cacheHitRateWarm).not.toBeCloseTo(999 / 1000)
+    expect(after.partial).toBe(true)
+    // Re-persisting keeps the truncation flag.
+    expect(persistedFromState(restored, "i2").usage.messagesTruncated).toBe(true)
+    // Merging documents ORs the flag in either direction.
+    const other = parsePersistedState({ v: 2, outputPersisted: true, usage: { source: "steps", messages: [] } })
+    expect(other?.usage.messagesTruncated).toBe(false)
+    expect(mergePersistedDocuments(parsed!, other!).usage.messagesTruncated).toBe(true)
+    expect(mergePersistedDocuments(other!, parsed!).usage.messagesTruncated).toBe(true)
+  })
+
+  test("an untruncated persisted window keeps exact cacheHitRateWarm; legacy docs default to untruncated", () => {
+    const state = mutableState()
+    state.usage.messages.set("cold", {
+      costUsd: 0.04,
+      input: 200_000,
+      output: 1,
+      reasoning: 0,
+      cacheRead: 0,
+      cacheWrite: 0,
+      cold: true,
+    })
+    state.usage.messages.set("warm", {
+      costUsd: 0.005,
+      input: 500,
+      output: 1,
+      reasoning: 0,
+      cacheRead: 180_000,
+      cacheWrite: 0,
+      cold: false,
+    })
+    Object.assign(state.usage, {
+      costUsd: 0.045,
+      input: 200_500,
+      cacheRead: 180_000,
+      hasNumbers: true,
+      hasCost: true,
+      hasTokens: true,
+      source: "steps",
+    })
+    const document = persistedFromState(state, "i1")
+    expect(document.usage.messagesTruncated).toBe(false)
+    const parsed = parsePersistedState(JSON.parse(JSON.stringify(document)))
+    expect(parsed?.usage.messagesTruncated).toBe(false)
+    const restored = mutableState()
+    mergePersistedIntoState(restored, parsed!, 64)
+    expect(restored.usage.windowTruncated).toBe(false)
+    const view = usageView(restored.usage)
+    expect(view.cacheHitRate).toBeCloseTo(180_000 / 380_500)
+    expect(view.cacheHitRateWarm).toBeCloseTo(180_000 / 180_500)
+
+    // isPartialUsage treats the truncated persisted window as incomplete on its own.
+    const plain = emptyMutableUsage()
+    plain.hasCost = true
+    plain.hasTokens = true
+    expect(isPartialUsage(plain)).toBe(false)
+    plain.windowTruncated = true
+    expect(isPartialUsage(plain)).toBe(true)
+
+    const legacy = parsePersistedState({
+      v: 2,
+      outputPersisted: true,
+      usage: {
+        source: "steps",
+        messages: [["m1", { costUsd: 1, input: 1, cacheWrite: 0, cold: false }]],
+      },
+    })
+    expect(legacy?.usage.messagesTruncated).toBe(false)
+    const legacyOverflow = parsePersistedState({
+      v: 2,
+      outputPersisted: true,
+      usage: {
+        source: "steps",
+        messages: Array.from({ length: 65 }, (_, i) => [`m${i}`, { costUsd: 1, input: 1, cacheWrite: 0, cold: false }]),
+      },
+    })
+    expect(legacyOverflow?.usage.messages).toHaveLength(64)
+    expect(legacyOverflow?.usage.messagesTruncated).toBe(true)
   })
 })

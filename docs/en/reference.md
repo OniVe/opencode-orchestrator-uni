@@ -835,8 +835,11 @@ including cold-miss steps; `cacheHitRateWarm` is the same share over steps that
 are not classified as cold misses (`0` when no warm prompt tokens are observed).
 `cacheHitRateWarm` is computed from per-message step snapshots and falls back to
 the lifetime `cacheHitRate` when that breakdown is unavailable — a cumulative
-`source: "session"` snapshot, an empty message window, or an evicted window —
-because the cold split is unknown.
+`source: "session"` snapshot, an empty message window, an evicted window, or a
+truncated persisted message window (a reload keeps only the newest 64 message
+snapshots and marks the window truncated) — because the cold split is unknown.
+Legacy persisted documents without the truncation flag read as untruncated
+(exact for ≤64 messages; >64 cannot be detected).
 `effectiveUsdPerM` is the cost per 1M total tokens. Rates are always finite or
 `0`; sums saturate at `Number.MAX_SAFE_INTEGER`.
 
@@ -1504,10 +1507,15 @@ mirrors the goal objective and status into the main task only when the event
 comes from the root session (`sessionID === root`; child session goal events
 are ignored): `complete` →
 `completed`, `active` → `in_progress` (reopening a completed task), `paused`
-leaves status and lease unchanged, an objective edit updates subject and
-description, and clearing the goal (`goal: null`) leaves the main task in
-place. Only events are observed, so a goal set before this plugin loaded is not
-read. Auto tasks carry internal `origin` (`"main"` | `"session"`) and
+leaves status and lease unchanged (and does not create a main task when none
+exists), an objective edit updates subject and description, and clearing the
+goal (`goal: null`) leaves the main task in place. Only events are observed, so
+a goal set before this plugin loaded is not read. Root-only decisions (the
+main auto task and `/goal` mirroring) require a positively confirmed root: the
+session must resolve through `session.get` and have no non-empty `parentID`;
+an unresolvable session is ignored fail-open without writing a ledger
+(renewals for an unreachable root are skipped too). Auto tasks carry internal
+`origin` (`"main"` | `"session"`) and
 `sessionID` snapshot fields (decoded leniently, never exposed in tools or the
 board), have `evidenceRequired: false`, are written directly to the ledger (no
 evidence gate) and are skipped when `maxTasks` is reached; explicit tasks

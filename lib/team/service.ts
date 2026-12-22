@@ -476,6 +476,13 @@ export async function createTeamService(ctx: Plugin.Context, options: TeamServic
     return current
   }
 
+  /** Positive root confirmation for root-only decisions: resolves and has no non-empty parent. */
+  const isConfirmedRoot = async (sessionID: string): Promise<boolean> => {
+    const info = await sessionInfo(sessionID)
+    if (info === undefined) return false
+    return !(typeof info.parentID === "string" && info.parentID !== "")
+  }
+
   /** Members of the tree rooted at `rootId`: the lead plus indexed descendants, named stably. */
   const listMembers = async (rootId: string): Promise<TeamMember[]> => {
     const rootInfo = await sessionInfo(rootId)
@@ -1141,6 +1148,7 @@ export async function createTeamService(ctx: Plugin.Context, options: TeamServic
     const state = await ledger.read(rootId)
     if (!isEnabled(state)) return
     if (rootId === sessionID) {
+      if (!(await isConfirmedRoot(sessionID))) return
       const existingMain = state.tasks.find((task) => task.origin === "main" && task.status !== "deleted")
       if (existingMain !== undefined && existingMain.status !== "in_progress") return
       let committed: TeamState | undefined
@@ -1346,8 +1354,9 @@ export async function createTeamService(ctx: Plugin.Context, options: TeamServic
     const status = goal.status
     if (status !== "active" && status !== "paused" && status !== "complete") return
     const rootId = await rootOf(sessionID)
-    // Only the root session's goal mirrors into the main task; child goals are ignored.
-    if (rootId !== sessionID) return
+    // Only a positively confirmed root session's goal mirrors into the main task;
+    // child goals and unresolvable sessions are ignored.
+    if (rootId !== sessionID || !(await isConfirmedRoot(sessionID))) return
     const state = await ledger.read(rootId)
     if (!isEnabled(state)) return
     const subject = clampText(objective, MAX_SUBJECT)
@@ -1359,6 +1368,8 @@ export async function createTeamService(ctx: Plugin.Context, options: TeamServic
       const at = tx.now
       const leaseUntil = at + limits.leaseMs
       if (existing === undefined) {
+        // A paused goal leaves status and lease unchanged and never creates a main task.
+        if (status === "paused") return
         if (activeTaskCount(tx.state) >= limits.maxTasks) return
         const completed = status === "complete"
         const next: TeamTaskSnapshot = {

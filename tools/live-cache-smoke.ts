@@ -15,14 +15,15 @@
  *      `GET /api/session/:id` and report that source in the output.
  *
  * Output: a per-turn table (prompt, fresh, cache read, hit %, cold?, cost), a
- * summary (lifetime hit, warm hit, cold misses, cost) via `lib/cache-metrics`,
- * and raw JSON to `--out <path>` (default: temp project, kept only with
- * `--keep`). Diagnostic output is redacted (server password and Basic auth
- * values never reach stdout/stderr); the session, server process tree and temp
- * project are cleaned up.
+ * summary (lifetime hit, warm hit, steady-state warm hit, cold misses, cost)
+ * via `lib/cache-metrics`, and raw JSON to `--out <path>` (default: temp
+ * project, kept only with `--keep`). Diagnostic output is redacted (server
+ * password and Basic auth values never reach stdout/stderr); the session,
+ * server process tree and temp project are cleaned up.
  *
  * Exit codes: 0 = measurement completed (and `--min-warm-hit`, when passed, was
- * met), 1 = FAIL (request/measurement/cleanup error or warm hit below the
+ * met by the steady-state warm hit of turns 2..N), 1 = FAIL
+ * (request/measurement/cleanup error or steady-state warm hit below the
  * threshold), 2 = SKIP (no `opencode` binary found).
  *
  * Usage:
@@ -45,6 +46,7 @@ import {
   type CacheSummary,
   stepCacheMetrics,
   summarizeCacheSteps,
+  summarizeSteadyTurns,
 } from "../lib/cache-metrics"
 import { resolveOpencodeBin } from "./opencode-bin"
 
@@ -74,7 +76,7 @@ function usage(): void {
       "bun tools/live-cache-smoke.ts [options]",
       "  --model <provider/model>  модель для замера (по умолчанию OPENCODE_SMOKE_MODEL или deepseek/deepseek-flash)",
       "  --out <path>              записать сырой JSON результата в файл",
-      "  --min-warm-hit <pct>      завершиться с кодом 1, если warm hit ниже порога (0..100)",
+      "  --min-warm-hit <pct>      завершиться с кодом 1, если steady-state warm hit (ходы 2..N, без первого/seed) ниже порога (0..100); при <2 ходах steady = 0",
       "  --keep                    оставить временный проект (и сырой JSON по умолчанию)",
       "  --help                    показать эту справку",
       "",
@@ -798,8 +800,13 @@ interface RawResult {
       readonly cold: boolean
     }[]
   }[]
-  readonly summary: CacheSummary
+  readonly summary: CacheSummary & {
+    readonly steadyWarmHitRate: number
+    readonly steadyWarmPercent: number
+  }
   readonly warmHitPercent: number
+  readonly steadyWarmHitRate: number
+  readonly steadyWarmPercent: number
 }
 
 async function main(): Promise<number> {
@@ -839,12 +846,16 @@ async function main(): Promise<number> {
     handle = await startServer(bin, project, 0, cleanup)
     const result = await run(handle, project, cleanup)
     printTable(result.turns)
+    const steadySummary = summarizeSteadyTurns(result.turns.map((turn) => turn.steps.map((step) => step.usage)))
     const warmPercent = result.summary.warmHitRate * 100
+    const steadyWarmPercent = steadySummary.warmHitRate * 100
     console.log(
       `live-cache-smoke: summary source=${result.usageSource} steps=${result.summary.steps} ` +
         `prompt=${result.summary.promptTokens} fresh=${result.summary.freshInput} ` +
         `cacheRead=${result.summary.cacheRead} hit=${formatPercent(result.summary.hitRate)} ` +
-        `warmHit=${formatPercent(result.summary.warmHitRate)} coldMisses=${result.summary.coldMisses} ` +
+        `warmHit=${formatPercent(result.summary.warmHitRate)} ` +
+        `steadyWarmHit=${formatPercent(steadySummary.warmHitRate)} steadySteps=${steadySummary.steps} ` +
+        `coldMisses=${result.summary.coldMisses} ` +
         `costUSD=${formatUsd(result.summary.costUsd)}`,
     )
 
@@ -873,8 +884,14 @@ async function main(): Promise<number> {
           cold: step.metrics.cold,
         })),
       })),
-      summary: result.summary,
+      summary: {
+        ...result.summary,
+        steadyWarmHitRate: steadySummary.warmHitRate,
+        steadyWarmPercent,
+      },
       warmHitPercent: warmPercent,
+      steadyWarmHitRate: steadySummary.warmHitRate,
+      steadyWarmPercent,
     }
     const rawPath = options.out === undefined ? path.join(project, "result.json") : path.resolve(options.out)
     await mkdir(path.dirname(rawPath), { recursive: true })
@@ -885,9 +902,10 @@ async function main(): Promise<number> {
       console.log(`live-cache-smoke: raw ${rawPath}`)
     }
 
-    if (options.minWarmHit !== undefined && warmPercent < options.minWarmHit) {
+    if (options.minWarmHit !== undefined && steadyWarmPercent < options.minWarmHit) {
       console.error(
-        `live-cache-smoke: FAIL warm hit ${warmPercent.toFixed(2)}% is below --min-warm-hit ${options.minWarmHit}%`,
+        `live-cache-smoke: FAIL steady-state warm hit ${steadyWarmPercent.toFixed(2)}% (turns 2..N) is below ` +
+          `--min-warm-hit ${options.minWarmHit}% (summary warm incl. seed: ${warmPercent.toFixed(2)}%)`,
       )
       code = 1
     } else {

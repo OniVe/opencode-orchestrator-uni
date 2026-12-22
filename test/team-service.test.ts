@@ -1652,4 +1652,75 @@ describe("team service: auto tasks from session events", () => {
     })
     expect(freeDone.status).toBe("completed")
   })
+
+  test("a paused goal as the first event does not create a main task; active and complete still do", async () => {
+    const h = await host({
+      sessions: TREE,
+      index: INDEX,
+      config: { defaultEnabled: true, leaseMs: 1_000 },
+      now: () => 5_000,
+    })
+    await h.service.handleEvent({
+      type: "rpc.opencode.goal.changed",
+      data: { sessionID: "ses_root", goal: { id: "g1", objective: "Paused first", status: "paused" } },
+    })
+    expect((await h.service.ledger!.read("ses_root")).tasks).toEqual([])
+    expect([...h.storage.keys()].filter((key) => key.startsWith(TEAM_LEDGER_KEY_PREFIX))).toEqual([])
+
+    await h.service.handleEvent({
+      type: "rpc.opencode.goal.changed",
+      data: { sessionID: "ses_root", goal: { id: "g1", objective: "Paused first", status: "active" } },
+    })
+    expect((await h.service.ledger!.read("ses_root")).tasks[0]).toMatchObject({
+      id: "task-1",
+      subject: "Paused first",
+      status: "in_progress",
+      origin: "main",
+    })
+
+    const fresh = await host({
+      sessions: TREE,
+      index: INDEX,
+      config: { defaultEnabled: true, leaseMs: 1_000 },
+      now: () => 5_000,
+    })
+    await fresh.service.handleEvent({
+      type: "rpc.opencode.goal.changed",
+      data: { sessionID: "ses_root", goal: { id: "g2", objective: "Done first", status: "complete" } },
+    })
+    expect((await fresh.service.ledger!.read("ses_root")).tasks[0]).toMatchObject({
+      subject: "Done first",
+      status: "completed",
+      origin: "main",
+    })
+  })
+
+  test("unresolvable sessions are ignored for root-only goal and auto-task decisions", async () => {
+    const h = await host({
+      sessions: TREE,
+      index: INDEX,
+      config: { defaultEnabled: true, leaseMs: 1_000 },
+      now: () => 5_000,
+    })
+    // Neither id is indexed; session.get throws because both are absent from TREE.
+    await h.service.handleEvent({
+      type: "rpc.opencode.goal.changed",
+      data: { sessionID: "ghost", goal: { id: "g1", objective: "Ghost goal", status: "active" } },
+    })
+    await h.service.handleEvent({ type: "session.execution.started", data: { sessionID: "child_lost" } })
+    expect([...h.storage.keys()].filter((key) => key.startsWith(TEAM_LEDGER_KEY_PREFIX))).toEqual([])
+    expect((await h.service.ledger!.read("ghost")).tasks).toEqual([])
+    expect((await h.service.ledger!.read("child_lost")).tasks).toEqual([])
+
+    // A resolvable root without a title keeps the fallback subject.
+    await h.service.handleEvent({ type: "session.execution.started", data: { sessionID: "ses_other" } })
+    const other = await h.service.ledger!.read("ses_other")
+    expect(other.tasks).toHaveLength(1)
+    expect(other.tasks[0]).toMatchObject({ subject: "Main task", status: "in_progress", origin: "main" })
+    // The child branch still writes to the root ledger.
+    await h.service.handleEvent({ type: "session.execution.started", data: { sessionID: "ses_a" } })
+    const rootState = await h.service.ledger!.read("ses_root")
+    expect(rootState.tasks).toHaveLength(1)
+    expect(rootState.tasks[0]).toMatchObject({ origin: "session", ownerId: "ses_a" })
+  })
 })

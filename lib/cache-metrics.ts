@@ -138,3 +138,18 @@ export function summarizeCacheSteps(
     coldMissInputTokens,
   }
 }
+
+/**
+ * Steady-state summary over turns after the first (seed) turn: turn 1 is
+ * excluded so a one-time seed/cold start does not dilute the warm share.
+ * Fewer than two turns produce the empty summary (all rates 0).
+ */
+export function summarizeSteadyTurns(
+  turns: ReadonlyArray<ReadonlyArray<CacheStepUsage>>,
+  thresholds: CacheColdMissThresholds = CACHE_COLD_MISS_DEFAULTS,
+): CacheSummary {
+  return summarizeCacheSteps(
+    turns.slice(1).flatMap((steps) => steps),
+    thresholds,
+  )
+}

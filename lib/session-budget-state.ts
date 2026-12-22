@@ -211,6 +211,8 @@ export interface MutableUsage {
   retiredMessages: Set<string>
   /** Number of message snapshots dropped by the bound. */
   evictedMessages: number
+  /** The persisted message window was truncated or evicted on reload: the warm split is incomplete. */
+  windowTruncated: boolean
 }
 
 /** One handoff checkpoint carried into a compaction; `path` is relative to the session directory. */
@@ -448,22 +450,26 @@ export function emptyMutableUsage(): MutableUsage {
     messages: new Map<string, MutableMessageUsage>(),
     retiredMessages: new Set<string>(),
     evictedMessages: 0,
+    windowTruncated: false,
   }
 }
 
 /** The aggregate may still lack cost or token totals. */
 export function isPartialUsage(usage: MutableUsage): boolean {
-  return usage.sawIncomplete || !usage.hasCost || !usage.hasTokens || usage.evictedMessages > 0
+  return usage.sawIncomplete || !usage.hasCost || !usage.hasTokens || usage.evictedMessages > 0 || usage.windowTruncated
 }
 
 /**
  * Warm cache hit rate from the per-message window, excluding cold-miss steps.
- * A session-level snapshot, an empty message window or an evicted window has
- * no reliable cold split: fall back to the lifetime rate instead of reporting a
- * partial-window ratio as if it were the whole session.
+ * A session-level snapshot, an empty message window, an evicted window or a
+ * truncated persisted window has no reliable cold split: fall back to the
+ * lifetime rate instead of reporting a partial-window ratio as if it were the
+ * whole session.
  */
 function warmCacheHitRate(usage: MutableUsage, lifetimeHitRate: number): number {
-  if (usage.source !== "steps" || usage.messages.size === 0 || usage.evictedMessages > 0) return lifetimeHitRate
+  if (usage.source !== "steps" || usage.messages.size === 0 || usage.evictedMessages > 0 || usage.windowTruncated) {
+    return lifetimeHitRate
+  }
   let warmFresh = 0
   let warmCacheRead = 0
   for (const message of usage.messages.values()) {

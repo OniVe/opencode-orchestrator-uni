@@ -30,7 +30,12 @@ import {
 import { tmpdir } from "node:os"
 import path from "node:path"
 import type { Plugin } from "@opencode/plugin"
-import { CACHE_COLD_MISS_DEFAULTS, stepCacheMetrics, summarizeCacheSteps } from "../lib/cache-metrics"
+import {
+  CACHE_COLD_MISS_DEFAULTS,
+  stepCacheMetrics,
+  summarizeCacheSteps,
+  summarizeSteadyTurns,
+} from "../lib/cache-metrics"
 import { appendContextNotes } from "../lib/context-notes"
 import { EventJournal } from "../lib/event-journal"
 import {
@@ -943,6 +948,31 @@ describe("cost telemetry", () => {
     expect(onlyCold.warmHitRate).toBe(0)
     expect(onlyCold.coldMisses).toBe(1)
     expect(onlyCold.coldMissInputTokens).toBe(200_000)
+  })
+
+  test("cache metrics: steady-state warm hit excludes the first (seed) turn", () => {
+    // Baseline-like turns: seed + 4 short turns with cache read.
+    const turns = [
+      [{ input: 20_976, cacheRead: 2_304 }],
+      [{ input: 224, cacheRead: 23_168 }],
+      [{ input: 253, cacheRead: 23_168 }],
+      [{ input: 154, cacheRead: 23_296 }],
+      [{ input: 183, cacheRead: 23_296 }],
+    ]
+    const summary = summarizeCacheSteps(turns.flat())
+    expect(summary.hitRate).toBeCloseTo(95_232 / 117_022)
+    expect(summary.warmHitRate).toBeCloseTo(95_232 / 117_022)
+    const steady = summarizeSteadyTurns(turns)
+    expect(steady.steps).toBe(4)
+    expect(steady.freshInput).toBe(814)
+    expect(steady.cacheRead).toBe(92_928)
+    expect(steady.hitRate).toBeCloseTo(92_928 / 93_742)
+    expect(steady.warmHitRate).toBeCloseTo(92_928 / 93_742)
+    // Fewer than two turns has no steady-state window: consistent empty summary (rates 0).
+    expect(summarizeSteadyTurns([])).toEqual(summarizeCacheSteps([]))
+    const single = summarizeSteadyTurns([[{ input: 100, cacheRead: 900 }]])
+    expect(single).toEqual(summarizeCacheSteps([]))
+    expect(single.warmHitRate).toBe(0)
   })
 
   test("cacheHitRateWarm excludes cold misses while lifetime cacheHitRate includes them", async () => {
