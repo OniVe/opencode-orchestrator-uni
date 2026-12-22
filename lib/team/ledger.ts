@@ -190,6 +190,44 @@ export class TeamLedger {
           { rootId, appended: appended.length },
         )
       }
+      // Best-effort post-write verification: the storage API has no compare-and-swap,
+      // so another OS process may overwrite the document between our read and write.
+      // Re-read once (bounded); if the stored document is not ours, answer TEAM_FENCED
+      // instead of a silent success. A failed verification read is ignored: the write
+      // itself was confirmed by storage.set.
+      try {
+        const raw = await boundedWait(
+          Promise.resolve(this.storage.get(key)),
+          this.timeoutMs,
+          "team ledger verification read",
+        )
+        if (raw !== undefined && raw !== null) {
+          const verified = decodeLogDocument(raw, rootId)
+          const mismatch =
+            verified === undefined ||
+            verified.writerId !== this.writerId ||
+            verified.epoch !== epoch ||
+            verified.seq !== seq
+          if (mismatch) {
+            throw new TeamError(
+              "TEAM_FENCED",
+              `team ledger write was overwritten by another writer before verification for root "${rootId}"; re-read the board and retry`,
+              {
+                rootId,
+                expectedSeq: seq,
+                actualSeq: verified?.seq,
+                expectedWriterId: this.writerId,
+                actualWriterId: verified?.writerId,
+                expectedEpoch: epoch,
+                actualEpoch: verified?.epoch,
+              },
+            )
+          }
+        }
+      } catch (error) {
+        if (error instanceof TeamError) throw error
+        // Verification read failed or timed out: best-effort, keep the confirmed write.
+      }
       return result
     })
   }

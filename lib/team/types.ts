@@ -122,6 +122,8 @@ export interface TeamTaskSnapshot {
   readonly origin?: TeamTaskOrigin
   /** Internal child session id for `origin: "session"` tasks. */
   readonly sessionID?: string
+  /** Internal marker: the main task mirrors a `/goal` and keeps its objective over renames. */
+  readonly goalLinked?: boolean
 }
 
 /** Task view returned to tools: snapshot fields plus derived readiness/warnings. */

@@ -853,6 +853,7 @@ function decodeTask(value: unknown): TeamTaskSnapshot | undefined {
   const origin =
     record.origin === "main" || record.origin === "session" ? (record.origin as "main" | "session") : undefined
   const sessionID = typeof record.sessionID === "string" && record.sessionID !== "" ? record.sessionID : undefined
+  const goalLinked = record.goalLinked === true ? true : undefined
   return {
     id: record.id,
     revision: record.revision,
@@ -871,6 +872,7 @@ function decodeTask(value: unknown): TeamTaskSnapshot | undefined {
     updatedAt: record.updatedAt,
     ...(origin === undefined ? {} : { origin }),
     ...(sessionID === undefined ? {} : { sessionID }),
+    ...(goalLinked === undefined ? {} : { goalLinked }),
   }
 }
 

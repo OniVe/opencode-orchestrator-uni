@@ -7188,6 +7188,50 @@ describe("v0.10 hardening: C1 session output budget", () => {
     await third.cleanup()
   })
 
+  test("C1: a persisted pending session-output note is dropped when the budget is disabled after reload", async () => {
+    const storage = new Map<string, unknown>()
+    const enabledConfig = config({
+      toolOutput: { ...DEFAULT_TOOL_OUTPUT_GUARD, maxCharsPerSession: 1000, sessionMode: "note" },
+    })
+    const s = sessionFor("c1_note_pending_disabled")
+    const before = createBudgetHarness({ storage })
+    const first = await createSessionBudget(before.ctx, enabledConfig, "en")
+    await (before.hooks.get("tool.execute.after") as HookCallback)(
+      toolCall(s, "c1_npd_1", "read", { content: "a".repeat(1000) }),
+    )
+    await first.flush?.()
+    const stored = parsePersistedState(storage.get(`${SESSION_STATE_KEY_PREFIX}${s}`))
+    expect(stored?.output.sessionOutputNoteWarned).toBe(true)
+    expect(stored?.output.pendingSessionOutputNote).toBe(true)
+    await first.cleanup()
+
+    // Reload with maxCharsPerSession: 0 (budget disabled): no note text, latch cleared.
+    const disabledConfig = config({
+      toolOutput: { ...DEFAULT_TOOL_OUTPUT_GUARD, maxCharsPerSession: 0, sessionMode: "note" },
+    })
+    const after = createBudgetHarness({ storage })
+    const second = await createSessionBudget(after.ctx, disabledConfig, "en")
+    await second.ensureLoaded?.(s)
+    expect(second.stats(s).sessionOutputNoteWarned).toBe(true)
+    const input = contextInput(s, 100)
+    await (after.hooks.get("session.context") as HookCallback)(input)
+    expect(contextNotes(input)).toHaveLength(0)
+    await second.flush?.()
+    const settled = parsePersistedState(storage.get(`${SESSION_STATE_KEY_PREFIX}${s}`))
+    expect(settled?.output.pendingSessionOutputNote).toBe(false)
+    expect(settled?.output.sessionOutputNoteWarned).toBe(true)
+    await second.cleanup()
+
+    // Re-enabling the budget later does not deliver the dropped note.
+    const reenabled = createBudgetHarness({ storage })
+    const third = await createSessionBudget(reenabled.ctx, enabledConfig, "en")
+    await third.ensureLoaded?.(s)
+    const thirdInput = contextInput(s, 100)
+    await (reenabled.hooks.get("session.context") as HookCallback)(thirdInput)
+    expect(contextNotes(thirdInput)).toHaveLength(0)
+    await third.cleanup()
+  })
+
   test("C1: stop blocks shell/read but allows orch_uni, question and artifact writes", async () => {
     const harness = createBudgetHarness()
     const budget = await createSessionBudget(

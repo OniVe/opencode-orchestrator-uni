@@ -305,6 +305,17 @@ export async function createTeamService(ctx: Plugin.Context, options: TeamServic
    * notify `onActivityChange`; they never transact the ledger.
    */
   const activeSessions = new Map<string, { active: boolean; lastActiveAt: number }>()
+  /** Bounded per-session `session.execution.started.created` memory for reorder guards. */
+  const lastStartedCreated = new Map<string, number>()
+  const rememberStartedCreated = (sessionID: string, created: number | undefined): void => {
+    lastStartedCreated.delete(sessionID)
+    if (created === undefined) return
+    if (lastStartedCreated.size >= MAX_ACTIVE_SESSIONS) {
+      const oldest = lastStartedCreated.keys().next().value
+      if (oldest !== undefined) lastStartedCreated.delete(oldest)
+    }
+    lastStartedCreated.set(sessionID, created)
+  }
   let lastActivityStamp: number | undefined
   const notifyActivity = (sessionID: string): void => {
     try {
@@ -477,10 +488,11 @@ export async function createTeamService(ctx: Plugin.Context, options: TeamServic
   }
 
   /** Positive root confirmation for root-only decisions: resolves and has no non-empty parent. */
+  const hasNoParent = (info: Record<string, unknown>): boolean =>
+    !(typeof info.parentID === "string" && info.parentID !== "")
   const isConfirmedRoot = async (sessionID: string): Promise<boolean> => {
     const info = await sessionInfo(sessionID)
-    if (info === undefined) return false
-    return !(typeof info.parentID === "string" && info.parentID !== "")
+    return info !== undefined && hasNoParent(info)
   }
 
   /** Members of the tree rooted at `rootId`: the lead plus indexed descendants, named stably. */
@@ -1145,18 +1157,23 @@ export async function createTeamService(ctx: Plugin.Context, options: TeamServic
    */
   const handleAutoStarted = async (sessionID: string): Promise<void> => {
     const rootId = await rootOf(sessionID)
-    const state = await ledger.read(rootId)
-    if (!isEnabled(state)) return
     if (rootId === sessionID) {
-      if (!(await isConfirmedRoot(sessionID))) return
+      // Resolve the root and its title outside the ledger lock: the transaction
+      // below must not await session.get while it holds the storage lock.
+      const rootInfo = await sessionInfo(sessionID)
+      if (rootInfo === undefined || !hasNoParent(rootInfo)) return
+      const state = await ledger.read(rootId)
+      if (!isEnabled(state)) return
       const existingMain = state.tasks.find((task) => task.origin === "main" && task.status !== "deleted")
       if (existingMain !== undefined && existingMain.status !== "in_progress") return
       let committed: TeamState | undefined
-      await ledger.transact(rootId, async (tx) => {
+      await ledger.transact(rootId, (tx) => {
         if (!isEnabled(tx.state)) return
         const current = tx.state.tasks.find((task) => task.origin === "main" && task.status !== "deleted")
         if (current !== undefined) {
           if (current.status !== "in_progress") return
+          // Only the root-owned main is renewed; a reassigned main keeps its owner's lease.
+          if (current.ownerId !== rootId) return
           const leaseUntil = tx.now + limits.leaseMs
           // Renewal only extends the lease and never bumps the CAS revision.
           if (current.leaseUntil !== undefined && current.leaseUntil >= leaseUntil) return
@@ -1167,8 +1184,7 @@ export async function createTeamService(ctx: Plugin.Context, options: TeamServic
           return
         }
         if (activeTaskCount(tx.state) >= limits.maxTasks) return
-        const info = await sessionInfo(rootId)
-        const subject = clampText(sessionTitle(info) ?? "Main task", MAX_SUBJECT)
+        const subject = clampText(sessionTitle(rootInfo) ?? "Main task", MAX_SUBJECT)
         const next: TeamTaskSnapshot = {
           id: `task-${tx.state.nextTaskNumber}`,
           revision: 1,
@@ -1194,6 +1210,8 @@ export async function createTeamService(ctx: Plugin.Context, options: TeamServic
       await publishAutoState(rootId, committed)
       return
     }
+    const state = await ledger.read(rootId)
+    if (!isEnabled(state)) return
     const info = await sessionInfo(sessionID)
     const agent = autoAgent(info)
     const subject = clampText(sessionTitle(info) ?? agent ?? `Session ${sessionID.slice(-4)}`, MAX_SUBJECT)
@@ -1260,7 +1278,12 @@ export async function createTeamService(ctx: Plugin.Context, options: TeamServic
   }
 
   /** Complete the child session's auto task on idle/success (no evidence gate). */
-  const handleAutoFinished = async (sessionID: string): Promise<void> => {
+  const handleAutoFinished = async (sessionID: string, eventCreated?: number): Promise<void> => {
+    if (eventCreated !== undefined) {
+      const startedCreated = lastStartedCreated.get(sessionID)
+      // A reordered idle/success older than the latest start must not complete the task.
+      if (startedCreated !== undefined && startedCreated > eventCreated) return
+    }
     const rootId = await rootOf(sessionID)
     const state = await ledger.read(rootId)
     if (!isEnabled(state)) return
@@ -1285,7 +1308,7 @@ export async function createTeamService(ctx: Plugin.Context, options: TeamServic
     await publishAutoState(rootId, committed)
   }
 
-  /** Mirror a session rename into the child auto task subject. */
+  /** Mirror a session rename into the auto task subject (root main unless goal-linked, or child). */
   const handleAutoRenamed = async (sessionID: string, rawTitle: unknown): Promise<void> => {
     if (typeof rawTitle !== "string") return
     const trimmed = rawTitle.trim()
@@ -1294,6 +1317,27 @@ export async function createTeamService(ctx: Plugin.Context, options: TeamServic
     const rootId = await rootOf(sessionID)
     const state = await ledger.read(rootId)
     if (!isEnabled(state)) return
+    if (rootId === sessionID) {
+      const main = state.tasks.find((task) => task.origin === "main" && task.status !== "deleted")
+      if (main === undefined || main.goalLinked === true || main.subject === subject) return
+      let committed: TeamState | undefined
+      await ledger.transact(rootId, (tx) => {
+        if (!isEnabled(tx.state)) return
+        const current = tx.state.tasks.find((task) => task.origin === "main" && task.status !== "deleted")
+        if (current === undefined || current.goalLinked === true || current.subject === subject) return
+        const next: TeamTaskSnapshot = {
+          ...current,
+          subject,
+          revision: current.revision + 1,
+          updatedAt: tx.now,
+        }
+        const event: TeamEvent = { kind: "task", task: next }
+        tx.append(event)
+        committed = applyEvent(tx.state, event, config.maxMessagesKept)
+      })
+      await publishAutoState(rootId, committed)
+      return
+    }
     const existing = state.tasks.find((task) => task.origin === "session" && task.sessionID === sessionID)
     if (existing === undefined || existing.status === "deleted" || existing.subject === subject) return
     let committed: TeamState | undefined
@@ -1389,6 +1433,7 @@ export async function createTeamService(ctx: Plugin.Context, options: TeamServic
           createdAt: at,
           updatedAt: at,
           origin: "main",
+          goalLinked: true,
         }
         const event: TeamEvent = { kind: "task", task: next }
         tx.append(event)
@@ -1397,6 +1442,10 @@ export async function createTeamService(ctx: Plugin.Context, options: TeamServic
       }
       let next: TeamTaskSnapshot = existing
       let changed = false
+      if (next.goalLinked !== true) {
+        next = { ...next, goalLinked: true }
+        changed = true
+      }
       if (next.subject !== subject) {
         next = { ...next, subject }
         changed = true
@@ -1462,9 +1511,14 @@ export async function createTeamService(ctx: Plugin.Context, options: TeamServic
       // never break session execution; the lease TTL remains the backstop.
     }
     try {
-      if (type === "session.execution.started") await handleAutoStarted(sessionID)
-      else if (type === "session.idle" || type === "session.execution.succeeded") await handleAutoFinished(sessionID)
-      else if (type === "session.renamed") await handleAutoRenamed(sessionID, data?.title)
+      const rawCreated = record.created
+      const created = typeof rawCreated === "number" && Number.isFinite(rawCreated) ? rawCreated : undefined
+      if (type === "session.execution.started") {
+        rememberStartedCreated(sessionID, created)
+        await handleAutoStarted(sessionID)
+      } else if (type === "session.idle" || type === "session.execution.succeeded") {
+        await handleAutoFinished(sessionID, created)
+      } else if (type === "session.renamed") await handleAutoRenamed(sessionID, data?.title)
       else if (type === "session.deleted") await handleAutoDeleted(sessionID)
       else if (type === "rpc.opencode.goal.changed") await handleGoalChanged(sessionID, data?.goal)
     } catch {
@@ -1518,6 +1572,7 @@ export async function createTeamService(ctx: Plugin.Context, options: TeamServic
       await boundedWait(subscriptionTask, timeoutMs, "team subscription drain").catch(() => undefined)
     }
     activeSessions.clear()
+    lastStartedCreated.clear()
     lastActivityStamp = undefined
   }
 

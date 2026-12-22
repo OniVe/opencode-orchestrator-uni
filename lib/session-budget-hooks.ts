@@ -217,7 +217,8 @@ export function createContextHook(env: SessionGuardEnv): (input: ContextHookInpu
       // Tool-output notes are their own policy: they are delivered even when
       // the prompt/compaction guard is disabled. Each one is one-shot.
       const sessionOutputPending = state.pendingSessionOutputNote
-      if (sessionOutputPending) {
+      const sessionOutputDeliver = sessionOutputPending && env.sessionOutputConfigured
+      if (sessionOutputDeliver) {
         parts.push(
           sessionOutputText(
             locale,
@@ -227,6 +228,12 @@ export function createContextHook(env: SessionGuardEnv): (input: ContextHookInpu
             flags.sessionOutputStopEnforced,
           ),
         )
+      }
+      if (sessionOutputPending && !env.sessionOutputConfigured) {
+        // The budget is disabled (maxCharsPerSession 0/unconfigured) after a
+        // reload: drop the stale latch instead of delivering a zero-limit note.
+        state.pendingSessionOutputNote = false
+        persistNeeded = true
       }
       const advisoryPending = [...state.pendingAdvisoryTools]
       for (const tool of advisoryPending) {
@@ -396,7 +403,7 @@ export function createContextHook(env: SessionGuardEnv): (input: ContextHookInpu
       }
       if (auditPending) state.pendingAuditBudget = false
       if (costPending) state.pendingCostNote = false
-      if (sessionOutputPending) {
+      if (sessionOutputDeliver) {
         state.pendingSessionOutputNote = false
         persistNeeded = true
       }

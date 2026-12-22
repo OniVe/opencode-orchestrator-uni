@@ -1041,7 +1041,11 @@ could register the hook; without it the mode degrades to the note. The default
 session total is crossed; roots and children have separate session budgets. The
 note is one-shot per session: `sessionOutputNoteWarned` and
 `pendingSessionOutputNote` are persisted, so the flag survives a plugin reload
-and a reload above the threshold cannot re-queue the note.
+and a reload above the threshold cannot re-queue the note. A pending note is
+delivered only while the session-output budget is configured
+(`maxCharsPerSession > 0`); if a reload restores `pendingSessionOutputNote`
+with the budget disabled, the pending latch is cleared instead of delivering a
+zero-limit note (`sessionOutputStop` stays sticky).
 
 `toolOutputGuard.advisoryChars` (default **50 000**, `0` off) covers the protected
 tools `read`, `execute` and `subagent`: an output above the threshold queues one
@@ -1500,9 +1504,16 @@ auto-creates bookkeeping mirrors from host session events (not automatic task cr
 session (`session.execution.started`, subject from the session title or
 `Main task`, internal `origin: "main"`) and one task per delegated child
 session (`session.execution.started` creates it `in_progress` with the session
-title or agent, `session.idle`/`session.execution.succeeded` marks it
-`completed`, `session.renamed` updates its subject, `session.deleted`
-tombstones it). `rpc.opencode.goal.changed` from the built-in `/goal` plugin
+title or agent and renews only a root/lead-owned `in_progress` main for the
+root; the root session title is resolved before the ledger transaction opens,
+so no `session.get` awaits inside the storage lock, `session.idle`/
+`session.execution.succeeded` marks it `completed` unless the event's finite
+`created` timestamp is older than the remembered `started.created` of that
+session — a reordered stale event is ignored, and without timestamps on either
+side behavior is unchanged, `session.renamed` updates its subject (for the
+root it updates the main task subject unless that main is goal-linked and
+keeps the goal objective), `session.deleted` tombstones it).
+`rpc.opencode.goal.changed` from the built-in `/goal` plugin
 mirrors the goal objective and status into the main task only when the event
 comes from the root session (`sessionID === root`; child session goal events
 are ignored): `complete` →
@@ -1519,11 +1530,11 @@ heartbeats (`session.step.*`, `session.execution.started`) are not root-only:
 they still renew a live lease owned by that `sessionID` in an already existing
 ledger (a liveness signal by session id), but never create a ledger and never
 resurrect an expired lease. Auto tasks carry internal
-`origin` (`"main"` | `"session"`) and
-`sessionID` snapshot fields (decoded leniently, never exposed in tools or the
-board), have `evidenceRequired: false`, are written directly to the ledger (no
-evidence gate) and are skipped when `maxTasks` is reached; explicit tasks
-remain the audited work items.
+`origin` (`"main"` | `"session"`), `sessionID` and a lenient `goalLinked`
+snapshot flag (set when a main task mirrors a `/goal`; decoded leniently, never
+exposed in tools or the board), have `evidenceRequired: false`, are written
+directly to the ledger (no evidence gate) and are skipped when `maxTasks` is
+reached; explicit tasks remain the audited work items.
 
 ### Team state and durability
 
@@ -1539,6 +1550,13 @@ remain the audited work items.
   `TEAM_UNCONFIRMED` ("read the board before retrying"); a corrupt or
   unsupported document answers `TEAM_STATE_CORRUPT`; every storage and session
   call is bounded (`TEAM_TIMEOUT`, `TEAM_ABORTED`).
+- After a confirmed write the ledger re-reads the document once (bounded) and
+  verifies `writerId`/`epoch`/`seq`; if another OS process overwrote it in
+  between, the transaction answers `TEAM_FENCED` (`expectedSeq`/`actualSeq`,
+  `expectedWriterId`/`actualWriterId`, `expectedEpoch`/`actualEpoch`) instead
+  of a silent success, and the caller re-reads the board before retrying. A
+  failed verification read is ignored (best-effort: the write itself was
+  confirmed by `storage.set`); there is still no cross-process CAS.
 - Leases: `claim`, `reassign` and `renew` grant `leaseMs`; a step event
   (`session.step.*`, `session.execution.started`) renews an owned lease when
   less than half remains — only while the lease is still live (a heartbeat never
@@ -1575,7 +1593,8 @@ remain the audited work items.
 
 - One live writer per root: a second plugin instance is fenced until its
   `writerTtlMs` claim window expires; there is no cross-process lock beyond
-  that fencing token.
+  that fencing token; post-write verification catches a detected overwrite
+  (`TEAM_FENCED`) but stays best-effort.
 - A shared checkout: `writeScopes` are advisory; there is no worktree manager,
   no auto-merge and no filesystem lock.
 - Membership is discovered from the shared session index (plus a bounded
