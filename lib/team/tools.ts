@@ -305,7 +305,7 @@ export function teamToolDefinitions(service: TeamService): TeamToolDefinition[] 
       description:
         "Canonical call: tools.orch_uni.list_agents({}). " +
         "List the caller Team members from the live session tree: lead (root) plus indexed descendants, each " +
-        "{name, sessionID, role, agent?, parentID?, current}. Names are accepted by send_message, " +
+        "{name, sessionID, role, agent?, parentID?, title?, current}. Names are accepted by send_message, " +
         "team_task_list(owner) and interrupt_agent; session ids also work. Read-only; works without Team mode. " +
         "Returns {ok, teamRoot, members}.",
       input: LIST_AGENTS_INPUT,

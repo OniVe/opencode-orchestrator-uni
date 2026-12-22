@@ -115,7 +115,7 @@ Team is the live session tree of a root: the root is the lead and indexed descen
 
 **Desktop Team panel.** The read-only **Team tasks** panel (Russian UI: «Задачи команды») shows the current session's root board, fed by the `getTeam` RPC and refreshed live after mutating Team tool calls, member activity changes and mode switches:
 
-- Tasks table: `Tasks: N`, columns `ID` / `Task` / `Owner` / `Status`, sorted by status, showing the first 100 tasks plus the total. Clicking a row opens the task card with the full subject and description (selectable, in bounded vertical scroll), owner, revision, updated time, status, flags, `blockedBy`, `writeScopes` and `evidence`, plus **Back to tasks**.
+- Tasks table: `Tasks: N`, columns `ID` / `Task` / `Owner` / `Status`, sorted by status; loads up to the first 100 tasks plus the total (RPC limit 100), and the table previews the first 10 rows with a `Show N more` / `Collapse` button (expanded in memory, no extra RPC). Clicking a row opens the task card with the full subject and description (selectable, in bounded vertical scroll), owner, revision, updated time, status, flags, `blockedBy`, `writeScopes` and `evidence`, plus **Back to tasks**.
 - Members table: `Members: N`, active marker, session title (or member name when unavailable), last activity (`DD.MM.YYYY HH:mm`) and `working`/`queued` status, sorted by recent activity; clicking a member opens that session.
 - Telemetry pills for `Collisions`, `Reclaims`, `Wakes` and `Duplicates`, plus Refresh. An empty board shows `No tasks yet`; when Team is off the panel explains how to enable it, and in `light` it says Team is not active. The panel never mutates the ledger.
 - After updating the plugin, restart OpenCode Desktop so the refreshed GUI part is loaded.
@@ -157,7 +157,7 @@ npm run verify:kit
 npm run check:locales
 ```
 
-`npm test` runs **1221 tests in 40 files**. `npm run verify:kit` runs locale parity, release truth, tests, the test-count guard, Biome and TypeScript (6/6). `npm run check:locales` checks that RU/EN agents and docs mirror each other. Optional live smokes (`npm run smoke:live`, `smoke:team`, `smoke:mode`, and other scripts in `package.json`) need an authenticated OpenCode CLI; exit code 2 means skipped, not passed.
+`npm test` runs **1224 tests in 40 files**. `npm run verify:kit` runs locale parity, release truth, tests, the test-count guard, Biome and TypeScript (6/6). `npm run check:locales` checks that RU/EN agents and docs mirror each other. Optional live smokes (`npm run smoke:live`, `smoke:team`, `smoke:mode`, and other scripts in `package.json`) need an authenticated OpenCode CLI; exit code 2 means skipped, not passed.
 
 Contributions are welcome: read [CONTRIBUTING.md](https://github.com/OniVe/opencode-orchestrator-uni/blob/main/CONTRIBUTING.md), fork, branch, use [Conventional Commits](https://www.conventionalcommits.org/) and open a PR. `ru` is the reference locale and `en` must mirror it: run `npm run check:locales` after agent/docs edits and `npm test` after README edits (heading and fence parity are checked). The project has one maintainer; review time is not guaranteed.
 

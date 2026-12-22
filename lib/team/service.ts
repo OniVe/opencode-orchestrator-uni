@@ -1141,13 +1141,25 @@ export async function createTeamService(ctx: Plugin.Context, options: TeamServic
     const state = await ledger.read(rootId)
     if (!isEnabled(state)) return
     if (rootId === sessionID) {
-      if (state.tasks.some((task) => task.origin === "main" && task.status !== "deleted")) return
-      const info = await sessionInfo(rootId)
+      const existingMain = state.tasks.find((task) => task.origin === "main" && task.status !== "deleted")
+      if (existingMain !== undefined && existingMain.status !== "in_progress") return
+      const info = existingMain === undefined ? await sessionInfo(rootId) : undefined
       const subject = clampText(sessionTitle(info) ?? "Main task", MAX_SUBJECT)
       let committed: TeamState | undefined
       await ledger.transact(rootId, (tx) => {
         if (!isEnabled(tx.state)) return
-        if (tx.state.tasks.some((task) => task.origin === "main" && task.status !== "deleted")) return
+        const current = tx.state.tasks.find((task) => task.origin === "main" && task.status !== "deleted")
+        if (current !== undefined) {
+          if (current.status !== "in_progress") return
+          const leaseUntil = tx.now + limits.leaseMs
+          // Renewal only extends the lease and never bumps the CAS revision.
+          if (current.leaseUntil !== undefined && current.leaseUntil >= leaseUntil) return
+          const next: TeamTaskSnapshot = { ...current, leaseUntil, updatedAt: tx.now }
+          const event: TeamEvent = { kind: "task", task: next }
+          tx.append(event)
+          committed = applyEvent(tx.state, event, config.maxMessagesKept)
+          return
+        }
         if (activeTaskCount(tx.state) >= limits.maxTasks) return
         const next: TeamTaskSnapshot = {
           id: `task-${tx.state.nextTaskNumber}`,
@@ -1334,6 +1346,8 @@ export async function createTeamService(ctx: Plugin.Context, options: TeamServic
     const status = goal.status
     if (status !== "active" && status !== "paused" && status !== "complete") return
     const rootId = await rootOf(sessionID)
+    // Only the root session's goal mirrors into the main task; child goals are ignored.
+    if (rootId !== sessionID) return
     const state = await ledger.read(rootId)
     if (!isEnabled(state)) return
     const subject = clampText(objective, MAX_SUBJECT)

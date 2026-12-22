@@ -1411,4 +1411,183 @@ describe("team service: auto tasks from session events", () => {
     expect(activityChanges.at(-1)).toBe("ses_root")
     expect(activityChanges).toHaveLength(afterRename + 2)
   })
+
+  test("root started renews the main task lease after idle and expiry without a revision bump", async () => {
+    let clock = 5_000
+    const h = await host({
+      sessions: TREE,
+      index: INDEX,
+      config: { defaultEnabled: true, leaseMs: 1_000 },
+      now: () => clock,
+    })
+    const { service, storage } = h
+    const mainTask = async () => (await service.ledger!.read("ses_root")).tasks.find((task) => task.origin === "main")
+    await service.handleEvent({ type: "session.execution.started", data: { sessionID: "ses_root" } })
+    expect(await mainTask()).toMatchObject({ status: "in_progress", leaseUntil: 6_000, revision: 1 })
+
+    // Idle leaves the main task in progress; then time passes beyond leaseMs.
+    clock = 5_500
+    await service.handleEvent({ type: "session.idle", data: { sessionID: "ses_root" } })
+    expect(await mainTask()).toMatchObject({ status: "in_progress", leaseUntil: 6_000, revision: 1 })
+
+    // A new started after expiry renews the lease to now + leaseMs without bumping revision.
+    clock = 9_000
+    expect((await service.listTasks("ses_root", {})).tasks[0]).toMatchObject({
+      status: "in_progress",
+      leaseExpired: true,
+    })
+    await service.handleEvent({ type: "session.execution.started", data: { sessionID: "ses_root" } })
+    expect((await service.listTasks("ses_root", {})).tasks[0]).toMatchObject({
+      status: "in_progress",
+      leaseUntil: 10_000,
+      leaseExpired: false,
+      revision: 1,
+    })
+    expect(await mainTask()).toMatchObject({ generation: 1, leaseUntil: 10_000, revision: 1 })
+
+    // Repeat started with a live lease and a backward clock neither write nor shorten it.
+    const seq = (storage.get(`${TEAM_LEDGER_KEY_PREFIX}ses_root`) as { seq: number }).seq
+    await service.handleEvent({ type: "session.execution.started", data: { sessionID: "ses_root" } })
+    clock = 8_000
+    await service.handleEvent({ type: "session.execution.started", data: { sessionID: "ses_root" } })
+    expect((storage.get(`${TEAM_LEDGER_KEY_PREFIX}ses_root`) as { seq: number }).seq).toBe(seq)
+    expect(await mainTask()).toMatchObject({ status: "in_progress", leaseUntil: 10_000, revision: 1 })
+    expect((await service.ledger!.read("ses_root")).tasks).toHaveLength(1)
+
+    // A completed main task is not duplicated or reopened by started.
+    const completed = await service.updateTask("ses_root", {
+      task_id: "task-1",
+      expected_revision: 1,
+      action: "complete",
+    })
+    expect(completed.status).toBe("completed")
+    await service.handleEvent({ type: "session.execution.started", data: { sessionID: "ses_root" } })
+    const state = await service.ledger!.read("ses_root")
+    expect(state.tasks).toHaveLength(1)
+    expect(state.tasks[0]?.status).toBe("completed")
+  })
+
+  test("goal events from child sessions do not overwrite the root main task", async () => {
+    const h = await host({
+      sessions: TREE,
+      index: INDEX,
+      config: { defaultEnabled: true, leaseMs: 1_000 },
+      now: () => 5_000,
+    })
+    const { service, storage } = h
+    const mainTask = async () => (await service.ledger!.read("ses_root")).tasks.find((task) => task.origin === "main")
+    await service.handleEvent({ type: "session.execution.started", data: { sessionID: "ses_root" } })
+    await service.handleEvent({ type: "session.execution.started", data: { sessionID: "ses_a" } })
+    expect(await mainTask()).toMatchObject({
+      subject: "Root goal",
+      description: "Auto-created main task for the root session (team mode).",
+      ownerId: "ses_root",
+      ownerName: "lead",
+      status: "in_progress",
+      leaseUntil: 6_000,
+      revision: 1,
+    })
+    const seq = (storage.get(`${TEAM_LEDGER_KEY_PREFIX}ses_root`) as { seq: number }).seq
+    await service.handleEvent({
+      type: "rpc.opencode.goal.changed",
+      data: { sessionID: "ses_a", goal: { id: "g1", objective: "Child goal", status: "active" } },
+    })
+    await service.handleEvent({
+      type: "rpc.opencode.goal.changed",
+      data: { sessionID: "ses_c", goal: { id: "g2", objective: "Grandchild goal", status: "complete" } },
+    })
+    expect((storage.get(`${TEAM_LEDGER_KEY_PREFIX}ses_root`) as { seq: number }).seq).toBe(seq)
+    expect(await mainTask()).toMatchObject({
+      subject: "Root goal",
+      description: "Auto-created main task for the root session (team mode).",
+      ownerId: "ses_root",
+      ownerName: "lead",
+      status: "in_progress",
+      leaseUntil: 6_000,
+      revision: 1,
+    })
+
+    // Root goal events still update the main task.
+    await service.handleEvent({
+      type: "rpc.opencode.goal.changed",
+      data: { sessionID: "ses_root", goal: { id: "g1", objective: "Root goal updated", status: "active" } },
+    })
+    expect(await mainTask()).toMatchObject({
+      subject: "Root goal updated",
+      description: "Goal: Root goal updated",
+      status: "in_progress",
+      revision: 2,
+    })
+  })
+
+  test("complete requires evidence under requireEvidence even for evidence_required:false tasks", async () => {
+    const { service } = await host({
+      sessions: TREE,
+      index: INDEX,
+      config: { defaultEnabled: true, requireEvidence: true },
+      now: () => 5_000,
+    })
+    const create = async (subject: string) =>
+      await service.createTask("ses_root", { subject, description: "d", evidence_required: false })
+    const task = await create("needs evidence")
+    expect(task.evidenceRequired).toBe(false)
+    await service.updateTask("ses_a", {
+      task_id: task.id,
+      expected_revision: task.revision,
+      action: "claim",
+    })
+    const missing = await errorOf(
+      service.updateTask("ses_a", {
+        task_id: task.id,
+        expected_revision: task.revision + 1,
+        action: "complete",
+      }),
+    )
+    expect(missing?.code).toBe("TEAM_EVIDENCE_REQUIRED")
+    const weak = await errorOf(
+      service.updateTask("ses_a", {
+        task_id: task.id,
+        expected_revision: task.revision + 1,
+        action: "complete",
+        evidence: ["note:nope"],
+      }),
+    )
+    expect(weak?.code).toBe("TEAM_EVIDENCE_REQUIRED")
+    const completed = await service.updateTask("ses_a", {
+      task_id: task.id,
+      expected_revision: task.revision + 1,
+      action: "complete",
+      evidence: ["test:team-service"],
+    })
+    expect(completed).toMatchObject({ status: "completed", evidence: ["test:team-service"] })
+
+    const diffTask = await create("diff evidence")
+    await service.updateTask("ses_b", {
+      task_id: diffTask.id,
+      expected_revision: diffTask.revision,
+      action: "claim",
+    })
+    const diffDone = await service.updateTask("ses_b", {
+      task_id: diffTask.id,
+      expected_revision: diffTask.revision + 1,
+      action: "complete",
+      evidence: ["diff:HEAD~1"],
+    })
+    expect(diffDone).toMatchObject({ status: "completed", evidence: ["diff:HEAD~1"] })
+
+    // Control: with requireEvidence off, a complete without evidence still succeeds.
+    const optional = await host({ sessions: TREE, index: INDEX, config: { defaultEnabled: true } })
+    const free = await optional.service.createTask("ses_root", { subject: "optional", description: "d" })
+    await optional.service.updateTask("ses_a", {
+      task_id: free.id,
+      expected_revision: free.revision,
+      action: "claim",
+    })
+    const freeDone = await optional.service.updateTask("ses_a", {
+      task_id: free.id,
+      expected_revision: free.revision + 1,
+      action: "complete",
+    })
+    expect(freeDone.status).toBe("completed")
+  })
 })

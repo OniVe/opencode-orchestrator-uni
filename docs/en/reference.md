@@ -1500,7 +1500,9 @@ session (`session.execution.started` creates it `in_progress` with the session
 title or agent, `session.idle`/`session.execution.succeeded` marks it
 `completed`, `session.renamed` updates its subject, `session.deleted`
 tombstones it). `rpc.opencode.goal.changed` from the built-in `/goal` plugin
-mirrors the goal objective and status into the main task: `complete` →
+mirrors the goal objective and status into the main task only when the event
+comes from the root session (`sessionID === root`; child session goal events
+are ignored): `complete` →
 `completed`, `active` → `in_progress` (reopening a completed task), `paused`
 leaves status and lease unchanged, an objective edit updates subject and
 description, and clearing the goal (`goal: null`) leaves the main task in
