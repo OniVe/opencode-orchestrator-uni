@@ -405,10 +405,68 @@ describe("subagent session reuse rule", () => {
   })
 })
 
+// Team task protocol: the root orchestrator must not silently drop the explicit
+// Task board workflow in team/full modes (and must skip it in light), and the
+// reference documents it as an orchestration protocol rather than auto-creation
+// from `subagent` calls.
+describe("team task protocol", () => {
+  test("both locales' orchestrator, reference and README pin the team/full task protocol and light scope", async () => {
+    const markers = {
+      en: {
+        orchestratorScope: /`team`\/`full`/,
+        orchestratorLight: /`light` skips Team tasks/,
+        orchestratorEvidence: /in `full` completion requires evidence/,
+        referenceLabel: "Team task protocol (team/full)",
+        referenceLight: /In `light` no Team tasks are\s+required and no Team tools are available/,
+        referenceExplicit: /not automatic task creation from\s+`subagent` calls/,
+        readmeLight: /`light` skips Team tasks/,
+      },
+      ru: {
+        orchestratorScope: /`team`\/`full`/,
+        orchestratorLight: /в `light` пропускай/,
+        orchestratorEvidence: /в `full` complete[^\n]*доказательств/,
+        referenceLabel: "Протокол командных задач (team/full)",
+        referenceLight: /В `light` командные\s+задачи не требуются, а командных инструментов нет/,
+        referenceExplicit: /не автоматическое создание задач из вызовов\s+`subagent`/,
+        readmeLight: /в `light` Team-задачи пропускаются/,
+      },
+    } as const
+    const tools = ["team_task_create", "team_task_update", "team_task_list"] as const
+    for (const locale of SUPPORTED_LOCALES) {
+      const expected = markers[locale]
+      const orchestrator = await readFile(path.join(AGENTS_DIRECTORY, locale, "orchestrator.md"), "utf8")
+      for (const tool of tools) {
+        expect(orchestrator, `${locale}/orchestrator.md mentions ${tool}`).toContain(tool)
+      }
+      expect(orchestrator, `${locale}/orchestrator.md scopes Team tasks to team/full`).toMatch(
+        expected.orchestratorScope,
+      )
+      expect(orchestrator, `${locale}/orchestrator.md skips Team tasks in light`).toMatch(expected.orchestratorLight)
+      expect(orchestrator, `${locale}/orchestrator.md requires evidence in full`).toMatch(expected.orchestratorEvidence)
+
+      const reference = await readFile(path.join(DOCS_DIRECTORY, locale, "reference.md"), "utf8")
+      expect(reference, `${locale}/reference.md names the Team task protocol`).toContain(expected.referenceLabel)
+      for (const tool of [...tools, "team_task_get"] as const) {
+        expect(reference, `${locale}/reference.md mentions ${tool}`).toContain(tool)
+      }
+      expect(reference, `${locale}/reference.md skips Team tasks in light`).toMatch(expected.referenceLight)
+      expect(reference, `${locale}/reference.md denies auto-creation from subagent calls`).toMatch(
+        expected.referenceExplicit,
+      )
+
+      const readme = await readFile(path.join(KIT_ROOT, locale === "en" ? "README.md" : "README.ru.md"), "utf8")
+      for (const tool of tools) {
+        expect(readme, `${locale} README mentions ${tool}`).toContain(tool)
+      }
+      expect(readme, `${locale} README skips Team tasks in light`).toMatch(expected.readmeLight)
+    }
+  })
+})
+
 // R6-5/R7-7: both READMEs state the same shipped test count and the same file
 // count, and the English count equals the pinned constant, so a round that adds
 // tests cannot leave both locales stale at the same old number.
-const SHIPPED_TEST_COUNT = 1201
+const SHIPPED_TEST_COUNT = 1202
 describe("README test count", () => {
   test("both READMEs agree on the shipped test count and 40 files", async () => {
     const guards = [

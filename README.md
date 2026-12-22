@@ -156,7 +156,10 @@ dependency DAG, leases and an evidence gate (`snapshot:<sha256>`,
 durable coordination counters in the ledger (claim collisions, stale-lease
 reclaims, wakes, duplicate wakes), mirrors them into root session metadata
 (`orchestrator.uni.team`) and exposes them through `tools.orch_uni.team_stats`.
-Team tools add no system-prompt text.
+Team tools add no system-prompt text. Orchestration protocol: in `team`/`full`
+modes the root orchestrator tracks every delegated workstream as a Team task
+via `team_task_create`, `team_task_update` (claim/complete; evidence required
+in `full`) and `team_task_list`; `light` skips Team tasks.
 
 ### Commands
 
@@ -433,7 +436,7 @@ npm run eval -- --cases merge-intervals --gate --allow-stale-provenance --baseli
 npm run eval -- --cases merge-intervals --model empiric=deepseek/deepseek-v4-pro --model invariant=deepseek/deepseek-v4-pro --gate --allow-stale-provenance --baseline eval/baselines/merge-v4pro-2026-12-10.json
 ```
 
-- `npm test` scans only `./test/` and runs **1201 tests in 40 files** — 1199 pass
+- `npm test` scans only `./test/` and runs **1202 tests in 40 files** — 1200 pass
   and 2 skip. A bare `bun test` from the root is red by design: it also picks up
   intentionally failing fixtures under `eval/cases/` and drafts under `lab/`;
   use `npm test`.

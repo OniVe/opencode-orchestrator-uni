@@ -1453,6 +1453,18 @@ never block a claim and are not a lock or a sandbox. When the task or the policy
 `snapshot:<sha256>`, `report:<schema>/v1`, `test:<name>` or `diff:<ref>`;
 otherwise it answers `TEAM_EVIDENCE_REQUIRED`.
 
+**Team task protocol (team/full).** In `team` and `full` modes the root
+orchestrator explicitly tracks every delegated workstream as a Team task: it
+creates the task with `tools.orch_uni.team_task_create`, assigns/claims and
+completes it with `tools.orch_uni.team_task_update` (`full` requires evidence
+on `complete`, `team` keeps it optional), reviews the board with
+`tools.orch_uni.team_task_list`/`tools.orch_uni.team_task_get`, and keeps
+statuses current as ownership or state changes. In `light` no Team tasks are
+required and no Team tools are available. This is an orchestration protocol
+(explicit task tracking by the lead), not automatic task creation from
+`subagent` calls: a delegated workstream has a Team task only when the
+orchestrator creates one.
+
 ### Team state and durability
 
 - One append-only ledger per root in plugin storage, key

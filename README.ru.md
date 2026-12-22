@@ -159,7 +159,11 @@ DAG зависимостей, арендами и гейтом доказате�
 долговечные счётчики координации в журнале (коллизии claim, перехваты
 просроченной аренды, пробуждения и их дубли), зеркалит их в metadata корневой
 сессии (`orchestrator.uni.team`) и отдаёт через `tools.orch_uni.team_stats`.
-Командные инструменты не добавляют текста в системный промпт.
+Командные инструменты не добавляют текста в системный промпт. Протокол
+оркестрации: в режимах `team`/`full` root-оркестратор ведёт каждую
+делегированную ветку как Team-задачу через `team_task_create`,
+`team_task_update` (claim/complete; в `full` нужны доказательства) и
+`team_task_list`; в `light` Team-задачи пропускаются.
 
 ### Команды
 
@@ -446,7 +450,7 @@ npm run eval -- --cases merge-intervals --gate --allow-stale-provenance --baseli
 npm run eval -- --cases merge-intervals --model empiric=deepseek/deepseek-v4-pro --model invariant=deepseek/deepseek-v4-pro --gate --allow-stale-provenance --baseline eval/baselines/merge-v4pro-2026-12-10.json
 ```
 
-- `npm test` сканирует только `./test/` и насчитывает **1201 тестов в 40 файлах** — 1199 проходят, 2 пропущены. Голый `bun test` из корня красный по
+- `npm test` сканирует только `./test/` и насчитывает **1202 тестов в 40 файлах** — 1200 проходят, 2 пропущены. Голый `bun test` из корня красный по
   замыслу: он подхватывает и специально падающие фикстуры в `eval/cases/`, и
   черновики в `lab/`; используйте `npm test`.
 - `npm run verify:kit` прогоняет locale parity, release truth, тесты и их
