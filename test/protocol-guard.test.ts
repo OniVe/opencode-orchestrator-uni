@@ -1047,6 +1047,7 @@ describe("protocol guard: session_stats protocol field", () => {
         costUsd: 0,
         tokens: { input: 0, output: 0, reasoning: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
         cacheHitRate: 0,
+        cacheHitRateWarm: 0,
         effectiveUsdPerM: 0,
         coldMisses: { count: 0, inputTokens: 0, costUsd: 0 },
       },

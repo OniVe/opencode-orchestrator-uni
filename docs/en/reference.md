@@ -573,7 +573,7 @@ answers `{items: [...]}` is never reported as an authoritative empty list.
       "source": "steps", "available": true, "partial": false, "costUsd": 0.1234,
       "tokens": { "input": 250000, "output": 20000, "reasoning": 10000,
                   "cacheRead": 1000000, "cacheWrite": 15000, "total": 1295000 },
-      "cacheHitRate": 0.8, "effectiveUsdPerM": 0.0953,
+      "cacheHitRate": 0.8, "cacheHitRateWarm": 0.9, "effectiveUsdPerM": 0.0953,
       "coldMisses": { "count": 2, "inputTokens": 180000, "costUsd": 0.027 }
     }
   },
@@ -828,7 +828,13 @@ through such a terminal completion. It costs no extra LLM calls.
 Per-message snapshots are cumulative: the guard keeps a component-wise maximum
 per message key and adds only the growth. A redelivery never double counts, a
 late smaller snapshot never subtracts, and mixing V1 and V2 for one id does not
-double count. `cacheHitRate` is the cache read share of the prompt tokens;
+double count. `cacheHitRate` is the cache read share of the prompt tokens,
+including cold-miss steps; `cacheHitRateWarm` is the same share over steps that
+are not classified as cold misses (`0` when no warm prompt tokens are observed).
+`cacheHitRateWarm` is computed from per-message step snapshots and falls back to
+the lifetime `cacheHitRate` when that breakdown is unavailable — a cumulative
+`source: "session"` snapshot, an empty message window, or an evicted window —
+because the cold split is unknown.
 `effectiveUsdPerM` is the cost per 1M total tokens. Rates are always finite or
 `0`; sums saturate at `Number.MAX_SAFE_INTEGER`.
 
@@ -1279,7 +1285,7 @@ model it asked for. Default:
 `counters.toolCalls`, `counters.requests`, `counters.toolCallsByTool`,
 `counters.promptTokensMax` (plus `reminders` and per-tool capped outputs) and
 `counters.usage` (`source`, `available`, `costUsd`, `tokens`, `cacheHitRate`,
-`effectiveUsdPerM`, `coldMisses`). `tools.orch_uni.validate_report` gives the
+`cacheHitRateWarm`, `effectiveUsdPerM`, `coldMisses`). `tools.orch_uni.validate_report` gives the
 report's `valid` share and its findings. The target: a median of ≤150 tool calls
 for `empiric`/`invariant` **without a drop in the valid share or the findings
 count**. Compare cohorts from before and after the change (same project, same

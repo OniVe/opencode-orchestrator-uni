@@ -157,7 +157,7 @@ npm run verify:kit
 npm run check:locales
 ```
 
-`npm test` запускает **1212 тестов в 40 файлах**. `npm run verify:kit` прогоняет parity локалей, release truth, тесты, test-count guard, Biome и TypeScript (6/6). `npm run check:locales` проверяет, что RU/EN агенты и docs зеркальны. Опциональные live smoke (`npm run smoke:live`, `smoke:team`, `smoke:mode` и другие скрипты в `package.json`) требуют авторизованного OpenCode CLI; код выхода 2 означает пропуск, а не успех.
+`npm test` запускает **1216 тестов в 40 файлах**. `npm run verify:kit` прогоняет parity локалей, release truth, тесты, test-count guard, Biome и TypeScript (6/6). `npm run check:locales` проверяет, что RU/EN агенты и docs зеркальны. Опциональные live smoke (`npm run smoke:live`, `smoke:team`, `smoke:mode` и другие скрипты в `package.json`) требуют авторизованного OpenCode CLI; код выхода 2 означает пропуск, а не успех.
 
 Участие приветствуется: прочитайте [CONTRIBUTING.md](https://github.com/OniVe/opencode-orchestrator-uni/blob/main/CONTRIBUTING.md), сделайте fork, ветку, используйте [Conventional Commits](https://www.conventionalcommits.org/) и откройте PR. `ru` — эталонная локаль, `en` должен её зеркалить: запускайте `npm run check:locales` после правок агентов/docs и `npm test` после правок README (проверяется совпадение заголовков и fences). У проекта один maintainer; время ревью не гарантируется.
 

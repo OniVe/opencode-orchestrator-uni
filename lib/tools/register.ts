@@ -128,7 +128,7 @@ export async function registerAuditTools(
         description:
           'Canonical call: tools.orch_uni.session_stats({ sessionID: "ses_..." }). ' +
           "Read-only protocol counters/limits of any session on this server (default: caller): requests, prompt tokens, " +
-          "compactions, reminders, tool/output counts, usage {source, tokens, cost, cacheHitRate, coldMisses}, " +
+          "compactions, reminders, tool/output counts, usage {source, tokens, cost, cacheHitRate, cacheHitRateWarm, coldMisses}, " +
           "budgetStop/hardStopMode/blockedTools, sessionOutputStop, sessionIndex, root+descendant `slice` (null if unwired; " +
           "partial at cap/unknown), `journal` (available:false if off/failed, never E_NOT_FOUND), and `protocol` snapshot " +
           "or null. Counters are instance-scoped; hung host calls yield partial:true with timeouts, or E_TIMEOUT. Returns " +

@@ -574,7 +574,7 @@ reload не теряет записи. Чтение хранилища, не о�
       "source": "steps", "available": true, "partial": false, "costUsd": 0.1234,
       "tokens": { "input": 250000, "output": 20000, "reasoning": 10000,
                   "cacheRead": 1000000, "cacheWrite": 15000, "total": 1295000 },
-      "cacheHitRate": 0.8, "effectiveUsdPerM": 0.0953,
+      "cacheHitRate": 0.8, "cacheHitRateWarm": 0.9, "effectiveUsdPerM": 0.0953,
       "coldMisses": { "count": 2, "inputTokens": 180000, "costUsd": 0.027 }
     }
   },
@@ -827,9 +827,14 @@ terminal (нет `session.get`, пустой ответ или таймаут), 
 Per-message снимки кумулятивны: guard хранит component-wise max по ключу
 сообщения и добавляет только прирост. Повторная доставка не двоит счёт,
 запоздавший меньший снимок не вычитает, а смешение V1 и V2 по одному id не
-двоит. `cacheHitRate` — доля cache read в prompt-токенах; `effectiveUsdPerM` —
-стоимость на 1M суммарных токенов. Rates всегда finite или `0`, суммы saturating
-до `Number.MAX_SAFE_INTEGER`.
+двоит. `cacheHitRate` — доля cache read в prompt-токенах, включая cold-miss
+шаги; `cacheHitRateWarm` — та же доля только по шагам, не отнесённым к cold
+misses (`0`, если тёплых prompt-токенов нет). `cacheHitRateWarm` считается по
+per-message снимкам шагов и откатывается к lifetime `cacheHitRate`, когда эта
+разбивка недоступна — кумулятивный `source: "session"` snapshot, пустое окно
+сообщений или окно с вытесненными сообщениями — потому что cold-разбиение
+неизвестно. `effectiveUsdPerM` — стоимость на 1M суммарных токенов. Rates
+всегда finite или `0`, суммы saturating до `Number.MAX_SAFE_INTEGER`.
 
 `coldMisses` — диагностика холодных промахов: `count`, `inputTokens`, `costUsd`.
 `fresh = input + cache.write`, `prompt = input + cache.read + cache.write`.
@@ -1279,7 +1284,7 @@ runtime-warnings. Модель никогда не переписывается:
 `counters.toolCalls`, `counters.requests`, `counters.toolCallsByTool`,
 `counters.promptTokensMax` (плюс `reminders` и урезанные выводы по инструментам) и
 `counters.usage` (`source`, `available`, `costUsd`, `tokens`, `cacheHitRate`,
-`effectiveUsdPerM`, `coldMisses`). `tools.orch_uni.validate_report` даёт долю
+`cacheHitRateWarm`, `effectiveUsdPerM`, `coldMisses`). `tools.orch_uni.validate_report` даёт долю
 `valid` и находки отчёта.
 Цель — медиана ≤150 tool-вызовов у `empiric`/`invariant` **без падения доли valid и
 числа находок**. Сравнивай когорты до/после изменения (тот же проект, тот же тип

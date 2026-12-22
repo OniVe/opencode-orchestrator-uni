@@ -30,6 +30,7 @@ import {
 import { tmpdir } from "node:os"
 import path from "node:path"
 import type { Plugin } from "@opencode/plugin"
+import { CACHE_COLD_MISS_DEFAULTS, stepCacheMetrics, summarizeCacheSteps } from "../lib/cache-metrics"
 import { appendContextNotes } from "../lib/context-notes"
 import { EventJournal } from "../lib/event-journal"
 import {
@@ -855,6 +856,141 @@ function terminalEvent(sessionID: string, type = "session.idle") {
 }
 
 describe("cost telemetry", () => {
+  test("cache metrics: step classification and summary separate warm and cold", () => {
+    expect(CACHE_COLD_MISS_DEFAULTS).toEqual({
+      coldMissInputTokens: 130_000,
+      coldMissCacheTokens: 20_000,
+      coldMissPromptTokens: 150_000,
+    })
+    const empty = summarizeCacheSteps([])
+    expect(empty).toEqual({
+      steps: 0,
+      promptTokens: 0,
+      freshInput: 0,
+      cacheRead: 0,
+      cacheWrite: 0,
+      output: 0,
+      costUsd: 0,
+      hitRate: 0,
+      warmHitRate: 0,
+      coldMisses: 0,
+      coldMissInputTokens: 0,
+    })
+
+    // Absent cacheRead is never cold, even with a huge fresh prompt; cacheWrite counts as fresh.
+    const noCache = stepCacheMetrics({ input: 200_000, output: 5 })
+    expect(noCache.cacheRead).toBeUndefined()
+    expect(noCache.fresh).toBe(200_000)
+    expect(noCache.prompt).toBe(200_000)
+    expect(noCache.cold).toBe(false)
+    const writeHeavy = stepCacheMetrics({ input: 100_000, cacheWrite: 60_000, cacheRead: 1000 })
+    expect(writeHeavy.fresh).toBe(160_000)
+    expect(writeHeavy.prompt).toBe(161_000)
+    expect(writeHeavy.cold).toBe(true)
+
+    // Custom thresholds are honored; hostile numbers are sanitized.
+    expect(
+      stepCacheMetrics(
+        { input: 1000, cacheRead: 0 },
+        { coldMissInputTokens: 1000, coldMissCacheTokens: 0, coldMissPromptTokens: 1000 },
+      ).cold,
+    ).toBe(true)
+    expect(
+      stepCacheMetrics(
+        { input: 1000, cacheRead: 0 },
+        { coldMissInputTokens: 1001, coldMissCacheTokens: 0, coldMissPromptTokens: 1000 },
+      ).cold,
+    ).toBe(false)
+    expect(
+      stepCacheMetrics({
+        input: -5,
+        cacheRead: Number.NaN,
+        cacheWrite: -1,
+        output: Number.POSITIVE_INFINITY,
+        costUsd: -2,
+      }),
+    ).toEqual({
+      input: 0,
+      cacheRead: undefined,
+      cacheWrite: 0,
+      output: 0,
+      costUsd: 0,
+      fresh: 0,
+      prompt: 0,
+      cold: false,
+    })
+
+    const summary = summarizeCacheSteps([
+      { input: 160_000, cacheRead: 1000, output: 10, costUsd: 0.04 },
+      { input: 500, cacheRead: 180_000, output: 10, costUsd: 0.005 },
+      { input: 50_000, cacheRead: 1000, output: 10, costUsd: 0.002 },
+    ])
+    expect(summary.steps).toBe(3)
+    expect(summary.freshInput).toBe(210_500)
+    expect(summary.cacheRead).toBe(182_000)
+    expect(summary.promptTokens).toBe(392_500)
+    expect(summary.cacheWrite).toBe(0)
+    expect(summary.output).toBe(30)
+    expect(summary.costUsd).toBeCloseTo(0.047)
+    expect(summary.hitRate).toBeCloseTo(182_000 / 392_500)
+    expect(summary.warmHitRate).toBeCloseTo(181_000 / 231_500)
+    expect(summary.coldMisses).toBe(1)
+    expect(summary.coldMissInputTokens).toBe(160_000)
+
+    // A single cold step leaves no warm data: warmHitRate is 0, lifetime is 0.
+    const onlyCold = summarizeCacheSteps([{ input: 200_000, cacheRead: 0 }])
+    expect(onlyCold.hitRate).toBe(0)
+    expect(onlyCold.warmHitRate).toBe(0)
+    expect(onlyCold.coldMisses).toBe(1)
+    expect(onlyCold.coldMissInputTokens).toBe(200_000)
+  })
+
+  test("cacheHitRateWarm excludes cold misses while lifetime cacheHitRate includes them", async () => {
+    const harness = createBudgetHarness({ events: true })
+    const budget = await createSessionBudget(harness.ctx, config(), "ru")
+    const s = sessionFor("usage_warm")
+
+    harness.events.push(usageEvent(s, "msg_cold", { cost: 0.04, input: 160_000, output: 10, cacheRead: 1000 }))
+    harness.events.push(usageEvent(s, "msg_warm", { cost: 0.005, input: 500, output: 10, cacheRead: 180_000 }))
+    await drain(harness)
+
+    const usage = budget.stats(s).usage
+    expect(usage.coldMisses).toEqual({ count: 1, inputTokens: 160_000, costUsd: 0.04 })
+    expect(usage.cacheHitRate).toBeCloseTo(181_000 / (160_500 + 181_000))
+    expect(usage.cacheHitRateWarm).toBeCloseTo(180_000 / 180_500)
+    await budget.cleanup()
+  })
+
+  test("cacheHitRateWarm falls back to lifetime for snapshot-only and evicted step windows", async () => {
+    const snapshotHarness = createBudgetHarness({ events: true })
+    const snapshotBudget = await createSessionBudget(snapshotHarness.ctx, config(), "ru")
+    const s = sessionFor("usage_warm_snapshot")
+    snapshotHarness.events.push(usageUpdatedEvent(s, { cost: 0.05, input: 5000, cacheRead: 20_000, cacheWrite: 200 }))
+    snapshotHarness.events.push(terminalEvent(s))
+    await drain(snapshotHarness)
+    await waitFor(() => snapshotBudget.stats(s).usage.source === "session", "session snapshot usage")
+    const snapshot = snapshotBudget.stats(s).usage
+    expect(snapshot.cacheHitRate).toBeCloseTo(20_000 / 25_000)
+    expect(snapshot.cacheHitRateWarm).toBeCloseTo(snapshot.cacheHitRate)
+    await snapshotBudget.cleanup()
+
+    const evictedHarness = createBudgetHarness({ events: true })
+    const evictedBudget = await createSessionBudget(evictedHarness.ctx, config(), "en", () => {}, {
+      bounds: { maxSessions: 10, maxMessagesPerSession: 1, maxDeletedSessions: 10 },
+    })
+    const e = sessionFor("usage_warm_evicted")
+    evictedHarness.events.push(usageEvent(e, "msg_cold", { cost: 0.04, input: 160_000, cacheRead: 0 }))
+    evictedHarness.events.push(usageEvent(e, "msg_warm", { cost: 0.005, input: 100, cacheRead: 10_000 }))
+    await drain(evictedHarness)
+    const evicted = evictedBudget.stats(e)
+    expect(evicted.evictedMessages).toBe(1)
+    // The remaining window holds only the warm message; falling back to lifetime
+    // keeps the cold step in the denominator instead of reporting 99%.
+    expect(evicted.usage.cacheHitRate).toBeCloseTo(10_000 / 170_100)
+    expect(evicted.usage.cacheHitRateWarm).toBeCloseTo(evicted.usage.cacheHitRate)
+    await evictedBudget.cleanup()
+  })
+
   test("assistant usage is aggregated with derived rates", async () => {
     const harness = createBudgetHarness({ events: true })
     const budget = await createSessionBudget(harness.ctx, config(), "ru")
@@ -5378,6 +5514,7 @@ describe("orch_uni_session_stats", () => {
         total: 1_168_000,
       },
       cacheHitRate: 900_000 / 1_150_000,
+      cacheHitRateWarm: 0.9,
       effectiveUsdPerM: (0.1234 / 1_168_000) * 1_000_000,
       coldMisses: { count: 2, inputTokens: 180_000, costUsd: 0.027 },
     },
@@ -5468,6 +5605,7 @@ describe("orch_uni_session_stats", () => {
           total: 1_168_000,
         },
         cacheHitRate: 900_000 / 1_150_000,
+        cacheHitRateWarm: 0.9,
         coldMisses: { count: 2, inputTokens: 180_000, costUsd: 0.027 },
       },
     })
@@ -5495,6 +5633,22 @@ describe("orch_uni_session_stats", () => {
       evicted: 0,
       partial: false,
     })
+    harness.dispose()
+  })
+
+  test("usage reports cacheHitRateWarm next to lifetime cacheHitRate", async () => {
+    const warm = report({
+      stats: (sessionID) => ({
+        ...counters,
+        sessionID,
+        usage: { ...counters.usage, cacheHitRate: 0.6, cacheHitRateWarm: 0.99 },
+      }),
+    })
+    const harness = await createHarness({ sessionBudget: warm })
+    const body = await runTool(harness, "orch_uni_session_stats", { sessionID: "ses_test" })
+    const usage = (body.counters as Record<string, unknown>).usage as Record<string, unknown>
+    expect(usage.cacheHitRate).toBeCloseTo(0.6)
+    expect(usage.cacheHitRateWarm).toBeCloseTo(0.99)
     harness.dispose()
   })
 
@@ -6712,6 +6866,7 @@ describe("v0.10 hardening: session_stats contract", () => {
       costUsd: 0.01,
       tokens: { input: 100, output: 10, reasoning: 0, cacheRead: 0, cacheWrite: 0, total: 110 },
       cacheHitRate: 0,
+      cacheHitRateWarm: 0,
       effectiveUsdPerM: 0,
       coldMisses: { count: 0, inputTokens: 0, costUsd: 0 },
     },
