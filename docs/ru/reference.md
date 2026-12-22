@@ -1668,6 +1668,7 @@ Markdown-файл в `~/.config/opencode/agents/` (либо `.opencode/agents/`)
   делает двойную загрузку безопасной — второй вызывающий делит регистрации
   первого.
 - Поставляются только файлы из `package.json#files`: `index.ts`, `lib/`,
-  `gui/`, `schemas/`, `agents/`, `docs/`, `README.md`, `README.ru.md`, `LICENSE`.
+  `gui/`, `schemas/`, `agents/`, `docs/en`, `docs/ru`, `tools/diff-context.ts`,
+  `README.md`, `README.ru.md`, `LICENSE`.
 
 <p align="right">(<a href="../../README.ru.md">назад в README</a>)</p>

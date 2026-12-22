@@ -1652,6 +1652,7 @@ overriding the plugin-provided definitions.
   same module; the singleton setup (location directory + plugin id) makes a
   double load harmless — the second caller shares the first registrations.
 - Ships only the files listed in `package.json#files`: `index.ts`, `lib/`,
-  `gui/`, `schemas/`, `agents/`, `docs/`, `README.md`, `README.ru.md`, `LICENSE`.
+  `gui/`, `schemas/`, `agents/`, `docs/en`, `docs/ru`, `tools/diff-context.ts`,
+  `README.md`, `README.ru.md`, `LICENSE`.
 
 <p align="right">(<a href="../../README.md">back to README</a>)</p>
