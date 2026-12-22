@@ -82,16 +82,16 @@ export function isNotFoundError(error: unknown): boolean {
 export const VALIDATE_REPORT_INPUT = {
   type: "object",
   properties: {
-    text: { type: "string", description: "Report text to validate (use either text or path)." },
-    path: { type: "string", description: "Path to a report file, absolute or relative to the location directory." },
+    text: { type: "string", description: "Report text (use text or path)." },
+    path: { type: "string", description: "Report file path (relative or absolute inside location)." },
     schema: { type: "string", description: 'Expected schema id, e.g. "empiric/v1".' },
     allowOutside: {
       type: "boolean",
-      description: "Opt-in: allow a path outside the location directory. Default false (typed E_OUT_OF_ROOT, no read).",
+      description: "Opt-in for paths outside the location; default false (E_OUT_OF_ROOT, no read).",
     },
     max_bytes: {
       type: "number",
-      description: "Largest report (file read or inline text) in bytes. Default: 2000000.",
+      description: "Max size in bytes, file or inline text. Default: 2000000.",
     },
   },
 } as const
@@ -102,26 +102,23 @@ export const CONTEXT_LINT_INPUT = {
   properties: {
     path: {
       type: "string",
-      description:
-        "File or directory to inspect, absolute or relative to the location directory. Default: the location directory.",
+      description: "File or directory to inspect, relative or absolute inside location. Default: location.",
     },
-    max_lines: { type: "number", description: "AGENTS/CLAUDE line budget. Default: 200." },
-    max_tokens: { type: "number", description: "AGENTS/CLAUDE estimated token budget. Default: 2500." },
+    max_lines: { type: "number", description: "Line budget. Default: 200." },
+    max_tokens: { type: "number", description: "Token budget. Default: 2500." },
     max_words: {
       type: "number",
-      description: "SPEC word budget. Default: 1500 (the authoring target); the documented ceiling is 2000.",
+      description: "SPEC word budget. Default: 1500 (ceiling 2000).",
     },
-    max_file_bytes: { type: "number", description: "Largest file that may be read, in bytes. Default: 2000000." },
-    max_files: { type: "number", description: "Most files a directory target may expand to. Default: 500." },
+    max_file_bytes: { type: "number", description: "Max file size in bytes. Default: 2000000." },
+    max_files: { type: "number", description: "Max files per directory scan. Default: 500." },
     max_findings: {
       type: "number",
-      description:
-        "Per-file cap: MINOR/INFO findings kept, and the hard cap for MAJOR (excess becomes one MAJOR truncated finding). Default: 100.",
+      description: "Per-file cap per severity; excess becomes a truncated marker. Default: 100.",
     },
     max_total_findings: {
       type: "number",
-      description:
-        "Global cap for all findings; MAJOR are kept first, the MAJOR overflow becomes one MAJOR truncated marker in closing_list. Default: 1000.",
+      description: "Global cap; MAJOR first, overflow becomes one MAJOR truncated marker. Default: 1000.",
     },
   },
 } as const
@@ -131,23 +128,23 @@ export const SNAPSHOT_INPUT = {
   type: "object",
   required: ["path"],
   properties: {
-    path: { type: "string", description: "Directory to snapshot, absolute or relative to the location directory." },
+    path: { type: "string", description: "Directory to snapshot (relative or absolute inside location)." },
     exclude: {
       type: "array",
       items: { type: "string" },
-      description: `Extra names or relative prefixes to skip, on top of ${DEFAULT_EXCLUDE.join(", ")}.`,
+      description: `Extra names/prefixes to skip besides ${DEFAULT_EXCLUDE.join(", ")}.`,
     },
     allowOutside: {
       type: "boolean",
-      description: "Opt-in: allow a path outside the location directory. Default false (typed E_OUT_OF_ROOT, no scan).",
+      description: "Opt-in for paths outside the location; default false (E_OUT_OF_ROOT, no scan).",
     },
     max_total_bytes: {
       type: "number",
-      description: "Total bytes that may be hashed across the snapshot. Default: 268435456 (256 MiB).",
+      description: "Max total bytes hashed. Default: 268435456 (256 MiB).",
     },
     timeout_ms: {
       type: "number",
-      description: "Wall-clock bound for the whole snapshot in ms. Default: 30000; 0 disables the bound.",
+      description: "Wall-clock bound in ms. Default: 30000; 0 disables.",
     },
   },
 } as const
@@ -157,12 +154,10 @@ export const SESSIONS_INPUT = {
   type: "object",
   properties: {
     sessionID: { type: "string", description: "Parent session id. Default: the calling session." },
-    recursive: { type: "boolean", description: "Walk the whole subtree instead of direct children only." },
+    recursive: { type: "boolean", description: "Walk the whole subtree, not just direct children." },
     cursor: {
       type: "string",
-      description:
-        "Opaque `session.list` cursor to resume from (a `next[].cursor` of a truncated non-recursive answer); " +
-        "not valid with recursive:true.",
+      description: "Opaque `session.list` cursor from truncated non-recursive next[]; invalid with recursive:true.",
     },
   },
 } as const
@@ -181,7 +176,7 @@ export const LIST_TOOLS_INPUT = {
   properties: {
     tool: {
       type: "string",
-      description: 'Optional tool name to expand, e.g. "validate_report" (adds schema ids and minimal examples).',
+      description: 'Tool to expand, e.g. "validate_report" (adds schema ids and examples).',
     },
   },
 } as const

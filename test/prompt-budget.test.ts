@@ -11,6 +11,10 @@ import { expect, test } from "bun:test"
 import path from "node:path"
 import { AGENTS_DIRECTORY } from "../index"
 import { lintContext } from "../lib/context-lint"
+import { estimateTokens } from "../lib/session-budget"
+import type { TeamService } from "../lib/team/service"
+import { teamToolDefinitions } from "../lib/team/tools"
+import { createHarness } from "./support/harness"
 
 const KIT_ROOT = path.resolve(AGENTS_DIRECTORY, "..")
 const LOCALES = ["ru", "en"] as const
@@ -65,3 +69,31 @@ for (const locale of LOCALES) {
     expect(sum, `mandatory prompt sum ${sum} > ${MANDATORY_SUM_MAX}`).toBeLessThanOrEqual(MANDATORY_SUM_MAX)
   })
 }
+
+test("tool descriptions and input schemas fit the static-prefix budget", async () => {
+  const harness = await createHarness()
+  try {
+    const entries: Array<{ name: string; description: string; input: unknown }> = []
+    for (const [name, tool] of harness.tools) {
+      entries.push({ name, description: tool.description, input: tool.input })
+    }
+    for (const tool of teamToolDefinitions({} as TeamService)) {
+      entries.push({ name: tool.name, description: tool.description, input: tool.input })
+    }
+    expect(entries).toHaveLength(17)
+    let descriptionTokens = 0
+    let schemaTokens = 0
+    for (const entry of entries) {
+      const description = estimateTokens(entry.description)
+      expect(description, `${entry.name} description tokens`).toBeLessThanOrEqual(260)
+      descriptionTokens += description
+      schemaTokens += estimateTokens(JSON.stringify(entry.input))
+    }
+    expect(
+      descriptionTokens + schemaTokens,
+      `static tool prefix: ${descriptionTokens} description + ${schemaTokens} schema tokens`,
+    ).toBeLessThanOrEqual(4800)
+  } finally {
+    harness.dispose()
+  }
+})
