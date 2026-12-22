@@ -308,13 +308,18 @@ export async function createTeamService(ctx: Plugin.Context, options: TeamServic
   /** Bounded per-session `session.execution.started.created` memory for reorder guards. */
   const lastStartedCreated = new Map<string, number>()
   const rememberStartedCreated = (sessionID: string, created: number | undefined): void => {
-    lastStartedCreated.delete(sessionID)
-    if (created === undefined) return
-    if (lastStartedCreated.size >= MAX_ACTIVE_SESSIONS) {
+    if (created === undefined) {
+      lastStartedCreated.delete(sessionID)
+      return
+    }
+    const previous = lastStartedCreated.get(sessionID)
+    if (previous === undefined && lastStartedCreated.size >= MAX_ACTIVE_SESSIONS) {
       const oldest = lastStartedCreated.keys().next().value
       if (oldest !== undefined) lastStartedCreated.delete(oldest)
     }
-    lastStartedCreated.set(sessionID, created)
+    lastStartedCreated.delete(sessionID)
+    // Keep the watermark monotonic: a delayed older started must not lower it.
+    lastStartedCreated.set(sessionID, previous !== undefined && previous > created ? previous : created)
   }
   let lastActivityStamp: number | undefined
   const notifyActivity = (sessionID: string): void => {
@@ -1315,9 +1320,13 @@ export async function createTeamService(ctx: Plugin.Context, options: TeamServic
     if (trimmed === "") return
     const subject = clampText(trimmed, MAX_SUBJECT)
     const rootId = await rootOf(sessionID)
-    const state = await ledger.read(rootId)
-    if (!isEnabled(state)) return
     if (rootId === sessionID) {
+      // Root-only decision: require a positively confirmed root and resolve it
+      // outside the ledger lock; an unresolvable session never mutates a ledger.
+      const rootInfo = await sessionInfo(sessionID)
+      if (rootInfo === undefined || !hasNoParent(rootInfo)) return
+      const state = await ledger.read(rootId)
+      if (!isEnabled(state)) return
       const main = state.tasks.find((task) => task.origin === "main" && task.status !== "deleted")
       if (main === undefined || main.goalLinked === true || main.subject === subject) return
       let committed: TeamState | undefined
@@ -1338,6 +1347,8 @@ export async function createTeamService(ctx: Plugin.Context, options: TeamServic
       await publishAutoState(rootId, committed)
       return
     }
+    const state = await ledger.read(rootId)
+    if (!isEnabled(state)) return
     const existing = state.tasks.find((task) => task.origin === "session" && task.sessionID === sessionID)
     if (existing === undefined || existing.status === "deleted" || existing.subject === subject) return
     let committed: TeamState | undefined

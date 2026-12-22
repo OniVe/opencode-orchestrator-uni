@@ -1520,16 +1520,20 @@ are ignored): `complete` →
 `completed`, `active` → `in_progress` (reopening a completed task), `paused`
 leaves status and lease unchanged (and does not create a main task when none
 exists), an objective edit updates subject and description, and clearing the
-goal (`goal: null`) leaves the main task in place. Only events are observed, so
-a goal set before this plugin loaded is not read. Root-only decisions (the
-main auto task and `/goal` mirroring) require a positively confirmed root: the
+goal (`goal: null`) leaves the main task in place. Once a main task mirrors a
+goal it is marked goal-linked and the flag is never reset: root renames keep
+the goal objective even after `complete`/reopen or `goal: null`. Only events
+are observed, so a goal set before this plugin loaded is not read. Root-only
+decisions (the main auto task, root session rename and `/goal` mirroring)
+require a positively confirmed root: the
 session must resolve through `session.get` and have no non-empty `parentID`;
 an unresolvable session is ignored fail-open without writing a ledger
 (auto-started renewal for an unreachable root is skipped too). Activity
-heartbeats (`session.step.*`, `session.execution.started`) are not root-only:
-they still renew a live lease owned by that `sessionID` in an already existing
-ledger (a liveness signal by session id), but never create a ledger and never
-resurrect an expired lease. Auto tasks carry internal
+heartbeats (`session.step.started|ended|failed`, `session.execution.started`)
+are not root-only; `session.step.streamed` is activity-only and never touches
+the ledger: they still renew a live lease owned by that `sessionID` in an
+already existing ledger (a liveness signal by session id), but never create a
+ledger and never resurrect an expired lease. Auto tasks carry internal
 `origin` (`"main"` | `"session"`), `sessionID` and a lenient `goalLinked`
 snapshot flag (set when a main task mirrors a `/goal`; decoded leniently, never
 exposed in tools or the board), have `evidenceRequired: false`, are written
@@ -1556,10 +1560,13 @@ reached; explicit tasks remain the audited work items.
   `expectedWriterId`/`actualWriterId`, `expectedEpoch`/`actualEpoch`) instead
   of a silent success, and the caller re-reads the board before retrying. A
   failed verification read is ignored (best-effort: the write itself was
-  confirmed by `storage.set`); there is still no cross-process CAS.
+  confirmed by `storage.set`), and a verification read that returns no
+  document (`undefined`/`null`) is also treated as best-effort success (not
+  `TEAM_FENCED`); there is still no cross-process CAS.
 - Leases: `claim`, `reassign` and `renew` grant `leaseMs`; a step event
-  (`session.step.*`, `session.execution.started`) renews an owned lease when
-  less than half remains — only while the lease is still live (a heartbeat never
+  (`session.step.started|ended|failed`, `session.execution.started`) renews an
+  owned lease when less than half remains — `session.step.streamed` is
+  activity-only and never transacts the ledger; only while the lease is still live (a heartbeat never
   resurrects an expired lease) and without incrementing `revision`, so a
   background heartbeat never invalidates the owner's next compare-and-set
   action. After expiry another member may claim the task on CAS.

@@ -391,6 +391,51 @@ describe("team service: durable ledger", () => {
     expect((await h.service.getTask("ses_root", "task-1")).subject).toBe("ok")
   })
 
+  test("post-write verification catches same-seq overwrites by writerId or epoch", async () => {
+    const key = `${TEAM_LEDGER_KEY_PREFIX}ses_root`
+    const run = async (
+      mutate: (base: Record<string, unknown>) => Record<string, unknown>,
+      expected: { actualWriterId: string; actualEpoch: number },
+    ) => {
+      const storage = new Map<string, unknown>()
+      let armed = false
+      const h = await host({
+        storage,
+        sessions: TREE,
+        index: INDEX,
+        writerId: "writer-own",
+        now: () => 5_000,
+        storageSetHook: (setKey) => {
+          if (!armed || setKey !== key) return
+          armed = false
+          const base = storage.get(key) as Record<string, unknown>
+          storage.set(key, mutate(base))
+        },
+      })
+      await h.service.mode("ses_root", { enabled: true })
+      const before = storage.get(key) as { seq: number }
+      armed = true
+      const fenced = await errorOf(h.service.createTask("ses_root", { subject: "same seq", description: "d" }))
+      expect(fenced?.code).toBe("TEAM_FENCED")
+      expect(fenced?.details).toMatchObject({
+        rootId: "ses_root",
+        expectedSeq: before.seq + 1,
+        actualSeq: before.seq + 1,
+        ...expected,
+      })
+    }
+    // Same seq, different writer only (epoch unchanged).
+    await run((base) => ({ ...base, writerId: "writer-intruder" }), {
+      actualWriterId: "writer-intruder",
+      actualEpoch: 1,
+    })
+    // Same seq and writer, different epoch only.
+    await run((base) => ({ ...base, epoch: (base.epoch as number) + 1 }), {
+      actualWriterId: "writer-own",
+      actualEpoch: 2,
+    })
+  })
+
   test("log compaction folds old events into a checkpoint without losing state", async () => {
     const storage = new Map<string, unknown>()
     let clock = 1_000
@@ -1881,6 +1926,29 @@ describe("team service: auto tasks from session events", () => {
     })
   })
 
+  test("root renamed ignores an unresolvable session's pre-existing main task", async () => {
+    const h = await host({
+      sessions: { ...TREE, ses_ghost: { id: "ses_ghost", agent: "build" } },
+      index: INDEX,
+      config: { defaultEnabled: true, leaseMs: 1_000 },
+      now: () => 5_000,
+    })
+    const { service, storage } = h
+    await service.handleEvent({ type: "session.execution.started", data: { sessionID: "ses_ghost" } })
+    const key = `${TEAM_LEDGER_KEY_PREFIX}ses_ghost`
+    expect((await service.ledger!.read("ses_ghost")).tasks[0]).toMatchObject({
+      origin: "main",
+      subject: "Main task",
+      revision: 1,
+    })
+    const seqBefore = (storage.get(key) as { seq: number }).seq
+    h.sessions.delete("ses_ghost")
+
+    await service.handleEvent({ type: "session.renamed", data: { sessionID: "ses_ghost", title: "Ghost rename" } })
+    expect((await service.ledger!.read("ses_ghost")).tasks[0]).toMatchObject({ subject: "Main task", revision: 1 })
+    expect((storage.get(key) as { seq: number }).seq).toBe(seqBefore)
+  })
+
   test("root started renews only a root-owned main; a reassigned main is left alone", async () => {
     let clock = 5_000
     const h = await host({
@@ -1944,5 +2012,36 @@ describe("team service: auto tasks from session events", () => {
     await service.handleEvent({ type: "session.execution.started", data: { sessionID: "ses_b" } })
     await service.handleEvent({ type: "session.idle", data: { sessionID: "ses_b" } })
     expect(await childTask("ses_b")).toMatchObject({ status: "completed" })
+  })
+
+  test("a delayed older started does not lower the reorder watermark", async () => {
+    const h = await host({
+      sessions: TREE,
+      index: INDEX,
+      config: { defaultEnabled: true, leaseMs: 1_000 },
+      now: () => 5_000,
+    })
+    const { service } = h
+    const childTask = async (sessionID: string) =>
+      (await service.ledger!.read("ses_root")).tasks.find((task) => task.sessionID === sessionID)
+    await service.handleEvent({ type: "session.execution.started", created: 6_000, data: { sessionID: "ses_a" } })
+    await service.handleEvent({ type: "session.execution.started", created: 4_500, data: { sessionID: "ses_a" } })
+    await service.handleEvent({ type: "session.idle", created: 5_000, data: { sessionID: "ses_a" } })
+    expect(await childTask("ses_a")).toMatchObject({ status: "in_progress", revision: 1 })
+    await service.handleEvent({ type: "session.idle", created: 6_500, data: { sessionID: "ses_a" } })
+    expect(await childTask("ses_a")).toMatchObject({ status: "completed", revision: 2 })
+
+    // started(2000) -> started(1000) -> idle(1500) stays in progress; equal/newer completes.
+    await service.handleEvent({ type: "session.execution.started", created: 2_000, data: { sessionID: "ses_b" } })
+    await service.handleEvent({ type: "session.execution.started", created: 1_000, data: { sessionID: "ses_b" } })
+    await service.handleEvent({ type: "session.idle", created: 1_500, data: { sessionID: "ses_b" } })
+    expect(await childTask("ses_b")).toMatchObject({ status: "in_progress", revision: 1 })
+    await service.handleEvent({ type: "session.idle", created: 2_000, data: { sessionID: "ses_b" } })
+    expect(await childTask("ses_b")).toMatchObject({ status: "completed", revision: 2 })
+
+    // Without created the old behavior remains.
+    await service.handleEvent({ type: "session.execution.started", data: { sessionID: "ses_c" } })
+    await service.handleEvent({ type: "session.idle", data: { sessionID: "ses_c" } })
+    expect(await childTask("ses_c")).toMatchObject({ status: "completed" })
   })
 })
