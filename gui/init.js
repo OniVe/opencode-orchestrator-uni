@@ -687,9 +687,10 @@ module.exports = plugin.defineWindow((ctx) => {
     render: (view, props) => {
       const sessionId = props && typeof props.sessionId === "string" ? props.sessionId : ""
       const directory = props && typeof props.directory === "string" ? props.directory : ""
+      const shell = (children) => ui.col({ w: "full", h: "full", scrollY: true, px: 14, py: 12, gap: 12 }, children)
       return view.Memo("uni-team", `${sessionId}:${changed.Version()}`, () => {
         if (!sessionId || !directory) {
-          return ui.text(t("team.loading"), { color: "text-weak", size: 12 })
+          return shell([ui.text(t("team.loading"), { color: "text-weak", size: 12 })])
         }
         const entry = teamEntryFor(sessionId, directory)
         if (!entry.loaded && !entry.loading && !entry.board) {
@@ -705,28 +706,34 @@ module.exports = plugin.defineWindow((ctx) => {
             onPress: view.Handler(() => loadTeam(sessionId, directory, true)),
           })
         if (!entry.board && !entry.error) {
-          return ui.text(t("team.loading"), { color: "text-weak", size: 12 })
+          return shell([ui.text(t("team.loading"), { color: "text-weak", size: 12 })])
         }
         if (!entry.board) {
-          return ui.col({ w: "full", gap: 8, pad: 10, fill: "surface-1" }, [
-            ui.text(entry.error || t("error.teamUnavailable"), { color: "status-danger", size: 12 }),
-            refreshButton(),
+          return shell([
+            ui.col({ w: "full", gap: 8, pad: 10, fill: "surface-1" }, [
+              ui.text(entry.error || t("error.teamUnavailable"), { color: "status-danger", size: 12 }),
+              refreshButton(),
+            ]),
           ])
         }
         const cachedError = entry.error ? [ui.text(entry.error, { color: "status-danger", size: 12 })] : []
         const board = entry.board
         if (board.available === false) {
-          return ui.col({ w: "full", gap: 8, pad: 10, fill: "surface-1" }, [
-            ...cachedError,
-            ui.text(t("team.unavailable"), { color: "text-weak", size: 12 }),
-            refreshButton(),
+          return shell([
+            ui.col({ w: "full", gap: 8, pad: 10, fill: "surface-1" }, [
+              ...cachedError,
+              ui.text(t("team.unavailable"), { color: "text-weak", size: 12 }),
+              refreshButton(),
+            ]),
           ])
         }
         if (board.enabled === false) {
-          return ui.col({ w: "full", gap: 8, pad: 10, fill: "surface-1" }, [
-            ...cachedError,
-            ui.text(t("team.disabled"), { color: "text-weak", size: 12 }),
-            refreshButton(),
+          return shell([
+            ui.col({ w: "full", gap: 8, pad: 10, fill: "surface-1" }, [
+              ...cachedError,
+              ui.text(t("team.disabled"), { color: "text-weak", size: 12 }),
+              refreshButton(),
+            ]),
           ])
         }
         const counts = board.counts || {}
@@ -884,7 +891,7 @@ module.exports = plugin.defineWindow((ctx) => {
             metric("team.telemetry.duplicates", telemetry.duplicateWakes ?? 0),
           ]),
         )
-        return ui.col({ w: "full", gap: 8 }, children)
+        return shell(children)
       })
     },
   })

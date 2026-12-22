@@ -2023,10 +2023,15 @@ describe("Desktop GUI part", () => {
       order: 20,
       width: 420,
     })
+    const shellProps = { w: "full", h: "full", scrollY: true, px: 14, py: 12, gap: 12 }
+    const loadingText = { kind: "text", text: "Loading Team tasks…", props: { color: "text-weak" } }
     const noSession = mock.panel?.render(mock.view, { directory }) as GuiNode
-    expect(noSession).toMatchObject({ kind: "text", text: "Loading Team tasks…", props: { color: "text-weak" } })
+    expect(noSession).toMatchObject({ kind: "col", props: shellProps })
+    expect(noSession.children).toHaveLength(1)
+    expect(noSession.children?.[0]).toMatchObject(loadingText)
     const noDirectory = mock.panel?.render(mock.view, { sessionId: "ses_gui" }) as GuiNode
-    expect(noDirectory).toMatchObject({ kind: "text", text: "Loading Team tasks…", props: { color: "text-weak" } })
+    expect(noDirectory).toMatchObject({ kind: "col", props: shellProps })
+    expect(noDirectory.children?.[0]).toMatchObject(loadingText)
     expect(mock.calls.filter((call) => call.method === "getTeam")).toHaveLength(0)
   })
 
@@ -2041,7 +2046,15 @@ describe("Desktop GUI part", () => {
     loadGuiPlugin()(mock.ctx)
     await mock.flush()
     const loading = mock.panel?.render(mock.view, { sessionId: "ses_gui", directory }) as GuiNode
-    expect(loading).toMatchObject({ kind: "text", text: "Loading Team tasks…", props: { color: "text-weak" } })
+    expect(loading).toMatchObject({
+      kind: "col",
+      props: { w: "full", h: "full", scrollY: true, px: 14, py: 12, gap: 12 },
+    })
+    expect(loading.children?.[0]).toMatchObject({
+      kind: "text",
+      text: "Loading Team tasks…",
+      props: { color: "text-weak" },
+    })
     await mock.flush()
     const teamCalls = mock.calls.filter((call) => call.method === "getTeam")
     expect(teamCalls).toHaveLength(1)
@@ -2052,6 +2065,10 @@ describe("Desktop GUI part", () => {
       options: { directory },
     })
     const rendered = mock.panel?.render(mock.view, { sessionId: "ses_gui", directory }) as GuiNode
+    expect(rendered).toMatchObject({
+      kind: "col",
+      props: { w: "full", h: "full", scrollY: true, px: 14, py: 12, gap: 12 },
+    })
     expect(textValues(rendered)).toContain(dictionary["team.disabled"])
     const button = findNode(rendered, "button")
     expect(button?.props).toMatchObject({ text: "Refresh", icon: "refresh" })
@@ -2062,6 +2079,10 @@ describe("Desktop GUI part", () => {
     await mock.flush()
     expect(mock.calls.filter((call) => call.method === "getTeam")).toHaveLength(2)
     const unavailable = mock.panel?.render(mock.view, { sessionId: "ses_gui", directory }) as GuiNode
+    expect(unavailable).toMatchObject({
+      kind: "col",
+      props: { w: "full", h: "full", scrollY: true, px: 14, py: 12, gap: 12 },
+    })
     expect(textValues(unavailable)).toContain(dictionary["team.unavailable"])
   })
 
@@ -2077,6 +2098,10 @@ describe("Desktop GUI part", () => {
     mock.panel?.render(mock.view, { sessionId: "ses_gui", directory })
     await mock.flush()
     const rendered = mock.panel?.render(mock.view, { sessionId: "ses_gui", directory }) as GuiNode
+    expect(rendered).toMatchObject({
+      kind: "col",
+      props: { w: "full", h: "full", scrollY: true, px: 14, py: 12, gap: 12 },
+    })
     const texts = textValues(rendered)
     expect(texts).toContain("Audit the parser")
     expect(texts).toContain("Reproduce the defect and fix it")
@@ -2227,6 +2252,10 @@ describe("Desktop GUI part", () => {
     mock.panel?.render(mock.view, { sessionId: "ses_gui", directory })
     await mock.flush()
     const rendered = mock.panel?.render(mock.view, { sessionId: "ses_gui", directory }) as GuiNode
+    expect(rendered).toMatchObject({
+      kind: "col",
+      props: { w: "full", h: "full", scrollY: true, px: 14, py: 12, gap: 12 },
+    })
     const texts = textValues(rendered)
     expect(texts).toContain(dictionary["team.emptyTitle"])
     expect(texts).toContain(dictionary["team.emptyHint"])
@@ -2247,6 +2276,7 @@ describe("Desktop GUI part", () => {
     ])
     const surfaceCards = collectNodes(rendered, "col").filter((node) => node.props?.fill === "surface-1")
     expect(surfaceCards).toHaveLength(3)
+    expect(surfaceCards.every((node) => node.props?.w === "full")).toBe(true)
     expect(surfaceCards.map((node) => node.props?.pad)).toEqual([12, 10, 10])
     const emptyCard = surfaceCards[0] as GuiNode
     expect(emptyCard.props).toMatchObject({ w: "full", gap: 4, pad: 12, fill: "surface-1" })
@@ -2434,6 +2464,10 @@ describe("Desktop GUI part", () => {
     mock.panel?.render(mock.view, { sessionId: "ses_gui", directory })
     await mock.flush()
     const rendered = mock.panel?.render(mock.view, { sessionId: "ses_gui", directory }) as GuiNode
+    expect(rendered).toMatchObject({
+      kind: "col",
+      props: { w: "full", h: "full", scrollY: true, px: 14, py: 12, gap: 12 },
+    })
     const errorText = collectNodes(rendered, "text").find((node) => node.text === "RPC unavailable")
     expect(errorText?.props).toMatchObject({ color: "status-danger" })
     expect(findNode(rendered, "button")?.props).toMatchObject({ text: "Refresh" })
