@@ -2018,7 +2018,9 @@ describe("Desktop GUI part", () => {
       expect(detailNode).toBeDefined()
       expect(labelNode?.props?.maxLines).toBeUndefined()
       expect(detailNode?.props?.maxLines).toBeUndefined()
-      expect(detailNode?.props).toMatchObject({ size: 11, color: "text-weak" })
+      expect(labelNode?.props).toMatchObject({ wrap: true })
+      expect(detailNode?.props).toMatchObject({ size: 11, color: "text-weak", wrap: true })
+      expect(detailNode?.props?.noWrap).toBeUndefined()
       // Label and detail are separate text nodes, never one truncated string.
       expect(
         texts.some((node) => node.text === `${dictionary[`mode.${mode}`]} ${dictionary[`mode.${mode}.detail`]}`),
@@ -2043,9 +2045,15 @@ describe("Desktop GUI part", () => {
     })
     expect(markerFor("team")?.props).toMatchObject({ color: "text-weaker" })
     expect(markerFor("team")?.props?.weight).toBeUndefined()
-    expect(labelFor("light")?.props).toMatchObject({ size: 12, weight: "semibold" })
+    expect(labelFor("light")?.props).toMatchObject({ size: 12, weight: "semibold", wrap: true })
     expect(labelFor("team")?.props?.weight).toBeUndefined()
+    expect(labelFor("team")?.props).toMatchObject({ wrap: true })
     expect(detailFor("team")?.props?.maxLines).toBeUndefined()
+    expect(detailFor("team")?.props?.noWrap).toBeUndefined()
+    expect(detailFor("team")?.props).toMatchObject({ wrap: true })
+    const contentColFor = (key: string) => rowFor(key)?.children?.[1]
+    expect(contentColFor("light")?.props).toMatchObject({ grow: 1, shrink: true, minW: 0, gap: 2 })
+    expect(contentColFor("team")?.props).toMatchObject({ grow: 1, shrink: true, minW: 0, gap: 2 })
 
     const beforeCloses = mock.popoverCloses.length
     const teamPress = rowFor("team")?.props?.onPress

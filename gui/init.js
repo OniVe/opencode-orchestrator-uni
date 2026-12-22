@@ -731,12 +731,13 @@ module.exports = plugin.defineWindow((ctx) => {
                     color: item.selected ? "status-success" : "text-weaker",
                     ...(item.selected ? { weight: "semibold" } : {}),
                   }),
-                  ui.col({ grow: 1, shrink: true, gap: 2 }, [
+                  ui.col({ grow: 1, shrink: true, minW: 0, gap: 2 }, [
                     ui.text(item.label, {
                       size: 12,
+                      wrap: true,
                       ...(item.selected ? { weight: "semibold" } : {}),
                     }),
-                    ui.text(item.detail, { size: 11, color: "text-weak" }),
+                    ui.text(item.detail, { size: 11, color: "text-weak", wrap: true }),
                   ]),
                 ],
               ),
