@@ -84,7 +84,8 @@ const TEAM_TASK_CREATE_INPUT = {
     },
     evidence_required: {
       type: "boolean",
-      description: "Require evidence on complete (defaults to the plugin policy).",
+      description:
+        "Require evidence on complete for this task; effective when this flag or options.team.requireEvidence is true (default from the plugin policy).",
     },
   },
   additionalProperties: false,

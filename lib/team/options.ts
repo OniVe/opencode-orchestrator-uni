@@ -28,7 +28,10 @@ export interface TeamConfig {
   readonly waitDefaultMs: number
   /** Maximum `wait_agent` timeout a caller may request, ms (default 60000). */
   readonly waitMaxMs: number
-  /** Require evidence on `complete` for every task unless a task overrides it. */
+  /**
+   * Require evidence on `complete` when `options.team.requireEvidence` is true; a task's
+   * `evidence_required` can add the requirement but cannot disable this policy.
+   */
   readonly requireEvidence: boolean
   /** A foreign writer's claim is considered live for this long, ms (default 30000). */
   readonly writerTtlMs: number

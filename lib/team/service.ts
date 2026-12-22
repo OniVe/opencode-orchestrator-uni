@@ -1143,10 +1143,8 @@ export async function createTeamService(ctx: Plugin.Context, options: TeamServic
     if (rootId === sessionID) {
       const existingMain = state.tasks.find((task) => task.origin === "main" && task.status !== "deleted")
       if (existingMain !== undefined && existingMain.status !== "in_progress") return
-      const info = existingMain === undefined ? await sessionInfo(rootId) : undefined
-      const subject = clampText(sessionTitle(info) ?? "Main task", MAX_SUBJECT)
       let committed: TeamState | undefined
-      await ledger.transact(rootId, (tx) => {
+      await ledger.transact(rootId, async (tx) => {
         if (!isEnabled(tx.state)) return
         const current = tx.state.tasks.find((task) => task.origin === "main" && task.status !== "deleted")
         if (current !== undefined) {
@@ -1161,6 +1159,8 @@ export async function createTeamService(ctx: Plugin.Context, options: TeamServic
           return
         }
         if (activeTaskCount(tx.state) >= limits.maxTasks) return
+        const info = await sessionInfo(rootId)
+        const subject = clampText(sessionTitle(info) ?? "Main task", MAX_SUBJECT)
         const next: TeamTaskSnapshot = {
           id: `task-${tx.state.nextTaskNumber}`,
           revision: 1,

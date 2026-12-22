@@ -34,6 +34,7 @@ interface HostOptions {
   readonly metadata?: Record<string, Record<string, unknown>>
   readonly noStorage?: boolean
   readonly onActivityChange?: (sessionID: string) => void
+  readonly storageGetHook?: (key: string, value: unknown) => unknown
 }
 
 async function host(options: HostOptions = {}) {
@@ -54,7 +55,8 @@ async function host(options: HostOptions = {}) {
     ...store,
     get: async (key: string) => {
       if (options.hangGet === true) return await new Promise<unknown>(() => {})
-      return await store.get(key)
+      const value = await store.get(key)
+      return options.storageGetHook === undefined ? value : options.storageGetHook(key, value)
     },
     set: async (key: string, value: unknown) => {
       if (failSet) throw new Error("storage write failed")
@@ -1465,6 +1467,66 @@ describe("team service: auto tasks from session events", () => {
     const state = await service.ledger!.read("ses_root")
     expect(state.tasks).toHaveLength(1)
     expect(state.tasks[0]?.status).toBe("completed")
+  })
+
+  test("root started recreates a concurrent-race deleted main task with the session title", async () => {
+    const storage = new Map<string, unknown>()
+    const config = { defaultEnabled: true, leaseMs: 1_000 }
+    const seed = await host({
+      sessions: TREE,
+      index: INDEX,
+      config,
+      now: () => 5_000,
+      storage,
+      writerId: "race-writer",
+    })
+    await seed.service.handleEvent({ type: "session.execution.started", data: { sessionID: "ses_root" } })
+    const key = `${TEAM_LEDGER_KEY_PREFIX}ses_root`
+    const docWithMain = structuredClone(storage.get(key))
+    await seed.service.updateTask("ses_root", { task_id: "task-1", expected_revision: 1, action: "delete" })
+    const docDeleted = structuredClone(storage.get(key))
+    expect(docWithMain).not.toEqual(docDeleted)
+
+    // Between the pre-read and the transaction's read the main task is deleted by another writer.
+    const raceStorage = new Map(storage)
+    raceStorage.set(key, structuredClone(docWithMain))
+    let ledgerGets = 0
+    const race = await host({
+      sessions: TREE,
+      index: INDEX,
+      config,
+      now: () => 9_000,
+      storage: raceStorage,
+      writerId: "race-writer",
+      storageGetHook: (getKey, value) => {
+        if (getKey !== key) return value
+        ledgerGets += 1
+        // #1 is the activity heartbeat's read; #2 is handleAutoStarted's pre-read.
+        if (ledgerGets === 2) raceStorage.set(key, structuredClone(docDeleted))
+        return value
+      },
+    })
+    await race.service.handleEvent({ type: "session.execution.started", data: { sessionID: "ses_root" } })
+    expect(ledgerGets).toBe(3)
+    const state = await race.service.ledger!.read("ses_root")
+    const active = state.tasks.filter((task) => task.status !== "deleted")
+    expect(active).toHaveLength(1)
+    expect(active[0]).toMatchObject({
+      id: "task-2",
+      revision: 1,
+      subject: "Root goal",
+      status: "in_progress",
+      ownerId: "ses_root",
+      ownerName: "lead",
+      leaseUntil: 10_000,
+      createdAt: 9_000,
+      updatedAt: 9_000,
+      generation: 1,
+      origin: "main",
+    })
+    expect(state.tasks).toHaveLength(2)
+    expect(state.tasks.find((task) => task.id === "task-1")?.status).toBe("deleted")
+    expect((await race.service.listTasks("ses_root", {})).total).toBe(1)
   })
 
   test("goal events from child sessions do not overwrite the root main task", async () => {
