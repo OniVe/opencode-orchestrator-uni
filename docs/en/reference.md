@@ -144,23 +144,38 @@ by its children/subagents, so switching one session never changes another:
   a hung mode/Team RPC resets `loading`/`busy`, shows the unavailable error and
   keeps later reloads and clicks working.
 - A storage write/remove that exceeds its timeout is reconciled once after the
-  late host call settles; the reconcile is one-shot (a persistently slow
-  storage cannot loop) and stops writing once the store is disposed. The
+  late host call settles (a persistently slow storage cannot loop: a reconcile
+  write that itself exceeds its timeout keeps its raw promise and waits for it
+  to settle, then runs a follow-up reconcile, bounded to at most 3 attempts
+  total) and stops writing once the store is disposed. The
   reconcile works from a logical override map separate from the read caches
   (`invalidate()` clears `roots`/`overrides`/`loading` but not the logical
   state nor the snapshot captured by a timed-out mutation): with no newer
   mutation it restores the captured previous override (including "no key"),
   and with a newer mutation (the root generation is bumped on every set/reset
   input) it re-asserts the current logical value (the newer successful
-  switch), so a late settlement can neither roll back a newer switch nor
-  resurrect a failed write. A previous read that errored or returned an
+  switch), so a late settlement of a timed-out mutation can neither roll back
+  a newer switch nor resurrect a failed write while the previous value is
+  known. A reconcile write that itself times out is never dropped: after its
+  raw promise settles, a bounded follow-up reconcile (at most 3 attempts in
+  total; the read cache is dropped between attempts and on give-up) recomputes
+  the target from the latest generation/logical state and re-asserts it
+  (idempotent when nothing newer happened), so a late reconcile settle cannot
+  leave storage stale after a newer successful switch; retries are skipped
+  once `dispose()` ran. A previous read that errored or returned an
   invalid document is an *unknown previous*, never a confirmed "no key": such
   a reconcile re-reads storage bounded — found → re-asserts that mode, a
   confirmed miss → removes the key, and still error/invalid → leaves storage
   untouched and drops the read cache (so an unreadable existing override is
   never deleted as "absent"; `resetMode` with an unknown previous is a no-op
   and never removes the key; a confirmed miss still removes the key as
-  before). After a successful reconcile write the read cache is synced to the
+  before). If the failed mutation's late raw write did succeed, the fallback
+  re-read sees it as `found` and re-asserts it (with an unknown previous that
+  late write sticks); with a known previous the captured previous override is
+  restored instead. With an unknown previous and a persistently failing read,
+  storage is left untouched — the late raw write may remain and the existing
+  key/document is never deleted or overwritten blindly (pinned by tests).
+  After a successful reconcile write the read cache is synced to the
   written target and the cache epoch is bumped, so an in-flight load started
   before the reconcile write cannot cache the stale late-raw value afterwards;
   a failed reconcile drops the root's read cache instead of keeping a stale

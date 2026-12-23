@@ -26,6 +26,8 @@ import type { SessionIndex } from "./tools/session-index"
 import { asRecord, errorMessage } from "./util"
 
 const MAX_ROOT_DEPTH = 32
+/** Total reconcile write attempts after a timed-out mutation (initial + retries). */
+const MAX_RECONCILE_ATTEMPTS = 3
 
 export interface SessionModeServiceOptions {
   /** Plugin storage (`ctx.storage`); missing storage keeps reads fail-open. */
@@ -350,6 +352,7 @@ export function createSessionModeService(options: SessionModeServiceOptions): Se
     generation: number,
     previous: PluginMode | null,
     previousKnown: boolean,
+    attemptsLeft: number = MAX_RECONCILE_ATTEMPTS,
   ): void {
     if (disposed) return
     void serialize(async () => {
@@ -380,8 +383,9 @@ export function createSessionModeService(options: SessionModeServiceOptions): Se
         }
         target = fallback.value
       }
+      const raw = persistTarget(rootID, target ?? undefined)
       try {
-        await boundedPersist(rootID, target ?? undefined, undefined, "plugin mode reconcile", false)
+        await boundedWait(raw, timeoutMs, "plugin mode reconcile")
         // Sync the read cache with what was just written (and bump the epoch so
         // an in-flight load started before the reconcile write cannot cache the
         // stale late-raw value afterwards).
@@ -389,6 +393,20 @@ export function createSessionModeService(options: SessionModeServiceOptions): Se
         loading.delete(rootID)
         overrides.set(rootID, target)
       } catch (error) {
+        // A reconcile write that exceeds its timeout is not lost: wait for the
+        // raw promise to settle and re-run the reconcile (bounded attempts) so
+        // its late settle cannot leave stale storage after a newer successful
+        // mutation (the retry recomputes the target from the latest generation
+        // and logical value, and is idempotent when nothing newer happened).
+        if (isTimeoutError(error) && attemptsLeft > 1) {
+          dropReadCache(rootID)
+          const retry = (): void => {
+            if (disposed) return
+            scheduleReconcile(rootID, generation, previous, previousKnown, attemptsLeft - 1)
+          }
+          raw.then(retry, retry)
+          return
+        }
         warn(`plugin mode: cannot restore the stored mode (${errorMessage(error)})`)
         // A failed reconcile must not leave a stale read-cache entry behind.
         dropReadCache(rootID)

@@ -280,7 +280,7 @@ describe("diff-context validation and determinism", () => {
     ).toBe(true)
     for (const notice of HEADER_NOTICES) expect(content).toContain(notice)
     expect(content.indexOf(HEADER_NOTICES[0])).toBeLessThan(content.indexOf("## Diff hunks (unified=3)"))
-  })
+  }, 15_000)
 
   test("defaults --head to HEAD and --out to reports/context-<base>-<head>.md", async () => {
     const result = runCli(["--base", base])

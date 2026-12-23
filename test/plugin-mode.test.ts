@@ -1350,6 +1350,295 @@ describe("per-session mode controller and root inheritance", () => {
     expect(await controller.state("ses_a")).toMatchObject({ mode: "full", source: "stored" })
   })
 
+  test("E7: a timed-out reconcile set write is retried after its late settle (no newer mutation)", async () => {
+    const key = sessionModeStorageKey("ses_a")
+    const map = new Map<string, unknown>([[key, storedModeRecord("full")]])
+    let releaseRaw: (() => void) | undefined
+    let releaseReconcile: (() => void) | undefined
+    let setCall = 0
+    const store: ModeStorage = {
+      get: async (targetKey) => map.get(targetKey),
+      set: async (targetKey, value) => {
+        setCall += 1
+        if (setCall === 1) {
+          await new Promise<void>((resolve) => {
+            releaseRaw = () => {
+              map.set(targetKey, value)
+              resolve()
+            }
+          })
+          return
+        }
+        if (setCall === 2) {
+          await new Promise<void>((resolve) => {
+            releaseReconcile = () => {
+              map.set(targetKey, value)
+              resolve()
+            }
+          })
+          return
+        }
+        map.set(targetKey, value)
+      },
+      remove: async (targetKey) => {
+        map.delete(targetKey)
+      },
+    }
+    const { controller } = controllerWith(store, { configuredMode: "light", timeoutMs: 25 })
+    expect(await controller.state("ses_a")).toMatchObject({ mode: "full", source: "stored" })
+    await expect(controller.setMode("ses_a", "team")).rejects.toThrow("timed out")
+    releaseRaw?.()
+    await sleep(40)
+    expect(map.get(key)).toEqual({ version: 2, mode: "team" })
+    expect(setCall).toBe(2)
+    releaseReconcile?.()
+    await sleep(60)
+    expect(setCall).toBe(3)
+    expect(map.get(key)).toEqual({ version: 2, mode: "full" })
+    expect(await controller.state("ses_a")).toMatchObject({ mode: "full", source: "stored", rootID: "ses_a" })
+    const reloaded = controllerWith(store, { configuredMode: "light" })
+    expect(await reloaded.controller.state("ses_a")).toMatchObject({ mode: "full", source: "stored" })
+  })
+
+  test("E7: a timed-out reconcile remove is retried after its late settle", async () => {
+    const key = sessionModeStorageKey("ses_a")
+    const map = new Map<string, unknown>()
+    let releaseRaw: (() => void) | undefined
+    let releaseRemove: (() => void) | undefined
+    let firstSet = true
+    let removeCalls = 0
+    const store: ModeStorage = {
+      get: async (targetKey) => map.get(targetKey),
+      set: async (targetKey, value) => {
+        if (firstSet) {
+          firstSet = false
+          await new Promise<void>((resolve) => {
+            releaseRaw = () => {
+              map.set(targetKey, value)
+              resolve()
+            }
+          })
+          return
+        }
+        map.set(targetKey, value)
+      },
+      remove: async (targetKey) => {
+        removeCalls += 1
+        if (removeCalls === 1) {
+          await new Promise<void>((resolve) => {
+            releaseRemove = () => {
+              map.delete(targetKey)
+              resolve()
+            }
+          })
+          return
+        }
+        map.delete(targetKey)
+      },
+    }
+    const { controller } = controllerWith(store, { configuredMode: "light", timeoutMs: 25 })
+    await expect(controller.setMode("ses_a", "team")).rejects.toThrow("timed out")
+    releaseRaw?.()
+    await sleep(40)
+    expect(removeCalls).toBe(1)
+    expect(map.has(key)).toBe(true)
+    releaseRemove?.()
+    await sleep(60)
+    expect(removeCalls).toBe(2)
+    expect(map.has(key)).toBe(false)
+    expect(await controller.state("ses_a")).toMatchObject({ mode: "light", source: "config" })
+    const reloaded = controllerWith(store, { configuredMode: "light" })
+    expect(await reloaded.controller.state("ses_a")).toMatchObject({ mode: "light", source: "config" })
+  })
+
+  test("E7: a late settled reconcile remove cannot roll back a newer successful set (S5)", async () => {
+    const key = sessionModeStorageKey("ses_a")
+    const map = new Map<string, unknown>()
+    let releaseRaw: (() => void) | undefined
+    let releaseRemove: (() => void) | undefined
+    let firstSet = true
+    let firstRemove = true
+    const store: ModeStorage = {
+      get: async (targetKey) => map.get(targetKey),
+      set: async (targetKey, value) => {
+        if (firstSet) {
+          firstSet = false
+          await new Promise<void>((resolve) => {
+            releaseRaw = () => {
+              map.set(targetKey, value)
+              resolve()
+            }
+          })
+          return
+        }
+        map.set(targetKey, value)
+      },
+      remove: async (targetKey) => {
+        if (firstRemove) {
+          firstRemove = false
+          await new Promise<void>((resolve) => {
+            releaseRemove = () => {
+              map.delete(targetKey)
+              resolve()
+            }
+          })
+          return
+        }
+        map.delete(targetKey)
+      },
+    }
+    const { controller } = controllerWith(store, { configuredMode: "light", timeoutMs: 25 })
+    await expect(controller.setMode("ses_a", "team")).rejects.toThrow("timed out")
+    releaseRaw?.()
+    await sleep(10)
+    // The reconcile remove is in flight (deferred past the timeout) while a newer set succeeds.
+    const newer = controller.setMode("ses_a", "full")
+    await newer
+    expect(map.get(key)).toEqual({ version: 2, mode: "full" })
+    releaseRemove?.()
+    await sleep(80)
+    expect(map.get(key)).toEqual({ version: 2, mode: "full" })
+    expect(await controller.state("ses_a")).toMatchObject({ mode: "full", source: "stored", rootID: "ses_a" })
+    const reloaded = controllerWith(store, { configuredMode: "light" })
+    expect(await reloaded.controller.state("ses_a")).toMatchObject({ mode: "full", source: "stored" })
+  })
+
+  test("E7: a late settled reconcile set cannot roll back a newer successful switch (S5b)", async () => {
+    const key = sessionModeStorageKey("ses_a")
+    const map = new Map<string, unknown>([[key, storedModeRecord("full")]])
+    let releaseRaw: (() => void) | undefined
+    let releaseReconcile: (() => void) | undefined
+    let setCall = 0
+    const store: ModeStorage = {
+      get: async (targetKey) => map.get(targetKey),
+      set: async (targetKey, value) => {
+        setCall += 1
+        if (setCall === 1) {
+          await new Promise<void>((resolve) => {
+            releaseRaw = () => {
+              map.set(targetKey, value)
+              resolve()
+            }
+          })
+          return
+        }
+        if (setCall === 2) {
+          await new Promise<void>((resolve) => {
+            releaseReconcile = () => {
+              map.set(targetKey, value)
+              resolve()
+            }
+          })
+          return
+        }
+        map.set(targetKey, value)
+      },
+      remove: async (targetKey) => {
+        map.delete(targetKey)
+      },
+    }
+    const { controller } = controllerWith(store, { configuredMode: "light", timeoutMs: 25 })
+    expect(await controller.state("ses_a")).toMatchObject({ mode: "full", source: "stored" })
+    await expect(controller.setMode("ses_a", "team")).rejects.toThrow("timed out")
+    releaseRaw?.()
+    await sleep(10)
+    // The reconcile set(full) is in flight (deferred past the timeout) while a newer set(light) succeeds.
+    const newer = controller.setMode("ses_a", "light")
+    await newer
+    expect(map.get(key)).toEqual({ version: 2, mode: "light" })
+    releaseReconcile?.()
+    await sleep(80)
+    expect(map.get(key)).toEqual({ version: 2, mode: "light" })
+    expect(await controller.state("ses_a")).toMatchObject({ mode: "light", source: "stored", rootID: "ses_a" })
+    const reloaded = controllerWith(store, { configuredMode: "light" })
+    expect(await reloaded.controller.state("ses_a")).toMatchObject({ mode: "light", source: "stored" })
+  })
+
+  test("E7: repeated reconcile timeouts are bounded and converge to the target", async () => {
+    const key = sessionModeStorageKey("ses_a")
+    const map = new Map<string, unknown>([[key, storedModeRecord("full")]])
+    let releaseRaw: (() => void) | undefined
+    let setCall = 0
+    const store: ModeStorage = {
+      get: async (targetKey) => map.get(targetKey),
+      set: async (targetKey, value) => {
+        setCall += 1
+        if (setCall === 1) {
+          await new Promise<void>((resolve) => {
+            releaseRaw = () => {
+              map.set(targetKey, value)
+              resolve()
+            }
+          })
+          return
+        }
+        await sleep(30)
+        map.set(targetKey, value)
+      },
+      remove: async (targetKey) => {
+        map.delete(targetKey)
+      },
+    }
+    const { controller } = controllerWith(store, { configuredMode: "light", timeoutMs: 15 })
+    expect(await controller.state("ses_a")).toMatchObject({ mode: "full", source: "stored" })
+    await expect(controller.setMode("ses_a", "team")).rejects.toThrow("timed out")
+    releaseRaw?.()
+    await sleep(260)
+    // T1 raw write + at most 3 bounded reconcile attempts (initial + 2 retries).
+    expect(setCall).toBe(4)
+    expect(map.get(key)).toEqual({ version: 2, mode: "full" })
+    expect(await controller.state("ses_a")).toMatchObject({ mode: "full", source: "stored" })
+    const reloaded = controllerWith(store, { configuredMode: "light" })
+    expect(await reloaded.controller.state("ses_a")).toMatchObject({ mode: "full", source: "stored" })
+  })
+
+  test("E7: dispose before a late reconcile settle stops the retry (no write after dispose)", async () => {
+    const key = sessionModeStorageKey("ses_a")
+    const map = new Map<string, unknown>([[key, storedModeRecord("full")]])
+    let releaseRaw: (() => void) | undefined
+    let releaseReconcile: (() => void) | undefined
+    let setCall = 0
+    const store: ModeStorage = {
+      get: async (targetKey) => map.get(targetKey),
+      set: async (targetKey, value) => {
+        setCall += 1
+        if (setCall === 1) {
+          await new Promise<void>((resolve) => {
+            releaseRaw = () => {
+              map.set(targetKey, value)
+              resolve()
+            }
+          })
+          return
+        }
+        if (setCall === 2) {
+          await new Promise<void>((resolve) => {
+            releaseReconcile = () => {
+              map.set(targetKey, value)
+              resolve()
+            }
+          })
+          return
+        }
+        map.set(targetKey, value)
+      },
+      remove: async (targetKey) => {
+        map.delete(targetKey)
+      },
+    }
+    const { controller } = controllerWith(store, { configuredMode: "light", timeoutMs: 25 })
+    expect(await controller.state("ses_a")).toMatchObject({ mode: "full", source: "stored" })
+    await expect(controller.setMode("ses_a", "team")).rejects.toThrow("timed out")
+    releaseRaw?.()
+    await sleep(40)
+    await controller.dispose()
+    releaseReconcile?.()
+    await sleep(60)
+    expect(setCall).toBe(2)
+    expect(map.get(key)).toEqual({ version: 2, mode: "full" })
+    expect(await controller.state("ses_a")).toMatchObject({ mode: "full", source: "stored" })
+  })
+
   test("E4: repeated timed-out mutations settle to the captured previous snapshot", async () => {
     const map = new Map<string, unknown>([[sessionModeStorageKey("ses_a"), storedModeRecord("team")]])
     let releaseRemove: (() => void) | undefined
