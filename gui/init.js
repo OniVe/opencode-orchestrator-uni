@@ -1058,7 +1058,7 @@ module.exports = plugin.defineWindow((ctx) => {
         const visibleTasks = tasksExpanded ? sortedTasks : sortedTasks.slice(0, LIST_PREVIEW_LIMIT)
         const legendItem = (label, count, fill) =>
           ui.row({ gap: 4, align: "center" }, [
-            ui.box({ w: 6, h: 6, radius: 3, fill, shrink: 0 }),
+            ui.box({ w: 6, h: 6, radius: 3, fill, shrink: false }),
             ui.text(label, { size: 10, color: "text-weak", maxLines: 1 }),
             ui.text(String(count), { size: 10, color: "text-weak", maxLines: 1 }),
           ])
@@ -1140,7 +1140,7 @@ module.exports = plugin.defineWindow((ctx) => {
                   : "status-success"
           const tileChildren = [
             ui.row({ w: "full", gap: 6, align: "center" }, [
-              ui.box({ w: 8, h: 8, radius: 4, fill: dotFill, shrink: 0 }),
+              ui.box({ w: 8, h: 8, radius: 4, fill: dotFill, shrink: false }),
               ui.text(t(`team.telemetry.${key}`), {
                 size: 11,
                 color: "text-weak",
@@ -1276,7 +1276,7 @@ module.exports = plugin.defineWindow((ctx) => {
             for (const task of visibleTasks) {
               const active = task.status === "in_progress"
               const rowChildren = [
-                ui.box({ w: 6, h: 6, radius: 3, fill: statusColor[task.status], shrink: 0 }),
+                ui.box({ w: 6, h: 6, radius: 3, fill: statusColor[task.status], shrink: false }),
                 ui.text(String(task.id ?? ""), { mono: true, size: 11, w: 54, maxLines: 1, color: "text-weak" }),
                 ui.text(String(task.subject ?? ""), {
                   size: 12,
@@ -1410,7 +1410,7 @@ module.exports = plugin.defineWindow((ctx) => {
                     radius: 11,
                     fill: active ? "accent-subtle" : "surface-3",
                     center: true,
-                    shrink: 0,
+                    shrink: false,
                   },
                   [ui.box({ w: 8, h: 8, radius: 4, fill: active ? "accent" : "surface-4" })],
                 ),
