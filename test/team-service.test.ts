@@ -359,6 +359,160 @@ describe("team service: modes and identity", () => {
       await h.service.updateTask("ses_other", { task_id: relaxed.id, expected_revision: 2, action: "complete" }),
     ).toMatchObject({ status: "completed" })
   })
+
+  test("F6: policy evidence gate applies to evidence_required:false tasks; task-level gate stays with policy off; switching to full gates existing tasks", async () => {
+    // (a) Static policy requireEvidence=true + task evidence_required:false still requires evidence.
+    const h = await host({
+      sessions: TREE,
+      index: INDEX,
+      config: { defaultEnabled: true, requireEvidence: true },
+    })
+    const policyTask = await h.service.createTask("ses_root", {
+      subject: "policy",
+      description: "d",
+      evidence_required: false,
+    })
+    expect(policyTask.evidenceRequired).toBe(false)
+    await h.service.updateTask("ses_root", { task_id: policyTask.id, expected_revision: 1, action: "claim" })
+    expect(
+      (
+        await errorOf(
+          h.service.updateTask("ses_root", { task_id: policyTask.id, expected_revision: 2, action: "complete" }),
+        )
+      )?.code,
+    ).toBe("TEAM_EVIDENCE_REQUIRED")
+    // Invalid evidence under the policy gate is refused too (covers the evidenceCheck condition).
+    expect(
+      (
+        await errorOf(
+          h.service.updateTask("ses_root", {
+            task_id: policyTask.id,
+            expected_revision: 2,
+            action: "complete",
+            evidence: ["note:nope"],
+          }),
+        )
+      )?.code,
+    ).toBe("TEAM_EVIDENCE_REQUIRED")
+    expect(
+      await h.service.updateTask("ses_root", {
+        task_id: policyTask.id,
+        expected_revision: 2,
+        action: "complete",
+        evidence: ["test:f6"],
+      }),
+    ).toMatchObject({ status: "completed", evidence: ["test:f6"] })
+
+    // Dynamic requireEvidenceFor=true + evidence_required:false behaves the same.
+    const dyn = await host({
+      sessions: TREE,
+      index: INDEX,
+      config: { defaultEnabled: true, requireEvidence: false },
+      requireEvidenceFor: () => true,
+    })
+    const dynTask = await dyn.service.createTask("ses_root", {
+      subject: "dyn",
+      description: "d",
+      evidence_required: false,
+    })
+    expect(dynTask.evidenceRequired).toBe(false)
+    await dyn.service.updateTask("ses_root", { task_id: dynTask.id, expected_revision: 1, action: "claim" })
+    expect(
+      (
+        await errorOf(
+          dyn.service.updateTask("ses_root", { task_id: dynTask.id, expected_revision: 2, action: "complete" }),
+        )
+      )?.code,
+    ).toBe("TEAM_EVIDENCE_REQUIRED")
+    expect(
+      await dyn.service.updateTask("ses_root", {
+        task_id: dynTask.id,
+        expected_revision: 2,
+        action: "complete",
+        evidence: ["test:dyn"],
+      }),
+    ).toMatchObject({ status: "completed" })
+
+    // (b) Policy off: task-level evidence_required:true still gates; evidence_required:false completes freely.
+    const off = await host({
+      sessions: TREE,
+      index: INDEX,
+      config: { defaultEnabled: true, requireEvidence: false },
+      requireEvidenceFor: () => false,
+    })
+    const requiredTask = await off.service.createTask("ses_root", {
+      subject: "required",
+      description: "d",
+      evidence_required: true,
+    })
+    expect(requiredTask.evidenceRequired).toBe(true)
+    await off.service.updateTask("ses_root", { task_id: requiredTask.id, expected_revision: 1, action: "claim" })
+    expect(
+      (
+        await errorOf(
+          off.service.updateTask("ses_root", {
+            task_id: requiredTask.id,
+            expected_revision: 2,
+            action: "complete",
+          }),
+        )
+      )?.code,
+    ).toBe("TEAM_EVIDENCE_REQUIRED")
+    expect(
+      await off.service.updateTask("ses_root", {
+        task_id: requiredTask.id,
+        expected_revision: 2,
+        action: "complete",
+        evidence: ["test:required"],
+      }),
+    ).toMatchObject({ status: "completed" })
+    const freeTask = await off.service.createTask("ses_root", {
+      subject: "free",
+      description: "d",
+      evidence_required: false,
+    })
+    expect(freeTask.evidenceRequired).toBe(false)
+    await off.service.updateTask("ses_root", { task_id: freeTask.id, expected_revision: 1, action: "claim" })
+    expect(
+      await off.service.updateTask("ses_root", {
+        task_id: freeTask.id,
+        expected_revision: 2,
+        action: "complete",
+      }),
+    ).toMatchObject({ status: "completed", evidence: [] })
+
+    // (c) Task created in team policy (evidence_required:false), then policy switches to true: complete is gated.
+    let policy = false
+    const switched = await host({
+      sessions: TREE,
+      index: INDEX,
+      config: { defaultEnabled: true, requireEvidence: false },
+      requireEvidenceFor: () => policy,
+    })
+    const teamTask = await switched.service.createTask("ses_root", {
+      subject: "team-created",
+      description: "d",
+      evidence_required: false,
+    })
+    expect(teamTask.evidenceRequired).toBe(false)
+    await switched.service.updateTask("ses_root", { task_id: teamTask.id, expected_revision: 1, action: "claim" })
+    policy = true
+    expect(
+      (
+        await errorOf(
+          switched.service.updateTask("ses_root", { task_id: teamTask.id, expected_revision: 2, action: "complete" }),
+        )
+      )?.code,
+    ).toBe("TEAM_EVIDENCE_REQUIRED")
+    expect(
+      await switched.service.updateTask("ses_root", {
+        task_id: teamTask.id,
+        expected_revision: 2,
+        action: "complete",
+        evidence: ["test:switched"],
+      }),
+    ).toMatchObject({ status: "completed" })
+  })
 })
 
 describe("team service: durable ledger", () => {

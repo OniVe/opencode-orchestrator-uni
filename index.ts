@@ -964,6 +964,7 @@ async function createInstance(ctx: Plugin.Context): Promise<Plugin.Cleanup> {
           // the child and its descendants may be stale), so clear all cached
           // roots/overrides; a deleted session drops only its own caches.
           if (event.type === "session.created" && event.parentID !== undefined) sessionMode.invalidate()
+          else if (event.type === "session.deleted") sessionMode.forget(event.sessionID)
           else sessionMode.invalidate(event.sessionID)
         },
       })

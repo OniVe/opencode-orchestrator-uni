@@ -1526,8 +1526,10 @@ messages, plus a short Team protocol note appended to every request of a
 context-note message (not the static prompt, not part of the cached prefix; no
 note in `light`). Team tools plus that protocol are the coordination mechanism:
 there is no automatic teammate spawning, task assignment or auto-wake — the
-root decides whom to spawn and message; task and mode changes never wake a
-session, only `send_message` does; member names come from `list_agents`. Live
+root decides whom to spawn and message; task and mode changes never wake
+`wait_agent`; messages arrive via `send_message` and are read with `wait_agent`
+(whether delivery resumes an idle session is host-defined); member names come
+from `list_agents`. Live
 checks in the repository: `tools/live-team-smoke.ts`,
 `tools/live-team-peer-smoke.ts`, `tools/live-team-full-smoke.ts` and the
 natural-prompt `tools/live-team-natural-smoke.ts` (`smoke:team:natural`); they

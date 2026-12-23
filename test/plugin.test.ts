@@ -33,6 +33,7 @@ import { emptyTeamBoard } from "../lib/team/ui-board"
 import { isTeamToolName } from "../lib/tool-visibility"
 import { SESSION_INDEX_KEY } from "../lib/tools"
 import { WRITE_GUARD_MESSAGE } from "../lib/write-guard"
+import { checkToolTrace, parseToolInvocations } from "../tools/live-team-natural-smoke"
 import { agentFiles, docFiles } from "./support/locales"
 
 /**
@@ -3048,11 +3049,15 @@ describe("runtime mode switching (/uni, RPC, persistence, Desktop bridge)", () =
         expect(note).toBeDefined()
         for (const token of tokens) expect(note).toContain(token)
         for (const ref of evidence) expect(note).toContain(ref)
-        expect(note).toMatch(locale === "ru" ? /не будят/ : /do not wake/)
+        expect(note).toContain("TEAM_DISABLED")
+        expect(note).toContain("team_mode")
+        expect(note).toMatch(locale === "ru" ? /не будят wait_agent/ : /do not wake wait_agent/)
+        expect(note).toMatch(locale === "ru" ? /без ack/ : /acknowledgement/)
+        expect(note).toContain("send_message")
         expect(note).not.toMatch(/ses_[A-Za-z0-9]|task-\d|msg-\d|auto-/)
         const words = (note ?? "").split(/\s+/).filter(Boolean).length
-        expect(words).toBeGreaterThanOrEqual(50)
-        expect(words).toBeLessThanOrEqual(100)
+        expect(words).toBeGreaterThanOrEqual(70)
+        expect(words).toBeLessThanOrEqual(140)
       }
     }
     expect(teamProtocolNote("de", "team")).toBe(teamProtocolNote("en", "team"))
@@ -3266,6 +3271,146 @@ describe("runtime mode switching (/uni, RPC, persistence, Desktop bridge)", () =
     const decision = await decide()
     expect(decision.effect).toBe("deny")
     expect(decision.message).toBe(WRITE_GUARD_MESSAGE)
+  })
+
+  test("F6: explicit options.team.requireEvidence=false in full keeps the task-level gate; switching team->full gates existing tasks", async () => {
+    const explicitOff = await runSetup({ mode: "full", locale: "en", team: { requireEvidence: false } })
+    const free = await invokeTeamTool(
+      explicitOff,
+      "team_task_create",
+      { subject: "free", description: "d" },
+      "ses_f6_off",
+    )
+    expect(free).toMatchObject({ ok: true, task: { id: "task-1", evidenceRequired: false } })
+    await invokeTeamTool(
+      explicitOff,
+      "team_task_update",
+      { task_id: "task-1", expected_revision: 1, action: "claim" },
+      "ses_f6_off",
+    )
+    expect(
+      await invokeTeamTool(
+        explicitOff,
+        "team_task_update",
+        { task_id: "task-1", expected_revision: 2, action: "complete" },
+        "ses_f6_off",
+      ),
+    ).toMatchObject({ ok: true, task: { status: "completed" } })
+    const required = await invokeTeamTool(
+      explicitOff,
+      "team_task_create",
+      { subject: "required", description: "d", evidence_required: true },
+      "ses_f6_off",
+    )
+    expect(required).toMatchObject({ ok: true, task: { id: "task-2", evidenceRequired: true } })
+    await invokeTeamTool(
+      explicitOff,
+      "team_task_update",
+      { task_id: "task-2", expected_revision: 1, action: "claim" },
+      "ses_f6_off",
+    )
+    expect(
+      await invokeTeamTool(
+        explicitOff,
+        "team_task_update",
+        { task_id: "task-2", expected_revision: 2, action: "complete" },
+        "ses_f6_off",
+      ),
+    ).toMatchObject({ ok: false, code: "TEAM_EVIDENCE_REQUIRED" })
+
+    const harness = await runSetup({ mode: "light", locale: "en" })
+    await executeUni(harness, "/uni team", "ses_f6_switch")
+    const created = await invokeTeamTool(
+      harness,
+      "team_task_create",
+      { subject: "team created", description: "d" },
+      "ses_f6_switch",
+    )
+    expect(created).toMatchObject({ ok: true, task: { id: "task-1", evidenceRequired: false } })
+    await invokeTeamTool(
+      harness,
+      "team_task_update",
+      { task_id: "task-1", expected_revision: 1, action: "claim" },
+      "ses_f6_switch",
+    )
+    await executeUni(harness, "/uni full", "ses_f6_switch")
+    expect(
+      await invokeTeamTool(
+        harness,
+        "team_task_update",
+        { task_id: "task-1", expected_revision: 2, action: "complete" },
+        "ses_f6_switch",
+      ),
+    ).toMatchObject({ ok: false, code: "TEAM_EVIDENCE_REQUIRED" })
+    expect(
+      await invokeTeamTool(
+        harness,
+        "team_task_update",
+        { task_id: "task-1", expected_revision: 2, action: "complete", evidence: ["test:switched"] },
+        "ses_f6_switch",
+      ),
+    ).toMatchObject({ ok: true, task: { status: "completed" } })
+  })
+
+  test("F9: natural smoke trace detector requires child claim/complete/send_message and rejects lead completion", () => {
+    const lead = "ses_trace_lead"
+    const child = "ses_trace_child"
+    const invoke = (sessionID: string, code: string) =>
+      parseToolInvocations(sessionID, { name: "execute", state: { input: { code } } })
+    const direct = parseToolInvocations(child, {
+      name: "orch_uni.send_message",
+      state: { input: { to: "lead", text: "done" } },
+    })
+    expect(direct).toEqual([
+      { sessionID: child, tool: "send_message", raw: JSON.stringify({ to: "lead", text: "done" }) },
+    ])
+    const positive = [
+      ...invoke(lead, 'return await tools.orch_uni.team_task_create({subject:"s",description:"d"})'),
+      ...invoke(lead, "return await tools.orch_uni.list_agents({})"),
+      ...invoke(lead, "return await tools.orch_uni.wait_agent({timeout_ms:1000})"),
+      ...invoke(child, 'return await tools.orch_uni.team_task_get({task_id: "task-1"})'),
+      ...invoke(
+        child,
+        'return await tools.orch_uni.team_task_update({task_id: "task-1", expected_revision: 1, action: "claim"})',
+      ),
+      ...invoke(
+        child,
+        'return await tools.orch_uni.team_task_update({task_id: "task-1", expected_revision: 2, action: "complete", evidence: ["test:x"]})',
+      ),
+      ...direct,
+    ]
+    expect(checkToolTrace(positive, lead, child, "task-1")).toEqual([])
+
+    // False-green shape: the lead completes the task and the child only sends a message.
+    const falseGreen = [
+      ...invoke(
+        lead,
+        'return await tools.orch_uni.team_task_update({task_id: "task-1", expected_revision: 2, action: "complete"})',
+      ),
+      ...direct,
+    ]
+    const falseGreenProblems = checkToolTrace(falseGreen, lead, child, "task-1")
+    expect(
+      falseGreenProblems.some((line) => line.includes('child session did not call team_task_update action:"claim"')),
+    ).toBe(true)
+    expect(
+      falseGreenProblems.some((line) => line.includes('child session did not call team_task_update action:"complete"')),
+    ).toBe(true)
+    expect(
+      falseGreenProblems.some((line) => line.includes('lead session called team_task_update action:"complete"')),
+    ).toBe(true)
+
+    // Child claimed but never completed.
+    const noComplete = [
+      ...invoke(
+        child,
+        'return await tools.orch_uni.team_task_update({task_id: "task-1", expected_revision: 1, action: "claim"})',
+      ),
+      ...direct,
+    ]
+    const noCompleteProblems = checkToolTrace(noComplete, lead, child, "task-1")
+    expect(noCompleteProblems).toHaveLength(1)
+    expect(noCompleteProblems[0]).toContain('action:"complete"')
   })
 })
 

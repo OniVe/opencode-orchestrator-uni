@@ -26,6 +26,7 @@ import {
   storedModeRecord,
 } from "../lib/plugin-mode"
 import { safeJson } from "../lib/session-budget"
+import { MAX_KNOWN_MODE_ENTRIES } from "../lib/session-mode"
 import type { TeamBoardSnapshot, TeamService } from "../lib/team/service"
 import type { TeamTaskView } from "../lib/team/types"
 import {
@@ -1993,6 +1994,253 @@ describe("per-session mode controller and root inheritance", () => {
       rootID: "ses_unknown",
     })
   })
+
+  test("F7: a reparented child does not inherit the last-known mode of its former root", async () => {
+    const store = memoryStorage()
+    const parents = new Map<string, string>()
+    let fail = false
+    const flaky: ModeStorage = {
+      get: async (key) => {
+        if (fail) throw new Error("storage offline")
+        return store.map.get(key)
+      },
+      set: store.set,
+      remove: store.remove,
+    }
+    const index = {
+      parentOf: (id: string) => parents.get(id),
+      rootOf: (id: string) => {
+        let current = id
+        const seen = new Set<string>([current])
+        for (let depth = 0; depth < 64; depth += 1) {
+          const parent = parents.get(current)
+          if (parent === undefined || parent === "" || seen.has(parent)) return current
+          seen.add(parent)
+          current = parent
+        }
+        return current
+      },
+    }
+    const live = createModeController({
+      storage: flaky,
+      configuredMode: "light",
+      sessionIndex: index,
+      sessionGet: async ({ sessionID }) => {
+        const parentID = parents.get(sessionID)
+        return parentID === undefined ? { id: sessionID } : { id: sessionID, parentID }
+      },
+      warn: () => {},
+    })
+    // No parent link yet: the child resolves as its own root and /uni team records team.
+    expect(await live.effectiveModeFor("ses_child")).toBe("light")
+    await live.setMode("ses_child", "team")
+    expect(await live.effectiveModeFor("ses_child")).toBe("team")
+    // The parent link appears; the session.created(parentID) path invalidates caches.
+    parents.set("ses_child", "ses_root")
+    live.invalidate()
+    fail = true
+    // The former root's last-known team must not leak to the new root ses_root.
+    expect(await live.resolveSessionRoot("ses_child")).toBe("ses_root")
+    expect(await live.effectiveModeFor("ses_child")).toBe("light")
+    expect(await live.getSessionModeState("ses_child")).toMatchObject({
+      mode: "light",
+      rootID: "ses_root",
+    })
+
+    // Control: without a reparent the confirmed root=child keeps last-known team across the same outage.
+    const store2 = memoryStorage()
+    let fail2 = false
+    const flaky2: ModeStorage = {
+      get: async (key) => {
+        if (fail2) throw new Error("storage offline")
+        return store2.map.get(key)
+      },
+      set: store2.set,
+      remove: store2.remove,
+    }
+    const { controller: control } = controllerWith(flaky2, {
+      configuredMode: "light",
+      sessionGet: async ({ sessionID }) => ({ id: sessionID }),
+    })
+    await control.setMode("ses_ctl", "team")
+    control.invalidate("ses_ctl")
+    fail2 = true
+    expect(await control.effectiveModeFor("ses_ctl")).toBe("team")
+    expect(await control.resolveSessionRoot("ses_ctl")).toBe("ses_ctl")
+
+    // Unconfirmed parent lookup (session.get fails on the new root): the former
+    // self-root record must still not be used for the new root candidate.
+    const store3 = memoryStorage()
+    const parents3 = new Map<string, string>()
+    let fail3 = false
+    let failParent3 = false
+    const flaky3: ModeStorage = {
+      get: async (key) => {
+        if (fail3) throw new Error("storage offline")
+        return store3.map.get(key)
+      },
+      set: store3.set,
+      remove: store3.remove,
+    }
+    const index3 = {
+      parentOf: (id: string) => parents3.get(id),
+      rootOf: (id: string) => {
+        let current = id
+        const seen = new Set<string>([current])
+        for (let depth = 0; depth < 64; depth += 1) {
+          const parent = parents3.get(current)
+          if (parent === undefined || parent === "" || seen.has(parent)) return current
+          seen.add(parent)
+          current = parent
+        }
+        return current
+      },
+    }
+    const unconfirmed = createModeController({
+      storage: flaky3,
+      configuredMode: "light",
+      sessionIndex: index3,
+      sessionGet: async ({ sessionID }) => {
+        if (failParent3 && sessionID === "ses_root3") throw new Error("session store offline")
+        const parentID = parents3.get(sessionID)
+        return parentID === undefined ? { id: sessionID } : { id: sessionID, parentID }
+      },
+      warn: () => {},
+    })
+    expect(await unconfirmed.effectiveModeFor("ses_child3")).toBe("light")
+    await unconfirmed.setMode("ses_child3", "team")
+    parents3.set("ses_child3", "ses_root3")
+    unconfirmed.invalidate()
+    fail3 = true
+    failParent3 = true
+    expect(await unconfirmed.resolveSessionRoot("ses_child3")).toBe("ses_root3")
+    expect(await unconfirmed.effectiveModeFor("ses_child3")).toBe("light")
+  })
+
+  test("F8: known-mode cache is capped with LRU eviction, drops session-scoped entries on invalidate and clears on dispose", async () => {
+    // Session-scoped record is dropped on invalidate(sessionID); the root record stays.
+    const store = memoryStorage()
+    await store.set?.(sessionModeStorageKey("ses_root"), storedModeRecord("full"))
+    const { controller } = controllerWith(store, {
+      configuredMode: "light",
+      index: { ses_child: "ses_root" },
+    })
+    expect(await controller.effectiveModeFor("ses_child")).toBe("full")
+    expect(controller.knownCacheSizes()).toEqual({ modes: 2, sources: 2, roots: 2 })
+    controller.forget("ses_child")
+    expect(controller.knownCacheSizes()).toEqual({ modes: 1, sources: 1, roots: 1 })
+    expect(controller.knownCacheSizes().modes).toBeLessThanOrEqual(MAX_KNOWN_MODE_ENTRIES)
+
+    // Cap: inserting more than the cap evicts the oldest entries (LRU by insertion order).
+    const capStore = memoryStorage()
+    let capFail = false
+    const capFlaky: ModeStorage = {
+      get: async (key) => {
+        if (capFail) throw new Error("storage offline")
+        return capStore.map.get(key)
+      },
+      set: capStore.set,
+      remove: capStore.remove,
+    }
+    const total = MAX_KNOWN_MODE_ENTRIES + 8
+    for (let index = 0; index < total; index += 1) {
+      await capStore.set?.(sessionModeStorageKey(`ses_cap_${index}`), storedModeRecord("full"))
+    }
+    const { controller: capped } = controllerWith(capFlaky, {
+      configuredMode: "light",
+      sessionGet: async ({ sessionID }) => ({ id: sessionID }),
+    })
+    for (let index = 0; index < total; index += 1) {
+      expect(await capped.effectiveModeFor(`ses_cap_${index}`)).toBe("full")
+    }
+    expect(capped.knownCacheSizes().modes).toBe(MAX_KNOWN_MODE_ENTRIES)
+    expect(capped.knownCacheSizes().sources).toBe(MAX_KNOWN_MODE_ENTRIES)
+    expect(capped.knownCacheSizes().roots).toBe(MAX_KNOWN_MODE_ENTRIES)
+    capped.invalidate()
+    capFail = true
+    // Oldest key was evicted: no last-known mode, configuredMode wins.
+    expect(await capped.effectiveModeFor("ses_cap_0")).toBe("light")
+    // Newest key is still remembered.
+    expect(await capped.effectiveModeFor(`ses_cap_${total - 1}`)).toBe("full")
+    expect(capped.knownCacheSizes().modes).toBeLessThanOrEqual(MAX_KNOWN_MODE_ENTRIES)
+
+    await capped.dispose()
+    expect(capped.knownCacheSizes()).toEqual({ modes: 0, sources: 0, roots: 0 })
+  })
+
+  test("E1: an unconfirmed root's found override is remembered across invalidate and storage failures", async () => {
+    const store = memoryStorage()
+    await store.set?.(sessionModeStorageKey("ses_e1"), storedModeRecord("full"))
+    let fail = false
+    const flaky: ModeStorage = {
+      get: async (key) => {
+        if (fail) throw new Error("storage offline")
+        return store.map.get(key)
+      },
+      set: store.set,
+      remove: store.remove,
+    }
+    // No session.get and no index: the session is its own best-known (unconfirmed) root.
+    const { controller } = controllerWith(flaky, { configuredMode: "light" })
+    expect(await controller.effectiveModeFor("ses_e1")).toBe("full")
+    controller.invalidate("ses_e1")
+    fail = true
+    expect(await controller.effectiveModeFor("ses_e1")).toBe("full")
+    // Control: a miss without an override does not seed a last-known mode.
+    const emptyStore = memoryStorage()
+    let emptyFail = false
+    const emptyFlaky: ModeStorage = {
+      get: async (key) => {
+        if (emptyFail) throw new Error("storage offline")
+        return emptyStore.map.get(key)
+      },
+      set: emptyStore.set,
+      remove: emptyStore.remove,
+    }
+    const { controller: empty } = controllerWith(emptyFlaky, { configuredMode: "light" })
+    expect(await empty.effectiveModeFor("ses_empty")).toBe("light")
+    emptyFail = true
+    expect(await empty.effectiveModeFor("ses_empty")).toBe("light")
+  })
+
+  test("E3: fallback warning names the last known mode and options.mode only on a real fallback", async () => {
+    const store = memoryStorage()
+    await store.set?.(sessionModeStorageKey("ses_e3"), storedModeRecord("full"))
+    let fail = false
+    const flaky: ModeStorage = {
+      get: async (key) => {
+        if (fail) throw new Error("storage offline")
+        return store.map.get(key)
+      },
+      set: store.set,
+      remove: store.remove,
+    }
+    const { controller, warnings } = controllerWith(flaky, {
+      configuredMode: "light",
+      sessionGet: async ({ sessionID }) => ({ id: sessionID }),
+    })
+    expect(await controller.effectiveModeFor("ses_e3")).toBe("full")
+    controller.invalidate("ses_e3")
+    fail = true
+    expect(await controller.effectiveModeFor("ses_e3")).toBe("full")
+    expect(warnings.some((line) => line.includes("using the last known mode (full)"))).toBe(true)
+    expect(warnings.some((line) => line.includes("using options.mode"))).toBe(false)
+
+    const failing: ModeStorage = {
+      get: async () => {
+        throw new Error("storage offline")
+      },
+      set: async () => {},
+      remove: async () => {},
+    }
+    const { controller: fallback, warnings: fallbackWarnings } = controllerWith(failing, {
+      configuredMode: "light",
+      sessionGet: async ({ sessionID }) => ({ id: sessionID }),
+    })
+    expect(await fallback.effectiveModeFor("ses_fresh")).toBe("light")
+    expect(fallbackWarnings.some((line) => line.includes("using options.mode"))).toBe(true)
+    expect(fallbackWarnings.some((line) => line.includes("last known mode"))).toBe(false)
+  })
 })
 
 function modeRpcStub(): ModeController {
@@ -2026,6 +2274,8 @@ function modeRpcStub(): ModeController {
     }),
     resetMode: async (sessionID) => stateFor(sessionID),
     invalidate: () => {},
+    forget: () => {},
+    knownCacheSizes: () => ({ modes: 0, sources: 0, roots: 0 }),
     setOnChange: () => {},
     dispose: async () => {},
   } as ModeController

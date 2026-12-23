@@ -197,6 +197,182 @@ interface MessageSnapshot {
   state: string
 }
 
+/** One Team tool invocation parsed from OpenCode session parts (code-mode or direct). */
+export interface NaturalInvocation {
+  readonly sessionID: string
+  readonly tool: string
+  readonly action?: string
+  readonly taskId?: string
+  readonly raw: string
+}
+
+function asRecord(value: unknown): Record<string, unknown> | undefined {
+  return typeof value === "object" && value !== null && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : undefined
+}
+
+/** Extract the balanced parenthesized call body starting at `open` (index of `(`). */
+function callBody(code: string, open: number): string {
+  let depth = 0
+  let quote: string | undefined
+  let escaped = false
+  for (let index = open; index < code.length; index += 1) {
+    const char = code[index]
+    if (quote !== undefined) {
+      if (escaped) escaped = false
+      else if (char === "\\") escaped = true
+      else if (char === quote) quote = undefined
+      continue
+    }
+    if (char === '"' || char === "'" || char === "`") {
+      quote = char
+      continue
+    }
+    if (char === "(") depth += 1
+    else if (char === ")") {
+      depth -= 1
+      if (depth === 0) return code.slice(open + 1, index)
+    }
+  }
+  return code.slice(open + 1, Math.min(code.length, open + 600))
+}
+
+const TEAM_TOOL_BASE = [
+  "team_task_update",
+  "team_task_create",
+  "team_task_list",
+  "team_task_get",
+  "send_message",
+  "wait_agent",
+  "list_agents",
+  "team_mode",
+  "team_stats",
+  "interrupt_agent",
+] as const
+const TEAM_TOOL_SET: ReadonlySet<string> = new Set(TEAM_TOOL_BASE)
+
+function invocationFromBody(sessionID: string, tool: string, body: string): NaturalInvocation {
+  const action = /action\s*:\s*["']([A-Za-z_]+)["']/.exec(body)?.[1]
+  const taskId = /task_id\s*:\s*["']([^"']+)["']/.exec(body)?.[1]
+  return {
+    sessionID,
+    tool,
+    ...(action === undefined ? {} : { action }),
+    ...(taskId === undefined ? {} : { taskId }),
+    raw: body,
+  }
+}
+
+/** Parse Team tool calls from one `session_part` tool part (code-mode `execute` or direct tool). */
+export function parseToolInvocations(sessionID: string, data: unknown): NaturalInvocation[] {
+  const part = asRecord(data)
+  if (part === undefined) return []
+  const name = typeof part.name === "string" ? part.name : ""
+  const state = asRecord(part.state)
+  const input = asRecord(state?.input)
+  if (input === undefined) return []
+  const direct = name.replace(/^tools\./, "").replace(/^orch_uni[._]/, "")
+  if (TEAM_TOOL_SET.has(direct)) {
+    const action = typeof input.action === "string" ? input.action : undefined
+    const taskId = typeof input.task_id === "string" ? input.task_id : undefined
+    return [
+      {
+        sessionID,
+        tool: direct,
+        ...(action === undefined ? {} : { action }),
+        ...(taskId === undefined ? {} : { taskId }),
+        raw: JSON.stringify(input),
+      },
+    ]
+  }
+  if (name === "execute" && typeof input.code === "string") {
+    const code = input.code
+    const pattern = new RegExp(`(?:tools\\.)?(?:orch_uni[._])?(${TEAM_TOOL_BASE.join("|")})\\s*\\(`, "g")
+    const found: NaturalInvocation[] = []
+    for (const match of code.matchAll(pattern)) {
+      const open = (match.index ?? 0) + match[0].length - 1
+      const tool = match[1]
+      if (tool === undefined) continue
+      found.push(invocationFromBody(sessionID, tool, callBody(code, open)))
+    }
+    return found
+  }
+  return []
+}
+
+function matchesTask(invocation: NaturalInvocation, taskID: string): boolean {
+  return invocation.taskId === taskID || invocation.raw.includes(taskID)
+}
+
+/**
+ * Assert the Team tool trace of a natural run: a child (non-lead) claimed and
+ * completed the task and sent a message; the lead never completed the task.
+ */
+export function checkToolTrace(
+  invocations: readonly NaturalInvocation[],
+  rootSessionID: string,
+  ownerID: string | undefined,
+  taskID: string,
+): string[] {
+  const problems: string[] = []
+  const lead = invocations.filter((invocation) => invocation.sessionID === rootSessionID)
+  const children = invocations.filter(
+    (invocation) =>
+      invocation.sessionID !== rootSessionID && (ownerID === undefined || invocation.sessionID === ownerID),
+  )
+  if (children.length === 0) {
+    problems.push(`no Team tool trace from a child session (owner ${String(ownerID)}); cannot confirm delegation`)
+  }
+  const childClaimed = children.some(
+    (invocation) =>
+      invocation.tool === "team_task_update" && invocation.action === "claim" && matchesTask(invocation, taskID),
+  )
+  if (!childClaimed) problems.push(`child session did not call team_task_update action:"claim" for ${taskID}`)
+  const childCompleted = children.some(
+    (invocation) =>
+      invocation.tool === "team_task_update" && invocation.action === "complete" && matchesTask(invocation, taskID),
+  )
+  if (!childCompleted) problems.push(`child session did not call team_task_update action:"complete" for ${taskID}`)
+  const childMessaged = children.some((invocation) => invocation.tool === "send_message")
+  if (!childMessaged) problems.push("child session did not call send_message to the lead")
+  const leadCompleted = lead.some(
+    (invocation) =>
+      invocation.tool === "team_task_update" &&
+      invocation.action === "complete" &&
+      (invocation.taskId === undefined || invocation.taskId === taskID || invocation.raw.includes(taskID)),
+  )
+  if (leadCompleted)
+    problems.push(`lead session called team_task_update action:"complete" for ${taskID}; expected the child`)
+  return problems
+}
+
+function collectToolInvocations(db: Database, rootSessionID: string): NaturalInvocation[] {
+  const ids: string[] = [rootSessionID]
+  for (let index = 0; index < ids.length; index += 1) {
+    const rows = db
+      .query<{ id: string }, [string]>("SELECT id FROM session_v2 WHERE parent_id = ?")
+      .all(ids[index] as string)
+    for (const row of rows) if (!ids.includes(row.id)) ids.push(row.id)
+  }
+  const invocations: NaturalInvocation[] = []
+  for (const sessionID of ids) {
+    const rows = db
+      .query<{ data: string }, [string]>(
+        "SELECT data FROM session_part WHERE session_id = ? AND type = 'tool' ORDER BY time_created, ordinal",
+      )
+      .all(sessionID)
+    for (const row of rows) {
+      try {
+        invocations.push(...parseToolInvocations(sessionID, JSON.parse(row.data) as unknown))
+      } catch {
+        // A malformed part is ignored; missing evidence still fails the trace check.
+      }
+    }
+  }
+  return invocations
+}
+
 export interface NaturalCheck {
   readonly ok: boolean
   readonly problems: string[]
@@ -259,13 +435,15 @@ export function checkNaturalRun(sessionID: string, dbPath: string = DB_PATH): Na
     if (peer.length === 0) {
       problems.push("no delivered peer message member -> lead (accepted/read) recorded in the ledger")
     }
+    const invocations = collectToolInvocations(db, sessionID)
+    problems.push(...checkToolTrace(invocations, sessionID, task?.ownerId, "task-1"))
     return {
       ok: problems.length === 0,
       problems,
       summary:
         `children=${children.length} explicit=${explicit.length} ` +
         `task-1=${task?.status ?? "?"}@${task?.revision ?? "?"} owner=${task?.ownerName ?? "?"} ` +
-        `peer=${peer.map((message) => `${message.id}:${message.state}`).join(",") || "none"}`,
+        `peers=${peer.length} (${peer.map((message) => `${message.id}:${message.state}`).join(",") || "none"})`,
     }
   } finally {
     db.close()
