@@ -253,8 +253,8 @@ const TEAM_TOOL_BASE = [
 const TEAM_TOOL_SET: ReadonlySet<string> = new Set(TEAM_TOOL_BASE)
 
 function invocationFromBody(sessionID: string, tool: string, body: string): NaturalInvocation {
-  const action = /action\s*:\s*["']([A-Za-z_]+)["']/.exec(body)?.[1]
-  const taskId = /task_id\s*:\s*["']([^"']+)["']/.exec(body)?.[1]
+  const action = /["']?action["']?\s*:\s*["']([A-Za-z_]+)["']/.exec(body)?.[1]
+  const taskId = /["']?task_id["']?\s*:\s*["']([^"']+)["']/.exec(body)?.[1]
   return {
     sessionID,
     tool,
@@ -288,11 +288,17 @@ export function parseToolInvocations(sessionID: string, data: unknown): NaturalI
   }
   if (name === "execute" && typeof input.code === "string") {
     const code = input.code
-    const pattern = new RegExp(`(?:tools\\.)?(?:orch_uni[._])?(${TEAM_TOOL_BASE.join("|")})\\s*\\(`, "g")
+    const names = TEAM_TOOL_BASE.join("|")
+    const pattern = new RegExp(
+      `(?:(?:tools\\.)?(?:orch_uni[._])?(${names})\\s*\\(` +
+        `|(?:tools\\.)?orch_uni\\s*\\[\\s*["'](${names})["']\\s*\\]\\s*\\(` +
+        `|tools\\s*\\[\\s*["']orch_uni["']\\s*\\]\\s*\\[\\s*["'](${names})["']\\s*\\]\\s*\\()`,
+      "g",
+    )
     const found: NaturalInvocation[] = []
     for (const match of code.matchAll(pattern)) {
       const open = (match.index ?? 0) + match[0].length - 1
-      const tool = match[1]
+      const tool = match[1] ?? match[2] ?? match[3]
       if (tool === undefined) continue
       found.push(invocationFromBody(sessionID, tool, callBody(code, open)))
     }
@@ -301,8 +307,28 @@ export function parseToolInvocations(sessionID: string, data: unknown): NaturalI
   return []
 }
 
-function matchesTask(invocation: NaturalInvocation, taskID: string): boolean {
-  return invocation.taskId === taskID || invocation.raw.includes(taskID)
+function escapeRegex(text: string): string {
+  return text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")
+}
+
+/** True when `raw` mentions the exact task id as a token (`task-1` never matches `task-10`). */
+function rawHasTaskId(raw: string, taskID: string): boolean {
+  return new RegExp(`(^|[^A-Za-z0-9_-])${escapeRegex(taskID)}(?![A-Za-z0-9_-])`).test(raw)
+}
+
+function hasTaskIdKey(raw: string): boolean {
+  return /["']?task_id["']?\s*:/.test(raw)
+}
+
+/**
+ * Exact task match. A literal id must equal `taskID` (token boundary for raw
+ * text); a variable `task_id` (key present, no literal) is attributable only
+ * when the ledger has exactly one explicit task.
+ */
+function matchesTask(invocation: NaturalInvocation, taskID: string, singleExplicitTask: boolean): boolean {
+  if (invocation.taskId !== undefined) return invocation.taskId === taskID
+  if (rawHasTaskId(invocation.raw, taskID)) return true
+  return singleExplicitTask && hasTaskIdKey(invocation.raw)
 }
 
 /**
@@ -314,8 +340,10 @@ export function checkToolTrace(
   rootSessionID: string,
   ownerID: string | undefined,
   taskID: string,
+  explicitTaskCount = 1,
 ): string[] {
   const problems: string[] = []
+  const singleExplicitTask = explicitTaskCount === 1
   const lead = invocations.filter((invocation) => invocation.sessionID === rootSessionID)
   const children = invocations.filter(
     (invocation) =>
@@ -326,21 +354,57 @@ export function checkToolTrace(
   }
   const childClaimed = children.some(
     (invocation) =>
-      invocation.tool === "team_task_update" && invocation.action === "claim" && matchesTask(invocation, taskID),
+      invocation.tool === "team_task_update" &&
+      invocation.action === "claim" &&
+      matchesTask(invocation, taskID, singleExplicitTask),
   )
-  if (!childClaimed) problems.push(`child session did not call team_task_update action:"claim" for ${taskID}`)
+  if (!childClaimed) {
+    const variableClaim = children.some(
+      (invocation) =>
+        invocation.tool === "team_task_update" &&
+        invocation.action === "claim" &&
+        invocation.taskId === undefined &&
+        hasTaskIdKey(invocation.raw),
+    )
+    if (!singleExplicitTask && variableClaim) {
+      problems.push(
+        `child team_task_update action:"claim" uses a task_id variable but ${explicitTaskCount} explicit tasks exist; ` +
+          `cannot confirm it targets ${taskID}`,
+      )
+    } else {
+      problems.push(`child session did not call team_task_update action:"claim" for ${taskID}`)
+    }
+  }
   const childCompleted = children.some(
     (invocation) =>
-      invocation.tool === "team_task_update" && invocation.action === "complete" && matchesTask(invocation, taskID),
+      invocation.tool === "team_task_update" &&
+      invocation.action === "complete" &&
+      matchesTask(invocation, taskID, singleExplicitTask),
   )
-  if (!childCompleted) problems.push(`child session did not call team_task_update action:"complete" for ${taskID}`)
+  if (!childCompleted) {
+    const variableComplete = children.some(
+      (invocation) =>
+        invocation.tool === "team_task_update" &&
+        invocation.action === "complete" &&
+        invocation.taskId === undefined &&
+        hasTaskIdKey(invocation.raw),
+    )
+    if (!singleExplicitTask && variableComplete) {
+      problems.push(
+        `child team_task_update action:"complete" uses a task_id variable but ${explicitTaskCount} explicit tasks exist; ` +
+          `cannot confirm it targets ${taskID}`,
+      )
+    } else {
+      problems.push(`child session did not call team_task_update action:"complete" for ${taskID}`)
+    }
+  }
   const childMessaged = children.some((invocation) => invocation.tool === "send_message")
   if (!childMessaged) problems.push("child session did not call send_message to the lead")
   const leadCompleted = lead.some(
     (invocation) =>
       invocation.tool === "team_task_update" &&
       invocation.action === "complete" &&
-      (invocation.taskId === undefined || invocation.taskId === taskID || invocation.raw.includes(taskID)),
+      matchesTask(invocation, taskID, singleExplicitTask),
   )
   if (leadCompleted)
     problems.push(`lead session called team_task_update action:"complete" for ${taskID}; expected the child`)
@@ -436,7 +500,7 @@ export function checkNaturalRun(sessionID: string, dbPath: string = DB_PATH): Na
       problems.push("no delivered peer message member -> lead (accepted/read) recorded in the ledger")
     }
     const invocations = collectToolInvocations(db, sessionID)
-    problems.push(...checkToolTrace(invocations, sessionID, task?.ownerId, "task-1"))
+    problems.push(...checkToolTrace(invocations, sessionID, task?.ownerId, "task-1", explicit.length))
     return {
       ok: problems.length === 0,
       problems,

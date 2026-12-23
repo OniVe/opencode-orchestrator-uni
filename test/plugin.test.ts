@@ -3412,6 +3412,79 @@ describe("runtime mode switching (/uni, RPC, persistence, Desktop bridge)", () =
     expect(noCompleteProblems).toHaveLength(1)
     expect(noCompleteProblems[0]).toContain('action:"complete"')
   })
+
+  test("F11/E6: natural smoke trace handles JSON keys, bracket calls, exact task ids and variable task_id", () => {
+    const lead = "ses_f11_lead"
+    const child = "ses_f11_child"
+    const invoke = (sessionID: string, code: string) =>
+      parseToolInvocations(sessionID, { name: "execute", state: { input: { code } } })
+    const send = parseToolInvocations(child, {
+      name: "send_message",
+      state: { input: { to: "lead", text: "done" } },
+    })
+    // Quoted JSON keys.
+    const quotedClaim = invoke(
+      child,
+      'return await tools.orch_uni.team_task_update({"task_id":"task-1","action":"claim"})',
+    )
+    expect(quotedClaim).toMatchObject([{ tool: "team_task_update", action: "claim", taskId: "task-1" }])
+    // Bracket notation (both dot+bracket and tools["orch_uni"][...]).
+    const bracketComplete = invoke(
+      child,
+      'return await tools.orch_uni["team_task_update"]({"task_id":"task-1","action":"complete"})',
+    )
+    expect(bracketComplete).toMatchObject([{ tool: "team_task_update", action: "complete", taskId: "task-1" }])
+    const bracketCreate = invoke(lead, 'return await tools["orch_uni"]["team_task_create"]({"subject":"s"})')
+    expect(bracketCreate).toMatchObject([{ tool: "team_task_create" }])
+    expect(checkToolTrace([...quotedClaim, ...bracketComplete, ...send], lead, child, "task-1", 1)).toEqual([])
+
+    // task-10 is never counted as task-1.
+    const complete10 = invoke(
+      child,
+      'return await tools.orch_uni.team_task_update({"task_id":"task-10","action":"complete"})',
+    )
+    expect(complete10).toMatchObject([{ taskId: "task-10", action: "complete" }])
+    const problems10 = checkToolTrace([...quotedClaim, ...complete10, ...send], lead, child, "task-1", 1)
+    expect(problems10.some((line) => line.includes('action:"complete"'))).toBe(true)
+    const leadComplete10 = invoke(
+      lead,
+      'return await tools.orch_uni.team_task_update({"task_id":"task-10","action":"complete"})',
+    )
+    expect(
+      checkToolTrace([...quotedClaim, ...bracketComplete, ...send, ...leadComplete10], lead, child, "task-1", 2),
+    ).toEqual([])
+
+    // Variable task_id: matched only when the ledger has exactly one explicit task; otherwise fail-closed.
+    const variableClaim = invoke(child, 'return await tools.orch_uni.team_task_update({task_id: id, action: "claim"})')
+    expect(variableClaim[0]?.taskId).toBeUndefined()
+    expect(checkToolTrace([...variableClaim, ...bracketComplete, ...send], lead, child, "task-1", 1)).toEqual([])
+    const multi = checkToolTrace([...variableClaim, ...bracketComplete, ...send], lead, child, "task-1", 2)
+    expect(multi.some((line) => line.includes("task_id variable") && line.includes("2 explicit tasks"))).toBe(true)
+    const variableComplete = invoke(
+      child,
+      'return await tools.orch_uni.team_task_update({task_id: id, action: "complete"})',
+    )
+    const multiComplete = checkToolTrace([...quotedClaim, ...variableComplete, ...send], lead, child, "task-1", 2)
+    expect(
+      multiComplete.some(
+        (line) => line.includes("task_id variable") && line.includes("cannot confirm it targets task-1"),
+      ),
+    ).toBe(true)
+    // Lead completion via a variable task_id is still treated as a violation with one explicit task.
+    const leadVariableComplete = invoke(
+      lead,
+      'return await tools.orch_uni.team_task_update({task_id: id, action: "complete"})',
+    )
+    expect(
+      checkToolTrace(
+        [...quotedClaim, ...bracketComplete, ...send, ...leadVariableComplete],
+        lead,
+        child,
+        "task-1",
+        1,
+      ).some((line) => line.includes('lead session called team_task_update action:"complete"')),
+    ).toBe(true)
+  })
 })
 
 // ---------------------------------------------------------------------------

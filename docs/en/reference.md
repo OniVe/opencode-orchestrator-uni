@@ -222,9 +222,12 @@ by its children/subagents, so switching one session never changes another:
   against the fresh index (up to 3 attempts; after that the last answer is
   returned without caching) instead of caching a child as its own root.
   `session.created` with a parent link (which can re-root existing sessions)
-  clears cached roots/overrides, `session.deleted` invalidates that session,
-  and `invalidate(sessionID)` drops both the cached root and the override of
-  the session/root. A session without `session.get` and without an index parent
+  clears the cached roots/overrides read caches (`invalidate()`); it keeps the
+  last-known modes (both root-scoped and session-scoped). `session.deleted`
+  calls `forget(sessionID)`, dropping that session's last-known records (and
+  any session-scoped records tied to it as a root) plus its read caches.
+  `invalidate(sessionID)` drops the cached root/override read caches of the
+  session/root and keeps the last-known modes. A session without `session.get` and without an index parent
   entry is not a confirmed root (absence of index information is not proof: an
   unindexed child looks the same): it resolves to its best-known ancestor as
   unconfirmed, is never cached as a root, and is retried on the next lookup. A
@@ -235,14 +238,23 @@ by its children/subagents, so switching one session never changes another:
   fallback: a confirmed root resolution plus a confirmed override read
   (`found`/`miss`) — a successful set/reset of this process (`logical`) and a
   cached `overrides` entry are equivalent confirmed facts — records the
-  last-known effective mode per session and root. When a storage read
-  errors/times out/returns an invalid document, or the parent chain stays
+  last-known effective mode per session and root. A session-scoped last-known
+  record is used only while the session resolves to the same root it was
+  recorded for (`knownRootOf`), and is dropped on a confirmed root change
+  (`dropStaleSessionKnown`); an unconfirmed candidate that is the session
+  itself may still use its own last-known record. The last-known maps are
+  bounded (LRU cap 512 entries; oldest entries are evicted first), so the
+  fallback is best-effort: once a record is evicted, a failing read falls back
+  to `options.mode` like any session without a last-known mode. When a storage
+  read errors/times out/returns an invalid document, or the parent chain stays
   unconfirmed, `effectiveModeFor`/`getSessionModeState` answer the last-known
   mode of the session / best-known ancestor / root (fail-closed relative to a
   known `full` or `team`, so write/protocol guards keep seeing it); only a
   session with no last-known mode falls back to `options.mode`. Unknown reads
-  are never written into any cache, and `invalidate()` drops the root/override
-  read caches but keeps the last-known mode.
+  are never written into any cache, `invalidate()` drops only the root/override
+  read caches, `forget(sessionID)` drops the deleted session's last-known
+  records, and `dispose()` clears all mode caches. Whether delivery to an idle
+  session resumes it remains host-defined.
 - Prompt-cache surface: the registered surface (tool definitions, registration
   order, descriptions and input schemas, kit-agent prompts, permissions,
   descriptions and configured models, and the `audit-kit` reference) is
@@ -1639,55 +1651,74 @@ the warning always matches the actual gate. `TeamService.config.requireEvidence`
 is only the static/team-mode fallback; runtime `limits.requireEvidence` comes
 from the per-root `requireEvidenceFor` policy.
 
-**Team task protocol (team/full).** In `team` and `full` modes the root
-orchestrator explicitly tracks every delegated workstream as a Team task: it
-creates the task with `tools.orch_uni.team_task_create`, assigns/claims and
-completes it with `tools.orch_uni.team_task_update` (`full` requires evidence
-on `complete`, `team` keeps it optional), reviews the board with
-`tools.orch_uni.team_task_list`/`tools.orch_uni.team_task_get`, and keeps
-statuses current as ownership or state changes. In `light` no Team tasks are
-required and no Team tools are available. Explicit tasks are the audited work
-items. In addition, when Team mode is enabled the Team service event loop
-auto-creates bookkeeping mirrors from host session events (not automatic task creation from
-`subagent` calls by the orchestrator): a main task for the root
-session (`session.execution.started`, subject from the session title or
-`Main task`, internal `origin: "main"`) and one task per delegated child
+**Team task protocol (team/full).** In `team` and `full` modes the lead (root)
+explicitly tracks every delegated workstream as a Team task: it creates the
+task with `tools.orch_uni.team_task_create`, passes the returned `task_id` in
+the child's `subagent` task and asks the child to claim → do the work →
+complete → `send_message` to the lead; then the lead calls
+`tools.orch_uni.list_agents` and `tools.orch_uni.wait_agent`. A member
+(child): `tools.orch_uni.team_task_list`/`tools.orch_uni.team_task_get`,
+`tools.orch_uni.team_task_update` action `claim`, do the work, `complete`
+(`full` requires evidence on `complete`: `snapshot:<sha256>`,
+`report:<schema>/v1`, `test:<name>` or `diff:<ref>`; `team` keeps it
+optional), `send_message` to the lead, then `wait_agent` (`timeout_ms` capped
+by `options.team.waitMaxMs`). Task and mode changes never wake `wait_agent`;
+messages arrive via `send_message` — read them with `wait_agent`. If Team tools
+answer `TEAM_DISABLED`, Team mode is off; the lead can enable it with
+`team_mode({enabled:true})`. Finish rule: the lead does not reply to a report
+with an acknowledgement; a member concludes after `send_message` to the lead
+and does not answer acknowledgements; exchange substantive updates only.
+Member names come from `list_agents`. The protocol is also delivered
+dynamically as the transient tail system note in `session.context` for root
+and child sessions (and stated compactly in the orchestrator prompt). The lead
+reviews the board with `tools.orch_uni.team_task_list`/
+`tools.orch_uni.team_task_get` and keeps statuses current as ownership or state
+changes. In `light` no Team tasks are required and no Team tools are available.
+Explicit tasks are the audited work items; there is no automatic teammate
+spawning, task assignment or auto-wake — Team tools plus this protocol only.
+
+In addition, when Team mode is enabled the Team service event loop maintains
+internal bookkeeping mirrors from host session events (not automatic task creation from
+`subagent` calls by the orchestrator): a main mirror for the root
+session only from `rpc.opencode.goal.changed` (the `/goal` plugin; root
+`session.execution.started` creates no main task and root `session.renamed`
+does not touch it) and one `auto-session-<n>` mirror per delegated child
 session (`session.execution.started` creates it `in_progress` with the session
-title or agent and renews only a root/lead-owned `in_progress` main for the
-root; the root session title is resolved before the ledger transaction opens,
-so no `session.get` awaits inside the storage lock, `session.idle`/
-`session.execution.succeeded` marks it `completed` unless the event's finite
-`created` timestamp is older than the remembered `started.created` of that
-session — a reordered stale event is ignored, and without timestamps on either
-side behavior is unchanged, `session.renamed` updates its subject (for the
-root it updates the main task subject unless that main is goal-linked and
-keeps the goal objective), `session.deleted` tombstones it).
-`rpc.opencode.goal.changed` from the built-in `/goal` plugin
-mirrors the goal objective and status into the main task only when the event
-comes from the root session (`sessionID === root`; child session goal events
-are ignored): `complete` →
-`completed`, `active` → `in_progress` (reopening a completed task), `paused`
-leaves status and lease unchanged (and does not create a main task when none
-exists), an objective edit updates subject and description, and clearing the
-goal (`goal: null`) leaves the main task in place. Once a main task mirrors a
-goal it is marked goal-linked and the flag is never reset: root renames keep
-the goal objective even after `complete`/reopen or `goal: null`. Only events
-are observed, so a goal set before this plugin loaded is not read. Root-only
-decisions (the main auto task, root session rename and `/goal` mirroring)
-require a positively confirmed root: the
-session must resolve through `session.get` and have no non-empty `parentID`;
-an unresolvable session is ignored fail-open without writing a ledger
-(auto-started renewal for an unreachable root is skipped too). Activity
-heartbeats (`session.step.started|ended|failed`, `session.execution.started`)
-are not root-only; `session.step.streamed` is activity-only and never touches
-the ledger: they still renew a live lease owned by that `sessionID` in an
-already existing ledger (a liveness signal by session id), but never create a
-ledger and never resurrect an expired lease. Auto tasks carry internal
-`origin` (`"main"` | `"session"`), `sessionID` and a lenient `goalLinked`
-snapshot flag (set when a main task mirrors a `/goal`; decoded leniently, never
-exposed in tools or the board), have `evidenceRequired: false`, are written
-directly to the ledger (no evidence gate) and are skipped when `maxTasks` is
-reached; explicit tasks remain the audited work items.
+title or agent and renews it, `session.idle`/`session.execution.succeeded`
+marks it `completed` unless the event's finite `created` timestamp is older
+than the remembered `started.created` of that session — a reordered stale
+event is ignored, and without timestamps on either side behavior is unchanged,
+`session.renamed` updates its subject, `session.deleted` tombstones it).
+`rpc.opencode.goal.changed` from the built-in `/goal` plugin mirrors the goal
+objective and status into the main mirror only when the event comes from the
+root session (`sessionID === root`; child session goal events are ignored):
+`complete` → `completed`, `active` → `in_progress` (reopening a completed
+task), `paused` leaves status and lease unchanged (and does not create a main
+task when none exists), an objective edit updates subject and description, and
+clearing the goal (`goal: null`) leaves the main in place. Once a main mirrors
+a goal it is marked goal-linked and the flag is never reset. Only events are
+observed, so a goal set before this plugin loaded is not read. Root-only
+decisions (`/goal` mirroring) require a positively confirmed root: the session
+must resolve through `session.get` and have no non-empty `parentID`; an
+unresolvable session is ignored fail-open without writing a ledger. Bookkeeping
+mirrors carry internal `origin` (`"main"` | `"session"`), `sessionID` and a
+lenient `goalLinked` snapshot flag (decoded leniently, never exposed in tools
+or the board), use the separate `auto-main-<n>`/`auto-session-<n>` id
+namespace with their own `nextAutoNumber` counter and never consume `task-<n>`
+(the first explicit task on a fresh root is `task-1` even after child starts or
+a `/goal`); legacy ledgers with auto `task-<n>` ids decode and stay hidden,
+and the next explicit task continues from the old number (`task-2`). They are
+internal: hidden from `team_task_list` (and `total`), `team_task_get`/
+`team_task_update` answer `TEAM_TASK_NOT_FOUND`, and `team_stats`/
+`boardSnapshot`/`getTeam` tasks, total and counts exclude them (members stay).
+They have `evidenceRequired: false`, are written directly to the ledger (no
+evidence gate), never raise `TEAM_EVIDENCE_REQUIRED`, and manual completion is
+impossible because they are hidden; explicit tasks remain the audited items
+and stay gated in `full`. Activity heartbeats (`session.step.started|ended|failed`,
+`session.execution.started`) are not root-only; `session.step.streamed` is
+activity-only and never touches the ledger: they still renew a live lease
+owned by that `sessionID` in an already existing ledger (a liveness signal by
+session id), but never create a ledger and never resurrect an expired lease.
 
 ### Team state and durability
 

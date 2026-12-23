@@ -2241,6 +2241,72 @@ describe("per-session mode controller and root inheritance", () => {
     expect(fallbackWarnings.some((line) => line.includes("using options.mode"))).toBe(true)
     expect(fallbackWarnings.some((line) => line.includes("last known mode"))).toBe(false)
   })
+
+  test("F10: global invalidate() keeps the session-scoped last-known of a confirmed child", async () => {
+    const store = memoryStorage()
+    await store.set?.(sessionModeStorageKey("ses_f10_root"), storedModeRecord("full"))
+    const parents: Record<string, string | undefined> = { ses_f10_child: "ses_f10_root" }
+    let failChild = false
+    const { controller } = controllerWith(store, {
+      configuredMode: "light",
+      sessionGet: async ({ sessionID }) => {
+        if (sessionID === "ses_f10_child" && failChild) throw new Error("session store offline")
+        const parentID = parents[sessionID]
+        return parentID === undefined ? { id: sessionID } : { id: sessionID, parentID }
+      },
+    })
+    expect(await controller.effectiveModeFor("ses_f10_child")).toBe("full")
+    expect(controller.knownCacheSizes()).toEqual({ modes: 2, sources: 2, roots: 2 })
+    // Any session.created(parentID) triggers a global invalidate; last-known stays.
+    controller.invalidate()
+    expect(controller.knownCacheSizes()).toEqual({ modes: 2, sources: 2, roots: 2 })
+    failChild = true
+    expect(await controller.effectiveModeFor("ses_f10_child")).toBe("full")
+    expect(await controller.getSessionModeState("ses_f10_child")).toMatchObject({
+      mode: "full",
+      rootID: "ses_f10_child",
+    })
+    // Control: the reparent F7 scenario still yields light when confirmed under a new root.
+    const store2 = memoryStorage()
+    const parents2 = new Map<string, string>()
+    let fail2 = false
+    const flaky2: ModeStorage = {
+      get: async (key) => {
+        if (fail2) throw new Error("storage offline")
+        return store2.map.get(key)
+      },
+      set: store2.set,
+      remove: store2.remove,
+    }
+    const live = createModeController({
+      storage: flaky2,
+      configuredMode: "light",
+      sessionIndex: {
+        parentOf: (id) => parents2.get(id),
+        rootOf: (id) => {
+          let current = id
+          const seen = new Set([current])
+          for (let depth = 0; depth < 64; depth += 1) {
+            const parent = parents2.get(current)
+            if (parent === undefined || parent === "" || seen.has(parent)) return current
+            seen.add(parent)
+            current = parent
+          }
+          return current
+        },
+      },
+      sessionGet: async ({ sessionID }) => {
+        const parentID = parents2.get(sessionID)
+        return parentID === undefined ? { id: sessionID } : { id: sessionID, parentID }
+      },
+      warn: () => {},
+    })
+    await live.setMode("ses_child_f10", "team")
+    parents2.set("ses_child_f10", "ses_root_f10")
+    live.invalidate()
+    fail2 = true
+    expect(await live.effectiveModeFor("ses_child_f10")).toBe("light")
+  })
 })
 
 function modeRpcStub(): ModeController {

@@ -703,11 +703,11 @@ export function createSessionModeService(options: SessionModeServiceOptions): Se
       overrides.clear()
       loading.clear()
       warned.clear()
-      // Drop session-scoped last-known records; root-scoped records (by rootID)
-      // survive because the root itself did not change.
-      for (const key of [...knownModes.keys()]) {
-        if (knownRootOf.get(key) !== key) forgetKnown(key)
-      }
+      // Keep both root-scoped and session-scoped last-known records: a global
+      // cache drop (for example any `session.created` with a parent link) must
+      // not erase a confirmed child's mode. F7 is enforced by the root-scope
+      // check in `lastKnown` and by `dropStaleSessionKnown` on a confirmed root
+      // change; `forget(sessionID)` removes a deleted session's records.
       return
     }
     const rootID = roots.get(sessionID) ?? index?.rootOf(sessionID)
