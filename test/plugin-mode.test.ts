@@ -977,8 +977,8 @@ describe("per-session mode controller and root inheritance", () => {
     expect(await controller.state("ses_a")).toMatchObject({ mode: "full", source: "stored" })
   })
 
-  test("E4: a read error before a timed-out set still restores the fail-open previous (no override)", async () => {
-    const map = new Map<string, unknown>()
+  test("I12: unknown previous (read error) never removes the existing key when the late raw write lands", async () => {
+    const map = new Map<string, unknown>([[sessionModeStorageKey("ses_a"), storedModeRecord("full")]])
     let release: (() => void) | undefined
     let firstSet = true
     const store: ModeStorage = {
@@ -1007,7 +1007,347 @@ describe("per-session mode controller and root inheritance", () => {
     controller.invalidate()
     release?.()
     await sleep(40)
-    expect(map.has(sessionModeStorageKey("ses_a"))).toBe(false)
+    // The re-read still fails: storage is left as is (not deleted as "no override").
+    expect(map.has(sessionModeStorageKey("ses_a"))).toBe(true)
+    expect(map.get(sessionModeStorageKey("ses_a"))).toEqual({ version: 2, mode: "team" })
+  })
+
+  test("I12: read error before timeout + rejected raw write re-reads and restores the existing full override", async () => {
+    const key = sessionModeStorageKey("ses_a")
+    const map = new Map<string, unknown>([[key, storedModeRecord("full")]])
+    let failGet = true
+    let release: (() => void) | undefined
+    let firstSet = true
+    const store: ModeStorage = {
+      get: async (targetKey) => {
+        if (failGet) throw new Error("storage offline")
+        return map.get(targetKey)
+      },
+      set: async (targetKey, value) => {
+        if (firstSet) {
+          firstSet = false
+          await new Promise<void>((resolve) => {
+            release = resolve
+          })
+          throw new Error("late write failed")
+        }
+        map.set(targetKey, value)
+      },
+      remove: async (targetKey) => {
+        map.delete(targetKey)
+      },
+    }
+    const { controller } = controllerWith(store, { configuredMode: "light", timeoutMs: 25 })
+    await expect(controller.setMode("ses_a", "team")).rejects.toThrow("timed out")
+    failGet = false
+    release?.()
+    await sleep(40)
+    expect(map.get(key)).toEqual({ version: 2, mode: "full" })
+    expect(await controller.state("ses_a")).toMatchObject({ mode: "full", source: "stored", rootID: "ses_a" })
+    const reloaded = controllerWith(store, { configuredMode: "light" })
+    expect(await reloaded.controller.state("ses_a")).toMatchObject({ mode: "full", source: "stored" })
+  })
+
+  test("I12: invalid stored document before timeout is left untouched by reconcile (unknown previous)", async () => {
+    const key = sessionModeStorageKey("ses_a")
+    const invalidDoc = { version: 9, mode: "full" }
+    const map = new Map<string, unknown>([[key, invalidDoc]])
+    let release: (() => void) | undefined
+    let firstSet = true
+    let removeCalls = 0
+    const store: ModeStorage = {
+      get: async (targetKey) => map.get(targetKey),
+      set: async (_targetKey, _value) => {
+        if (firstSet) {
+          firstSet = false
+          await new Promise<void>((resolve) => {
+            release = resolve
+          })
+          throw new Error("late write failed")
+        }
+      },
+      remove: async (targetKey) => {
+        removeCalls += 1
+        map.delete(targetKey)
+      },
+    }
+    const { controller } = controllerWith(store, { configuredMode: "light", timeoutMs: 25 })
+    await expect(controller.setMode("ses_a", "team")).rejects.toThrow("timed out")
+    release?.()
+    await sleep(40)
+    expect(map.get(key)).toEqual(invalidDoc)
+    expect(removeCalls).toBe(0)
+  })
+
+  test("I12: reset timeout restores a cached full override even when reads fail; unknown-previous reset is a no-op", async () => {
+    const key = sessionModeStorageKey("ses_a")
+    const map = new Map<string, unknown>([[key, storedModeRecord("full")]])
+    let failGet = false
+    let release: (() => void) | undefined
+    let firstRemove = true
+    const store: ModeStorage = {
+      get: async (targetKey) => {
+        if (failGet) throw new Error("storage offline")
+        return map.get(targetKey)
+      },
+      set: async (targetKey, value) => {
+        map.set(targetKey, value)
+      },
+      remove: async (targetKey) => {
+        if (firstRemove) {
+          firstRemove = false
+          await new Promise<void>((resolve) => {
+            release = () => {
+              map.delete(targetKey)
+              resolve()
+            }
+          })
+          return
+        }
+        map.delete(targetKey)
+      },
+    }
+    const { controller } = controllerWith(store, { configuredMode: "light", timeoutMs: 25 })
+    expect(await controller.state("ses_a")).toMatchObject({ mode: "full", source: "stored" })
+    failGet = true
+    await expect(controller.resetMode("ses_a")).rejects.toThrow("timed out")
+    release?.()
+    await sleep(40)
+    expect(map.get(key)).toEqual({ version: 2, mode: "full" })
+
+    // Unknown previous (read fails, nothing cached): reset is a no-op and never removes the key.
+    let removeCalls = 0
+    const unknownStore: ModeStorage = {
+      get: async () => {
+        throw new Error("storage offline")
+      },
+      set: async (targetKey, value) => {
+        map.set(targetKey, value)
+      },
+      remove: async (targetKey) => {
+        removeCalls += 1
+        map.delete(targetKey)
+      },
+    }
+    const { controller: unknownController } = controllerWith(unknownStore, { configuredMode: "light", timeoutMs: 25 })
+    await unknownController.resetMode("ses_a")
+    expect(removeCalls).toBe(0)
+    expect(map.get(key)).toEqual({ version: 2, mode: "full" })
+  })
+
+  test("I11/E6: reconcile syncs the read cache after a window read (timeout set → set full → invalidate → window read)", async () => {
+    const key = sessionModeStorageKey("ses_a")
+    const map = new Map<string, unknown>()
+    let releaseRaw: (() => void) | undefined
+    let releaseReconcile: (() => void) | undefined
+    let setCall = 0
+    const store: ModeStorage = {
+      get: async (targetKey) => map.get(targetKey),
+      set: async (targetKey, value) => {
+        setCall += 1
+        if (setCall === 1) {
+          await new Promise<void>((resolve) => {
+            releaseRaw = () => {
+              map.set(targetKey, value)
+              resolve()
+            }
+          })
+          return
+        }
+        if (setCall === 3) {
+          await new Promise<void>((resolve) => {
+            releaseReconcile = () => {
+              map.set(targetKey, value)
+              resolve()
+            }
+          })
+          return
+        }
+        map.set(targetKey, value)
+      },
+      remove: async (targetKey) => {
+        map.delete(targetKey)
+      },
+    }
+    const { controller } = controllerWith(store, { configuredMode: "light", timeoutMs: 150 })
+    await expect(controller.setMode("ses_a", "team")).rejects.toThrow("timed out")
+    await controller.setMode("ses_a", "full")
+    controller.invalidate()
+    releaseRaw?.()
+    await sleep(30)
+    expect(map.get(key)).toEqual({ version: 2, mode: "team" })
+    // A read in the window between the late raw settle and the reconcile write caches the late-raw value.
+    expect(await controller.state("ses_a")).toMatchObject({ mode: "team", source: "stored" })
+    releaseReconcile?.()
+    await sleep(40)
+    expect(map.get(key)).toEqual({ version: 2, mode: "full" })
+    // After the reconcile the read cache reflects the restored target, not the window read.
+    expect(await controller.state("ses_a")).toMatchObject({ mode: "full", source: "stored", rootID: "ses_a" })
+    const reloaded = controllerWith(store, { configuredMode: "light" })
+    expect(await reloaded.controller.state("ses_a")).toMatchObject({ mode: "full", source: "stored" })
+  })
+
+  test("I11/E6: reconcile to previous/remove syncs the read cache after a window read", async () => {
+    const key = sessionModeStorageKey("ses_a")
+    const map = new Map<string, unknown>()
+    let releaseRaw: (() => void) | undefined
+    let releaseRemove: (() => void) | undefined
+    let firstSet = true
+    let firstRemove = true
+    const store: ModeStorage = {
+      get: async (targetKey) => map.get(targetKey),
+      set: async (targetKey, value) => {
+        if (firstSet) {
+          firstSet = false
+          await new Promise<void>((resolve) => {
+            releaseRaw = () => {
+              map.set(targetKey, value)
+              resolve()
+            }
+          })
+          return
+        }
+        map.set(targetKey, value)
+      },
+      remove: async (targetKey) => {
+        if (firstRemove) {
+          firstRemove = false
+          await new Promise<void>((resolve) => {
+            releaseRemove = () => {
+              map.delete(targetKey)
+              resolve()
+            }
+          })
+          return
+        }
+        map.delete(targetKey)
+      },
+    }
+    const { controller } = controllerWith(store, { configuredMode: "light", timeoutMs: 150 })
+    await expect(controller.setMode("ses_a", "team")).rejects.toThrow("timed out")
+    controller.invalidate()
+    releaseRaw?.()
+    await sleep(30)
+    expect(map.get(key)).toEqual({ version: 2, mode: "team" })
+    // Window read caches team while the reconcile remove is still pending.
+    expect(await controller.state("ses_a")).toMatchObject({ mode: "team", source: "stored" })
+    releaseRemove?.()
+    await sleep(40)
+    expect(map.has(key)).toBe(false)
+    expect(await controller.state("ses_a")).toMatchObject({ mode: "light", source: "config", rootID: "ses_a" })
+    const reloaded = controllerWith(store, { configuredMode: "light" })
+    expect(await reloaded.controller.state("ses_a")).toMatchObject({ mode: "light", source: "config" })
+  })
+
+  test("I11/E6: an in-flight loadOverride started before the reconcile write cannot cache the late-raw value", async () => {
+    const key = sessionModeStorageKey("ses_a")
+    const map = new Map<string, unknown>()
+    let releaseRaw: (() => void) | undefined
+    let releaseReconcile: (() => void) | undefined
+    let releaseRead: (() => void) | undefined
+    let setCall = 0
+    let getCall = 0
+    const store: ModeStorage = {
+      get: async (targetKey) => {
+        getCall += 1
+        if (getCall === 2) {
+          const captured = map.get(targetKey)
+          await new Promise<void>((resolve) => {
+            releaseRead = resolve
+          })
+          return captured
+        }
+        return map.get(targetKey)
+      },
+      set: async (targetKey, value) => {
+        setCall += 1
+        if (setCall === 1) {
+          await new Promise<void>((resolve) => {
+            releaseRaw = () => {
+              map.set(targetKey, value)
+              resolve()
+            }
+          })
+          return
+        }
+        if (setCall === 3) {
+          await new Promise<void>((resolve) => {
+            releaseReconcile = () => {
+              map.set(targetKey, value)
+              resolve()
+            }
+          })
+          return
+        }
+        map.set(targetKey, value)
+      },
+      remove: async (targetKey) => {
+        map.delete(targetKey)
+      },
+    }
+    const { controller } = controllerWith(store, { configuredMode: "light", timeoutMs: 150 })
+    await expect(controller.setMode("ses_a", "team")).rejects.toThrow("timed out")
+    await controller.setMode("ses_a", "full")
+    controller.invalidate()
+    releaseRaw?.()
+    await sleep(30)
+    // The in-flight read observes the late-raw value (team) and waits.
+    const pending = controller.state("ses_a")
+    await sleep(10)
+    releaseReconcile?.()
+    await sleep(30)
+    releaseRead?.()
+    expect((await pending).mode).toBe("team")
+    // The stale answer was not cached: the next read reflects the reconciled full choice.
+    expect(await controller.state("ses_a")).toMatchObject({ mode: "full", source: "stored" })
+    expect(map.get(key)).toEqual({ version: 2, mode: "full" })
+  })
+
+  test("I11/E6: a failed reconcile drops a stale read-cache entry", async () => {
+    const key = sessionModeStorageKey("ses_a")
+    const map = new Map<string, unknown>()
+    let releaseRaw: (() => void) | undefined
+    let releaseReconcile: (() => void) | undefined
+    let setCall = 0
+    const store: ModeStorage = {
+      get: async (targetKey) => map.get(targetKey),
+      set: async (targetKey, value) => {
+        setCall += 1
+        if (setCall === 1) {
+          await new Promise<void>((resolve) => {
+            releaseRaw = () => {
+              map.set(targetKey, value)
+              resolve()
+            }
+          })
+          return
+        }
+        if (setCall === 3) {
+          await new Promise<void>((resolve) => {
+            releaseReconcile = () => resolve()
+          })
+          throw new Error("reconcile write failed")
+        }
+        map.set(targetKey, value)
+      },
+      remove: async (targetKey) => {
+        map.delete(targetKey)
+      },
+    }
+    const { controller, warnings } = controllerWith(store, { configuredMode: "light", timeoutMs: 150 })
+    await expect(controller.setMode("ses_a", "team")).rejects.toThrow("timed out")
+    await controller.setMode("ses_a", "full")
+    controller.invalidate()
+    releaseRaw?.()
+    await sleep(30)
+    // Window read caches the late-raw team while the reconcile write is pending.
+    expect(await controller.state("ses_a")).toMatchObject({ mode: "team", source: "stored" })
+    releaseReconcile?.()
+    await sleep(40)
+    expect(warnings.some((line) => line.includes("cannot restore the stored mode"))).toBe(true)
+    // Storage is repaired externally/read anew; the stale cached team must not hide it.
+    map.set(key, storedModeRecord("full"))
+    expect(await controller.state("ses_a")).toMatchObject({ mode: "full", source: "stored" })
   })
 
   test("E4: repeated timed-out mutations settle to the captured previous snapshot", async () => {

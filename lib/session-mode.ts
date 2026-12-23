@@ -80,7 +80,7 @@ export function createSessionModeService(options: SessionModeServiceOptions): Se
    * re-read by another consumer cannot poison the target of a reconcile.
    */
   const logical = new Map<string, PluginMode | null>()
-  const loading = new Map<string, Promise<PluginMode | null>>()
+  const loading = new Map<string, Promise<OverrideRead>>()
   const warned = new Set<string>()
   /** rootID → mutation epoch; bumped on every set/reset attempt (even timed-out ones). */
   const generations = new Map<string, number>()
@@ -212,13 +212,24 @@ export function createSessionModeService(options: SessionModeServiceOptions): Se
     return (await resolveRoot(sessionID)).root
   }
 
-  async function loadOverride(rootID: string): Promise<PluginMode | null> {
-    if (overrides.has(rootID)) return overrides.get(rootID) ?? null
+  /**
+   * Result of reading a root override: `known` is true only for a confirmed
+   * answer (`found` or `miss`); an error, timeout or invalid document leaves
+   * `known: false` (fail-open value `null`, never cached, and never treated as
+   * a confirmed "no key" by a mutation/reconcile).
+   */
+  interface OverrideRead {
+    readonly value: PluginMode | null
+    readonly known: boolean
+  }
+
+  async function readOverride(rootID: string): Promise<OverrideRead> {
+    if (overrides.has(rootID)) return { value: overrides.get(rootID) ?? null, known: true }
     const pending = loading.get(rootID)
     if (pending !== undefined) return pending
     const epoch = cacheEpoch
     const generation = generations.get(rootID) ?? 0
-    const load = (async () => {
+    const load = (async (): Promise<OverrideRead> => {
       const result = await readStoredSessionModeResult(
         storage,
         rootID,
@@ -228,15 +239,15 @@ export function createSessionModeService(options: SessionModeServiceOptions): Se
       const fresh = cacheEpoch === epoch && (generations.get(rootID) ?? 0) === generation
       if (result.status === "found") {
         if (fresh) overrides.set(rootID, result.mode)
-        return result.mode
+        return { value: result.mode, known: true }
       }
       if (result.status === "miss") {
         if (fresh) overrides.set(rootID, null)
-        return null
+        return { value: null, known: true }
       }
       // `invalid` and `error` are not confirmed overrides: stay fail-open for
       // this call and do not cache, so the next lookup reads storage again.
-      return null
+      return { value: null, known: false }
     })()
     loading.set(rootID, load)
     try {
@@ -244,6 +255,10 @@ export function createSessionModeService(options: SessionModeServiceOptions): Se
     } finally {
       if (loading.get(rootID) === load) loading.delete(rootID)
     }
+  }
+
+  async function loadOverride(rootID: string): Promise<PluginMode | null> {
+    return (await readOverride(rootID)).value
   }
 
   const stateOf = (sessionID: string, rootID: string, override: PluginMode | null): ModeState =>
@@ -301,7 +316,41 @@ export function createSessionModeService(options: SessionModeServiceOptions): Se
     return next
   }
 
-  function scheduleReconcile(rootID: string, generation: number, previous: PluginMode | null): void {
+  interface ReconcileTarget {
+    readonly skip: boolean
+    readonly value: PluginMode | null
+  }
+
+  /**
+   * Re-read storage for a reconcile whose previous value was unknown (the
+   * pre-timeout read errored or was invalid): found → re-assert that mode;
+   * confirmed miss → remove; still error/invalid → leave storage untouched.
+   */
+  async function readReconcileFallback(rootID: string): Promise<ReconcileTarget> {
+    const result = await readStoredSessionModeResult(
+      storage,
+      rootID,
+      (message) => warnOnce(`reconcile-read:${rootID}`, message),
+      timeoutMs,
+    )
+    if (result.status === "found") return { skip: false, value: result.mode }
+    if (result.status === "miss") return { skip: false, value: null }
+    return { skip: true, value: null }
+  }
+
+  /** Drop the read cache of one root and block in-flight loads from caching. */
+  function dropReadCache(rootID: string): void {
+    cacheEpoch += 1
+    loading.delete(rootID)
+    overrides.delete(rootID)
+  }
+
+  function scheduleReconcile(
+    rootID: string,
+    generation: number,
+    previous: PluginMode | null,
+    previousKnown: boolean,
+  ): void {
     if (disposed) return
     void serialize(async () => {
       if (disposed) return
@@ -312,14 +361,37 @@ export function createSessionModeService(options: SessionModeServiceOptions): Se
       // (including "no key") is restored; with a newer mutation the current
       // logical value wins (falling back to the captured snapshot when the
       // newer attempt never confirmed one), so a late settlement can neither
-      // roll back a newer successful switch nor resurrect a failed write.
+      // roll back a newer successful switch nor resurrect a failed write. An
+      // unknown previous (pre-timeout read errored/invalid) is never treated as
+      // a confirmed "no key": storage is re-read (found → re-assert, miss →
+      // remove, still error/invalid → leave untouched).
       const known = logical.get(rootID)
-      const current = newer ? (known === undefined ? previous : known) : previous
-      const target = current ?? undefined
+      let target: PluginMode | null
+      if (previousKnown) {
+        target = newer ? (known === undefined ? previous : known) : previous
+      } else if (known !== undefined) {
+        // Previous unknown, but this process committed a logical value: keep it.
+        target = known
+      } else {
+        const fallback = await readReconcileFallback(rootID)
+        if (fallback.skip) {
+          dropReadCache(rootID)
+          return
+        }
+        target = fallback.value
+      }
       try {
-        await boundedPersist(rootID, target, undefined, "plugin mode reconcile", false)
+        await boundedPersist(rootID, target ?? undefined, undefined, "plugin mode reconcile", false)
+        // Sync the read cache with what was just written (and bump the epoch so
+        // an in-flight load started before the reconcile write cannot cache the
+        // stale late-raw value afterwards).
+        cacheEpoch += 1
+        loading.delete(rootID)
+        overrides.set(rootID, target)
       } catch (error) {
         warn(`plugin mode: cannot restore the stored mode (${errorMessage(error)})`)
+        // A failed reconcile must not leave a stale read-cache entry behind.
+        dropReadCache(rootID)
       }
     })
   }
@@ -327,7 +399,13 @@ export function createSessionModeService(options: SessionModeServiceOptions): Se
   async function boundedPersist(
     rootID: string,
     target: PluginMode | undefined,
-    reconcile: { readonly generation: number; readonly previous: PluginMode | null } | undefined,
+    reconcile:
+      | {
+          readonly generation: number
+          readonly previous: PluginMode | null
+          readonly previousKnown: boolean
+        }
+      | undefined,
     what: string,
     reconcileOnTimeout = true,
   ): Promise<void> {
@@ -336,8 +414,8 @@ export function createSessionModeService(options: SessionModeServiceOptions): Se
       await boundedWait(raw, timeoutMs, what)
     } catch (error) {
       if (reconcileOnTimeout && isTimeoutError(error) && reconcile !== undefined) {
-        const { generation, previous } = reconcile
-        const run = (): void => scheduleReconcile(rootID, generation, previous)
+        const { generation, previous, previousKnown } = reconcile
+        const run = (): void => scheduleReconcile(rootID, generation, previous, previousKnown)
         raw.then(run, run)
       }
       throw error
@@ -354,10 +432,16 @@ export function createSessionModeService(options: SessionModeServiceOptions): Se
         throw new Error("plugin storage is unavailable; the mode cannot be persisted")
       }
       const rootID = await resolveSessionRoot(sessionID)
-      const previousOverride = await loadOverride(rootID)
+      const previousRead = await readOverride(rootID)
+      const previousOverride = previousRead.value
       const previousState = stateOf(sessionID, rootID, previousOverride)
       const generation = bumpGeneration(rootID)
-      await boundedPersist(rootID, nextMode, { generation, previous: previousOverride }, "plugin mode write")
+      await boundedPersist(
+        rootID,
+        nextMode,
+        { generation, previous: previousOverride, previousKnown: previousRead.known },
+        "plugin mode write",
+      )
       overrides.set(rootID, nextMode)
       logical.set(rootID, nextMode)
       const nextState: ModeState = { mode: nextMode, source: "stored", configuredMode, sessionID, rootID }
@@ -373,14 +457,23 @@ export function createSessionModeService(options: SessionModeServiceOptions): Se
     return serialize(async () => {
       if (disposed) throw new Error("plugin mode controller is disposed")
       const rootID = await resolveSessionRoot(sessionID)
-      const previousOverride = await loadOverride(rootID)
+      const previousRead = await readOverride(rootID)
+      const previousOverride = previousRead.value
       const previousState = stateOf(sessionID, rootID, previousOverride)
+      // A confirmed "no override" and an unknown previous (read error/invalid)
+      // both fail open to the configured mode; neither removes the stored key
+      // (unknown previous must never be treated as a confirmed absence).
       if (previousOverride === null) return previousState
       if (storage === undefined || typeof storage.remove !== "function") {
         throw new Error("plugin storage is unavailable; the mode cannot be reset")
       }
       const generation = bumpGeneration(rootID)
-      await boundedPersist(rootID, undefined, { generation, previous: previousOverride }, "plugin mode clear")
+      await boundedPersist(
+        rootID,
+        undefined,
+        { generation, previous: previousOverride, previousKnown: previousRead.known },
+        "plugin mode clear",
+      )
       overrides.set(rootID, null)
       logical.set(rootID, null)
       const nextState: ModeState = { mode: configuredMode, source: "config", configuredMode, sessionID, rootID }

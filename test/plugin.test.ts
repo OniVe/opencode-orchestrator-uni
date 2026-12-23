@@ -2382,13 +2382,24 @@ describe("runtime mode switching (/uni, RPC, persistence, Desktop bridge)", () =
     const rawGate = new Promise<void>((resolve) => {
       releaseRaw = resolve
     })
-    let firstSet = true
+    let releaseReconcile: (() => void) | undefined
+    const reconcileGate = new Promise<void>((resolve) => {
+      releaseReconcile = resolve
+    })
+    let modeSetCalls = 0
     ctxStorage.set = async (key, value) => {
-      if (firstSet && key === sessionModeStorageKey("ses_e4")) {
-        firstSet = false
-        await rawGate
-        await originalSet(key, value)
-        return
+      if (key === sessionModeStorageKey("ses_e4")) {
+        modeSetCalls += 1
+        if (modeSetCalls === 1) {
+          await rawGate
+          await originalSet(key, value)
+          return
+        }
+        if (modeSetCalls === 3) {
+          await reconcileGate
+          await originalSet(key, value)
+          return
+        }
       }
       await originalSet(key, value)
     }
@@ -2404,21 +2415,23 @@ describe("runtime mode switching (/uni, RPC, persistence, Desktop bridge)", () =
       sessionID: "ses_e4",
       rootID: "ses_e4",
     })
-    // Keep the mode read cache empty across the invalidation (the child event
-    // makes another subscription read ses_e4's mode; a read failure is not cached).
-    const originalGet = ctxStorage.get.bind(ctxStorage)
-    let failModeReads = true
-    ctxStorage.get = async (key) => {
-      if (failModeReads && key === sessionModeStorageKey("ses_e4")) throw new Error("storage read pending")
-      return originalGet(key)
-    }
-    // T3: session.created with a parent invalidates all mode read caches.
+    // T3: the late raw write from T1 lands and writes "team"; the reconcile
+    // write ("full") is still pending, so E6's read window is open.
+    releaseRaw?.()
+    await sleep(30)
+    expect(storage.get(sessionModeStorageKey("ses_e4"))).toEqual({ version: 2, mode: "team" })
+    // T4: session.created with a parent invalidates mode read caches and makes
+    // the event consumers read this session's mode (caching the stale team).
     harness.pushEvent({ type: "session.created", data: { sessionID: "ses_e4_child", parentID: "ses_e4" } })
     await sleep(60)
-    // T4: the late raw write from T1 lands and writes "team".
-    releaseRaw?.()
-    await sleep(150)
-    failModeReads = false
+    expect(await callRpc(harness, "getMode", { sessionID: "ses_e4" })).toMatchObject({
+      mode: "team",
+      source: "stored",
+      rootID: "ses_e4",
+    })
+    // The reconcile write completes and syncs the read cache to the target.
+    releaseReconcile?.()
+    await sleep(80)
     expect(storage.get(sessionModeStorageKey("ses_e4"))).toEqual({ version: 2, mode: "full" })
     expect(await callRpc(harness, "getMode", { sessionID: "ses_e4" })).toMatchObject({
       mode: "full",

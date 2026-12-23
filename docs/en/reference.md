@@ -153,7 +153,20 @@ by its children/subagents, so switching one session never changes another:
   and with a newer mutation (the root generation is bumped on every set/reset
   input) it re-asserts the current logical value (the newer successful
   switch), so a late settlement can neither roll back a newer switch nor
-  resurrect a failed write. An already issued `storage.set` cannot be
+  resurrect a failed write. A previous read that errored or returned an
+  invalid document is an *unknown previous*, never a confirmed "no key": such
+  a reconcile re-reads storage bounded — found → re-asserts that mode, a
+  confirmed miss → removes the key, and still error/invalid → leaves storage
+  untouched and drops the read cache (so an unreadable existing override is
+  never deleted as "absent"; `resetMode` with an unknown previous is a no-op
+  and never removes the key; a confirmed miss still removes the key as
+  before). After a successful reconcile write the read cache is synced to the
+  written target and the cache epoch is bumped, so an in-flight load started
+  before the reconcile write cannot cache the stale late-raw value afterwards;
+  a failed reconcile drops the root's read cache instead of keeping a stale
+  entry. `ModeState` has no sequence/epoch field: `changed` events are
+  authoritative for their session/root and the store reconciles by per-root
+  generation internally. An already issued `storage.set` cannot be
   cancelled: after `dispose()` the reconcile never writes (in-memory state
   stays the previous choice), but a late raw write from the timed-out call may
   still land in host storage and become visible after a reload (accepted
@@ -186,7 +199,8 @@ by its children/subagents, so switching one session never changes another:
   fallback stays bounded (32 levels) — a deeper unindexed chain answers the
   best-known ancestor, is marked unconfirmed and is not cached. A resolve that
   is in flight while `invalidate()` runs discards its stale answer and retries
-  against the fresh index instead of caching a child as its own root.
+  against the fresh index (up to 3 attempts; after that the last answer is
+  returned without caching) instead of caching a child as its own root.
   `session.created` with a parent link (which can re-root existing sessions)
   clears cached roots/overrides, `session.deleted` invalidates that session,
   and `invalidate(sessionID)` drops both the cached root and the override of
