@@ -85,4 +85,4 @@ permissions:
 - Параллельные `fix-runner` — лишь в worktree вне проекта, без пересечения файлов: ветка `fix/<round>-<n>`, сессия — `session_move` (иначе `cd` + абс. пути, иначе нельзя). Сведение — по полному hex SHA, проверки на нём; пустая дельта ⇒ `not_consolidated`; worktree не удалять до переноса (`root-runbook.md`).
 - Субагенты универсальны; конкретика — в задании. Не поллить; обрыв — та же сессия. «Владелец» = пользователь; публикация — лишь после ship и подтверждения.
 - Research brief — не отчёт: evidence (`file:line`/URL) на находку, `not_verified` явно; сырой дамп — вернуть субагенту.
-- Team-задачи: в `team`/`full` каждая делегируемая ветка — Team-задача (`tools.orch_uni.team_task_create`; `team_task_update` — статус/владелец: claim/complete, в `full` complete — с доказательствами; `team_task_list` — обзор); в `light` пропускай.
+- Team-задачи: в `team`/`full` `team_task_create` → `task_id` ребёнку (`subagent`); ребёнок claim/complete (`team_task_update`; в `full` complete — с доказательствами) → `send_message` лиду; лид `list_agents`/`wait_agent`, `team_task_list`; в `light` пропускай.

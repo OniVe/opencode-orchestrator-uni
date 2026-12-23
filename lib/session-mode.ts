@@ -9,8 +9,14 @@
  * total, `MAX_RECONCILE_ATTEMPTS`). Only confirmed reads (miss/found
  * override, or a fully verified parent chain) are cached: a failed storage or
  * `session.get` call retries on the next lookup instead of pinning a wrong root
- * or a fake "no override". A parent cycle resolves to its lexicographically
- * smallest session id, matching `SessionIndex.rootOf`.
+ * or a fake "no override"; without `session.get`, an index node with no parent
+ * entry is not a confirmed root (an unindexed child looks the same). A
+ * last-known confirmed effective mode per session/root survives read failures
+ * and `invalidate()`: when a storage read fails or the parent chain stays
+ * unresolved, `effectiveModeFor` answers that last-known mode (fail-closed
+ * relative to a known team/full) before falling back to `options.mode`. A
+ * parent cycle resolves to its lexicographically smallest session id, matching
+ * `SessionIndex.rootOf`.
  */
 import { boundedWait, DEFAULT_BOUNDED_WAIT_MS, isTimeoutError } from "./bounded"
 import {
@@ -29,6 +35,8 @@ import { asRecord, errorMessage } from "./util"
 const MAX_ROOT_DEPTH = 32
 /** Total reconcile write attempts after a timed-out mutation (initial + retries). */
 const MAX_RECONCILE_ATTEMPTS = 3
+/** Cap of the last-known mode cache per map: oldest (LRU) entries are evicted first. */
+export const MAX_KNOWN_MODE_ENTRIES = 512
 
 export interface SessionModeServiceOptions {
   /** Plugin storage (`ctx.storage`); missing storage keeps reads fail-open. */
@@ -58,6 +66,10 @@ export interface SessionModeService {
   resetSessionMode(sessionID: string): Promise<ModeState>
   /** Drop cached root/override lookups (all, or one session). */
   invalidate(sessionID?: string): void
+  /** Drop all cached state and last-known mode of a deleted session. */
+  forget(sessionID: string): void
+  /** Diagnostics of the bounded last-known mode cache (tests, maintenance). */
+  knownCacheSizes(): { readonly modes: number; readonly sources: number; readonly roots: number }
   /** Observe effective state changes (RPC event emitter, tests). */
   setOnChange(listener: ((state: ModeState) => Promise<void> | void) | undefined): void
   /** Stop accepting writes; queued behind an in-flight mutation. */
@@ -75,6 +87,22 @@ export function createSessionModeService(options: SessionModeServiceOptions): Se
   const roots = new Map<string, string>()
   /** rootID → stored override; `null` caches a confirmed "no override". */
   const overrides = new Map<string, PluginMode | null>()
+  /**
+   * sessionID/rootID → last confirmed effective mode (and its source). Written
+   * only for a confirmed root resolution plus a confirmed override read (or a
+   * successful set/reset of this process); survives `invalidate()`, is never
+   * written with an unknown read, and is the fallback before `configuredMode`
+   * when a storage read fails or a parent chain cannot be resolved.
+   */
+  const knownModes = new Map<string, PluginMode>()
+  const knownSources = new Map<string, "stored" | "config">()
+  /**
+   * key → rootID the known entry belongs to. Root-scoped entries map a rootID
+   * to itself; session-scoped entries are usable only while the session still
+   * resolves to that same root (a reparented child must not inherit the mode
+   * of its previous root).
+   */
+  const knownRootOf = new Map<string, string>()
   /**
    * rootID → last override committed by a successful set/reset of this
    * process, independent of the read caches above: `invalidate()` clears
@@ -169,6 +197,10 @@ export function createSessionModeService(options: SessionModeServiceOptions): Se
           return { root, confirmed: false }
         }
       } else {
+        // No `session.get` and no index entry for `current`: absence is not
+        // proof of a root (an unindexed child looks the same), so the walk is
+        // unconfirmed and its best-known ancestor is never cached as a root.
+        confirmed = false
         break
       }
       if (parentID === undefined) break
@@ -224,6 +256,8 @@ export function createSessionModeService(options: SessionModeServiceOptions): Se
   interface OverrideRead {
     readonly value: PluginMode | null
     readonly known: boolean
+    /** Error text of a failed read (the caller emits the fallback-specific warning). */
+    readonly error?: string
   }
 
   async function readOverride(rootID: string): Promise<OverrideRead> {
@@ -248,6 +282,9 @@ export function createSessionModeService(options: SessionModeServiceOptions): Se
         if (fresh) overrides.set(rootID, null)
         return { value: null, known: true }
       }
+      if (result.status === "error") {
+        return { value: null, known: false, error: result.message }
+      }
       // `invalid` and `error` are not confirmed overrides: stay fail-open for
       // this call and do not cache, so the next lookup reads storage again.
       return { value: null, known: false }
@@ -260,8 +297,140 @@ export function createSessionModeService(options: SessionModeServiceOptions): Se
     }
   }
 
-  async function loadOverride(rootID: string): Promise<PluginMode | null> {
-    return (await readOverride(rootID)).value
+  const forgetKnown = (key: string): void => {
+    knownModes.delete(key)
+    knownSources.delete(key)
+    knownRootOf.delete(key)
+  }
+
+  const setKnown = (key: string, mode: PluginMode, source: "stored" | "config", rootID: string): void => {
+    if (knownModes.has(key)) {
+      // Refresh insertion order (LRU) for an existing key.
+      knownModes.delete(key)
+      knownSources.delete(key)
+      knownRootOf.delete(key)
+    } else if (knownModes.size >= MAX_KNOWN_MODE_ENTRIES) {
+      const oldest = knownModes.keys().next().value
+      if (oldest !== undefined) forgetKnown(oldest)
+    }
+    knownModes.set(key, mode)
+    knownSources.set(key, source)
+    knownRootOf.set(key, rootID)
+  }
+
+  const recordKnown = (sessionID: string, rootID: string, mode: PluginMode, source: "stored" | "config"): void => {
+    if (sessionID !== rootID) {
+      const previousRoot = knownRootOf.get(sessionID)
+      if (previousRoot !== undefined && previousRoot !== rootID && previousRoot !== sessionID) {
+        forgetKnown(sessionID)
+      }
+    }
+    setKnown(rootID, mode, source, rootID)
+    if (sessionID !== rootID) setKnown(sessionID, mode, source, rootID)
+  }
+
+  /** Drop a session-scoped record whose session moved to another root. */
+  const dropStaleSessionKnown = (sessionID: string, rootID: string): void => {
+    if (sessionID === rootID) return
+    const recordedRoot = knownRootOf.get(sessionID)
+    if (recordedRoot !== undefined && recordedRoot !== rootID) forgetKnown(sessionID)
+  }
+
+  /** Last confirmed/committed mode for the session or its best-known root/ancestor. */
+  const lastKnown = (
+    sessionID: string,
+    rootID: string,
+  ): { readonly mode: PluginMode; readonly source: "stored" | "config" } | undefined => {
+    if (knownRootOf.get(rootID) === rootID) {
+      const mode = knownModes.get(rootID)
+      if (mode !== undefined) {
+        return { mode, source: knownSources.get(rootID) ?? (mode === configuredMode ? "config" : "stored") }
+      }
+    }
+    // An unconfirmed candidate that is the session itself may use its own
+    // last-known record regardless of which root recorded it (F2: a confirmed
+    // child keeps its mode when the parent lookup fails).
+    if (sessionID === rootID) {
+      const mode = knownModes.get(rootID)
+      if (mode !== undefined) {
+        return { mode, source: knownSources.get(rootID) ?? (mode === configuredMode ? "config" : "stored") }
+      }
+    } else if (knownRootOf.get(sessionID) === rootID) {
+      const mode = knownModes.get(sessionID)
+      if (mode !== undefined) {
+        return { mode, source: knownSources.get(sessionID) ?? (mode === configuredMode ? "config" : "stored") }
+      }
+    }
+    if (logical.has(rootID)) {
+      const value = logical.get(rootID) ?? null
+      return { mode: value ?? configuredMode, source: value === null ? "config" : "stored" }
+    }
+    if (overrides.has(rootID)) {
+      const value = overrides.get(rootID) ?? null
+      return { mode: value ?? configuredMode, source: value === null ? "config" : "stored" }
+    }
+    return undefined
+  }
+
+  interface EffectiveResolution {
+    readonly rootID: string
+    readonly mode: PluginMode
+    readonly source: "stored" | "config"
+  }
+
+  async function resolveEffective(sessionID: string): Promise<EffectiveResolution> {
+    validateSession(sessionID)
+    const { root: rootID, confirmed } = await resolveRoot(sessionID)
+    if (!confirmed) {
+      // Unresolved parent chain: never cache this candidate as a root, never
+      // write it into the caches. A found override stays authoritative; a miss
+      // or failed read falls back to the last confirmed/committed mode before
+      // configuredMode, so a known team/full session does not degrade to light
+      // while session.get is failing.
+      const read = await readOverride(rootID)
+      if (read.known) {
+        if (read.value !== null) {
+          recordKnown(sessionID, rootID, read.value, "stored")
+          return { rootID, mode: read.value, source: "stored" }
+        }
+        const remembered = lastKnown(sessionID, rootID)
+        if (remembered !== undefined) return { rootID, ...remembered }
+        return { rootID, mode: configuredMode, source: "config" }
+      }
+      const remembered = lastKnown(sessionID, rootID)
+      if (read.error !== undefined) {
+        warnOnce(
+          `read:${rootID}`,
+          `plugin mode: cannot read the stored mode (${read.error}); ${
+            remembered === undefined ? "using options.mode" : `using the last known mode (${remembered.mode})`
+          }`,
+        )
+      }
+      if (remembered !== undefined) return { rootID, ...remembered }
+      return { rootID, mode: configuredMode, source: "config" }
+    }
+    dropStaleSessionKnown(sessionID, rootID)
+    const read = await readOverride(rootID)
+    if (read.known) {
+      const mode = read.value ?? configuredMode
+      const source = read.value === null ? "config" : "stored"
+      recordKnown(sessionID, rootID, mode, source)
+      return { rootID, mode, source }
+    }
+    // Override read failed/timed out/invalid: a previously confirmed full/team
+    // mode stays effective (fail-closed relative to the known mode) and only a
+    // session with no last-known mode falls back to configuredMode.
+    const remembered = lastKnown(sessionID, rootID)
+    if (read.error !== undefined) {
+      warnOnce(
+        `read:${rootID}`,
+        `plugin mode: cannot read the stored mode (${read.error}); ${
+          remembered === undefined ? "using options.mode" : `using the last known mode (${remembered.mode})`
+        }`,
+      )
+    }
+    if (remembered !== undefined) return { rootID, ...remembered }
+    return { rootID, mode: configuredMode, source: "config" }
   }
 
   const stateOf = (sessionID: string, rootID: string, override: PluginMode | null): ModeState =>
@@ -270,17 +439,18 @@ export function createSessionModeService(options: SessionModeServiceOptions): Se
       : { mode: override, source: "stored", configuredMode, sessionID, rootID }
 
   async function getSessionModeState(sessionID: string): Promise<ModeState> {
-    validateSession(sessionID)
-    const rootID = await resolveSessionRoot(sessionID)
-    const override = await loadOverride(rootID)
-    return stateOf(sessionID, rootID, override)
+    const resolution = await resolveEffective(sessionID)
+    return {
+      mode: resolution.mode,
+      source: resolution.source,
+      configuredMode,
+      sessionID,
+      rootID: resolution.rootID,
+    }
   }
 
   async function effectiveModeFor(sessionID: string): Promise<PluginMode> {
-    validateSession(sessionID)
-    const rootID = await resolveSessionRoot(sessionID)
-    const override = await loadOverride(rootID)
-    return override ?? configuredMode
+    return (await resolveEffective(sessionID)).mode
   }
 
   async function notify(next: ModeState): Promise<void> {
@@ -338,6 +508,12 @@ export function createSessionModeService(options: SessionModeServiceOptions): Se
     )
     if (result.status === "found") return { skip: false, value: result.mode }
     if (result.status === "miss") return { skip: false, value: null }
+    if (result.status === "error") {
+      warnOnce(
+        `reconcile-read:${rootID}`,
+        `plugin mode: cannot read the stored mode (${result.message}); leaving storage untouched`,
+      )
+    }
     return { skip: true, value: null }
   }
 
@@ -395,6 +571,7 @@ export function createSessionModeService(options: SessionModeServiceOptions): Se
         cacheEpoch += 1
         loading.delete(rootID)
         overrides.set(rootID, target)
+        setKnown(rootID, target ?? configuredMode, target === null ? "config" : "stored", rootID)
       } catch (error) {
         // A reconcile write that exceeds its timeout is not lost: wait for the
         // raw promise to settle and re-run the reconcile (bounded attempts) so
@@ -454,6 +631,12 @@ export function createSessionModeService(options: SessionModeServiceOptions): Se
       }
       const rootID = await resolveSessionRoot(sessionID)
       const previousRead = await readOverride(rootID)
+      if (!previousRead.known && previousRead.error !== undefined) {
+        warnOnce(
+          `read:${rootID}`,
+          `plugin mode: cannot read the stored mode (${previousRead.error}); using options.mode`,
+        )
+      }
       const previousOverride = previousRead.value
       const previousState = stateOf(sessionID, rootID, previousOverride)
       const generation = bumpGeneration(rootID)
@@ -465,6 +648,7 @@ export function createSessionModeService(options: SessionModeServiceOptions): Se
       )
       overrides.set(rootID, nextMode)
       logical.set(rootID, nextMode)
+      recordKnown(sessionID, rootID, nextMode, "stored")
       const nextState: ModeState = { mode: nextMode, source: "stored", configuredMode, sessionID, rootID }
       if (nextState.mode !== previousState.mode || nextState.source !== previousState.source) {
         await notify(nextState)
@@ -479,6 +663,12 @@ export function createSessionModeService(options: SessionModeServiceOptions): Se
       if (disposed) throw new Error("plugin mode controller is disposed")
       const rootID = await resolveSessionRoot(sessionID)
       const previousRead = await readOverride(rootID)
+      if (!previousRead.known && previousRead.error !== undefined) {
+        warnOnce(
+          `read:${rootID}`,
+          `plugin mode: cannot read the stored mode (${previousRead.error}); using options.mode`,
+        )
+      }
       const previousOverride = previousRead.value
       const previousState = stateOf(sessionID, rootID, previousOverride)
       // A confirmed "no override" and an unknown previous (read error/invalid)
@@ -497,6 +687,7 @@ export function createSessionModeService(options: SessionModeServiceOptions): Se
       )
       overrides.set(rootID, null)
       logical.set(rootID, null)
+      recordKnown(sessionID, rootID, configuredMode, "config")
       const nextState: ModeState = { mode: configuredMode, source: "config", configuredMode, sessionID, rootID }
       if (nextState.mode !== previousState.mode || nextState.source !== previousState.source) {
         await notify(nextState)
@@ -512,9 +703,14 @@ export function createSessionModeService(options: SessionModeServiceOptions): Se
       overrides.clear()
       loading.clear()
       warned.clear()
+      // Keep both root-scoped and session-scoped last-known records: a global
+      // cache drop (for example any `session.created` with a parent link) must
+      // not erase a confirmed child's mode. F7 is enforced by the root-scope
+      // check in `lastKnown` and by `dropStaleSessionKnown` on a confirmed root
+      // change; `forget(sessionID)` removes a deleted session's records.
       return
     }
-    const rootID = roots.get(sessionID)
+    const rootID = roots.get(sessionID) ?? index?.rootOf(sessionID)
     roots.delete(sessionID)
     overrides.delete(sessionID)
     loading.delete(sessionID)
@@ -527,10 +723,31 @@ export function createSessionModeService(options: SessionModeServiceOptions): Se
     warned.delete(`root-read:${sessionID}`)
   }
 
+  /** session.deleted: drop the session's last-known records (and its read caches). */
+  function forget(sessionID: string): void {
+    cacheEpoch += 1
+    roots.delete(sessionID)
+    overrides.delete(sessionID)
+    loading.delete(sessionID)
+    warned.delete(`read:${sessionID}`)
+    warned.delete(`root-read:${sessionID}`)
+    for (const [key, root] of [...knownRootOf]) {
+      if (key !== sessionID && root === sessionID) forgetKnown(key)
+    }
+    forgetKnown(sessionID)
+  }
+
   async function dispose(): Promise<void> {
     await serialize(async () => {
       disposed = true
       listener = undefined
+      roots.clear()
+      overrides.clear()
+      loading.clear()
+      logical.clear()
+      knownModes.clear()
+      knownSources.clear()
+      knownRootOf.clear()
     })
   }
 
@@ -541,6 +758,8 @@ export function createSessionModeService(options: SessionModeServiceOptions): Se
     setSessionMode,
     resetSessionMode,
     invalidate,
+    forget,
+    knownCacheSizes: () => ({ modes: knownModes.size, sources: knownSources.size, roots: knownRootOf.size }),
     setOnChange: (nextListener) => {
       listener = nextListener
     },

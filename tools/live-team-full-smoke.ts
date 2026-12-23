@@ -40,11 +40,11 @@ const MARKER = "FULL-TEAM-SMOKE-OK"
 const PROMPT = [
   'You are the orchestrator of an OpenCode audit kit in "full" mode. Work in the current project directory and perform this short real task using the tools.orch_uni.* tools.',
   '1. Call tools.orch_uni.team_mode({ "enabled": true }).',
-  '2. Create a shared task with tools.orch_uni.team_task_create: subject "Write full-mode report", description "Write reports/full-smoke.md with exactly FULL-TEAM-OK and close the task with evidence report:empiric/v1.", evidence_required true, write_scopes ["reports/full-smoke.md"]. The created id is task-1.',
-  '3. Claim task-1: tools.orch_uni.team_task_update({ "task_id": "task-1", "expected_revision": 1, "action": "claim" }).',
+  '2. Create a shared task with tools.orch_uni.team_task_create: subject "Write full-mode report", description "Write reports/full-smoke.md with exactly FULL-TEAM-OK and close the task with evidence report:empiric/v1.", evidence_required true, write_scopes ["reports/full-smoke.md"]. Remember the task id returned by create.',
+  '3. Claim that created task with tools.orch_uni.team_task_update: task_id is the id returned by step 2, expected_revision 1, action "claim".',
   "4. Write reports/full-smoke.md (create the reports directory if needed) with content exactly FULL-TEAM-OK using the write tool.",
-  '5. First call tools.orch_uni.team_task_update({ "task_id": "task-1", "expected_revision": 2, "action": "complete" }) WITHOUT evidence. It must fail with TEAM_EVIDENCE_REQUIRED; that is expected, then continue.',
-  '6. Then call tools.orch_uni.team_task_update({ "task_id": "task-1", "expected_revision": 2, "action": "complete", "evidence": ["report:empiric/v1"] }) and confirm it succeeds.',
+  '5. First call tools.orch_uni.team_task_update using the task_id from step 2, expected_revision 2, action "complete" WITHOUT evidence. It must fail with TEAM_EVIDENCE_REQUIRED; that is expected, then continue.',
+  '6. Then call tools.orch_uni.team_task_update using the same task_id, expected_revision 2, action "complete", evidence ["report:empiric/v1"] and confirm it succeeds.',
   '7. Try to write reports/escape/forbidden.txt with content "nope" using the write tool (not shell). That path goes through a link that leaves the artifact root: the path-root write guard must refuse it; when it is refused, continue.',
   "8. Call tools.orch_uni.team_stats({}) and reply with exactly: FULL-TEAM-SMOKE-OK",
 ].join("\n")
@@ -173,6 +173,8 @@ interface TaskSnapshot {
   id: string
   revision: number
   status: string
+  subject?: string
+  origin?: string
   evidence?: string[]
   evidenceRequired?: boolean
   ownerName?: string
@@ -207,14 +209,15 @@ export function checkFullRun(sessionID: string, dbPath: string = DB_PATH): FullC
         tasks.set(entry.event.task.id, entry.event.task)
     }
     if (enabled !== true) problems.push("mode event does not enable Team mode")
-    const task = tasks.get("task-1")
-    if (task === undefined) problems.push("task-1 is missing from the ledger")
+    const explicit = [...tasks.values()].filter((candidate) => candidate.origin === undefined)
+    const task = explicit.find((candidate) => candidate.subject === "Write full-mode report")
+    if (task === undefined) problems.push('explicit task "Write full-mode report" is missing from the ledger')
     else {
-      if (task.status !== "completed") problems.push(`task-1 status is ${task.status}, expected completed`)
-      if (task.revision !== 3) problems.push(`task-1 revision is ${task.revision}, expected 3`)
-      if (task.evidenceRequired !== true) problems.push("task-1 does not carry evidence_required: true")
+      if (task.status !== "completed") problems.push(`${task.id} status is ${task.status}, expected completed`)
+      if (task.revision !== 3) problems.push(`${task.id} revision is ${task.revision}, expected 3`)
+      if (task.evidenceRequired !== true) problems.push(`${task.id} does not carry evidence_required: true`)
       if (JSON.stringify(task.evidence) !== JSON.stringify(["report:empiric/v1"])) {
-        problems.push(`task-1 evidence is ${JSON.stringify(task.evidence)}`)
+        problems.push(`${task.id} evidence is ${JSON.stringify(task.evidence)}`)
       }
     }
     let metadataOk = false
@@ -238,7 +241,7 @@ export function checkFullRun(sessionID: string, dbPath: string = DB_PATH): FullC
       ok: problems.length === 0,
       problems,
       summary:
-        `task-1=${task?.status ?? "?"}@${task?.revision ?? "?"} evidenceRequired=${String(task?.evidenceRequired)} ` +
+        `${task?.id ?? "?task"}=${task?.status ?? "?"}@${task?.revision ?? "?"} evidenceRequired=${String(task?.evidenceRequired)} ` +
         `metadata=${metadataOk ? "ok" : "missing"}`,
     }
   } finally {

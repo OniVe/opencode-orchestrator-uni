@@ -5,7 +5,10 @@
  * because `tool.transform` is location-scoped. In the `session.context` hook a
  * `light` session hides Team tools from the model request by deleting their
  * keys from the mutable `input.tools` record; the host builds the provider
- * tool list from that record after the hook runs.
+ * tool list from that record after the hook runs. Hosts in code mode may not
+ * list this plugin's `orch_uni.*` tools in that record (models reach them
+ * through the code-mode catalog), so the hide pass is a no-op there; the
+ * execute-time refusal `TEAM_MODE_UNAVAILABLE` remains the enforced boundary.
  */
 import type { PluginMode } from "./plugin-mode"
 import { TEAM_TOOL_NAMES } from "./team/tools"

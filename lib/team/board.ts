@@ -67,6 +67,7 @@ export function emptyState(rootId: string): TeamState {
     rootId,
     enabled: undefined,
     nextTaskNumber: 1,
+    nextAutoNumber: 1,
     nextMessageNumber: 1,
     tasks: [],
     messages: [],
@@ -99,7 +100,10 @@ export function applyEvent(
         : state.tasks.map((candidate) => (candidate.id === task.id ? task : candidate))
     const number = taskNumber(task.id)
     const nextTaskNumber = number !== undefined && number + 1 > state.nextTaskNumber ? number + 1 : state.nextTaskNumber
-    return { ...state, tasks, nextTaskNumber }
+    const autoNumber = autoTaskNumber(task.id)
+    const currentAuto = isFiniteNumber(state.nextAutoNumber) && state.nextAutoNumber >= 1 ? state.nextAutoNumber : 1
+    const nextAutoNumber = autoNumber !== undefined && autoNumber + 1 > currentAuto ? autoNumber + 1 : currentAuto
+    return { ...state, tasks, nextTaskNumber, nextAutoNumber }
   }
   const message = event.message
   const existing = state.messages.findIndex((candidate) => candidate.id === message.id)
@@ -138,6 +142,8 @@ export function rebuildState(
   let state = checkpoint?.state ?? emptyState(rootId)
   // Checkpoints written before coordination counters existed decode with zeros.
   if (state.counters === undefined) state = { ...state, counters: { ...EMPTY_COUNTERS } }
+  // Checkpoints written before bookkeeping ids/counter existed start at 1.
+  if (!isFiniteNumber(state.nextAutoNumber) || state.nextAutoNumber < 1) state = { ...state, nextAutoNumber: 1 }
   for (const entry of events) state = applyEvent(state, entry.event, maxMessagesKept)
   return state
 }
@@ -147,6 +153,23 @@ function taskNumber(id: string): number | undefined {
   if (match === null) return undefined
   const value = Number(match[1])
   return Number.isSafeInteger(value) && value >= 1 ? value : undefined
+}
+
+/** Bookkeeping task numbers live in their own namespace (`auto-main-<n>` / `auto-session-<n>`). */
+function autoTaskNumber(id: string): number | undefined {
+  const match = /^auto-(?:main|session)-(\d+)$/.exec(id)
+  if (match === null) return undefined
+  const value = Number(match[1])
+  return Number.isSafeInteger(value) && value >= 1 ? value : undefined
+}
+
+/**
+ * `true` for internal bookkeeping mirrors (auto tasks): old ledgers used
+ * `task-<n>` ids with an `origin`, current ones use `auto-*` ids. Bookkeeping
+ * tasks are hidden from tools/board/counts and cannot be mutated manually.
+ */
+export function isBookkeepingTask(task: Pick<TeamTaskSnapshot, "id" | "origin">): boolean {
+  return task.origin !== undefined || autoTaskNumber(task.id) !== undefined
 }
 
 function messageNumber(id: string): number | undefined {
@@ -277,7 +300,7 @@ export function normalizeBlockedBy(state: TeamState, value: unknown, selfId?: st
     if (seen.has(id)) continue
     seen.add(id)
     const target = state.tasks.find((task) => task.id === id)
-    if (target === undefined || target.status === "deleted") {
+    if (target === undefined || target.status === "deleted" || isBookkeepingTask(target)) {
       throw new TeamError("TEAM_TASK_NOT_FOUND", `blocked_by task "${id}" was not found`, { taskId: id })
     }
     blockers.push(id)
@@ -460,7 +483,7 @@ export function createTaskSnapshot(
   now: number,
   limits: TeamLimits,
 ): TeamTaskSnapshot {
-  const active = state.tasks.filter((task) => task.status !== "deleted").length
+  const active = state.tasks.filter((task) => task.status !== "deleted" && !isBookkeepingTask(task)).length
   if (active >= limits.maxTasks) {
     throw new TeamError("TEAM_TASK_LIMIT", `Team task limit ${limits.maxTasks} reached`, { maxTasks: limits.maxTasks })
   }
@@ -519,7 +542,9 @@ export function applyTaskAction(
     throw invalid(`"action" must be one of: ${TEAM_TASK_ACTIONS.join(", ")}`)
   }
   const current = state.tasks.find((task) => task.id === taskId)
-  if (current === undefined) throw new TeamError("TEAM_TASK_NOT_FOUND", `team task "${taskId}" not found`, { taskId })
+  if (current === undefined || isBookkeepingTask(current)) {
+    throw new TeamError("TEAM_TASK_NOT_FOUND", `team task "${taskId}" not found`, { taskId })
+  }
   if (current.status === "deleted") {
     throw new TeamError("TEAM_TASK_NOT_FOUND", `team task "${taskId}" was deleted`, { taskId })
   }
@@ -835,7 +860,12 @@ function isStringArray(value: unknown): value is string[] {
 function decodeTask(value: unknown): TeamTaskSnapshot | undefined {
   if (typeof value !== "object" || value === null || Array.isArray(value)) return undefined
   const record = value as Record<string, unknown>
-  if (typeof record.id !== "string" || taskNumber(record.id) === undefined) return undefined
+  if (
+    typeof record.id !== "string" ||
+    (taskNumber(record.id) === undefined && autoTaskNumber(record.id) === undefined)
+  ) {
+    return undefined
+  }
   if (!isFiniteNumber(record.revision) || record.revision < 1) return undefined
   if (typeof record.subject !== "string" || typeof record.description !== "string") return undefined
   if (typeof record.status !== "string" || !(TEAM_TASK_STATUSES as readonly string[]).includes(record.status))
@@ -910,6 +940,9 @@ function decodeState(value: unknown, rootId: string): TeamState | undefined {
   const record = value as Record<string, unknown>
   if (typeof record.enabled !== "boolean" && record.enabled !== undefined) return undefined
   if (!isFiniteNumber(record.nextTaskNumber) || record.nextTaskNumber < 1) return undefined
+  if (record.nextAutoNumber !== undefined && (!isFiniteNumber(record.nextAutoNumber) || record.nextAutoNumber < 1)) {
+    return undefined
+  }
   if (!isFiniteNumber(record.nextMessageNumber) || record.nextMessageNumber < 1) return undefined
   if (!Array.isArray(record.tasks) || !Array.isArray(record.messages)) return undefined
   const tasks: TeamTaskSnapshot[] = []
@@ -938,6 +971,7 @@ function decodeState(value: unknown, rootId: string): TeamState | undefined {
     rootId,
     enabled: record.enabled as boolean | undefined,
     nextTaskNumber: record.nextTaskNumber,
+    nextAutoNumber: record.nextAutoNumber === undefined ? 1 : (record.nextAutoNumber as number),
     nextMessageNumber: record.nextMessageNumber,
     tasks,
     messages,

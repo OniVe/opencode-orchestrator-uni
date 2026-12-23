@@ -117,7 +117,7 @@ export type StoredModeReadResult =
   | { readonly status: "found"; readonly mode: PluginMode }
   | { readonly status: "miss" }
   | { readonly status: "invalid" }
-  | { readonly status: "error" }
+  | { readonly status: "error"; readonly message: string }
 
 /**
  * Read the persisted override for one root session as a tagged result so
@@ -143,8 +143,7 @@ export async function readStoredSessionModeResult(
     }
     return { status: "found", mode }
   } catch (error) {
-    warn(`plugin mode: cannot read the stored mode (${errorMessage(error)}); using options.mode`)
-    return { status: "error" }
+    return { status: "error", message: errorMessage(error) }
   }
 }
 
@@ -160,5 +159,8 @@ export async function readStoredSessionMode(
   timeoutMs: number = DEFAULT_BOUNDED_WAIT_MS,
 ): Promise<PluginMode | undefined> {
   const result = await readStoredSessionModeResult(storage, sessionID, warn, timeoutMs)
+  if (result.status === "error") {
+    warn(`plugin mode: cannot read the stored mode (${result.message}); using options.mode`)
+  }
   return result.status === "found" ? result.mode : undefined
 }

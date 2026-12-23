@@ -42,15 +42,15 @@ const PROMPT = [
   "in order, using the tools.orch_uni.* tools (not shell commands).",
   '1. Call tools.orch_uni.team_mode({ "enabled": true }).',
   '2. Create a shared task with tools.orch_uni.team_task_create: subject "Create greeting.txt",',
-  '   description "Write exactly TEAM-LIVE-OK to greeting.txt in the project root.".',
-  "3. Claim the created task with tools.orch_uni.team_task_update: task_id is the id returned by create (task-1),",
+  '   description "Write exactly TEAM-LIVE-OK to greeting.txt in the project root.". Remember the id returned by create.',
+  "3. Claim that created task with tools.orch_uni.team_task_update: task_id is the id returned by step 2,",
   '   expected_revision 1, action "claim".',
   "4. Write greeting.txt in the project root with content exactly TEAM-LIVE-OK (no quotes, no newline needed).",
-  '5. Complete the task with tools.orch_uni.team_task_update: task_id task-1, expected_revision 2, action "complete",',
+  '5. Complete that same task with tools.orch_uni.team_task_update: task_id is the id from step 2, expected_revision 2, action "complete",',
   '   evidence ["diff:greeting.txt"].',
   '6. Create a second task with tools.orch_uni.team_task_create: subject "Verify greeting.txt",',
-  '   description "Check that greeting.txt contains exactly TEAM-LIVE-OK.", blocked_by ["task-1"].',
-  "7. Claim task-2 (expected_revision 1), read greeting.txt to verify it, then complete task-2",
+  '   description "Check that greeting.txt contains exactly TEAM-LIVE-OK.", blocked_by [the id from step 2]. Remember the id returned by this create.',
+  "7. Claim the second created task (task_id from step 6, expected_revision 1), read greeting.txt to verify it, then complete it",
   '   (expected_revision 2, action "complete", evidence ["test:greeting-content"]).',
   '8. Call tools.orch_uni.list_agents({}) and tools.orch_uni.wait_agent({ "timeout_ms": 300 }).',
   "9. When all steps succeeded, reply with exactly: TEAM-SMOKE-OK",
@@ -219,6 +219,8 @@ interface TaskSnapshot {
   id: string
   revision: number
   status: string
+  subject?: string
+  origin?: string
   evidence?: string[]
   blockedBy?: string[]
   ownerName?: string
@@ -269,35 +271,36 @@ export function checkTeamLedger(sessionID: string, dbPath: string = DB_PATH): Le
       if (event?.kind === "task" && event.task !== undefined) tasks.set(event.task.id, event.task)
     }
     if (enabled !== true) problems.push("mode event does not enable Team mode")
-    const first = tasks.get("task-1")
-    const second = tasks.get("task-2")
-    if (first === undefined) problems.push("task-1 is missing from the ledger")
+    const explicit = [...tasks.values()].filter((task) => task.origin === undefined)
+    const first = explicit.find((task) => task.subject === "Create greeting.txt")
+    const second = explicit.find((task) => task.subject === "Verify greeting.txt")
+    if (first === undefined) problems.push('explicit task "Create greeting.txt" is missing from the ledger')
     else {
-      if (first.status !== "completed") problems.push(`task-1 status is ${first.status}, expected completed`)
-      if (first.revision !== 3) problems.push(`task-1 revision is ${first.revision}, expected 3`)
+      if (first.status !== "completed") problems.push(`${first.id} status is ${first.status}, expected completed`)
+      if (first.revision !== 3) problems.push(`${first.id} revision is ${first.revision}, expected 3`)
       if (JSON.stringify(first.evidence) !== JSON.stringify(["diff:greeting.txt"])) {
-        problems.push(`task-1 evidence is ${JSON.stringify(first.evidence)}`)
+        problems.push(`${first.id} evidence is ${JSON.stringify(first.evidence)}`)
       }
-      if (typeof first.ownerName !== "string" || first.ownerName === "") problems.push("task-1 has no ownerName")
+      if (typeof first.ownerName !== "string" || first.ownerName === "") problems.push(`${first.id} has no ownerName`)
     }
-    if (second === undefined) problems.push("task-2 is missing from the ledger")
+    if (second === undefined) problems.push('explicit task "Verify greeting.txt" is missing from the ledger')
     else {
-      if (second.status !== "completed") problems.push(`task-2 status is ${second.status}, expected completed`)
-      if (second.revision !== 3) problems.push(`task-2 revision is ${second.revision}, expected 3`)
+      if (second.status !== "completed") problems.push(`${second.id} status is ${second.status}, expected completed`)
+      if (second.revision !== 3) problems.push(`${second.id} revision is ${second.revision}, expected 3`)
       if (JSON.stringify(second.evidence) !== JSON.stringify(["test:greeting-content"])) {
-        problems.push(`task-2 evidence is ${JSON.stringify(second.evidence)}`)
+        problems.push(`${second.id} evidence is ${JSON.stringify(second.evidence)}`)
       }
-      if (JSON.stringify(second.blockedBy) !== JSON.stringify(["task-1"])) {
-        problems.push(`task-2 blockedBy is ${JSON.stringify(second.blockedBy)}`)
+      if (first !== undefined && JSON.stringify(second.blockedBy) !== JSON.stringify([first.id])) {
+        problems.push(`${second.id} blockedBy is ${JSON.stringify(second.blockedBy)}, expected [${first.id}]`)
       }
     }
     return {
       ok: problems.length === 0,
       problems,
       summary:
-        `tasks=${tasks.size} ` +
-        `task-1=${first?.status ?? "?"}@${first?.revision ?? "?"} ` +
-        `task-2=${second?.status ?? "?"}@${second?.revision ?? "?"} ` +
+        `explicit=${explicit.length} ` +
+        `${first?.id ?? "?first"}=${first?.status ?? "?"}@${first?.revision ?? "?"} ` +
+        `${second?.id ?? "?second"}=${second?.status ?? "?"}@${second?.revision ?? "?"} ` +
         `events=${Array.isArray(doc.events) ? doc.events.length : 0} epoch=${String(doc.epoch)}`,
     }
   } finally {

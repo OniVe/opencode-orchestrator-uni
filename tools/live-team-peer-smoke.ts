@@ -37,11 +37,11 @@ const EXPECTED_CONTENT = "PEER-LIVE-OK"
 
 const TEAMMATE_INSTRUCTION = [
   "You are a teammate in an OpenCode Team working in this project directory.",
-  '1. Call tools.orch_uni.team_task_list({}) and read task-1 with tools.orch_uni.team_task_get({ "task_id": "task-1" }).',
-  '2. Claim it: tools.orch_uni.team_task_update({ "task_id": "task-1", "expected_revision": 1, "action": "claim" }).',
+  '1. Call tools.orch_uni.team_task_list({}), find the shared task with subject "Write notes.txt" and read it with tools.orch_uni.team_task_get using its id.',
+  '2. Claim it: tools.orch_uni.team_task_update using that task id, expected_revision 1, action "claim".',
   "3. Write notes.txt in the project root with content exactly PEER-LIVE-OK.",
-  '4. Complete it: tools.orch_uni.team_task_update({ "task_id": "task-1", "expected_revision": 2, "action": "complete", "evidence": ["diff:notes.txt"] }).',
-  '5. Send one message to the lead: tools.orch_uni.send_message({ "to": "lead", "text": "task-1 done", "request_id": "peer-done" }).',
+  '4. Complete it: tools.orch_uni.team_task_update using the same task id, expected_revision 2, action "complete", evidence ["diff:notes.txt"].',
+  '5. Send one message to the lead: tools.orch_uni.send_message({ "to": "lead", "text": "notes.txt done", "request_id": "peer-done" }).',
   "6. Finish with the single word DONE.",
 ].join("\n")
 
@@ -49,7 +49,7 @@ const PROMPT = [
   "You are the lead of a small OpenCode Team in this project directory. Perform this real task using the tools.orch_uni.* tools and the subagent tool.",
   '1. Call tools.orch_uni.team_mode({ "enabled": true }).',
   '2. Create a shared task: tools.orch_uni.team_task_create({ "subject": "Write notes.txt", "description": "A teammate must write exactly PEER-LIVE-OK to notes.txt in the project root and report back." }).',
-  '3. Start one fresh subagent (agent "general") with the subagent tool and give it exactly these instructions (include the task id task-1):',
+  '3. Start one fresh subagent (agent "general") with the subagent tool and give it exactly these instructions:',
   TEAMMATE_INSTRUCTION,
   '4. After the subagent finishes, call tools.orch_uni.list_agents({}) and tools.orch_uni.wait_agent({ "timeout_ms": 3000 }).',
   "5. If the wait returned the teammate's message, reply with exactly: TEAM-PEER-OK",
@@ -194,6 +194,8 @@ interface TaskSnapshot {
   id: string
   revision: number
   status: string
+  subject?: string
+  origin?: string
   evidence?: string[]
   ownerId?: string
   ownerName?: string
@@ -203,6 +205,7 @@ interface MessageSnapshot {
   id: string
   fromId: string
   fromName: string
+  toId?: string
   toName: string
   text: string
   requestId?: string
@@ -247,37 +250,44 @@ export function checkPeerRun(sessionID: string, dbPath: string = DB_PATH): PeerC
     if (children.length === 0) problems.push("no child session was created under the lead session")
     const childIDs = new Set(children.map((child) => child.id))
 
-    const task = tasks.get("task-1")
-    if (task === undefined) problems.push("task-1 is missing from the ledger")
+    const explicit = [...tasks.values()].filter((candidate) => candidate.origin === undefined)
+    const task = explicit.find((candidate) => candidate.subject === "Write notes.txt")
+    if (task === undefined) problems.push('explicit task "Write notes.txt" is missing from the ledger')
     else {
-      if (task.status !== "completed") problems.push(`task-1 status is ${task.status}, expected completed`)
-      if (task.revision !== 3) problems.push(`task-1 revision is ${task.revision}, expected 3`)
-      if (task.ownerId === sessionID) problems.push("task-1 was owned by the lead, expected a teammate")
+      if (task.status !== "completed") problems.push(`${task.id} status is ${task.status}, expected completed`)
+      if (task.revision !== 3) problems.push(`${task.id} revision is ${task.revision}, expected 3`)
+      if (task.ownerId === sessionID) problems.push(`${task.id} was owned by the lead, expected a teammate`)
       if (task.ownerId === undefined || !childIDs.has(task.ownerId)) {
-        problems.push(`task-1 owner ${String(task.ownerId)} is not a child session of the lead`)
+        problems.push(`${task.id} owner ${String(task.ownerId)} is not a child session of the lead`)
       }
       if (typeof task.ownerName !== "string" || task.ownerName === "" || task.ownerName === "lead") {
-        problems.push(`task-1 owner name is ${String(task.ownerName)}`)
+        problems.push(`${task.id} owner name is ${String(task.ownerName)}`)
       }
       if (JSON.stringify(task.evidence) !== JSON.stringify(["diff:notes.txt"])) {
-        problems.push(`task-1 evidence is ${JSON.stringify(task.evidence)}`)
+        problems.push(`${task.id} evidence is ${JSON.stringify(task.evidence)}`)
       }
     }
-    const message = messages.get("msg-1")
-    if (message === undefined) problems.push("msg-1 is missing from the ledger")
+    const message = [...messages.values()].find(
+      (candidate) =>
+        candidate.requestId === "peer-done" ||
+        (task?.ownerId !== undefined && candidate.fromId === task.ownerId && candidate.toName === "lead"),
+    )
+    if (message === undefined) problems.push("no peer message from the task owner to the lead in the ledger")
     else {
-      if (message.text !== "task-1 done") problems.push(`msg-1 text is ${JSON.stringify(message.text)}`)
-      if (message.requestId !== "peer-done") problems.push(`msg-1 requestId is ${String(message.requestId)}`)
-      if (message.fromId !== task?.ownerId) problems.push("msg-1 sender is not the task owner")
-      if (message.toName !== "lead") problems.push(`msg-1 recipient is ${message.toName}, expected lead`)
-      if (message.state !== "read") problems.push(`msg-1 state is ${message.state}, expected read after wait_agent`)
+      if (message.text !== "notes.txt done") problems.push(`${message.id} text is ${JSON.stringify(message.text)}`)
+      if (message.requestId !== "peer-done") problems.push(`${message.id} requestId is ${String(message.requestId)}`)
+      if (task !== undefined && message.fromId !== task.ownerId)
+        problems.push(`${message.id} sender is not the task owner`)
+      if (message.toName !== "lead") problems.push(`${message.id} recipient is ${message.toName}, expected lead`)
+      if (message.state !== "read")
+        problems.push(`${message.id} state is ${message.state}, expected read after wait_agent`)
     }
     return {
       ok: problems.length === 0,
       problems,
       summary:
-        `children=${children.length} task-1=${task?.status ?? "?"}@${task?.revision ?? "?"} ` +
-        `owner=${task?.ownerName ?? "?"} msg-1=${message?.state ?? "?"}`,
+        `children=${children.length} ${task?.id ?? "?task"}=${task?.status ?? "?"}@${task?.revision ?? "?"} ` +
+        `owner=${task?.ownerName ?? "?"} ${message?.id ?? "?msg"}=${message?.state ?? "?"}`,
     }
   } finally {
     db.close()
