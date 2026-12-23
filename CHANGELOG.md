@@ -1,3 +1,10 @@
+# [0.22.0](https://github.com/OniVe/opencode-orchestrator-uni/compare/v0.21.1...v0.22.0) (2026-12-23)
+
+
+### Features
+
+* **gui:** redesign Team tasks panel ([969b521](https://github.com/OniVe/opencode-orchestrator-uni/commit/969b5218ef43a9168e10923cc57be4e7327e7840))
+
 ## [0.21.1](https://github.com/OniVe/opencode-orchestrator-uni/compare/v0.21.0...v0.21.1) (2026-12-23)
 
 
