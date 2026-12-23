@@ -1639,6 +1639,91 @@ describe("per-session mode controller and root inheritance", () => {
     expect(await controller.state("ses_a")).toMatchObject({ mode: "full", source: "stored" })
   })
 
+  test("I13: a synchronous storage.set throw in reconcile warns and drops the stale read cache", async () => {
+    const key = sessionModeStorageKey("ses_a")
+    const map = new Map<string, unknown>([[key, storedModeRecord("full")]])
+    let releaseRaw: (() => void) | undefined
+    let setCall = 0
+    const store: ModeStorage = {
+      get: async (targetKey) => map.get(targetKey),
+      set: (targetKey, value) => {
+        setCall += 1
+        if (setCall === 1) {
+          return new Promise<void>((resolve) => {
+            releaseRaw = () => {
+              map.set(targetKey, value)
+              resolve()
+            }
+          })
+        }
+        if (setCall === 2) {
+          throw new Error("sync set failure")
+        }
+        map.set(targetKey, value)
+        return Promise.resolve()
+      },
+      remove: async (targetKey) => {
+        map.delete(targetKey)
+      },
+    }
+    const { controller, warnings } = controllerWith(store, { configuredMode: "light", timeoutMs: 25 })
+    expect(await controller.state("ses_a")).toMatchObject({ mode: "full", source: "stored" })
+    await expect(controller.setMode("ses_a", "team")).rejects.toThrow("timed out")
+    releaseRaw?.()
+    await sleep(40)
+    expect(
+      warnings.some((line) => line.includes("cannot restore the stored mode") && line.includes("sync set failure")),
+    ).toBe(true)
+    // The read cache held "full"; after the failed reconcile it is dropped, so
+    // the next read reflects storage (the late raw write "team").
+    expect(map.get(key)).toEqual({ version: 2, mode: "team" })
+    expect(await controller.state("ses_a")).toMatchObject({ mode: "team", source: "stored" })
+    // Once storage recovers, a fresh switch yields the actual committed state.
+    await controller.setMode("ses_a", "full")
+    expect(map.get(key)).toEqual({ version: 2, mode: "full" })
+    expect(await controller.state("ses_a")).toMatchObject({ mode: "full", source: "stored" })
+    const reloaded = controllerWith(store, { configuredMode: "light" })
+    expect(await reloaded.controller.state("ses_a")).toMatchObject({ mode: "full", source: "stored" })
+  })
+
+  test("I13: a synchronous storage.remove throw in reconcile warns and drops the stale read cache", async () => {
+    const key = sessionModeStorageKey("ses_a")
+    const map = new Map<string, unknown>()
+    let releaseRaw: (() => void) | undefined
+    let firstSet = true
+    const store: ModeStorage = {
+      get: async (targetKey) => map.get(targetKey),
+      set: (targetKey, value) => {
+        if (firstSet) {
+          firstSet = false
+          return new Promise<void>((resolve) => {
+            releaseRaw = () => {
+              map.set(targetKey, value)
+              resolve()
+            }
+          })
+        }
+        map.set(targetKey, value)
+        return Promise.resolve()
+      },
+      remove: () => {
+        throw new Error("sync remove failure")
+      },
+    }
+    const { controller, warnings } = controllerWith(store, { configuredMode: "light", timeoutMs: 25 })
+    // Cached confirmed miss ("no override" → light/config) before the mutation.
+    expect(await controller.state("ses_a")).toMatchObject({ mode: "light", source: "config" })
+    await expect(controller.setMode("ses_a", "team")).rejects.toThrow("timed out")
+    releaseRaw?.()
+    await sleep(40)
+    expect(
+      warnings.some((line) => line.includes("cannot restore the stored mode") && line.includes("sync remove failure")),
+    ).toBe(true)
+    expect(map.get(key)).toEqual({ version: 2, mode: "team" })
+    // The stale "no override" cache was dropped: state reflects storage.
+    expect(await controller.state("ses_a")).toMatchObject({ mode: "team", source: "stored" })
+  })
+
   test("E4: repeated timed-out mutations settle to the captured previous snapshot", async () => {
     const map = new Map<string, unknown>([[sessionModeStorageKey("ses_a"), storedModeRecord("team")]])
     let releaseRemove: (() => void) | undefined

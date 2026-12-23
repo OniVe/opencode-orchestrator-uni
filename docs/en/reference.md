@@ -161,8 +161,13 @@ by its children/subagents, so switching one session never changes another:
   total; the read cache is dropped between attempts and on give-up) recomputes
   the target from the latest generation/logical state and re-asserts it
   (idempotent when nothing newer happened), so a late reconcile settle cannot
-  leave storage stale after a newer successful switch; retries are skipped
-  once `dispose()` ran. A previous read that errored or returned an
+  leave storage stale after a newer successful switch within the retry budget
+  (initial attempt + 2 follow-ups, max 3 total). On exhaustion the store logs a
+  warning and drops the read cache, stops writing, and the final raw reconcile
+  write is no longer tracked: a still-later settle after a newer successful
+  switch can then leave storage stale (accepted bound; no writes after
+  give-up). Retries are skipped once `dispose()` ran. A previous read that
+  errored or returned an
   invalid document is an *unknown previous*, never a confirmed "no key": such
   a reconcile re-reads storage bounded — found → re-asserts that mode, a
   confirmed miss → removes the key, and still error/invalid → leaves storage

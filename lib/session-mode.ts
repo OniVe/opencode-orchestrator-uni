@@ -5,7 +5,8 @@
  * The effective mode of a session is the stored override of its root session
  * (children and subagents inherit it), else `options.mode`. Storage reads fail
  * open to the configured mode with one bounded warning; writes fail closed and
- * reconcile once after a timed-out call. Only confirmed reads (miss/found
+ * reconcile after a timed-out call with bounded follow-up attempts (max 3
+ * total, `MAX_RECONCILE_ATTEMPTS`). Only confirmed reads (miss/found
  * override, or a fully verified parent chain) are cached: a failed storage or
  * `session.get` call retries on the next lookup instead of pinning a wrong root
  * or a fake "no override". A parent cycle resolves to its lexicographically
@@ -383,7 +384,9 @@ export function createSessionModeService(options: SessionModeServiceOptions): Se
         }
         target = fallback.value
       }
-      const raw = persistTarget(rootID, target ?? undefined)
+      // `Promise.resolve().then` turns a synchronous throw from a broken host
+      // storage into a rejection handled by the same catch as an async failure.
+      const raw = Promise.resolve().then(() => persistTarget(rootID, target ?? undefined))
       try {
         await boundedWait(raw, timeoutMs, "plugin mode reconcile")
         // Sync the read cache with what was just written (and bump the epoch so
@@ -427,7 +430,7 @@ export function createSessionModeService(options: SessionModeServiceOptions): Se
     what: string,
     reconcileOnTimeout = true,
   ): Promise<void> {
-    const raw = persistTarget(rootID, target)
+    const raw = Promise.resolve().then(() => persistTarget(rootID, target))
     try {
       await boundedWait(raw, timeoutMs, what)
     } catch (error) {
