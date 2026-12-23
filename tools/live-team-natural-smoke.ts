@@ -320,15 +320,27 @@ function hasTaskIdKey(raw: string): boolean {
   return /["']?task_id["']?\s*:/.test(raw)
 }
 
+/** Every `task-<n>` token in raw text as a whole token (`task-10` is not `task-1`). */
+function rawTaskTokens(raw: string): string[] {
+  return [...raw.matchAll(/(^|[^A-Za-z0-9_-])(task-\d+)(?![A-Za-z0-9_-])/g)]
+    .map((match) => match[2])
+    .filter((token): token is string => token !== undefined)
+}
+
 /**
- * Exact task match. A literal id must equal `taskID` (token boundary for raw
- * text); a variable `task_id` (key present, no literal) is attributable only
- * when the ledger has exactly one explicit task.
+ * Exact task match. A literal id must equal `taskID`. A variable `task_id`
+ * (no literal) is attributable only when the ledger has exactly one explicit
+ * task and raw does not mention a different `task-<n>` token; with 2+ explicit
+ * tasks it is always fail-closed (a token in evidence/text cannot attribute it).
  */
 function matchesTask(invocation: NaturalInvocation, taskID: string, singleExplicitTask: boolean): boolean {
   if (invocation.taskId !== undefined) return invocation.taskId === taskID
-  if (rawHasTaskId(invocation.raw, taskID)) return true
-  return singleExplicitTask && hasTaskIdKey(invocation.raw)
+  if (!singleExplicitTask) return false
+  // A raw `task-<n>` token must name the target exactly (token boundary);
+  // without any raw token a variable `task_id` is attributed to the single
+  // explicit task only when the call actually carries a `task_id` key.
+  if (rawTaskTokens(invocation.raw).length > 0) return rawHasTaskId(invocation.raw, taskID)
+  return hasTaskIdKey(invocation.raw)
 }
 
 /**
@@ -404,7 +416,9 @@ export function checkToolTrace(
     (invocation) =>
       invocation.tool === "team_task_update" &&
       invocation.action === "complete" &&
-      matchesTask(invocation, taskID, singleExplicitTask),
+      // A literal id must be this task; an unresolved/variable/null task_id is
+      // always a violation on the lead side regardless of the explicit count.
+      (invocation.taskId === undefined || matchesTask(invocation, taskID, singleExplicitTask)),
   )
   if (leadCompleted)
     problems.push(`lead session called team_task_update action:"complete" for ${taskID}; expected the child`)

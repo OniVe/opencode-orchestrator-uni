@@ -3485,6 +3485,131 @@ describe("runtime mode switching (/uni, RPC, persistence, Desktop bridge)", () =
       ).some((line) => line.includes('lead session called team_task_update action:"complete"')),
     ).toBe(true)
   })
+
+  test("F14: 2+ explicit variable task_id is fail-closed even with a task-1 token in raw; single explicit raw token matches", () => {
+    const lead = "ses_f14_lead"
+    const child = "ses_f14_child"
+    const invoke = (sessionID: string, code: string) =>
+      parseToolInvocations(sessionID, { name: "execute", state: { input: { code } } })
+    const send = parseToolInvocations(child, {
+      name: "send_message",
+      state: { input: { to: "lead", text: "done" } },
+    })
+    const bracketComplete = invoke(
+      child,
+      'return await tools.orch_uni["team_task_update"]({"task_id":"task-1","action":"complete"})',
+    )
+    // A token in evidence/text must not attribute a variable task_id when 2+ explicit tasks exist.
+    const variableClaimWithToken = invoke(
+      child,
+      'return await tools.orch_uni.team_task_update({ task_id: id, action: "claim", evidence: ["task-1"] })',
+    )
+    const variableCompleteWithToken = invoke(
+      child,
+      'return await tools.orch_uni.team_task_update({ task_id: id, action: "complete", evidence: ["task-1"] })',
+    )
+    expect(variableClaimWithToken[0]?.taskId).toBeUndefined()
+    const problems = checkToolTrace(
+      [...variableClaimWithToken, ...variableCompleteWithToken, ...send],
+      lead,
+      child,
+      "task-1",
+      2,
+    )
+    expect(problems.length).toBeGreaterThan(0)
+    expect(problems.some((line) => line.includes("task_id variable") && line.includes("2 explicit tasks"))).toBe(true)
+
+    // Control: with one explicit task, a variable call whose raw carries the exact target token matches.
+    const variableClaimTokenSingle = invoke(
+      child,
+      'return await tools.orch_uni.team_task_update({ task_id: t.tasks[0].id /* task-1 */, action: "claim" })',
+    )
+    expect(variableClaimTokenSingle[0]?.taskId).toBeUndefined()
+    expect(
+      checkToolTrace([...variableClaimTokenSingle, ...bracketComplete, ...send], lead, child, "task-1", 1),
+    ).toEqual([])
+  })
+
+  test("F13: raw task tokens are matched exactly (task-10 is never task-1)", () => {
+    const lead = "ses_f13_lead"
+    const child = "ses_f13_child"
+    const invoke = (sessionID: string, code: string) =>
+      parseToolInvocations(sessionID, { name: "execute", state: { input: { code } } })
+    const send = parseToolInvocations(child, {
+      name: "send_message",
+      state: { input: { to: "lead", text: "done" } },
+    })
+    const bracketComplete = invoke(
+      child,
+      'return await tools.orch_uni["team_task_update"]({"task_id":"task-1","action":"complete"})',
+    )
+    // (a) Single explicit task-1, variable task_id, raw token task-10 only: must not match task-1.
+    const singleOtherToken = invoke(
+      child,
+      'return await tools.orch_uni.team_task_update({ task_id: t.tasks[0].id /* task-10 */, action: "claim" })',
+    )
+    expect(singleOtherToken[0]?.taskId).toBeUndefined()
+    const singleOtherProblems = checkToolTrace(
+      [...singleOtherToken, ...bracketComplete, ...send],
+      lead,
+      child,
+      "task-1",
+      1,
+    )
+    expect(singleOtherProblems.some((line) => line.includes('action:"claim"'))).toBe(true)
+    // (b) Single explicit task-1, variable task_id, exact token task-1 in raw: matched.
+    const singleExactToken = invoke(
+      child,
+      'return await tools.orch_uni.team_task_update({ task_id: t.tasks[0].id /* task-1 */, action: "claim" })',
+    )
+    expect(checkToolTrace([...singleExactToken, ...bracketComplete, ...send], lead, child, "task-1", 1)).toEqual([])
+    // (c) 2 explicit + raw task-10: fail-closed with the variable error.
+    const multiOtherProblems = checkToolTrace(
+      [...singleOtherToken, ...bracketComplete, ...send],
+      lead,
+      child,
+      "task-1",
+      2,
+    )
+    expect(
+      multiOtherProblems.some((line) => line.includes("task_id variable") && line.includes("2 explicit tasks")),
+    ).toBe(true)
+  })
+
+  test("E8: lead complete with variable or null task_id is flagged regardless of explicit count", () => {
+    const lead = "ses_e8_lead"
+    const child = "ses_e8_child"
+    const invoke = (sessionID: string, code: string) =>
+      parseToolInvocations(sessionID, { name: "execute", state: { input: { code } } })
+    const send = parseToolInvocations(child, {
+      name: "send_message",
+      state: { input: { to: "lead", text: "done" } },
+    })
+    const quotedClaim = invoke(
+      child,
+      'return await tools.orch_uni.team_task_update({"task_id":"task-1","action":"claim"})',
+    )
+    const bracketComplete = invoke(
+      child,
+      'return await tools.orch_uni["team_task_update"]({"task_id":"task-1","action":"complete"})',
+    )
+    const leadVariable = invoke(lead, 'return await tools.orch_uni.team_task_update({task_id: id, action: "complete"})')
+    const leadNull = invoke(lead, 'return await tools.orch_uni.team_task_update({task_id: null, action: "complete"})')
+    for (const leadComplete of [leadVariable, leadNull]) {
+      for (const explicitCount of [1, 2]) {
+        const problems = checkToolTrace(
+          [...quotedClaim, ...bracketComplete, ...send, ...leadComplete],
+          lead,
+          child,
+          "task-1",
+          explicitCount,
+        )
+        expect(problems.some((line) => line.includes('lead session called team_task_update action:"complete"'))).toBe(
+          true,
+        )
+      }
+    }
+  })
 })
 
 // ---------------------------------------------------------------------------
