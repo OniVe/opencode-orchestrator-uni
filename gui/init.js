@@ -51,7 +51,7 @@ function unwrapModeState(value, depth) {
 
 /**
  * @param {any} value
- * @returns {{ mode: "light" | "team" | "full"; source: "config" | "stored"; configuredMode: "light" | "team" | "full" } | undefined}
+ * @returns {{ mode: "light" | "team" | "full"; source: "config" | "stored"; configuredMode: "light" | "team" | "full"; rootID: string | undefined } | undefined}
  */
 function parseModeState(value) {
   const state = unwrapModeState(value)
@@ -62,6 +62,7 @@ function parseModeState(value) {
     mode: state.mode,
     source: state.source === "stored" ? "stored" : "config",
     configuredMode: isMode(state.configuredMode) ? state.configuredMode : "light",
+    rootID: typeof state.rootID === "string" && state.rootID !== "" ? state.rootID : undefined,
   }
 }
 
@@ -272,7 +273,7 @@ module.exports = plugin.defineWindow((ctx) => {
   /**
    * @typedef {{
    *   directory: string;
-   *   state: { mode: "light" | "team" | "full"; source: "config" | "stored"; configuredMode: "light" | "team" | "full" } | null;
+   *   state: { mode: "light" | "team" | "full"; source: "config" | "stored"; configuredMode: "light" | "team" | "full"; rootID: string | undefined } | null;
    *   error: string | null;
    *   loaded: boolean;
    *   loading: boolean;
@@ -568,7 +569,12 @@ module.exports = plugin.defineWindow((ctx) => {
   }
 
   // Server-pushed switches (another window, /uni in the CLI, an RPC client)
-  // update only the cache entry of the event's session.
+  // update the cache entry of the event's session; when the state carries the
+  // owning `rootID`, other cached sessions of the same root are updated too
+  // (a switch in a child changes the root and its siblings). Every updated
+  // entry invalidates in-flight getMode/setMode responses (`request += 1`,
+  // `loading`/`pending` reset) so an older RPC answer cannot overwrite the
+  // event; `busy` stays until an active setMode settles in its own finally.
   const modeEvents = Server.OnEvent("rpc.orchestrator.uni.changed")
   if (modeEvents && typeof modeEvents.Connect === "function") {
     modeEvents.Connect((event) => {
@@ -586,9 +592,25 @@ module.exports = plugin.defineWindow((ctx) => {
       }
       const entry = entryFor(sessionId, directory || "")
       if (next) {
-        entry.state = next
-        entry.error = null
-        entry.loaded = true
+        const apply = (target) => {
+          target.request += 1
+          target.loading = false
+          target.pending = false
+          target.state = { ...next }
+          target.error = null
+          target.loaded = true
+        }
+        apply(entry)
+        if (next.rootID) {
+          for (const [cachedId, cached] of sessions) {
+            if (cachedId === sessionId) {
+              continue
+            }
+            if (cached.state && cached.state.rootID === next.rootID) {
+              apply(cached)
+            }
+          }
+        }
         changed.Fire()
       }
       // Team availability follows this session's mode (light ↔ team/full).

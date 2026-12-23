@@ -273,6 +273,8 @@ describe("team service: modes and identity", () => {
       h.service.updateTask("ses_other", { task_id: "task-1", expected_revision: 1, action: "claim" }),
       h.service.sendMessage("ses_other", { to: "lead", text: "x" }),
       h.service.listAgents("ses_other"),
+      h.service.waitAgent("ses_other", { timeout_ms: 0 }),
+      h.service.interruptAgent("ses_other", { agent: "empiric" }),
       h.service.teamStats("ses_other", {}),
       h.service.boardSnapshot("ses_other", 10),
     ]) {
@@ -285,6 +287,8 @@ describe("team service: modes and identity", () => {
       data: { sessionID: "ses_other", goal: { objective: "Hidden", status: "active" } },
     })
     await h.service.handleEvent({ type: "session.renamed", data: { sessionID: "ses_other", title: "Renamed" } })
+    await h.service.handleEvent({ type: "session.execution.failed", data: { sessionID: "ses_other" } })
+    await h.service.handleEvent({ type: "session.deleted", data: { sessionID: "ses_other" } })
     await h.service.handleEvent({ type: "session.execution.succeeded", data: { sessionID: "ses_other" } })
     expect([...h.storage.keys()].filter((key) => key.startsWith(TEAM_LEDGER_KEY_PREFIX))).toEqual([])
     expect(h.activityChanges).toEqual([])
@@ -299,6 +303,30 @@ describe("team service: modes and identity", () => {
       id: "task-1",
       subject: "visible",
     })
+    // A light root suppresses lease/terminal bookkeeping even for an existing
+    // in-progress task: the ledger and activity stream stay unchanged.
+    const claimed = await h.service.updateTask("ses_other", {
+      task_id: "task-1",
+      expected_revision: 1,
+      action: "claim",
+    })
+    expect(claimed.status).toBe("in_progress")
+    const ledgerKey = `${TEAM_LEDGER_KEY_PREFIX}ses_other`
+    const ledgerEvents = () => (h.storage.get(ledgerKey) as { readonly events: unknown[] }).events.length
+    const beforeEvents = ledgerEvents()
+    const beforeChanges = h.activityChanges.length
+    light = true
+    await h.service.handleEvent({ type: "session.execution.started", created: 2, data: { sessionID: "ses_other" } })
+    await h.service.handleEvent({ type: "session.execution.failed", data: { sessionID: "ses_other" } })
+    await h.service.handleEvent({ type: "session.deleted", data: { sessionID: "ses_other" } })
+    await h.service.handleEvent({ type: "session.idle", data: { sessionID: "ses_other" } })
+    await h.service.handleEvent({ type: "session.renamed", data: { sessionID: "ses_other", title: "Renamed again" } })
+    await h.service.handleEvent({
+      type: "rpc.opencode.goal.changed",
+      data: { sessionID: "ses_other", goal: { objective: "Hidden", status: "active" } },
+    })
+    expect(ledgerEvents()).toBe(beforeEvents)
+    expect(h.activityChanges).toHaveLength(beforeChanges)
   })
 
   test("requireEvidenceFor resolves the evidence gate per root for create and complete", async () => {

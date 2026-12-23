@@ -56,7 +56,10 @@ function memoryStorage(): ModeStorage & { readonly map: Map<string, unknown> } {
   }
 }
 
-function fakeIndex(entries: Record<string, string> = {}): { rootOf: (sessionID: string) => string } {
+function fakeIndex(entries: Record<string, string> = {}): {
+  rootOf: (sessionID: string) => string
+  parentOf: (sessionID: string) => string | undefined
+} {
   const map = new Map(Object.entries(entries))
   return {
     rootOf: (sessionID: string) => {
@@ -69,6 +72,10 @@ function fakeIndex(entries: Record<string, string> = {}): { rootOf: (sessionID: 
         current = parent
       }
       return current
+    },
+    parentOf: (sessionID: string) => {
+      const parent = map.get(sessionID)
+      return parent === undefined || parent === "" ? undefined : parent
     },
   }
 }
@@ -218,6 +225,7 @@ describe("per-session mode controller and root inheritance", () => {
       source: "config",
       configuredMode: "team",
       sessionID: "ses_a",
+      rootID: "ses_a",
     })
     expect(await controller.getSessionModeState("ses_a")).toEqual(await controller.state("ses_a"))
     expect(await controller.effectiveModeFor("ses_a")).toBe("team")
@@ -232,13 +240,20 @@ describe("per-session mode controller and root inheritance", () => {
     const store = memoryStorage()
     const { controller, events } = controllerWith(store, { configuredMode: "light" })
     const next = await controller.setMode("ses_a", "team")
-    expect(next).toEqual({ mode: "team", source: "stored", configuredMode: "light", sessionID: "ses_a" })
+    expect(next).toEqual({
+      mode: "team",
+      source: "stored",
+      configuredMode: "light",
+      sessionID: "ses_a",
+      rootID: "ses_a",
+    })
     expect(store.map.get(sessionModeStorageKey("ses_a"))).toEqual({ version: 2, mode: "team" })
     expect(await controller.state("ses_b")).toEqual({
       mode: "light",
       source: "config",
       configuredMode: "light",
       sessionID: "ses_b",
+      rootID: "ses_b",
     })
     expect(events).toEqual([next])
 
@@ -255,6 +270,7 @@ describe("per-session mode controller and root inheritance", () => {
       source: "config",
       configuredMode: "light",
       sessionID: "ses_a",
+      rootID: "ses_a",
     })
     expect(store.map.has(sessionModeStorageKey("ses_a"))).toBe(false)
     expect(await controller.state("ses_b")).toMatchObject({ mode: "full", source: "stored" })
@@ -269,6 +285,7 @@ describe("per-session mode controller and root inheritance", () => {
       source: "stored",
       configuredMode: "light",
       sessionID: "ses_a",
+      rootID: "ses_a",
     })
     expect(store.map.get(sessionModeStorageKey("ses_a"))).toEqual({ version: 2, mode: "light" })
     expect(events).toHaveLength(1)
@@ -285,6 +302,7 @@ describe("per-session mode controller and root inheritance", () => {
       source: "config",
       configuredMode: "light",
       sessionID: "ses_never_stored",
+      rootID: "ses_never_stored",
     })
   })
 
@@ -300,6 +318,7 @@ describe("per-session mode controller and root inheritance", () => {
       source: "stored",
       configuredMode: "light",
       sessionID: "ses_child",
+      rootID: "ses_root",
     })
     expect(store.map.has(sessionModeStorageKey("ses_root"))).toBe(true)
     expect(store.map.has(sessionModeStorageKey("ses_child"))).toBe(false)
@@ -309,6 +328,7 @@ describe("per-session mode controller and root inheritance", () => {
         source: "stored",
         configuredMode: "light",
         sessionID,
+        rootID: "ses_root",
       })
       expect(await controller.effectiveModeFor(sessionID)).toBe("team")
     }
@@ -319,6 +339,7 @@ describe("per-session mode controller and root inheritance", () => {
       source: "config",
       configuredMode: "light",
       sessionID: "ses_grand",
+      rootID: "ses_root",
     })
     expect(store.map.has(sessionModeStorageKey("ses_root"))).toBe(false)
     expect(await controller.state("ses_root")).toMatchObject({ mode: "light", source: "config" })
@@ -368,6 +389,7 @@ describe("per-session mode controller and root inheritance", () => {
       source: "config",
       configuredMode: "light",
       sessionID: "ses_a",
+      rootID: "ses_a",
     })
   })
 
@@ -528,6 +550,155 @@ describe("per-session mode controller and root inheritance", () => {
     expect(map.get(sessionModeStorageKey("ses_a"))).toEqual({ version: 2, mode: "full" })
   })
 
+  test("I1: a reconcile after a timed-out set never rolls back a newer successful switch", async () => {
+    const map = new Map<string, unknown>()
+    let release: (() => void) | undefined
+    let first = true
+    const lateStore: ModeStorage = {
+      get: async (key) => map.get(key),
+      set: async (key, value) => {
+        if (first) {
+          first = false
+          await new Promise<void>((resolve) => {
+            release = () => {
+              map.set(key, value)
+              resolve()
+            }
+          })
+          return
+        }
+        map.set(key, value)
+      },
+      remove: async (key) => {
+        map.delete(key)
+      },
+    }
+    const { controller, events } = controllerWith(lateStore, { configuredMode: "light", timeoutMs: 25 })
+    await expect(controller.setMode("ses_a", "team")).rejects.toThrow("timed out")
+    const full = await controller.setMode("ses_a", "full")
+    expect(full).toMatchObject({ mode: "full", source: "stored", sessionID: "ses_a", rootID: "ses_a" })
+    expect(map.get(sessionModeStorageKey("ses_a"))).toEqual({ version: 2, mode: "full" })
+    // The late raw write from the timed-out call lands after the newer choice.
+    release?.()
+    await sleep(40)
+    // Reconcile re-asserts the current logical choice, never the stale snapshot.
+    expect(map.get(sessionModeStorageKey("ses_a"))).toEqual({ version: 2, mode: "full" })
+    expect(await controller.state("ses_a")).toMatchObject({ mode: "full", source: "stored", rootID: "ses_a" })
+    expect(events.map((event) => event.mode)).toEqual(["full"])
+    const reloaded = controllerWith(lateStore, { configuredMode: "light" })
+    expect(await reloaded.controller.state("ses_a")).toMatchObject({
+      mode: "full",
+      source: "stored",
+      sessionID: "ses_a",
+      rootID: "ses_a",
+    })
+  })
+
+  test("I1: a timed-out reset never rolls back a newer successful set", async () => {
+    const map = new Map<string, unknown>([[sessionModeStorageKey("ses_a"), storedModeRecord("full")]])
+    let release: (() => void) | undefined
+    let firstRemove = true
+    const store: ModeStorage = {
+      get: async (key) => map.get(key),
+      set: async (key, value) => {
+        map.set(key, value)
+      },
+      remove: async (key) => {
+        if (firstRemove) {
+          firstRemove = false
+          await new Promise<void>((resolve) => {
+            release = () => {
+              map.delete(key)
+              resolve()
+            }
+          })
+          return
+        }
+        map.delete(key)
+      },
+    }
+    const { controller } = controllerWith(store, { configuredMode: "light", timeoutMs: 25 })
+    expect(await controller.state("ses_a")).toMatchObject({ mode: "full", source: "stored" })
+    await expect(controller.resetMode("ses_a")).rejects.toThrow("timed out")
+    const team = await controller.setMode("ses_a", "team")
+    expect(team).toMatchObject({ mode: "team", source: "stored", rootID: "ses_a" })
+    expect(map.get(sessionModeStorageKey("ses_a"))).toEqual({ version: 2, mode: "team" })
+    // The late remove deletes the key; reconcile restores the newer team choice.
+    release?.()
+    await sleep(40)
+    expect(map.get(sessionModeStorageKey("ses_a"))).toEqual({ version: 2, mode: "team" })
+    expect(await controller.state("ses_a")).toMatchObject({ mode: "team", source: "stored" })
+    const reloaded = controllerWith(store, { configuredMode: "light" })
+    expect(await reloaded.controller.state("ses_a")).toMatchObject({
+      mode: "team",
+      source: "stored",
+      sessionID: "ses_a",
+      rootID: "ses_a",
+    })
+  })
+
+  test("I1: reconcile of one root leaves another root's mode untouched", async () => {
+    const map = new Map<string, unknown>()
+    const releases: { a?: () => void } = {}
+    const slow: ModeStorage = {
+      get: async (key) => map.get(key),
+      set: async (key, value) => {
+        if (key === sessionModeStorageKey("ses_a") && releases.a === undefined) {
+          await new Promise<void>((resolve) => {
+            releases.a = () => {
+              map.set(key, value)
+              resolve()
+            }
+          })
+          return
+        }
+        map.set(key, value)
+      },
+      remove: async (key) => {
+        map.delete(key)
+      },
+    }
+    const { controller } = controllerWith(slow, { configuredMode: "light", timeoutMs: 25 })
+    await expect(controller.setMode("ses_a", "team")).rejects.toThrow("timed out")
+    await controller.setMode("ses_b", "full")
+    releases.a?.()
+    await sleep(40)
+    // Root A reconciles back to its previous state (no override); root B keeps its stored choice.
+    expect(map.has(sessionModeStorageKey("ses_a"))).toBe(false)
+    expect(map.get(sessionModeStorageKey("ses_b"))).toEqual({ version: 2, mode: "full" })
+    expect(await controller.state("ses_a")).toMatchObject({ mode: "light", source: "config" })
+    expect(await controller.state("ses_b")).toMatchObject({ mode: "full", source: "stored" })
+  })
+
+  test("I1: a timed-out write that settles after dispose is not reconciled", async () => {
+    const map = new Map<string, unknown>()
+    let release: (() => void) | undefined
+    let writes = 0
+    const slow: ModeStorage = {
+      get: async (key) => map.get(key),
+      set: async (key, value) => {
+        writes += 1
+        await new Promise<void>((resolve) => {
+          release = () => {
+            map.set(key, value)
+            resolve()
+          }
+        })
+      },
+      remove: async (key) => {
+        writes += 1
+        map.delete(key)
+      },
+    }
+    const { controller } = controllerWith(slow, { configuredMode: "light", timeoutMs: 25 })
+    await expect(controller.setMode("ses_a", "team")).rejects.toThrow("timed out")
+    await controller.dispose()
+    release?.()
+    await sleep(40)
+    expect(writes).toBe(1)
+    expect(map.get(sessionModeStorageKey("ses_a"))).toEqual({ version: 2, mode: "team" })
+  })
+
   test("dispose blocks later switches and queued operations; invalidate drops cached reads", async () => {
     const store = memoryStorage()
     const { controller } = controllerWith(store, { configuredMode: "light" })
@@ -543,6 +714,125 @@ describe("per-session mode controller and root inheritance", () => {
     await expect(controller.resetMode("ses_a")).rejects.toThrow("disposed")
     expect(await controller.effectiveModeFor("ses_a")).toBe("team")
   })
+
+  test("I3: storage read errors are not cached; a later read restores the stored mode", async () => {
+    const store = memoryStorage()
+    await store.set?.(sessionModeStorageKey("ses_a"), storedModeRecord("full"))
+    let failGet = true
+    const flaky: ModeStorage = {
+      get: async (key) => {
+        if (failGet) throw new Error("storage offline")
+        return store.map.get(key)
+      },
+      set: store.set,
+      remove: store.remove,
+    }
+    const { controller, warnings } = controllerWith(flaky, { configuredMode: "light" })
+    expect(await controller.state("ses_a")).toMatchObject({ mode: "light", source: "config" })
+    expect(warnings.some((line) => line.includes("cannot read the stored mode"))).toBe(true)
+    failGet = false
+    expect(await controller.state("ses_a")).toMatchObject({ mode: "full", source: "stored", rootID: "ses_a" })
+    expect(await controller.effectiveModeFor("ses_a")).toBe("full")
+  })
+
+  test("I3: a session.get error is not cached; retry discovers the parent and writes the root key", async () => {
+    const store = memoryStorage()
+    let fail = true
+    const parents: Record<string, string | undefined> = { ses_child: "ses_root" }
+    const { controller, warnings } = controllerWith(store, {
+      configuredMode: "light",
+      sessionGet: async ({ sessionID }) => {
+        if (fail) throw new Error("session store offline")
+        const parentID = parents[sessionID]
+        return parentID === undefined ? { id: sessionID } : { id: sessionID, parentID }
+      },
+    })
+    expect(await controller.resolveSessionRoot("ses_child")).toBe("ses_child")
+    expect(warnings.length).toBeGreaterThan(0)
+    fail = false
+    expect(await controller.resolveSessionRoot("ses_child")).toBe("ses_root")
+    await controller.setMode("ses_child", "team")
+    expect(store.map.has(sessionModeStorageKey("ses_root"))).toBe(true)
+    expect(store.map.has(sessionModeStorageKey("ses_child"))).toBe(false)
+    expect(await controller.state("ses_child")).toMatchObject({
+      mode: "team",
+      source: "stored",
+      sessionID: "ses_child",
+      rootID: "ses_root",
+    })
+  })
+
+  test("I3: a child is never cached as a root when its root lookup fails", async () => {
+    const store = memoryStorage()
+    let failRoot = true
+    const { controller } = controllerWith(store, {
+      configuredMode: "light",
+      index: { ses_child: "ses_root" },
+      sessionGet: async ({ sessionID }) => {
+        if (sessionID === "ses_root" && failRoot) throw new Error("root lookup timed out")
+        return { id: sessionID }
+      },
+    })
+    expect(await controller.resolveSessionRoot("ses_child")).toBe("ses_root")
+    failRoot = false
+    expect(await controller.resolveSessionRoot("ses_child")).toBe("ses_root")
+    await controller.setMode("ses_child", "full")
+    expect(store.map.has(sessionModeStorageKey("ses_root"))).toBe(true)
+    expect(store.map.has(sessionModeStorageKey("ses_child"))).toBe(false)
+    expect(await controller.state("ses_child")).toMatchObject({ mode: "full", rootID: "ses_root" })
+  })
+
+  test("I3: invalidate drops both the cached root and the root override of a child session", async () => {
+    const store = memoryStorage()
+    const { controller } = controllerWith(store, { configuredMode: "light", index: { ses_child: "ses_root" } })
+    expect(await controller.state("ses_child")).toMatchObject({ mode: "light", rootID: "ses_root" })
+    await store.set?.(sessionModeStorageKey("ses_root"), storedModeRecord("team"))
+    expect(await controller.state("ses_child")).toMatchObject({ mode: "light", source: "config" })
+    controller.invalidate("ses_child")
+    expect(await controller.state("ses_child")).toMatchObject({
+      mode: "team",
+      source: "stored",
+      sessionID: "ses_child",
+      rootID: "ses_root",
+    })
+  })
+
+  test("I4: a parent cycle resolves to one canonical root for every node", async () => {
+    const store = memoryStorage()
+    const { controller } = controllerWith(store, {
+      configuredMode: "light",
+      index: { ses_cycle_a: "ses_cycle_b", ses_cycle_b: "ses_cycle_a", ses_tail: "ses_cycle_a" },
+    })
+    expect(await controller.resolveSessionRoot("ses_cycle_a")).toBe("ses_cycle_a")
+    expect(await controller.resolveSessionRoot("ses_cycle_b")).toBe("ses_cycle_a")
+    expect(await controller.resolveSessionRoot("ses_tail")).toBe("ses_cycle_a")
+    await controller.setMode("ses_cycle_b", "team")
+    expect(store.map.has(sessionModeStorageKey("ses_cycle_a"))).toBe(true)
+    expect(store.map.has(sessionModeStorageKey("ses_cycle_b"))).toBe(false)
+    expect(await controller.state("ses_cycle_b")).toMatchObject({ mode: "team", rootID: "ses_cycle_a" })
+    await controller.setMode("ses_cycle_a", "full")
+    expect(store.map.get(sessionModeStorageKey("ses_cycle_a"))).toEqual({ version: 2, mode: "full" })
+    expect(store.map.has(sessionModeStorageKey("ses_cycle_b"))).toBe(false)
+    expect(await controller.state("ses_cycle_b")).toMatchObject({
+      mode: "full",
+      source: "stored",
+      rootID: "ses_cycle_a",
+    })
+  })
+
+  test("I4: a session.get parent cycle uses the same canonical root", async () => {
+    const store = memoryStorage()
+    const parents: Record<string, string> = { ses_cycle_b: "ses_cycle_a", ses_cycle_a: "ses_cycle_b" }
+    const { controller } = controllerWith(store, {
+      configuredMode: "light",
+      sessionGet: async ({ sessionID }) => ({ id: sessionID, parentID: parents[sessionID] }),
+    })
+    const rootA = await controller.resolveSessionRoot("ses_cycle_a")
+    const rootB = await controller.resolveSessionRoot("ses_cycle_b")
+    expect(rootA).toBe("ses_cycle_a")
+    expect(rootB).toBe(rootA)
+    expect(await controller.resolveSessionRoot("ses_cycle_a")).toBe("ses_cycle_a")
+  })
 })
 
 function modeRpcStub(): ModeController {
@@ -551,6 +841,7 @@ function modeRpcStub(): ModeController {
     source: "config",
     configuredMode: "light",
     sessionID,
+    rootID: sessionID,
   })
   return {
     state: async (sessionID) => stateFor(sessionID),
@@ -563,6 +854,7 @@ function modeRpcStub(): ModeController {
       source: "stored",
       configuredMode: "light",
       sessionID,
+      rootID: sessionID,
     }),
     resetSessionMode: async (sessionID) => stateFor(sessionID),
     setMode: async (sessionID, mode) => ({
@@ -570,6 +862,7 @@ function modeRpcStub(): ModeController {
       source: "stored",
       configuredMode: "light",
       sessionID,
+      rootID: sessionID,
     }),
     resetMode: async (sessionID) => stateFor(sessionID),
     invalidate: () => {},
@@ -620,7 +913,7 @@ describe("mode RPC", () => {
     })
     expect(PluginModeRpc.events.changed.schema).toMatchObject({
       type: "object",
-      required: ["mode", "source", "configuredMode", "sessionID"],
+      required: ["mode", "source", "configuredMode", "sessionID", "rootID"],
     })
     expect(PluginModeRpc.events.teamChanged.schema).toMatchObject({
       type: "object",
@@ -637,6 +930,7 @@ describe("mode RPC", () => {
       source: "config",
       configuredMode: "light",
       sessionID,
+      rootID: sessionID,
     })
     const stub: ModeController = {
       ...modeRpcStub(),
@@ -646,11 +940,23 @@ describe("mode RPC", () => {
       getSessionModeState: async (sessionID) => stateFor(sessionID),
       setSessionMode: async (sessionID, mode) => {
         calls.push(`set:${sessionID}:${mode}`)
-        return { mode: mode as "light" | "team" | "full", source: "stored", configuredMode: "light", sessionID }
+        return {
+          mode: mode as "light" | "team" | "full",
+          source: "stored",
+          configuredMode: "light",
+          sessionID,
+          rootID: sessionID,
+        }
       },
       setMode: async (sessionID, mode) => {
         calls.push(`set:${sessionID}:${mode}`)
-        return { mode: mode as "light" | "team" | "full", source: "stored", configuredMode: "light", sessionID }
+        return {
+          mode: mode as "light" | "team" | "full",
+          source: "stored",
+          configuredMode: "light",
+          sessionID,
+          rootID: sessionID,
+        }
       },
       resetSessionMode: async (sessionID) => {
         calls.push(`reset:${sessionID}`)
@@ -1392,7 +1698,10 @@ function guiMock(options: {
       }
     | undefined
   let settingRefreshes = 0
-  const state: Record<string, { mode: string; source: string; configuredMode: string; sessionID?: string }> = {
+  const state: Record<
+    string,
+    { mode: string; source: string; configuredMode: string; sessionID?: string; rootID?: string }
+  > = {
     ses_gui: { mode: "light", source: "config", configuredMode: "light" },
   }
   const teamState: Record<string, unknown> = { ...(options.teamBoards ?? {}) }
@@ -3111,6 +3420,135 @@ describe("Desktop GUI part", () => {
     expect(textValues(mock.panel?.render(mock.view, { sessionId: "ses_b", directory: dirB }) as GuiNode)).toContain(
       "Board B",
     )
+  })
+
+  test("I2: a changed event invalidates an in-flight getMode so the stale answer cannot overwrite it", async () => {
+    const directory = path.join(ROOT, "work", "gui-event-inflight-get")
+    const mock = guiMock({ dictionary, directory })
+    mock.state["ses_gui"] = {
+      mode: "light",
+      source: "config",
+      configuredMode: "light",
+      sessionID: "ses_gui",
+      rootID: "ses_gui",
+    }
+    const gate = mock.deferNext("getMode")
+    loadGuiPlugin()(mock.ctx)
+    await mock.flush()
+    expect(mock.calls.filter((call) => call.method === "getMode")).toHaveLength(1)
+    mock.events
+      .find((entry) => entry.prefix === "rpc.orchestrator.uni.changed")
+      ?.callback({
+        type: "rpc.orchestrator.uni.changed",
+        directory,
+        data: { mode: "full", source: "stored", configuredMode: "light", sessionID: "ses_gui", rootID: "ses_gui" },
+      })
+    expect(mock.pill?.show({ sessionId: "ses_gui", directory })?.label).toBe("Uni · full")
+    // The stale getMode response (light) arrives after the event and is ignored.
+    gate.release()
+    await mock.flush()
+    expect(mock.pill?.show({ sessionId: "ses_gui", directory })?.label).toBe("Uni · full")
+    // loading was reset, not wedged: a forced reload still applies a newer state.
+    mock.state["ses_gui"] = {
+      mode: "team",
+      source: "stored",
+      configuredMode: "light",
+      sessionID: "ses_gui",
+      rootID: "ses_gui",
+    }
+    mock.triggerConnected()
+    await mock.flush()
+    expect(mock.pill?.show({ sessionId: "ses_gui", directory })?.label).toBe("Uni · team")
+  })
+
+  test("I2: a changed event invalidates an in-flight setMode answer and does not wedge busy", async () => {
+    const directory = path.join(ROOT, "work", "gui-event-inflight-set")
+    const mock = guiMock({ dictionary, directory })
+    mock.state["ses_gui"] = {
+      mode: "light",
+      source: "config",
+      configuredMode: "light",
+      sessionID: "ses_gui",
+      rootID: "ses_gui",
+    }
+    loadGuiPlugin()(mock.ctx)
+    await mock.flush()
+    const rows = mock.pill?.show({ sessionId: "ses_gui", directory })?.rows as { id: string; run: () => void }[]
+    const gate = mock.deferNext("setMode")
+    rows.find((row) => row.id === "team")?.run()
+    await mock.flush()
+    expect(mock.calls.filter((call) => call.method === "setMode")).toHaveLength(1)
+    mock.events
+      .find((entry) => entry.prefix === "rpc.orchestrator.uni.changed")
+      ?.callback({
+        type: "rpc.orchestrator.uni.changed",
+        directory,
+        data: { mode: "full", source: "stored", configuredMode: "light", sessionID: "ses_gui", rootID: "ses_gui" },
+      })
+    expect(mock.pill?.show({ sessionId: "ses_gui", directory })?.label).toBe("Uni · full")
+    gate.release()
+    await mock.flush()
+    // The stale setMode response (team) is ignored; the event state stays.
+    expect(mock.pill?.show({ sessionId: "ses_gui", directory })?.label).toBe("Uni · full")
+    const storedRows = mock.pill?.show({ sessionId: "ses_gui", directory })?.rows as { id: string; run: () => void }[]
+    storedRows.find((row) => row.id === "team")?.run()
+    await mock.flush()
+    expect(mock.calls.filter((call) => call.method === "setMode")).toHaveLength(2)
+  })
+
+  test("E3: a changed event for a child updates cached root and sibling entries with the same rootID", async () => {
+    const directory = path.join(ROOT, "work", "gui-root-cache")
+    const mock = guiMock({ dictionary, directory })
+    mock.state["ses_root"] = {
+      mode: "light",
+      source: "config",
+      configuredMode: "light",
+      sessionID: "ses_root",
+      rootID: "ses_root",
+    }
+    mock.state["ses_child"] = {
+      mode: "light",
+      source: "config",
+      configuredMode: "light",
+      sessionID: "ses_child",
+      rootID: "ses_root",
+    }
+    mock.state["ses_sibling"] = {
+      mode: "light",
+      source: "config",
+      configuredMode: "light",
+      sessionID: "ses_sibling",
+      rootID: "ses_root",
+    }
+    mock.state["ses_other"] = {
+      mode: "light",
+      source: "config",
+      configuredMode: "light",
+      sessionID: "ses_other",
+      rootID: "ses_other",
+    }
+    loadGuiPlugin()(mock.ctx)
+    await mock.flush()
+    for (const id of ["ses_root", "ses_child", "ses_sibling", "ses_other"]) {
+      mock.pill?.show({ sessionId: id, directory })
+    }
+    await mock.flush()
+    for (const id of ["ses_root", "ses_child", "ses_sibling", "ses_other"]) {
+      expect(mock.pill?.show({ sessionId: id, directory })?.label).toBe("Uni · light")
+    }
+    const before = mock.calls.filter((call) => call.method === "getMode").length
+    mock.events
+      .find((entry) => entry.prefix === "rpc.orchestrator.uni.changed")
+      ?.callback({
+        type: "rpc.orchestrator.uni.changed",
+        directory,
+        data: { mode: "team", source: "stored", configuredMode: "light", sessionID: "ses_child", rootID: "ses_root" },
+      })
+    for (const id of ["ses_root", "ses_child", "ses_sibling"]) {
+      expect(mock.pill?.show({ sessionId: id, directory })?.label).toBe("Uni · team")
+    }
+    expect(mock.pill?.show({ sessionId: "ses_other", directory })?.label).toBe("Uni · light")
+    expect(mock.calls.filter((call) => call.method === "getMode")).toHaveLength(before)
   })
 
   test("a refresh failure stays visible over the cached Team board and cached mode state", async () => {

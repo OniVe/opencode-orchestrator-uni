@@ -31,6 +31,8 @@ export interface ModeState {
   readonly configuredMode: PluginMode
   /** Session the state was requested for (its root owns the stored override). */
   readonly sessionID: string
+  /** Root session that owns the stored override (`sessionID` itself for a root). */
+  readonly rootID: string
 }
 
 /** Plugin storage prefix; the root session id is appended as one encoded segment. */
@@ -110,6 +112,42 @@ export function parseStoredModeRecord(raw: unknown): PluginMode | undefined {
   return parsePluginMode(record.mode)
 }
 
+/** Outcome of reading the persisted override of one root session. */
+export type StoredModeReadResult =
+  | { readonly status: "found"; readonly mode: PluginMode }
+  | { readonly status: "miss" }
+  | { readonly status: "invalid" }
+  | { readonly status: "error" }
+
+/**
+ * Read the persisted override for one root session as a tagged result so
+ * callers can tell a confirmed miss from an invalid document or a failed read.
+ * Only `found`/`miss` are safe to cache; `error` (and `invalid`) must not be
+ * cached forever — a later read retries. Legacy v1 keys are never consulted.
+ */
+export async function readStoredSessionModeResult(
+  storage: ModeStorage | undefined,
+  sessionID: string,
+  warn: (message: string) => void = defaultWarn,
+  timeoutMs: number = DEFAULT_BOUNDED_WAIT_MS,
+): Promise<StoredModeReadResult> {
+  if (storage === undefined || typeof storage.get !== "function") return { status: "miss" }
+  const key = sessionModeStorageKey(sessionID)
+  try {
+    const raw = await boundedWait(Promise.resolve(storage.get(key)), timeoutMs, "plugin mode read")
+    if (raw === undefined || raw === null) return { status: "miss" }
+    const mode = parseStoredModeRecord(raw)
+    if (mode === undefined) {
+      warn(`plugin mode: stored value for session ${JSON.stringify(sessionID)} is invalid, ignored`)
+      return { status: "invalid" }
+    }
+    return { status: "found", mode }
+  } catch (error) {
+    warn(`plugin mode: cannot read the stored mode (${errorMessage(error)}); using options.mode`)
+    return { status: "error" }
+  }
+}
+
 /**
  * Read the persisted override for one root session. Storage failures, timeouts
  * and malformed documents are treated as "no override" so reads stay fail-open
@@ -121,18 +159,6 @@ export async function readStoredSessionMode(
   warn: (message: string) => void = defaultWarn,
   timeoutMs: number = DEFAULT_BOUNDED_WAIT_MS,
 ): Promise<PluginMode | undefined> {
-  if (storage === undefined || typeof storage.get !== "function") return undefined
-  const key = sessionModeStorageKey(sessionID)
-  try {
-    const raw = await boundedWait(Promise.resolve(storage.get(key)), timeoutMs, "plugin mode read")
-    if (raw === undefined || raw === null) return undefined
-    const mode = parseStoredModeRecord(raw)
-    if (mode === undefined) {
-      warn(`plugin mode: stored value for session ${JSON.stringify(sessionID)} is invalid, ignored`)
-    }
-    return mode
-  } catch (error) {
-    warn(`plugin mode: cannot read the stored mode (${errorMessage(error)}); using options.mode`)
-    return undefined
-  }
+  const result = await readStoredSessionModeResult(storage, sessionID, warn, timeoutMs)
+  return result.status === "found" ? result.mode : undefined
 }

@@ -13,16 +13,20 @@ import { TEAM_TOOL_NAMES } from "./team/tools"
 const TEAM_TOOL_SET: ReadonlySet<string> = new Set(TEAM_TOOL_NAMES)
 
 /**
- * Match a Team tool by exact name or by a namespace suffix (`.name` or
- * `_name`), covering both the harness's `orch_uni.team_mode` and hosts that
- * flatten the namespace with an underscore / another prefix.
+ * Prefixes of this plugin's own tool namespace: the harness registers
+ * `orch_uni.<name>`, the flat compatibility form is `orch_uni_<name>`, and
+ * prompts/references name the canonical call `tools.orch_uni.<name>`. Only
+ * these prefixes plus exact Team tool names match — a foreign tool that merely
+ * shares a Team tool's suffix (`vendor.send_message`, `foo_wait_agent`) is
+ * never hidden.
  */
+const OWN_NAMESPACE_PREFIXES = ["orch_uni.", "orch_uni_", "tools.orch_uni.", "tools.orch_uni_"] as const
+
+/** Match a Team tool by exact name or by this plugin's own namespace prefix. */
 export function isTeamToolName(name: string): boolean {
   if (TEAM_TOOL_SET.has(name)) return true
-  const dot = name.lastIndexOf(".")
-  if (dot >= 0 && TEAM_TOOL_SET.has(name.slice(dot + 1))) return true
-  for (const tool of TEAM_TOOL_NAMES) {
-    if (name.endsWith(`_${tool}`)) return true
+  for (const prefix of OWN_NAMESPACE_PREFIXES) {
+    if (name.startsWith(prefix) && TEAM_TOOL_SET.has(name.slice(prefix.length))) return true
   }
   return false
 }

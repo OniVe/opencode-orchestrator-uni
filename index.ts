@@ -619,7 +619,7 @@ async function createInstance(ctx: Plugin.Context): Promise<Plugin.Cleanup> {
   // Team options are parsed once per plugin instance; the evidence default is
   // resolved dynamically per root mode unless options.team.requireEvidence is
   // explicitly set by the owner.
-  const teamConfig = readTeamOptions(ctx.options, warn, false)
+  const teamConfig = readTeamOptions(ctx.options, warn, false, true)
   const explicitRequireEvidence = explicitTeamRequireEvidence(ctx.options)
 
   // The event journal and the session index are instance-scoped.
@@ -953,6 +953,13 @@ async function createInstance(ctx: Plugin.Context): Promise<Plugin.Cleanup> {
         warn,
         sessionIndex,
         teamTools: withTeamChangeEvents(nextTeamService),
+        onSessionEvent: (event) => {
+          // A new parent link can re-root existing sessions (cached roots of
+          // the child and its descendants may be stale), so clear all cached
+          // roots/overrides; a deleted session drops only its own caches.
+          if (event.type === "session.created" && event.parentID !== undefined) sessionMode.invalidate()
+          else sessionMode.invalidate(event.sessionID)
+        },
       })
       return cleanup
     } catch (error) {

@@ -280,17 +280,25 @@ export class SessionIndex {
   /**
    * Root of `sessionID`'s known parent chain. An unknown parent (a session the
    * index never saw, or an entry evicted by the cap) ends the walk at the
-   * current node; `seen` cuts a parent cycle. The walk is bounded by
-   * `maxEntries`, so a hostile or corrupted chain cannot loop.
+   * current node; a parent cycle resolves to its canonical representative —
+   * the lexicographically smallest session id among the cycle nodes — so every
+   * node of the cycle (and chains leading into it) answers the same root. The
+   * walk is bounded by `maxEntries`, so a hostile or corrupted chain cannot
+   * loop.
    */
   rootOf(sessionID: string): string {
+    const chain: string[] = [sessionID]
+    const positions = new Map<string, number>([[sessionID, 0]])
     let current = sessionID
-    const seen = new Set<string>([current])
     for (let depth = 0; depth < this.maxEntries; depth += 1) {
       const parent = this.entries.get(current)
       if (parent === undefined || parent === "") return current
-      if (seen.has(parent)) return current
-      seen.add(parent)
+      const cycleStart = positions.get(parent)
+      if (cycleStart !== undefined) {
+        return chain.slice(cycleStart).reduce((min, id) => (id < min ? id : min))
+      }
+      chain.push(parent)
+      positions.set(parent, chain.length - 1)
       current = parent
     }
     return current
@@ -351,6 +359,13 @@ export interface SessionEventLike {
   readonly data?: { readonly sessionID?: string; readonly parentID?: string }
 }
 
+/** One session lifecycle fact observed by the index subscription. */
+export interface SessionIndexEvent {
+  readonly type: "session.created" | "session.deleted"
+  readonly sessionID: string
+  readonly parentID?: string
+}
+
 /**
  * Feed the session index from the event stream. Returns false when this build
  * has no event subscription to offer. Failures are swallowed: an audit tool must
@@ -360,13 +375,16 @@ export interface SessionEventLike {
  * signal (or a `next()` that never settles) cannot keep the loop alive after
  * cleanup and cannot index a session after unload. The optional `onTask`
  * callback hands the subscription task to the caller, which drains it (bounded)
- * in cleanup.
+ * in cleanup. The optional `onSessionEvent` callback reports every created /
+ * deleted session after the index update (used to invalidate cached mode
+ * roots/overrides when a parent link appears or a session disappears).
  */
 export function startSessionIndexSubscription(
   context: Plugin.Context,
   index: SessionIndex,
   signal: AbortSignal,
   onTask?: (task: Promise<void>) => void,
+  onSessionEvent?: (event: SessionIndexEvent) => void,
 ): boolean {
   const subscribe = sessionMethod<(options?: { signal?: AbortSignal }) => AsyncIterable<SessionEventLike>>(
     context.event,
@@ -394,10 +412,25 @@ export function startSessionIndexSubscription(
         if (data === undefined) continue
         const sessionID = data.sessionID
         if (typeof sessionID !== "string") continue
-        if (type === "session.created" && typeof data.parentID === "string" && data.parentID !== "") {
-          await index.record(sessionID, data.parentID)
+        if (type === "session.created") {
+          const parentID = typeof data.parentID === "string" && data.parentID !== "" ? data.parentID : undefined
+          if (parentID !== undefined) await index.record(sessionID, parentID)
+          if (onSessionEvent !== undefined) {
+            try {
+              onSessionEvent(parentID === undefined ? { type, sessionID } : { type, sessionID, parentID })
+            } catch {
+              // An observer failure must not break the index subscription.
+            }
+          }
         } else if (type === "session.deleted") {
           await index.forget(sessionID)
+          if (onSessionEvent !== undefined) {
+            try {
+              onSessionEvent({ type, sessionID })
+            } catch {
+              // An observer failure must not break the index subscription.
+            }
+          }
         }
       }
     } catch {

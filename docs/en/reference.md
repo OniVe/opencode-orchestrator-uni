@@ -115,9 +115,13 @@ by its children/subagents, so switching one session never changes another:
 - The server plugin exposes the same store through the `orchestrator.uni` RPC
   (`getMode`, `setMode`, `resetMode`, `getTeam`). `getMode`/`setMode`/`resetMode`
   require a non-empty `sessionID` input (missing/invalid answers `mode_error`)
-  and return `{ mode, source, configuredMode, sessionID }`. It emits
-  `rpc.orchestrator.uni.changed` with the same state (including `sessionID`)
-  after each effective session change (there is no global initial event) and
+  and return `{ mode, source, configuredMode, sessionID, rootID }`, where
+  `rootID` is the session that owns the stored override (equal to `sessionID`
+  for a root). A valid non-empty `sessionID` the host does not know is treated
+  as its own root (no error; `rootID === sessionID`). It emits
+  `rpc.orchestrator.uni.changed` with the same state (including `sessionID` and
+  `rootID`) after each effective session change (there is no global initial
+  event) and
   `rpc.orchestrator.uni.teamChanged` after successful mutating Team tool calls
   (task create/update, send_message, wait_agent and a `team_mode` write;
   read-only tools and failed calls emit nothing) and whenever a Team member's
@@ -126,7 +130,11 @@ by its children/subagents, so switching one session never changes another:
   `server-rpc`) caches mode state per `sessionID`, adds a `Uni · <mode>`
   composer pill, a "Plugin mode" row in Settings › Plugins (with an "Open a
   session…" hint without a routed session) and a read-only Team tasks panel;
-  `changed` events update only the matching session and its Team board. The
+  `changed` events update the matching session and its Team board, and also
+  every cached session sharing the event's `rootID` (a switch from a child
+  updates its root and siblings without extra RPC calls); an event invalidates
+  in-flight `getMode`/`setMode` responses for the updated entries (their stale
+  answers are ignored; `busy` resets when the active call settles). The
   pill menu shows each mode's full description on a second line (wide two-line
   rows via `renderMenu`, with the host `rows` fallback). GUI `Server.RpcAsync`
   calls are bounded (10 s locally and a 10 s request `timeout`, in seconds), so
@@ -134,7 +142,11 @@ by its children/subagents, so switching one session never changes another:
   keeps later reloads and clicks working.
 - A storage write/remove that exceeds its timeout is reconciled once after the
   late host call settles; the reconcile is one-shot (a persistently slow
-  storage cannot loop) and stops writing once the store is disposed.
+  storage cannot loop) and stops writing once the store is disposed. The
+  reconcile re-asserts the current logical override of that root (whose
+  generation is bumped on every set/reset input), never the stale pre-timeout
+  snapshot, so a late settlement cannot roll back a newer successful switch
+  (set or reset) of the same root.
 - Precedence: stored override of the session's root under
   `orchestrator.uni/plugin-mode/v2/session/<encoded rootSessionID>`
   (`{ version: 2, mode }`) → `options.mode` → `"light"`. Legacy per-location
@@ -147,6 +159,21 @@ by its children/subagents, so switching one session never changes another:
   the session's next request applies the new mode. Team mode per root
   (`tools.orch_uni.team_mode`) remains a separate lead-only selection on top of
   the session mode.
+- Root resolution and caching: the parent chain comes from the session index
+  plus a bounded `session.get` fallback. Only confirmed facts are cached: a
+  root is cached only after a complete chain confirmed no parent (a
+  `session.get` error/timeout never caches the node as a root and is retried on
+  the next lookup), and a stored override is cached only for `found`/`miss`
+  reads (a storage read error, timeout or invalid document is not cached and
+  the next lookup retries, so a transient outage cannot pin `options.mode` for
+  the rest of the process). A parent cycle has one canonical representative —
+  the lexicographically smallest `sessionID` among the cycle nodes — so every
+  node of the cycle (and chains leading into it) resolves to the same root and
+  the same storage key; `SessionIndex.rootOf` follows the same rule.
+  `session.created` with a parent link (which can re-root existing sessions)
+  clears cached roots/overrides, `session.deleted` invalidates that session,
+  and `invalidate(sessionID)` drops both the cached root and the override of
+  the session/root.
 - Prompt-cache surface: the registered surface (tool definitions, registration
   order, descriptions and input schemas, kit-agent prompts, permissions,
   descriptions and configured models, and the `audit-kit` reference) is
@@ -154,7 +181,11 @@ by its children/subagents, so switching one session never changes another:
   request. The per-session visible tool subset is derived at request time in the
   `session.context` hook before the session-budget estimate: `light` sessions
   lose Team tool keys from `input.tools`, while `team`/`full` keep the full
-  superset. Changing a session's mode therefore changes its visible tool
+  superset. The matcher hides only exact Team tool names or names under this
+  plugin's own namespace (`orch_uni.`, `orch_uni_`, `tools.orch_uni.`,
+  `tools.orch_uni_`); a foreign tool that merely shares a Team tool's suffix
+  (for example `vendor.send_message` or `foo_wait_agent`) is kept. Changing a
+  session's mode therefore changes its visible tool
   definitions on its next request (expected prefix change within that session);
   other sessions keep their own prefixes. Dynamic runtime notes are appended as
   one merged metadata-marked
@@ -1504,7 +1535,14 @@ never block a claim and are not a lock or a sandbox. When the task or the policy
 (`options.team.requireEvidence`, default `true` in `"full"`, `false` in
 `"team"`) requires evidence, `complete` needs at least one reference matching
 `snapshot:<sha256>`, `report:<schema>/v1`, `test:<name>` or `diff:<ref>`;
-otherwise it answers `TEAM_EVIDENCE_REQUIRED`.
+otherwise it answers `TEAM_EVIDENCE_REQUIRED`. The evidence gate is resolved
+dynamically per root mode (`full` → true, `team` → false) unless an explicit
+boolean `options.team.requireEvidence` wins; an invalid value warns
+`options.team.requireEvidence: expected a boolean, got …, ignored; using the
+mode default (full=true, team=false)` (not "using false") and is ignored, so
+the warning always matches the actual gate. `TeamService.config.requireEvidence`
+is only the static/team-mode fallback; runtime `limits.requireEvidence` comes
+from the per-root `requireEvidenceFor` policy.
 
 **Team task protocol (team/full).** In `team` and `full` modes the root
 orchestrator explicitly tracks every delegated workstream as a Team task: it
@@ -1610,7 +1648,9 @@ reached; explicit tasks remain the audited work items.
   restores per-root opt-in), `maxTasks`, `leaseMs`,
   `maxMessageBytes`, `maxPendingMessagesPerMember`, `maxMessagesKept`,
   `waitDefaultMs`, `waitMaxMs`, `requireEvidence`, `writerTtlMs`, `maxLogEvents`.
-  Invalid values warn with the option path and fall back to the default.
+  Invalid values warn with the option path and fall back to the default; an
+  invalid `requireEvidence` under the dynamic policy is reported as ignored
+  with the mode default (`full=true, team=false`).
 
 ### Team limits
 

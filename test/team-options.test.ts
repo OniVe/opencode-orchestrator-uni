@@ -104,4 +104,17 @@ describe("team options", () => {
     expect(explicitTeamRequireEvidence({ team: { requireEvidence: true } })).toBe(true)
     expect(explicitTeamRequireEvidence({ team: { requireEvidence: false } })).toBe(false)
   })
+
+  test("I6: invalid requireEvidence under the dynamic policy warns ignored/mode default, not using false", () => {
+    const warnings: string[] = []
+    const config = readTeamOptions({ team: { requireEvidence: "yes" } }, (line) => warnings.push(line), false, true)
+    expect(config.requireEvidence).toBe(DEFAULT_TEAM_CONFIG.requireEvidence)
+    expect(warnings).toEqual([
+      'options.team.requireEvidence: expected a boolean, got "yes", ignored; using the mode default (full=true, team=false)',
+    ])
+    // Static parsing keeps the old static wording.
+    const staticWarnings: string[] = []
+    readTeamOptions({ team: { requireEvidence: "yes" } }, (line) => staticWarnings.push(line))
+    expect(staticWarnings).toEqual(['options.team.requireEvidence: expected a boolean, got "yes", using false'])
+  })
 })

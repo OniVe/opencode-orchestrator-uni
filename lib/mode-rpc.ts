@@ -47,8 +47,9 @@ const MODE_STATE_JSON_SCHEMA = {
     source: { type: "string", enum: ["config", "stored"] },
     configuredMode: MODE_JSON_SCHEMA,
     sessionID: { type: "string" },
+    rootID: { type: "string" },
   },
-  required: ["mode", "source", "configuredMode", "sessionID"],
+  required: ["mode", "source", "configuredMode", "sessionID", "rootID"],
   additionalProperties: false,
 } as const
 

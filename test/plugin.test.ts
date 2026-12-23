@@ -24,9 +24,10 @@ import plugin, {
 } from "../index"
 import { type CommandModeController, registerKitCommands } from "../lib/commands"
 import { EventJournal, JOURNAL_KEY_PREFIX } from "../lib/event-journal"
-import type { ModeState, PluginMode } from "../lib/plugin-mode"
+import { type ModeState, type PluginMode, sessionModeStorageKey } from "../lib/plugin-mode"
 import { TEAM_TOOL_NAMES } from "../lib/team/tools"
 import { emptyTeamBoard } from "../lib/team/ui-board"
+import { isTeamToolName } from "../lib/tool-visibility"
 import { SESSION_INDEX_KEY } from "../lib/tools"
 import { WRITE_GUARD_MESSAGE } from "../lib/write-guard"
 import { agentFiles, docFiles } from "./support/locales"
@@ -1935,6 +1936,24 @@ describe("team mode: the Team core inside the plugin", () => {
     expect(warned.warnings.some((line) => line.includes("options.team.maxTasks:"))).toBe(true)
     expect(warned.tools.has("orch_uni.team_mode")).toBe(true)
   })
+
+  test("I6: invalid options.team.requireEvidence warns ignored/mode default and the runtime gate follows the mode", async () => {
+    const full = await runSetup({ mode: "full", locale: "en", team: { requireEvidence: "yes" } })
+    const fullWarn = full.warnings.find((line) => line.includes("options.team.requireEvidence:"))
+    expect(fullWarn).toBeDefined()
+    expect(fullWarn).toContain("ignored")
+    expect(fullWarn).toContain("full=true, team=false")
+    expect(fullWarn).not.toContain("using false")
+    const createdFull = await invoke(full.tools, "orch_uni.team_task_create", { subject: "s", description: "d" })
+    expect(createdFull).toMatchObject({ ok: true, task: { evidenceRequired: true } })
+
+    const team = await runSetup({ mode: "team", locale: "en", team: { requireEvidence: "yes" } })
+    expect(
+      team.warnings.some((line) => line.includes("options.team.requireEvidence:") && line.includes("ignored")),
+    ).toBe(true)
+    const createdTeam = await invoke(team.tools, "orch_uni.team_task_create", { subject: "s", description: "d" })
+    expect(createdTeam).toMatchObject({ ok: true, task: { evidenceRequired: false } })
+  })
 })
 
 describe("runtime mode switching (/uni, RPC, persistence, Desktop bridge)", () => {
@@ -2015,12 +2034,14 @@ describe("runtime mode switching (/uni, RPC, persistence, Desktop bridge)", () =
       source: "stored",
       configuredMode: "light",
       sessionID: "ses_a",
+      rootID: "ses_a",
     })
     expect(await callRpc(harness, "getMode", { sessionID: "ses_b" })).toEqual({
       mode: "light",
       source: "config",
       configuredMode: "light",
       sessionID: "ses_b",
+      rootID: "ses_b",
     })
 
     // Team tools succeed in the team session and refuse in the light session.
@@ -2057,6 +2078,7 @@ describe("runtime mode switching (/uni, RPC, persistence, Desktop bridge)", () =
       source: "config",
       configuredMode: "light",
       sessionID: "ses_a",
+      rootID: "ses_a",
     })
     expect(await callRpc(harness, "getMode", { sessionID: "ses_b" })).toMatchObject({
       mode: "team",
@@ -2126,7 +2148,9 @@ describe("runtime mode switching (/uni, RPC, persistence, Desktop bridge)", () =
         record[id] = { description: "d", input: { type: "object" } }
       }
       record["orch_uni_team_mode"] = { description: "flat team", input: { type: "object" } }
-      record["vendor.send_message"] = { description: "dot suffix", input: { type: "object" } }
+      record["tools.orch_uni.send_message"] = { description: "canonical team call", input: { type: "object" } }
+      record["vendor.send_message"] = { description: "foreign dot suffix", input: { type: "object" } }
+      record["foo_wait_agent"] = { description: "foreign underscore suffix", input: { type: "object" } }
       record["orch_uni.context_lint"] = { description: "core dot", input: { type: "object" } }
       record["orch_uni_context_lint"] = { description: "core flat", input: { type: "object" } }
       return record
@@ -2138,21 +2162,18 @@ describe("runtime mode switching (/uni, RPC, persistence, Desktop bridge)", () =
     }
     const light = await run("ses_light")
     expect(Object.keys(light).sort()).toEqual(
-      [
-        "orch_uni.context_lint",
-        "orch_uni.list_tools",
-        "orch_uni.session_stats",
-        "orch_uni.sessions",
-        "orch_uni.snapshot",
-        "orch_uni.validate_report",
-        "orch_uni_validate_report",
-        "orch_uni_context_lint",
-      ].sort(),
+      [...CORE_TOOL_IDS, "foo_wait_agent", "orch_uni_context_lint", "vendor.send_message"].sort(),
     )
     const team = await run("ses_team")
     expect(Object.keys(team).sort()).toEqual(Object.keys(shapeTools()).sort())
     const full = await run("ses_full")
     expect(Object.keys(full).sort()).toEqual(Object.keys(shapeTools()).sort())
+    expect(isTeamToolName("team_mode")).toBe(true)
+    expect(isTeamToolName("orch_uni.team_mode")).toBe(true)
+    expect(isTeamToolName("orch_uni_team_mode")).toBe(true)
+    expect(isTeamToolName("tools.orch_uni.send_message")).toBe(true)
+    expect(isTeamToolName("vendor.send_message")).toBe(false)
+    expect(isTeamToolName("foo_wait_agent")).toBe(false)
   })
 
   test("tool visibility hook runs before session-budget context estimation", async () => {
@@ -2220,6 +2241,7 @@ describe("runtime mode switching (/uni, RPC, persistence, Desktop bridge)", () =
         source: "config",
         configuredMode: "team",
         sessionID: "ses_reset_a",
+        rootID: "ses_reset_a",
       })
       expect(await callRpc(harness, "getMode", { sessionID: "ses_reset_b" })).toMatchObject({
         mode: "light",
@@ -2241,6 +2263,7 @@ describe("runtime mode switching (/uni, RPC, persistence, Desktop bridge)", () =
       source: "config",
       configuredMode: "light",
       sessionID: "ses_a",
+      rootID: "ses_a",
     })
     const missing = (await callRpc(harness, "getMode", {})) as RpcError
     expect(missing).toMatchObject({ type: "mode_error", message: "sessionID must be a non-empty string" })
@@ -2250,6 +2273,7 @@ describe("runtime mode switching (/uni, RPC, persistence, Desktop bridge)", () =
       source: "stored",
       configuredMode: "light",
       sessionID: "ses_a",
+      rootID: "ses_a",
     })
     expect(harness.rpcEvents).toHaveLength(1)
     expect(harness.rpcEvents[0]).toMatchObject({
@@ -2281,6 +2305,7 @@ describe("runtime mode switching (/uni, RPC, persistence, Desktop bridge)", () =
       source: "config",
       configuredMode: "light",
       sessionID: "ses_a",
+      rootID: "ses_a",
     })
     expect(harness.rpcEvents).toHaveLength(3)
     expect(harness.rpcEvents[2]).toMatchObject({
@@ -2288,6 +2313,56 @@ describe("runtime mode switching (/uni, RPC, persistence, Desktop bridge)", () =
       data: { mode: "light", source: "config", configuredMode: "light", sessionID: "ses_a" },
     })
     expect(await callRpc(harness, "getMode", { sessionID: "ses_b" })).toMatchObject({ mode: "full" })
+  })
+
+  test("I3: session events invalidate cached mode roots (a new parent link and session.deleted)", async () => {
+    const storage = new Map<string, unknown>()
+    const harness = createHarness({ mode: "light", locale: "en" }, { liveEventStream: true }, undefined, storage)
+    const sessionApi = (
+      harness.ctx as unknown as {
+        session: { get: (input: { sessionID: string }) => Promise<unknown> }
+      }
+    ).session
+    const parents: Record<string, string | undefined> = {}
+    const originalGet = sessionApi.get
+    sessionApi.get = async (input: { sessionID: string }) => {
+      const parentID = parents[input.sessionID]
+      const base = (await originalGet.call(sessionApi, input)) as Record<string, unknown>
+      return parentID === undefined ? base : { ...base, parentID }
+    }
+    await trackSetup(harness.ctx)
+    // Unknown parent first: the child is (confirmed) its own root and cached.
+    await executeUni(harness, "/uni team", "ses_child_event")
+    expect(await callRpc(harness, "getMode", { sessionID: "ses_child_event" })).toMatchObject({
+      mode: "team",
+      rootID: "ses_child_event",
+      sessionID: "ses_child_event",
+    })
+    // The parent link appears and the host announces session.created.
+    parents.ses_child_event = "ses_root_event"
+    harness.pushEvent({
+      type: "session.created",
+      data: { sessionID: "ses_child_event", parentID: "ses_root_event" },
+    })
+    await sleep(60)
+    // The cached "child is a root" answer is gone: it now inherits the root.
+    expect(await callRpc(harness, "getMode", { sessionID: "ses_child_event" })).toMatchObject({
+      mode: "light",
+      source: "config",
+      rootID: "ses_root_event",
+      sessionID: "ses_child_event",
+    })
+    await executeUni(harness, "/uni full", "ses_child_event")
+    expect(storage.has(sessionModeStorageKey("ses_root_event"))).toBe(true)
+    expect(storage.has(sessionModeStorageKey("ses_child_event"))).toBe(true) // the stale pre-link key stays untouched
+    // Deletion drops the cached chain: the child is its own root again.
+    harness.pushEvent({ type: "session.deleted", data: { sessionID: "ses_child_event" } })
+    await sleep(60)
+    delete parents.ses_child_event
+    expect(await callRpc(harness, "getMode", { sessionID: "ses_child_event" })).toMatchObject({
+      rootID: "ses_child_event",
+      sessionID: "ses_child_event",
+    })
   })
 
   test("mode RPC validation and switch failures answer mode_error without changing the mode", async () => {
@@ -2344,12 +2419,14 @@ describe("runtime mode switching (/uni, RPC, persistence, Desktop bridge)", () =
         source: "stored",
         configuredMode: "light",
         sessionID: "ses_persist",
+        rootID: "ses_persist",
       })
       expect(await callRpc(reloaded, "getMode", { sessionID: "ses_fresh" })).toEqual({
         mode: "light",
         source: "config",
         configuredMode: "light",
         sessionID: "ses_fresh",
+        rootID: "ses_fresh",
       })
       // A legacy per-location v1 key never overrides the session default.
       sharedStorage.set("orchestrator.uni/plugin-mode/v1/legacy-directory", { version: 1, mode: "full" })
@@ -2358,6 +2435,7 @@ describe("runtime mode switching (/uni, RPC, persistence, Desktop bridge)", () =
         source: "config",
         configuredMode: "light",
         sessionID: "ses_v1_only",
+        rootID: "ses_v1_only",
       })
     } finally {
       await cleanupReloaded()
@@ -2880,19 +2958,31 @@ describe("R2 bounded command host awaits", () => {
   ): CommandModeController & { current: () => ModeState } {
     const states = new Map<string, ModeState>()
     const forSession = (sessionID: string): ModeState =>
-      states.get(sessionID) ?? { mode: initial, source: "config", configuredMode: "light", sessionID }
-    let last: ModeState = { mode: initial, source: "config", configuredMode: "light", sessionID: "ses_default" }
+      states.get(sessionID) ?? {
+        mode: initial,
+        source: "config",
+        configuredMode: "light",
+        sessionID,
+        rootID: sessionID,
+      }
+    let last: ModeState = {
+      mode: initial,
+      source: "config",
+      configuredMode: "light",
+      sessionID: "ses_default",
+      rootID: "ses_default",
+    }
     return {
       current: () => last,
       state: (sessionID: string) => forSession(sessionID),
       setMode: async (sessionID: string, mode: PluginMode) => {
         if (failSet !== undefined) throw failSet
-        last = { mode, source: "stored", configuredMode: "light", sessionID }
+        last = { mode, source: "stored", configuredMode: "light", sessionID, rootID: sessionID }
         states.set(sessionID, last)
         return last
       },
       resetMode: async (sessionID: string) => {
-        last = { mode: "light", source: "config", configuredMode: "light", sessionID }
+        last = { mode: "light", source: "config", configuredMode: "light", sessionID, rootID: sessionID }
         states.set(sessionID, last)
         return last
       },
