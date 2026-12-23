@@ -457,6 +457,7 @@ describe("createWriteGuard", () => {
     readonly omitSession?: boolean
     readonly warn?: (message: string) => void
     readonly onEvaluate?: Parameters<typeof createWriteGuard>[1]["onEvaluate"]
+    readonly modeOf?: Parameters<typeof createWriteGuard>[1]["modeOf"]
   }
 
   /** Register the guard against a fake host and return the captured callback. */
@@ -503,6 +504,7 @@ describe("createWriteGuard", () => {
       locationDirectory: LOCATION,
       warn,
       ...(options.onEvaluate === undefined ? {} : { onEvaluate: options.onEvaluate }),
+      ...(options.modeOf === undefined ? {} : { modeOf: options.modeOf }),
     })
     const evaluate = async (event: EvaluateEventDraft) => {
       await registered?.(event)
@@ -845,6 +847,47 @@ describe("createWriteGuard", () => {
     expect(second.effect).toBe("allow")
     expect(calls).toBe(2)
     expect(host.warnings.filter((line) => line.includes("edit observer")).length).toBe(1)
+    await host.guard.cleanup()
+  })
+
+  test("modeOf gates the guard and its observer to full sessions only", async () => {
+    const observed: string[] = []
+    const modes: Record<string, "light" | "team" | "full"> = {
+      ses_light: "light",
+      ses_team: "team",
+      ses_full: "full",
+    }
+    const host = await hookHarness({
+      modeOf: async (sessionID) => modes[sessionID] ?? "light",
+      onEvaluate: (event) => {
+        observed.push(`${event.sessionID ?? "none"}:${event.agent ?? ""}`)
+      },
+    })
+    const decide = (sessionID?: string) => {
+      const ensure: EvaluateEventDraft = {
+        ...(sessionID === undefined ? {} : { sessionID }),
+        agent: "orchestrator",
+        action: "edit",
+        resources: ["src/index.ts"],
+        effect: "allow",
+      }
+      return host.evaluate(ensure)
+    }
+    for (const sessionID of ["ses_light", "ses_team"]) {
+      const event = await decide(sessionID)
+      expect(event.effect).toBe("allow")
+      expect(event.message).toBeUndefined()
+    }
+    const noSession = await decide(undefined)
+    expect(noSession.effect).toBe("allow")
+    expect(observed).toEqual([])
+    expect(host.sessionGets).toBe(0)
+
+    const full = await decide("ses_full")
+    expect(full.effect).toBe("deny")
+    expect(full.message).toBe(WRITE_GUARD_MESSAGE)
+    expect(observed).toEqual(["ses_full:orchestrator"])
+    expect(host.sessionGets).toBe(1)
     await host.guard.cleanup()
   })
 })

@@ -271,6 +271,12 @@ export class SessionIndex {
     return result
   }
 
+  /** Known direct parent of `sessionID`, or `undefined` when unknown/root. */
+  parentOf(sessionID: string): string | undefined {
+    const parent = this.entries.get(sessionID)
+    return parent === undefined || parent === "" ? undefined : parent
+  }
+
   /**
    * Root of `sessionID`'s known parent chain. An unknown parent (a session the
    * index never saw, or an entry evicted by the cap) ends the walk at the

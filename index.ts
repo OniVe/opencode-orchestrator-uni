@@ -55,12 +55,13 @@
  * `"full"` adds the write guard, the protocol guard and the evidence gate on
  * task completion.
  *
- * Runtime switching: `options.mode` is the configured default; `/uni`, the
- * `orchestrator.uni` RPC (`getMode`/`setMode`/`resetMode`) and the Desktop UI
- * persist an explicit per-location choice in plugin storage and replace the
- * active mode layer without restarting the server. `/uni reset` clears the
- * choice and returns to `options.mode`. The event journal and session index
- * stay alive across switches; the next request uses the new tool/agent set.
+ * Runtime switching: `options.mode` is the default for every new root session;
+ * `/uni`, the `orchestrator.uni` RPC (`getMode`/`setMode`/`resetMode`) and the
+ * Desktop UI persist an explicit per-root-session choice in plugin storage.
+ * Child/subagent sessions inherit their root's mode; switching one session
+ * never changes another. The location layer is a static superset and every
+ * request/tool/permission resolves the effective mode of its session. Legacy
+ * per-location v1 mode keys are ignored.
  *
  * The only runtime dependency is `gray-matter` (frontmatter parsing). OpenCode
  * installs package plugin dependencies automatically.
@@ -76,20 +77,15 @@ import { EventJournal, readSessionJournalOptions } from "./lib/event-journal"
 import { DEFAULT_LOCALE, type Locale, SUPPORTED_LOCALES } from "./lib/locale"
 import { createModeController } from "./lib/mode-controller"
 import { type ModeRpcHandle, registerModeRpc } from "./lib/mode-rpc"
-import {
-  type ModeState,
-  type ModeStorage,
-  type PluginMode,
-  readModeOptions,
-  readStoredPluginMode,
-} from "./lib/plugin-mode"
+import { type ModeStorage, type PluginMode, readModeOptions } from "./lib/plugin-mode"
 import { warnUnknownPluginOptions } from "./lib/plugin-options"
 import { createProtocolGuard, type ProtocolGuardConfig, readProtocolGuardOptions } from "./lib/protocol-guard"
 import { createSessionBudget, readSessionBudgetOptions, type SessionBudgetConfig, safeJson } from "./lib/session-budget"
-import { readTeamOptions, type TeamConfig } from "./lib/team/options"
+import { explicitTeamRequireEvidence, readTeamOptions } from "./lib/team/options"
 import { createTeamService, type TeamService } from "./lib/team/service"
 import { teamToolDefinitions } from "./lib/team/tools"
 import { buildTeamBoard } from "./lib/team/ui-board"
+import { hideTeamToolsForMode } from "./lib/tool-visibility"
 import { registerAuditTools, SessionIndex } from "./lib/tools"
 import { createWriteGuard } from "./lib/write-guard"
 
@@ -589,12 +585,8 @@ async function setup(ctx: Plugin.Context): Promise<Plugin.Cleanup> {
 async function createInstance(ctx: Plugin.Context): Promise<Plugin.Cleanup> {
   warnUnknownPluginOptions(ctx.options, warn)
   const configuredMode = readModeOptions(ctx.options, warn)
-  const locationDirectory = String(ctx.location.directory)
   const locale = readLocaleOptions(ctx.options) ?? pickLocale(localeCandidates())
   const modeStorage = ctx.storage as unknown as ModeStorage
-  const storedMode = await readStoredPluginMode(modeStorage, locationDirectory, warn)
-  const initialMode = storedMode ?? configuredMode
-  const initialSource: "config" | "stored" = storedMode === undefined ? "config" : "stored"
 
   // The kit agents (orchestrator + audit subagents) are part of every mode:
   // `light` is the orchestrator without Team/guards, not a plugin without an
@@ -624,21 +616,34 @@ async function createInstance(ctx: Plugin.Context): Promise<Plugin.Cleanup> {
     sessionBudgetBase ??= readSessionBudgetOptions(ctx.options, warn)
     return sessionBudgetBase
   }
-  const teamConfigs = new Map<boolean, TeamConfig>()
-  const teamOptions = (requireEvidenceDefault: boolean): TeamConfig => {
-    let config = teamConfigs.get(requireEvidenceDefault)
-    if (config === undefined) {
-      config = readTeamOptions(ctx.options, warn, requireEvidenceDefault)
-      teamConfigs.set(requireEvidenceDefault, config)
-    }
-    return config
-  }
+  // Team options are parsed once per plugin instance; the evidence default is
+  // resolved dynamically per root mode unless options.team.requireEvidence is
+  // explicitly set by the owner.
+  const teamConfig = readTeamOptions(ctx.options, warn, false)
+  const explicitRequireEvidence = explicitTeamRequireEvidence(ctx.options)
 
-  // The event journal and the session index are instance-scoped: they survive
-  // mode switches so protocol history and the session tree are not lost.
+  // The event journal and the session index are instance-scoped.
   const journal = new EventJournal(ctx.storage, readSessionJournalOptions(ctx.options, warn), warn)
   const sessionIndex = new SessionIndex(ctx.storage)
   await sessionIndex.ensureLoaded()
+
+  const sessionApi = (ctx as { session?: { get?: (input: { sessionID: string }) => Promise<unknown> } }).session
+  const sessionGet =
+    sessionApi !== undefined && typeof sessionApi.get === "function" ? sessionApi.get.bind(sessionApi) : undefined
+  const sessionMode = createModeController({
+    storage: modeStorage,
+    configuredMode,
+    sessionIndex,
+    ...(sessionGet === undefined ? {} : { sessionGet }),
+    warn,
+  })
+  const modeOf = async (sessionID: string): Promise<PluginMode> => {
+    try {
+      return await sessionMode.effectiveModeFor(sessionID)
+    } catch {
+      return configuredMode
+    }
+  }
 
   /**
    * The reference and the kit agents are mode-independent and registered once;
@@ -803,8 +808,9 @@ async function createInstance(ctx: Plugin.Context): Promise<Plugin.Cleanup> {
   }
 
   /**
-   * Wrap the Team tools so every successful mutating call announces a board
-   * change to the Desktop Team panel (`teamChanged`): task create/update,
+   * Wrap the Team tools so a `light` session gets a typed refusal even on a
+   * direct call, and every successful mutating call announces a board change
+   * to the Desktop Team panel (`teamChanged`): task create/update,
    * send_message, wait_agent and an explicit team_mode write. Read-only tools
    * and failed calls emit nothing. Results, descriptions and input schemas stay
    * unchanged; a failing or hung event emit is bounded, logged and never breaks
@@ -817,6 +823,15 @@ async function createInstance(ctx: Plugin.Context): Promise<Plugin.Cleanup> {
         input: unknown,
         context: { readonly sessionID: string; readonly signal?: AbortSignal },
       ): Promise<{ content: string }> => {
+        if ((await modeOf(context.sessionID)) === "light") {
+          return {
+            content: JSON.stringify({
+              ok: false,
+              code: "TEAM_MODE_UNAVAILABLE",
+              message: "Team is unavailable in light mode for this session; switch this session to team or full first",
+            }),
+          }
+        }
         const result = await definition.execute(input, context)
         try {
           const parsed = JSON.parse(result.content) as { readonly ok?: unknown }
@@ -831,16 +846,18 @@ async function createInstance(ctx: Plugin.Context): Promise<Plugin.Cleanup> {
     }))
 
   /**
-   * Register the behavior of one mode. The returned cleanup disposes the layer
-   * in reverse registration order; every step runs even when an earlier one
-   * fails, so a failed mode switch or unload cannot leak hooks/subscriptions.
+   * Register the one static superset layer of this location: per-request tool
+   * visibility, protocol/write guards, the always-on Team service, the session
+   * budget and all core+Team tools. Nothing is replaced on a mode switch; the
+   * cleanup disposes every registration in reverse order.
    */
-  async function activateMode(mode: PluginMode): Promise<Plugin.Cleanup> {
+  async function startLayer(): Promise<Plugin.Cleanup> {
     let protocolGuard: Awaited<ReturnType<typeof createProtocolGuard>> | undefined
     let writeGuard: Awaited<ReturnType<typeof createWriteGuard>> | undefined
     let teamService: TeamService | undefined
     let sessionBudget: Awaited<ReturnType<typeof createSessionBudget>> | undefined
     let toolsCleanup: Plugin.Cleanup | undefined
+    let visibilityHook: { dispose: () => Promise<void> | void } | undefined
     let cleaned = false
 
     const cleanup = async (): Promise<void> => {
@@ -867,40 +884,62 @@ async function createInstance(ctx: Plugin.Context): Promise<Plugin.Cleanup> {
       await step("session guard", sessionBudget === undefined ? undefined : () => sessionBudget?.cleanup())
       await step("write guard", writeGuard === undefined ? undefined : () => writeGuard?.cleanup())
       await step("protocol guard", protocolGuard === undefined ? undefined : () => protocolGuard?.cleanup())
+      await step("tool visibility hook", visibilityHook === undefined ? undefined : () => visibilityHook?.dispose())
     }
 
     try {
+      // Register tool filtering BEFORE session-budget's context hook so token
+      // estimates and notes see the tools the model will actually receive.
+      const sessionHooks = (ctx as { session?: { hook?: unknown } }).session
+      if (sessionHooks !== undefined && typeof sessionHooks.hook === "function") {
+        try {
+          const hook = sessionHooks.hook as (
+            name: string,
+            callback: (input: unknown) => Promise<void> | void,
+          ) => Promise<{ dispose: () => Promise<void> | void }>
+          visibilityHook = await hook.call(sessionHooks, "context", async (input: unknown) => {
+            try {
+              const payload = input as { readonly sessionID?: unknown; tools?: unknown } | null | undefined
+              if (payload === null || payload === undefined) return
+              if (typeof payload.sessionID !== "string" || payload.sessionID === "") return
+              const mode = await modeOf(payload.sessionID)
+              hideTeamToolsForMode(payload.tools, mode)
+            } catch {
+              // Fail-open: a visibility failure must not break the request.
+            }
+          })
+        } catch (error) {
+          warn(
+            `tool visibility: cannot register the session context hook (${error instanceof Error ? error.message : String(error)}); Team tools are hidden only by execute-time refusal`,
+          )
+        }
+      } else {
+        warn(
+          "tool visibility: this host exposes no session context hook; Team tools are hidden only by execute-time refusal",
+        )
+      }
       const baseProtocol = protocolGuardConfig()
-      protocolGuard = await createProtocolGuard(
-        ctx,
-        mode === "full" ? baseProtocol : { ...baseProtocol, enabled: false },
-        locale,
+      protocolGuard = await createProtocolGuard(ctx, baseProtocol, locale, warn, { journal, modeOf })
+      writeGuard = await createWriteGuard(ctx, {
+        locationDirectory: String(ctx.location.directory),
         warn,
-        { journal },
-      )
-      writeGuard =
-        mode === "full"
-          ? await createWriteGuard(ctx, {
-              locationDirectory: String(ctx.location.directory),
-              warn,
-              onEvaluate: protocolGuard.recordWrite,
-            })
-          : { available: false, cleanup: async () => {} }
-      const nextTeamService: TeamService | undefined =
-        mode === "light"
-          ? undefined
-          : await createTeamService(ctx, {
-              sessionIndex,
-              config: teamOptions(mode === "full"),
-              warn,
-              onActivityChange: (sessionID) => {
-                // Fire-and-forget: activity events must never block or fail
-                // session execution; emitTeamChanged bounds and logs failures.
-                void emitTeamChanged(sessionID)
-              },
-            })
+        modeOf,
+        onEvaluate: protocolGuard.recordWrite,
+      })
+      const nextTeamService = await createTeamService(ctx, {
+        sessionIndex,
+        config: teamConfig,
+        warn,
+        modeOf,
+        requireEvidenceFor: async (rootID) => explicitRequireEvidence ?? (await modeOf(rootID)) === "full",
+        onActivityChange: (sessionID) => {
+          // Fire-and-forget: activity events must never block or fail
+          // session execution; emitTeamChanged bounds and logs failures.
+          void emitTeamChanged(sessionID)
+        },
+      })
       teamService = nextTeamService
-      if (nextTeamService !== undefined) activeTeamService = nextTeamService
+      activeTeamService = nextTeamService
       const nextSessionBudget = await createSessionBudget(ctx, sessionBudgetConfig(), locale, warn, {
         journal,
         costPolicy,
@@ -913,7 +952,7 @@ async function createInstance(ctx: Plugin.Context): Promise<Plugin.Cleanup> {
         protocolGuard,
         warn,
         sessionIndex,
-        ...(nextTeamService === undefined ? {} : { teamTools: withTeamChangeEvents(nextTeamService) }),
+        teamTools: withTeamChangeEvents(nextTeamService),
       })
       return cleanup
     } catch (error) {
@@ -922,23 +961,15 @@ async function createInstance(ctx: Plugin.Context): Promise<Plugin.Cleanup> {
     }
   }
 
-  const controller = createModeController({
-    directory: locationDirectory,
-    storage: modeStorage,
-    configuredMode,
-    initialMode,
-    initialSource,
-    apply: activateMode,
-    warn,
-  })
   let commandsCleanup: Plugin.Cleanup | undefined
+  let layerCleanup: Plugin.Cleanup | undefined
 
   try {
-    await controller.start()
-    rpcHandle = await registerModeRpc(ctx, controller, warn, {
-      getTeamBoard: (sessionID, signal) => buildTeamBoard(activeTeamService, sessionID, signal),
+    layerCleanup = await startLayer()
+    rpcHandle = await registerModeRpc(ctx, sessionMode, warn, {
+      getTeamBoard: (sessionID, signal) => buildTeamBoard(activeTeamService, sessionID, signal, modeOf),
     })
-    controller.setOnChange(async (state: ModeState) => {
+    sessionMode.setOnChange(async (state) => {
       if (rpcHandle === undefined) return
       try {
         await rpcHandle.emitChanged(state)
@@ -946,27 +977,7 @@ async function createInstance(ctx: Plugin.Context): Promise<Plugin.Cleanup> {
         warn(`plugin mode: cannot emit the changed event (${error instanceof Error ? error.message : String(error)})`)
       }
     })
-    const initialRpc = rpcHandle
-    if (initialRpc !== undefined) {
-      // Announce the initial state once the plugin instance is loaded (the
-      // Desktop window may already be open with the composer pill waiting).
-      try {
-        await boundedWait(
-          Promise.resolve().then(() => initialRpc.emitChanged(controller.state())),
-          DEFAULT_BOUNDED_WAIT_MS,
-          "initial mode event",
-        )
-      } catch (error) {
-        if (isTimeoutError(error)) {
-          warn(`plugin mode: initial mode event timed out after ${DEFAULT_BOUNDED_WAIT_MS} ms`)
-        } else {
-          warn(
-            `plugin mode: cannot emit the initial mode event (${error instanceof Error ? error.message : String(error)})`,
-          )
-        }
-      }
-    }
-    commandsCleanup = await registerKitCommands(ctx, locale, journal, { modeController: controller })
+    commandsCleanup = await registerKitCommands(ctx, locale, journal, { modeController: sessionMode })
   } catch (error) {
     if (commandsCleanup !== undefined) {
       await cleanupWithWarn("commands cleanup", commandsCleanup)
@@ -975,9 +986,12 @@ async function createInstance(ctx: Plugin.Context): Promise<Plugin.Cleanup> {
       await cleanupWithWarn("mode RPC cleanup", rpcHandle.cleanup)
     }
     try {
-      await controller.dispose()
+      await sessionMode.dispose()
     } catch {
       // controller cleanup reports its own failures
+    }
+    if (layerCleanup !== undefined) {
+      await cleanupWithWarn("mode layer cleanup", layerCleanup)
     }
     await disposeStaticTransforms()
     await journal.flush().catch(() => undefined)
@@ -996,9 +1010,9 @@ async function createInstance(ctx: Plugin.Context): Promise<Plugin.Cleanup> {
         if (firstError === undefined) firstError = error
       }
     }
-    // Reverse registration order: commands, mode RPC, mode layer (tools, team,
-    // session guard, write/protocol guards), static transforms (agent, reference),
-    // then the journal.
+    // Reverse registration order: commands, mode RPC, mode store, static layer
+    // (tools, team, session guard, write/protocol guards, visibility), static
+    // transforms (agent, reference), then the journal.
     await attempt(async () => {
       if (commandsCleanup !== undefined) await boundedCleanup("commands cleanup", commandsCleanup)
     })
@@ -1006,7 +1020,10 @@ async function createInstance(ctx: Plugin.Context): Promise<Plugin.Cleanup> {
       if (rpcHandle !== undefined) await cleanupWithWarn("mode RPC cleanup", rpcHandle.cleanup)
     })
     await attempt(async () => {
-      await controller.dispose()
+      await sessionMode.dispose()
+    })
+    await attempt(async () => {
+      if (layerCleanup !== undefined) await boundedCleanup("mode layer cleanup", layerCleanup)
     })
     await attempt(disposeStaticTransforms)
     await attempt(async () => {

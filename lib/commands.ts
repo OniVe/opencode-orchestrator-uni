@@ -22,9 +22,9 @@ function commandArgs(text: string): string {
 
 /** Controller surface `/uni` needs from the plugin mode controller. */
 export interface CommandModeController {
-  state(): ModeState
-  setMode(mode: PluginMode): Promise<ModeState>
-  resetMode(): Promise<ModeState>
+  state(sessionID: string): ModeState | Promise<ModeState>
+  setMode(sessionID: string, mode: PluginMode): Promise<ModeState>
+  resetMode(sessionID: string): Promise<ModeState>
 }
 
 const DESCRIPTIONS: Record<
@@ -35,13 +35,13 @@ const DESCRIPTIONS: Record<
     agentsMd: "Создать или проверить AGENTS.md по шаблону context-efficiency.md.",
     spec: "Создать или проверить SPEC.md по шаблону context-efficiency.md.",
     handoff: "Сформировать handoff среза по шаблону session-discipline.md.",
-    uni: "Показать или переключить режим плагина: light | team | full | reset.",
+    uni: "Показать или переключить режим этой сессии: light | team | full | reset.",
   },
   en: {
     agentsMd: "Create or audit AGENTS.md using the context-efficiency.md template.",
     spec: "Create or audit SPEC.md using the context-efficiency.md template.",
     handoff: "Write the slice handoff using the session-discipline.md template.",
-    uni: "Show or switch the plugin mode: light | team | full | reset.",
+    uni: "Show or switch this session's mode: light | team | full | reset.",
   },
 }
 
@@ -53,12 +53,12 @@ function modeSourceLabel(locale: CommandLocale, state: ModeState): string {
 function uniStatusText(locale: CommandLocale, state: ModeState): string {
   if (locale === "ru") {
     return (
-      `Режим orchestrator.uni: ${state.mode} (${modeSourceLabel(locale, state)}; ` +
+      `Режим orchestrator.uni этой сессии: ${state.mode} (${modeSourceLabel(locale, state)}; ` +
       `options.mode: ${state.configuredMode}). Доступно: /uni light | team | full | reset.`
     )
   }
   return (
-    `orchestrator.uni mode: ${state.mode} (${modeSourceLabel(locale, state)}; ` +
+    `orchestrator.uni mode for this session: ${state.mode} (${modeSourceLabel(locale, state)}; ` +
     `options.mode: ${state.configuredMode}). Use /uni light | team | full | reset.`
   )
 }
@@ -66,23 +66,23 @@ function uniStatusText(locale: CommandLocale, state: ModeState): string {
 function uniSwitchText(locale: CommandLocale, state: ModeState, previous: PluginMode): string {
   if (state.mode === previous) {
     return locale === "ru"
-      ? `Режим orchestrator.uni уже "${state.mode}".`
-      : `orchestrator.uni mode is already "${state.mode}".`
+      ? `Режим orchestrator.uni этой сессии уже "${state.mode}".`
+      : `orchestrator.uni mode for this session is already "${state.mode}".`
   }
   return locale === "ru"
-    ? `Режим orchestrator.uni переключён: ${previous} → ${state.mode}. Новый слой режима (инструменты, Team, guard'ы) применяется со следующего запроса.`
-    : `orchestrator.uni mode switched: ${previous} → ${state.mode}. The new mode layer (tools, Team, guards) applies from the next request.`
+    ? `Режим orchestrator.uni этой сессии переключён: ${previous} → ${state.mode}. Он применяется со следующего запроса этой сессии (дочерние сессии наследуют режим корня).`
+    : `orchestrator.uni mode for this session switched: ${previous} → ${state.mode}. It applies from this session's next request (child sessions inherit the root mode).`
 }
 
 function uniResetText(locale: CommandLocale, state: ModeState, previous: PluginMode): string {
   if (state.mode === previous) {
     return locale === "ru"
-      ? `Выбор /uni сброшен; режим остаётся "${state.mode}" (options.mode).`
-      : `The /uni choice was cleared; the mode stays "${state.mode}" (options.mode).`
+      ? `Выбор /uni для этой сессии сброшен; режим остаётся "${state.mode}" (options.mode).`
+      : `The /uni choice for this session was cleared; the mode stays "${state.mode}" (options.mode).`
   }
   return locale === "ru"
-    ? `Выбор /uni сброшен: ${previous} → ${state.mode} (options.mode).`
-    : `The /uni choice was cleared: ${previous} → ${state.mode} (options.mode).`
+    ? `Выбор /uni для этой сессии сброшен: ${previous} → ${state.mode} (options.mode).`
+    : `The /uni choice for this session was cleared: ${previous} → ${state.mode} (options.mode).`
 }
 
 function uniInvalidText(locale: CommandLocale, argument: string): string {
@@ -392,19 +392,19 @@ export async function registerKitCommands(
           execute: async (input) => {
             try {
               const argument = commandArgs(input.prompt.text).trim().toLowerCase()
-              const previous = modeController.state().mode
+              const previous = (await modeController.state(input.sessionID)).mode
               let next: ModeState
               let text: string
               if (argument === "") {
-                next = modeController.state()
+                next = await modeController.state(input.sessionID)
                 text = uniStatusText(locale, next)
               } else if (argument === "reset") {
-                next = await modeController.resetMode()
+                next = await modeController.resetMode(input.sessionID)
                 text = uniResetText(locale, next, previous)
               } else {
                 const mode = parsePluginMode(argument)
                 if (mode === undefined) throw new Error(uniInvalidText(locale, argument))
-                next = await modeController.setMode(mode)
+                next = await modeController.setMode(input.sessionID, mode)
                 text = uniSwitchText(locale, next, previous)
               }
               await notifyMode(ctx, input.sessionID, text, next.mode, timeoutMs)

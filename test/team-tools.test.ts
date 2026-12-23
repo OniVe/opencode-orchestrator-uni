@@ -190,4 +190,17 @@ describe("team tools", () => {
     expect(seen[0]?.id).toBe("ses_caller")
     expect(seen[0]?.signal).toBe(controller.signal)
   })
+
+  test("TEAM_MODE_UNAVAILABLE from a light session is returned as the typed JSON refusal", async () => {
+    const service = stubService({
+      createTask: async () => {
+        throw new TeamError("TEAM_MODE_UNAVAILABLE", "Team is unavailable in light mode")
+      },
+    })
+    expect(await call(service, "team_task_create", { subject: "s", description: "d" })).toEqual({
+      ok: false,
+      code: "TEAM_MODE_UNAVAILABLE",
+      message: "Team is unavailable in light mode",
+    })
+  })
 })

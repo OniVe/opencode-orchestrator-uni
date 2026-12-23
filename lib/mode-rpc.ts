@@ -10,7 +10,13 @@
 import type { Plugin, Rpc } from "@opencode/plugin"
 import { boundedWait, DEFAULT_BOUNDED_WAIT_MS, isTimeoutError } from "./bounded"
 import type { ModeController } from "./mode-controller"
-import { type ModeState, PLUGIN_MODES, parsePluginMode } from "./plugin-mode"
+import {
+  MODE_SESSION_ID_MAX_LENGTH,
+  type ModeState,
+  modeSessionIDError,
+  PLUGIN_MODES,
+  parsePluginMode,
+} from "./plugin-mode"
 import {
   emptyTeamBoard,
   TEAM_BOARD_JSON_SCHEMA,
@@ -25,9 +31,12 @@ export const MODE_RPC_ID = "orchestrator.uni"
 
 const MODE_JSON_SCHEMA = { type: "string", enum: [...PLUGIN_MODES] } as const
 
-const EMPTY_INPUT_JSON_SCHEMA = {
+const SESSION_INPUT_JSON_SCHEMA = {
   type: "object",
-  properties: {},
+  properties: {
+    sessionID: { type: "string", minLength: 1, maxLength: MODE_SESSION_ID_MAX_LENGTH },
+  },
+  required: ["sessionID"],
   additionalProperties: false,
 } as const
 
@@ -37,8 +46,9 @@ const MODE_STATE_JSON_SCHEMA = {
     mode: MODE_JSON_SCHEMA,
     source: { type: "string", enum: ["config", "stored"] },
     configuredMode: MODE_JSON_SCHEMA,
+    sessionID: { type: "string" },
   },
-  required: ["mode", "source", "configuredMode"],
+  required: ["mode", "source", "configuredMode", "sessionID"],
   additionalProperties: false,
 } as const
 
@@ -72,12 +82,26 @@ export interface ModeRpcDeps {
 export const PluginModeRpc = {
   id: MODE_RPC_ID,
   methods: {
-    getMode: { input: EMPTY_INPUT_JSON_SCHEMA, output: MODE_STATE_JSON_SCHEMA },
+    getMode: {
+      input: SESSION_INPUT_JSON_SCHEMA,
+      output: MODE_STATE_JSON_SCHEMA,
+      errors: {
+        mode_error: {
+          type: "object",
+          properties: { message: { type: "string" } },
+          required: ["message"],
+          additionalProperties: false,
+        },
+      },
+    },
     setMode: {
       input: {
         type: "object",
-        properties: { mode: MODE_JSON_SCHEMA },
-        required: ["mode"],
+        properties: {
+          sessionID: { type: "string", minLength: 1, maxLength: MODE_SESSION_ID_MAX_LENGTH },
+          mode: MODE_JSON_SCHEMA,
+        },
+        required: ["sessionID", "mode"],
         additionalProperties: false,
       },
       output: MODE_STATE_JSON_SCHEMA,
@@ -91,7 +115,7 @@ export const PluginModeRpc = {
       },
     },
     resetMode: {
-      input: EMPTY_INPUT_JSON_SCHEMA,
+      input: SESSION_INPUT_JSON_SCHEMA,
       output: MODE_STATE_JSON_SCHEMA,
       errors: {
         mode_error: {
@@ -157,21 +181,43 @@ export async function registerModeRpc(
     const pending = Promise.resolve().then(
       () =>
         registerRpc(PluginModeRpc, {
-          getMode: async () => controller.state(),
-          setMode: async (input, context) => {
-            const mode = parsePluginMode((input as { readonly mode?: unknown }).mode)
-            if (mode === undefined) {
-              return fail(context, new Error("mode must be one of light, team, full")) as never
+          getMode: async (input, context) => {
+            const sessionID = (input as { readonly sessionID?: unknown } | undefined)?.sessionID
+            const invalid = modeSessionIDError(sessionID)
+            if (invalid !== undefined || typeof sessionID !== "string") {
+              return fail(context, new Error(invalid ?? "sessionID must be a non-empty string")) as never
             }
             try {
-              return await controller.setMode(mode)
+              return await controller.state(sessionID)
             } catch (error) {
               return fail(context, error) as never
             }
           },
-          resetMode: async (_input, context) => {
+          setMode: async (input, context) => {
+            const record = input as { readonly sessionID?: unknown; readonly mode?: unknown } | undefined
+            const sessionID = record?.sessionID
+            const invalid = modeSessionIDError(sessionID)
+            if (invalid !== undefined || typeof sessionID !== "string") {
+              return fail(context, new Error(invalid ?? "sessionID must be a non-empty string")) as never
+            }
+            const mode = parsePluginMode(record?.mode)
+            if (mode === undefined) {
+              return fail(context, new Error("mode must be one of light, team, full")) as never
+            }
             try {
-              return await controller.resetMode()
+              return await controller.setMode(sessionID, mode)
+            } catch (error) {
+              return fail(context, error) as never
+            }
+          },
+          resetMode: async (input, context) => {
+            const sessionID = (input as { readonly sessionID?: unknown } | undefined)?.sessionID
+            const invalid = modeSessionIDError(sessionID)
+            if (invalid !== undefined || typeof sessionID !== "string") {
+              return fail(context, new Error(invalid ?? "sessionID must be a non-empty string")) as never
+            }
+            try {
+              return await controller.resetMode(sessionID)
             } catch (error) {
               return fail(context, error) as never
             }

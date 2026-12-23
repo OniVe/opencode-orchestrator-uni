@@ -17,6 +17,7 @@
  */
 import type { Plugin } from "@opencode/plugin"
 import { boundedWait, isTimeoutError } from "../bounded"
+import type { PluginMode } from "../plugin-mode"
 import type { SessionIndex } from "../tools"
 import { asRecord, errorMessage } from "../util"
 import {
@@ -171,6 +172,10 @@ export interface TeamServiceOptions {
   readonly onActivityChange?: (sessionID: string) => void
   /** Disable the event subscription (tests drive `handleEvent` directly). */
   readonly events?: boolean
+  /** Effective plugin mode of a session; `light` disables every Team operation/event. */
+  readonly modeOf?: (sessionID: string) => PluginMode | Promise<PluginMode>
+  /** Dynamic evidence policy per root; explicit options.team.requireEvidence wins in index.ts. */
+  readonly requireEvidenceFor?: (rootID: string) => boolean | Promise<boolean>
 }
 
 export interface TeamService {
@@ -295,6 +300,29 @@ export async function createTeamService(ctx: Plugin.Context, options: TeamServic
     maxPendingMessagesPerMember: config.maxPendingMessagesPerMember,
     maxMessagesKept: config.maxMessagesKept,
     requireEvidence: config.requireEvidence,
+  }
+  const rawModeOf = options.modeOf
+  const modeOf = async (sessionID: string): Promise<PluginMode> => {
+    if (rawModeOf === undefined) return "team"
+    try {
+      return await rawModeOf(sessionID)
+    } catch {
+      // Fail-open: a mode lookup failure must not turn Team off for a team/full root.
+      return "team"
+    }
+  }
+  const requireTeamMode = async (rootId: string): Promise<void> => {
+    if ((await modeOf(rootId)) === "light") {
+      throw new TeamError(
+        "TEAM_MODE_UNAVAILABLE",
+        "Team is unavailable in light mode for this session; switch this session to team or full first",
+      )
+    }
+  }
+  const teamModeAllowed = async (sessionID: string): Promise<boolean> => (await modeOf(sessionID)) !== "light"
+  const limitsFor = async (rootId: string): Promise<TeamLimits> => {
+    if (options.requireEvidenceFor === undefined) return limits
+    return { ...limits, requireEvidence: await options.requireEvidenceFor(rootId) }
   }
   const now = options.now ?? Date.now
   const timeoutMs = options.timeoutMs ?? 1000
@@ -594,6 +622,7 @@ export async function createTeamService(ctx: Plugin.Context, options: TeamServic
     const record = inputRecord(args)
     const enabled = optionalBoolean(record.enabled, "enabled")
     const { rootId, caller } = await callerOf(sessionID)
+    await requireTeamMode(rootId)
     if (enabled === undefined) {
       const state = await ledger.read(rootId, signal)
       return modeReport(rootId, state)
@@ -618,6 +647,8 @@ export async function createTeamService(ctx: Plugin.Context, options: TeamServic
   const createTask = async (sessionID: string, args: unknown, signal?: AbortSignal): Promise<TeamTaskView> => {
     const record = inputRecord(args)
     const { rootId } = await callerOf(sessionID)
+    await requireTeamMode(rootId)
+    const rootLimits = await limitsFor(rootId)
     let committed: TeamState | undefined
     const view = await ledger.transact(
       rootId,
@@ -633,7 +664,7 @@ export async function createTeamService(ctx: Plugin.Context, options: TeamServic
             evidenceRequired: record.evidence_required,
           },
           tx.now,
-          limits,
+          rootLimits,
         )
         const event = taskEvent(snapshot)
         tx.append(event)
@@ -650,6 +681,7 @@ export async function createTeamService(ctx: Plugin.Context, options: TeamServic
     if (typeof taskId !== "string" || taskId.trim() === "") throw invalid('"task_id" must be a non-empty string')
     const id = taskId.trim()
     const { rootId } = await callerOf(sessionID)
+    await requireTeamMode(rootId)
     const state = await ledger.read(rootId, signal)
     requireEnabled(state)
     const task = state.tasks.find((candidate) => candidate.id === id)
@@ -677,6 +709,7 @@ export async function createTeamService(ctx: Plugin.Context, options: TeamServic
       throw invalid('"owner" and "unowned" filters cannot be combined')
     }
     const { rootId, members } = await callerOf(sessionID)
+    await requireTeamMode(rootId)
     let ownerId: string | undefined
     if (typeof record.owner === "string" && record.owner !== "") {
       const target = findMember(members, record.owner)
@@ -707,6 +740,8 @@ export async function createTeamService(ctx: Plugin.Context, options: TeamServic
   const updateTask = async (sessionID: string, args: unknown, signal?: AbortSignal): Promise<TeamTaskView> => {
     const record = inputRecord(args)
     const { rootId, caller, members } = await callerOf(sessionID)
+    await requireTeamMode(rootId)
+    const rootLimits = await limitsFor(rootId)
     let reassignTo: { id: string; name: string } | null | undefined
     if (record.action === "reassign") {
       if (record.owner === undefined || record.owner === null || record.owner === "") {
@@ -743,7 +778,7 @@ export async function createTeamService(ctx: Plugin.Context, options: TeamServic
               ...(reassignTo === undefined ? {} : { reassignTo }),
             },
             tx.now,
-            limits,
+            rootLimits,
             (evidence) => evidenceCheck(caller, evidence),
           )
           const event = taskEvent(snapshot)
@@ -848,6 +883,7 @@ export async function createTeamService(ctx: Plugin.Context, options: TeamServic
       throw invalid('"to" must be a member name, "lead" or a session id')
     const toQuery = record.to.trim()
     const { rootId, caller, members } = await callerOf(sessionID)
+    await requireTeamMode(rootId)
     const recipient = findMember(members, toQuery)
     if (recipient === undefined) {
       throw new TeamError("TEAM_NOT_FOUND", `team member "${toQuery}" was not found`, { to: toQuery })
@@ -906,6 +942,7 @@ export async function createTeamService(ctx: Plugin.Context, options: TeamServic
 
   const listAgents = async (sessionID: string, _signal?: AbortSignal): Promise<TeamAgentsReport> => {
     const rootId = await rootOf(sessionID)
+    await requireTeamMode(rootId)
     const members = await listMembers(rootId)
     return {
       teamRoot: rootId,
@@ -918,6 +955,7 @@ export async function createTeamService(ctx: Plugin.Context, options: TeamServic
     const requested = optionalInteger(record.timeout_ms, "timeout_ms", 0, config.waitMaxMs)
     const timeout = Math.min(requested ?? config.waitDefaultMs, config.waitMaxMs)
     const { rootId } = await callerOf(sessionID)
+    await requireTeamMode(rootId)
     const deadline = now() + timeout
     while (true) {
       if (signal?.aborted === true) throw new TeamError("TEAM_ABORTED", "wait_agent aborted")
@@ -983,6 +1021,7 @@ export async function createTeamService(ctx: Plugin.Context, options: TeamServic
       throw invalid('"agent" must be a member name or session id')
     const query = record.agent.trim()
     const rootId = await rootOf(sessionID)
+    await requireTeamMode(rootId)
     const members = await listMembers(rootId)
     const target = findMember(members, query)
     if (target === undefined)
@@ -1020,6 +1059,7 @@ export async function createTeamService(ctx: Plugin.Context, options: TeamServic
   const teamStats = async (sessionID: string, args: unknown, signal?: AbortSignal): Promise<TeamStatsReport> => {
     inputRecord(args)
     const { rootId } = await callerOf(sessionID)
+    await requireTeamMode(rootId)
     const state = await ledger.read(rootId, signal)
     const tasks: Record<string, number> = { pending: 0, in_progress: 0, completed: 0, deleted: 0 }
     for (const task of state.tasks) tasks[task.status] = (tasks[task.status] ?? 0) + 1
@@ -1034,6 +1074,7 @@ export async function createTeamService(ctx: Plugin.Context, options: TeamServic
    */
   const boardSnapshot = async (sessionID: string, limit: number, signal?: AbortSignal): Promise<TeamBoardSnapshot> => {
     const { rootId, members } = await callerOf(sessionID)
+    await requireTeamMode(rootId)
     const state = await ledger.read(rootId, signal)
     const enabled = isEnabled(state)
     const counts: Record<string, number> = { pending: 0, in_progress: 0, completed: 0, deleted: 0 }
@@ -1070,6 +1111,7 @@ export async function createTeamService(ctx: Plugin.Context, options: TeamServic
   /** Renew leases of in-progress tasks owned by `sessionID` when less than half the lease remains. */
   const handleActivity = async (sessionID: string): Promise<void> => {
     const rootId = await rootOf(sessionID)
+    if (!(await teamModeAllowed(rootId))) return
     const state = await ledger.read(rootId)
     if (!isEnabled(state)) return
     const at = now()
@@ -1109,6 +1151,7 @@ export async function createTeamService(ctx: Plugin.Context, options: TeamServic
   /** Release owned in-progress tasks when the owner is dead or ended in a terminal failure. */
   const handleTerminal = async (sessionID: string, deleted: boolean): Promise<void> => {
     const rootId = await rootOf(sessionID)
+    if (!(await teamModeAllowed(rootId))) return
     const state = await ledger.read(rootId)
     if (!isEnabled(state)) return
     const owned = state.tasks.filter((task) => task.status === "in_progress" && task.ownerId === sessionID)
@@ -1162,6 +1205,7 @@ export async function createTeamService(ctx: Plugin.Context, options: TeamServic
    */
   const handleAutoStarted = async (sessionID: string): Promise<void> => {
     const rootId = await rootOf(sessionID)
+    if (!(await teamModeAllowed(rootId))) return
     if (rootId === sessionID) {
       // Resolve the root and its title outside the ledger lock: the transaction
       // below must not await session.get while it holds the storage lock.
@@ -1290,6 +1334,7 @@ export async function createTeamService(ctx: Plugin.Context, options: TeamServic
       if (startedCreated !== undefined && startedCreated > eventCreated) return
     }
     const rootId = await rootOf(sessionID)
+    if (!(await teamModeAllowed(rootId))) return
     const state = await ledger.read(rootId)
     if (!isEnabled(state)) return
     const existing = state.tasks.find((task) => task.origin === "session" && task.sessionID === sessionID)
@@ -1320,6 +1365,7 @@ export async function createTeamService(ctx: Plugin.Context, options: TeamServic
     if (trimmed === "") return
     const subject = clampText(trimmed, MAX_SUBJECT)
     const rootId = await rootOf(sessionID)
+    if (!(await teamModeAllowed(rootId))) return
     if (rootId === sessionID) {
       // Root-only decision: require a positively confirmed root and resolve it
       // outside the ledger lock; an unresolvable session never mutates a ledger.
@@ -1372,6 +1418,7 @@ export async function createTeamService(ctx: Plugin.Context, options: TeamServic
   /** Tombstone the deleted session's auto task (after terminal release handling). */
   const handleAutoDeleted = async (sessionID: string): Promise<void> => {
     const rootId = await rootOf(sessionID)
+    if (!(await teamModeAllowed(rootId))) return
     const state = await ledger.read(rootId)
     if (!isEnabled(state)) return
     const existing = state.tasks.find((task) => task.origin === "session" && task.sessionID === sessionID)
@@ -1409,6 +1456,7 @@ export async function createTeamService(ctx: Plugin.Context, options: TeamServic
     const status = goal.status
     if (status !== "active" && status !== "paused" && status !== "complete") return
     const rootId = await rootOf(sessionID)
+    if (!(await teamModeAllowed(rootId))) return
     // Only a positively confirmed root session's goal mirrors into the main task;
     // child goals and unresolvable sessions are ignored.
     if (rootId !== sessionID || !(await isConfirmedRoot(sessionID))) return
@@ -1508,6 +1556,18 @@ export async function createTeamService(ctx: Plugin.Context, options: TeamServic
     const data = asRecord(record.data) ?? asRecord(record.properties)
     const sessionID = data?.sessionID
     if (typeof sessionID !== "string" || sessionID === "") return
+    try {
+      if (!(await teamModeAllowed(sessionID))) {
+        if (type === "session.deleted") {
+          // In-memory cleanup only: no ledger write and no teamChanged event.
+          activeSessions.delete(sessionID)
+          lastStartedCreated.delete(sessionID)
+        }
+        return
+      }
+    } catch {
+      // Fail-open: a mode lookup failure must not break the event stream.
+    }
     try {
       if (TEAM_WORKING_EVENTS.has(type)) markActive(sessionID, type === "session.execution.started")
       else if (TEAM_WORKING_CLEAR_EVENTS.has(type)) clearActive(sessionID)

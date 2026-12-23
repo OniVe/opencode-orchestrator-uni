@@ -5,6 +5,7 @@
 
 import type { Plugin } from "@opencode/plugin"
 import type { EventJournal } from "../event-journal"
+import type { PluginMode } from "../plugin-mode"
 import { closeIteratorQuietly } from "../session-budget"
 import { type LoopKind, normalizeAgent, type ProtocolGuardConfig } from "./options"
 
@@ -18,6 +19,11 @@ export interface ProtocolGuardRuntime {
   readonly artifactCacheTtlMs?: number
   /** Test seam for the cache clock; production uses `Date.now`. */
   readonly now?: () => number
+  /**
+   * Effective plugin mode of a session: the guard observes, warns, journals and
+   * reports snapshots only while the session's root is in `full` mode.
+   */
+  readonly modeOf?: (sessionID: string) => PluginMode | Promise<PluginMode>
 }
 
 /** One root's latest snapshot, as exposed to `session_stats` and metadata. */
@@ -59,7 +65,7 @@ export interface ProtocolGuard extends ProtocolGuardReport {
     readonly action: string
     readonly resources: readonly string[]
     readonly effect: "allow" | "deny" | "ask"
-  }) => void
+  }) => void | Promise<void>
   /** Internal counters of the incremental scan (tests and diagnostics; no paths). */
   readonly diagnostics: () => ProtocolGuardDiagnostics
 }
@@ -129,6 +135,30 @@ export interface SessionEventLike {
     readonly parentID?: string
     readonly agent?: string
     readonly location?: { readonly directory?: string }
+  }
+}
+
+/** Root of `sessionID`'s known parent chain; unknown parents end the walk, `seen` cuts cycles. */
+export function rootOfSession(sessions: ReadonlyMap<string, SessionRecord>, sessionID: string): string {
+  let current = sessionID
+  const seen = new Set<string>()
+  while (!seen.has(current)) {
+    seen.add(current)
+    const parentID = sessions.get(current)?.parentID
+    if (parentID === undefined || parentID === "") return current
+    if (!sessions.has(parentID)) return current
+    current = parentID
+  }
+  return current
+}
+
+/** The guard observes/classifies/reports only while the session's root is in `full` mode. */
+export async function modeIsFull(runtime: ProtocolGuardRuntime, sessionID: string): Promise<boolean> {
+  if (runtime.modeOf === undefined) return true
+  try {
+    return (await runtime.modeOf(sessionID)) === "full"
+  } catch {
+    return false
   }
 }
 

@@ -59,6 +59,7 @@ export type TeamMessageState = "queued" | "accepted" | "failed" | "read"
 /** Typed Team failure codes. A tool answer carries the code in its JSON body. */
 export type TeamErrorCode =
   | "TEAM_DISABLED"
+  | "TEAM_MODE_UNAVAILABLE"
   | "TEAM_INVALID_ARGUMENT"
   | "TEAM_TASK_NOT_FOUND"
   | "TEAM_TASK_BLOCKED"

@@ -1339,4 +1339,64 @@ describe("protocol guard: tail system note delivery", () => {
     expect(system[0]?.text).toContain("Protocol:")
     expect((await harness.guard.snapshot(harness.sessionID))?.warnedLoop).toBe(true)
   })
+
+  test("modeOf gates context notes, write attribution, terminal classification and snapshots to full roots", async () => {
+    let mode: "light" | "team" | "full" = "light"
+    const harness = await setup({ runtime: { modeOf: () => mode } })
+    await harness.push(created("ses_root"))
+    await harness.guard.recordWrite({
+      sessionID: "ses_root",
+      agent: "fix-runner",
+      action: "edit",
+      resources: ["src/a.ts"],
+      effect: "allow",
+    })
+    await harness.push(terminal("ses_root"))
+    expect(await harness.guard.snapshot("ses_root")).toBeUndefined()
+
+    mode = "full"
+    await harness.guard.recordWrite({
+      sessionID: "ses_root",
+      agent: "fix-runner",
+      action: "edit",
+      resources: ["src/b.ts"],
+      effect: "allow",
+    })
+    await harness.push(terminal("ses_root"))
+    const fullSnapshot = await harness.guard.snapshot("ses_root")
+    expect(fullSnapshot).toMatchObject({ writes: 1, loop: "none" })
+    expect(fullSnapshot?.warnedLoop).toBe(false)
+
+    // Light/team contexts do not consume or emit the pending warning; full does.
+    mode = "light"
+    expect(await harness.context("ses_root", { system: [], legacy: true })).toEqual([])
+    mode = "team"
+    expect(await harness.context("ses_root", { system: [], legacy: true })).toEqual([])
+    mode = "full"
+    expect(await harness.context("ses_root", { system: [], legacy: true })).toHaveLength(1)
+
+    // A write observed while light/team is not attributed after returning to full.
+    mode = "light"
+    await harness.guard.recordWrite({
+      sessionID: "ses_root",
+      agent: "fix-runner",
+      action: "edit",
+      resources: ["src/c.ts"],
+      effect: "allow",
+    })
+    mode = "team"
+    await harness.guard.recordWrite({
+      sessionID: "ses_root",
+      agent: "fix-runner",
+      action: "edit",
+      resources: ["src/d.ts"],
+      effect: "allow",
+    })
+    mode = "full"
+    await harness.push(terminal("ses_root"))
+    expect((await harness.guard.snapshot("ses_root"))?.writes).toBe(1)
+    expect(await harness.guard.snapshot("ses_root")).toBeDefined()
+    mode = "light"
+    expect(await harness.guard.snapshot("ses_root")).toBeUndefined()
+  })
 })

@@ -1,21 +1,25 @@
 #!/usr/bin/env bun
 /**
- * tools/live-mode-smoke.ts — live smoke of runtime mode switching on a real
- * OpenCode server.
+ * tools/live-mode-smoke.ts — live smoke of per-session runtime mode switching
+ * on a real OpenCode server.
  *
  * Boots `opencode serve` with the plugin in `"mode": "light"`, warms the
- * project location once, then verifies without reinstalling or restarting:
+ * project location once, creates two root sessions A and B in the same
+ * location and verifies without reinstalling or restarting:
  * - `/api/command` exposes `/uni` (plus `/agents-md`, `/spec`, `/handoff`);
- * - RPC `orchestrator.uni.getMode` reports light/config, and `light` already
- *   registers the orchestrator + audit subagents (9 kit agents);
- * - `/uni team` (via the session command API) and RPC `setMode` switch the
- *   server plugin layer without dropping the orchestrator; `resetMode` returns
- *   to `light/config` and keeps the kit agents live;
- * - RPC `getTeam` follows the mode layer: unavailable (`available:false`) in
- *   `light`, `available:true, enabled:true` after `/uni team` (Team mode is on
- *   by default for a new root), `available:true, enabled:true` in `full`, and
- *   unavailable again after `resetMode`;
- * - RPC `setMode`/`resetMode` answer the documented state shape and events.
+ * - RPC `orchestrator.uni.getMode` requires `sessionID`, reports
+ *   `light/config` for both A and B, and light still registers the orchestrator
+ *   + audit subagents (9 kit agents);
+ * - `/uni team` in A and `/uni full` in A change only A (A team/full stored,
+ *   B stays light/config); RPC `resetMode({sessionID:A})` returns A to
+ *   light/config without touching B;
+ * - RPC `setMode({sessionID:B, mode:"team"})` changes only B, and resetting B
+ *   keeps A independent;
+ * - RPC `getTeam` follows each session's mode: unavailable (`available:false`)
+ *   in light, `available:true, enabled:true` in team/full;
+ * - `rpc.orchestrator.uni.changed` events carry the `sessionID` of the changed
+ *   session; no global initial event is assumed;
+ * - the nine kit agents and `/uni` stay registered across switches.
  *
  * Exit codes: 0 = OK, 1 = FAIL, 2 = SKIP (no `opencode` binary found).
  */
@@ -28,6 +32,7 @@ import { resolveOpencodeBin } from "./opencode-bin"
 const ROOT = path.resolve(import.meta.dir, "..")
 const START_TIMEOUT_MS = 30_000
 const WAIT_TIMEOUT_MS = 180_000
+const EVENT_WAIT_MS = 10_000
 const OUTPUT_TAIL_CHARS = 3000
 const KIT_AGENTS = [
   "orchestrator",
@@ -182,6 +187,34 @@ function assistantText(context: Record<string, unknown>): string {
   return texts.join("\n")
 }
 
+/** Generic deep search for a mode state inside an event envelope of any shape. */
+function containsModeState(value: unknown, sessionID: string, mode: string, source?: string): boolean {
+  const stack: unknown[] = [value]
+  const seen = new Set<unknown>()
+  while (stack.length > 0) {
+    const current = stack.pop()
+    if (current === null || typeof current !== "object" || seen.has(current)) continue
+    seen.add(current)
+    if (Array.isArray(current)) {
+      for (const item of current) stack.push(item)
+      continue
+    }
+    const record = current as Record<string, unknown>
+    if (
+      record.sessionID === sessionID &&
+      record.mode === mode &&
+      typeof record.configuredMode === "string" &&
+      (source === undefined || record.source === source)
+    ) {
+      return true
+    }
+    for (const value of Object.values(record)) {
+      if (value !== null && typeof value === "object") stack.push(value)
+    }
+  }
+  return false
+}
+
 interface Api {
   get(pathname: string): Promise<Record<string, unknown>>
   post(pathname: string, body?: unknown): Promise<Record<string, unknown> | undefined>
@@ -218,6 +251,7 @@ interface ModeState {
   mode: string
   source: string
   configuredMode: string
+  sessionID: string
 }
 
 async function main(): Promise<number> {
@@ -234,7 +268,8 @@ async function main(): Promise<number> {
   const model = options.model ?? process.env.OPENCODE_SMOKE_MODEL ?? undefined
   const project = await mkdtemp(path.join(tmpdir(), "opencode-live-mode-"))
   let handle: ServerHandle | undefined
-  let sessionID: string | undefined
+  const createdSessions: string[] = []
+  let eventAbort: AbortController | undefined
   try {
     const config: Record<string, unknown> = {
       $schema: "https://opencode.ai/config.json",
@@ -252,20 +287,72 @@ async function main(): Promise<number> {
     const info = await api.get("/api/info")
     console.log(`live-mode-smoke: server  ${handle.baseUrl} (version ${String(info.version ?? "unknown")})`)
 
-    const sessionResponse = await api.post("/api/session", {
-      title: `mode-root-${Date.now()}`,
-      agent: "build",
-      location: { directory: project },
-    })
-    sessionID = String(asRecord(sessionResponse?.data)?.id ?? "")
-    if (sessionID === "") throw new Error("session create returned no id")
-    // A warm-up turn activates the plugin instance for this project location.
-    await api.post(`/api/session/${sessionID}/prompt`, { text: "Reply with exactly READY and nothing else." })
-    await api.post(`/api/experimental/session/${sessionID}/wait`)
-    const warmup = assistantText(await api.get(`/api/session/${sessionID}/context`))
-    if (!warmup.includes("READY")) throw new Error(`warm-up turn did not answer READY: ${tail(warmup)}`)
-
     const location = `location%5Bdirectory%5D=${encodeURIComponent(project)}`
+    const createSession = async (label: string): Promise<string> => {
+      const response = await api.post("/api/session", {
+        title: `mode-${label}-${Date.now()}`,
+        agent: "build",
+        location: { directory: project },
+      })
+      const id = String(asRecord(response?.data)?.id ?? "")
+      if (id === "") throw new Error("session create returned no id")
+      createdSessions.push(id)
+      return id
+    }
+    const sessionA = await createSession("a")
+    const sessionB = await createSession("b")
+    // A warm-up turn activates the plugin instance for this project location.
+    await api.post(`/api/session/${sessionA}/prompt`, { text: "Reply with exactly READY and nothing else." })
+    await api.post(`/api/experimental/session/${sessionA}/wait`)
+    const warmup = assistantText(await api.get(`/api/session/${sessionA}/context`))
+    if (!warmup.includes("READY")) throw new Error(`warm-up turn did not answer READY: ${tail(warmup)}`)
+    console.log(`live-mode-smoke: sessions A=${sessionA} B=${sessionB}`)
+
+    // Collect server SSE events so `changed` payloads can be checked for sessionID.
+    const events: unknown[] = []
+    let eventFailure: string | undefined
+    eventAbort = new AbortController()
+    const authorization = `Basic ${Buffer.from(`opencode:${handle.password}`).toString("base64")}`
+    void (async () => {
+      try {
+        const response = await fetch(`${handle.baseUrl}/api/event?${location}`, {
+          headers: { Authorization: authorization, Accept: "text/event-stream" },
+          signal: eventAbort?.signal,
+        })
+        if (!response.ok) throw new Error(`event stream returned ${response.status}`)
+        const reader = response.body?.getReader()
+        if (reader === undefined) throw new Error("event stream has no body")
+        const decoder = new TextDecoder()
+        let buffer = ""
+        while (true) {
+          const step = await reader.read()
+          if (step.done) break
+          buffer += decoder.decode(step.value, { stream: true })
+          let newline = buffer.indexOf("\n")
+          while (newline >= 0) {
+            const line = buffer.slice(0, newline).trim()
+            buffer = buffer.slice(newline + 1)
+            if (line.startsWith("data:")) {
+              const payload = line.slice(5).trim()
+              if (payload !== "" && payload !== "[DONE]") {
+                try {
+                  events.push(JSON.parse(payload))
+                } catch {
+                  events.push(payload)
+                }
+              }
+            }
+            newline = buffer.indexOf("\n")
+          }
+        }
+      } catch (error) {
+        if (eventAbort?.signal.aborted !== true) {
+          eventFailure = error instanceof Error ? error.message : String(error)
+        }
+      }
+    })()
+    await sleep(150)
+
     const rpcOutput = async (method: string, input: unknown = {}): Promise<Record<string, unknown>> => {
       const response = await api.post(`/api/rpc/orchestrator.uni/${method}?${location}`, { input })
       const output = asRecord(response?.output) ?? asRecord(response)
@@ -274,18 +361,29 @@ async function main(): Promise<number> {
       }
       return output
     }
-    const rpc = async (method: string, input: unknown = {}): Promise<ModeState> => {
-      const output = await rpcOutput(method, input)
+    const parseState = (method: string, output: Record<string, unknown>, expectedSessionID: string): ModeState => {
       if (
         typeof output.mode !== "string" ||
         typeof output.source !== "string" ||
-        typeof output.configuredMode !== "string"
+        typeof output.configuredMode !== "string" ||
+        output.sessionID !== expectedSessionID
       ) {
         throw new Error(`RPC ${method} returned an unexpected body: ${JSON.stringify(output)}`)
       }
-      return { mode: output.mode, source: output.source, configuredMode: output.configuredMode }
+      return {
+        mode: output.mode,
+        source: output.source,
+        configuredMode: output.configuredMode,
+        sessionID: expectedSessionID,
+      }
     }
-    const getTeam = async (): Promise<Record<string, unknown>> => {
+    const getMode = async (sessionID: string): Promise<ModeState> =>
+      parseState("getMode", await rpcOutput("getMode", { sessionID }), sessionID)
+    const setMode = async (sessionID: string, mode: string): Promise<ModeState> =>
+      parseState("setMode", await rpcOutput("setMode", { sessionID, mode }), sessionID)
+    const resetMode = async (sessionID: string): Promise<ModeState> =>
+      parseState("resetMode", await rpcOutput("resetMode", { sessionID }), sessionID)
+    const getTeam = async (sessionID: string): Promise<Record<string, unknown>> => {
       const output = await rpcOutput("getTeam", { sessionID })
       if (typeof output.available !== "boolean" || !Array.isArray(output.tasks)) {
         throw new Error(`RPC getTeam returned an unexpected body: ${JSON.stringify(output)}`)
@@ -308,80 +406,98 @@ async function main(): Promise<number> {
         .filter((name): name is string => typeof name === "string")
         .sort()
     }
+    const expectKitAgents = async (label: string): Promise<void> => {
+      const agents = await agentNames()
+      for (const agent of KIT_AGENTS) {
+        if (!agents.includes(agent)) {
+          throw new Error(`${label} is missing kit agent ${agent}: ${agents.join(", ")}`)
+        }
+      }
+    }
+    const waitForModeEvent = async (sessionID: string, mode: string, source: string, label: string): Promise<void> => {
+      const deadline = Date.now() + EVENT_WAIT_MS
+      while (Date.now() < deadline) {
+        if (events.some((event) => containsModeState(event, sessionID, mode, source))) return
+        await sleep(50)
+      }
+      if (eventFailure !== undefined) {
+        throw new Error(`cannot verify changed event for ${label}: event stream failed: ${eventFailure}`)
+      }
+      throw new Error(
+        `changed event for ${label} (sessionID=${sessionID}, mode=${mode}, source=${source}) was not observed`,
+      )
+    }
+    const expectMode = (actual: ModeState, mode: string, source: string, label: string): void => {
+      if (actual.mode !== mode || actual.source !== source || actual.configuredMode !== "light") {
+        throw new Error(`unexpected ${label} state: ${JSON.stringify(actual)}`)
+      }
+    }
 
     const commands = await commandNames()
     for (const name of ["agents-md", "handoff", "spec", "uni"]) {
       if (!commands.includes(name)) throw new Error(`/api/command is missing ${name}: ${commands.join(", ")}`)
     }
     console.log(`live-mode-smoke: commands ${commands.join(", ")}`)
+    await expectKitAgents("initial light mode")
 
-    const initial = await rpc("getMode")
-    if (initial.mode !== "light" || initial.source !== "config" || initial.configuredMode !== "light") {
-      throw new Error(`unexpected initial mode state: ${JSON.stringify(initial)}`)
-    }
-    const lightAgents = await agentNames()
-    for (const agent of KIT_AGENTS) {
-      if (!lightAgents.includes(agent)) {
-        throw new Error(`light mode is missing kit agent ${agent}: ${lightAgents.join(", ")}`)
+    // Both new root sessions start from options.mode (light/config).
+    expectMode(await getMode(sessionA), "light", "config", "session A initial")
+    expectMode(await getMode(sessionB), "light", "config", "session B initial")
+    for (const [label, sessionID] of [
+      ["A", sessionA],
+      ["B", sessionB],
+    ] as const) {
+      const board = await getTeam(sessionID)
+      if (board.available !== false) {
+        throw new Error(`getTeam ${label} in light mode must be unavailable: ${JSON.stringify(board)}`)
       }
     }
-    const lightTeam = await getTeam()
-    if (lightTeam.available !== false) {
-      throw new Error(`getTeam in light mode must be unavailable: ${JSON.stringify(lightTeam)}`)
-    }
-    console.log("live-mode-smoke: getTeam light unavailable OK")
+    console.log("live-mode-smoke: initial A/B light/config + getTeam unavailable OK")
 
-    // `/uni team` through the real session command API: no reinstall, no restart.
-    await api.post(`/api/session/${sessionID}/command`, { name: "uni", text: "team" })
-    const team = await rpc("getMode")
-    if (team.mode !== "team" || team.source !== "stored") {
-      throw new Error(`/uni team did not persist the team mode: ${JSON.stringify(team)}`)
-    }
-    const teamAgents = await agentNames()
-    for (const agent of KIT_AGENTS) {
-      if (!teamAgents.includes(agent)) throw new Error(`team mode dropped kit agent ${agent}`)
-    }
-    const teamTeam = await getTeam()
-    if (teamTeam.available !== true || teamTeam.enabled !== true) {
-      throw new Error(`getTeam after /uni team must be available and enabled: ${JSON.stringify(teamTeam)}`)
-    }
-    console.log("live-mode-smoke: getTeam team available/enabled OK")
-    console.log("live-mode-smoke: /uni team OK")
+    // `/uni team` in A affects only A.
+    await api.post(`/api/session/${sessionA}/command`, { name: "uni", text: "team" })
+    expectMode(await getMode(sessionA), "team", "stored", "A after /uni team")
+    expectMode(await getMode(sessionB), "light", "config", "B after A /uni team")
+    if ((await getTeam(sessionA)).available !== true) throw new Error("getTeam A must be available in team mode")
+    if ((await getTeam(sessionB)).available !== false) throw new Error("getTeam B must stay unavailable in light mode")
+    await waitForModeEvent(sessionA, "team", "stored", "A /uni team")
+    console.log("live-mode-smoke: /uni team in A (B stays light/config) + changed sessionID OK")
 
-    // RPC full switch keeps the nine kit agents live and adds Team + guards.
-    const full = await rpc("setMode", { mode: "full" })
-    if (full.mode !== "full" || full.source !== "stored") {
-      throw new Error(`RPC setMode full failed: ${JSON.stringify(full)}`)
+    // `/uni full` in A keeps B unchanged and keeps the kit agents.
+    await api.post(`/api/session/${sessionA}/command`, { name: "uni", text: "full" })
+    expectMode(await getMode(sessionA), "full", "stored", "A after /uni full")
+    expectMode(await getMode(sessionB), "light", "config", "B after A /uni full")
+    const fullBoard = await getTeam(sessionA)
+    if (fullBoard.available !== true || fullBoard.enabled !== true) {
+      throw new Error(`getTeam A must be available/enabled in full mode: ${JSON.stringify(fullBoard)}`)
     }
-    const fullAgents = await agentNames()
-    for (const agent of KIT_AGENTS) {
-      if (!fullAgents.includes(agent)) throw new Error(`full mode is missing agent ${agent}: ${fullAgents.join(", ")}`)
-    }
-    const fullTeam = await getTeam()
-    if (fullTeam.available !== true || fullTeam.enabled !== true) {
-      throw new Error(`getTeam in full mode must be available and enabled: ${JSON.stringify(fullTeam)}`)
-    }
-    console.log(`live-mode-smoke: setMode full OK (${KIT_AGENTS.length} kit agents live)`)
+    await expectKitAgents("full mode")
+    await waitForModeEvent(sessionA, "full", "stored", "A /uni full")
+    console.log("live-mode-smoke: /uni full in A (kit agents + Team available) OK")
 
-    // RPC reset returns to options.mode; the orchestrator kit stays registered.
-    const reset = await rpc("resetMode")
-    if (reset.mode !== "light" || reset.source !== "config") {
-      throw new Error(`RPC resetMode failed: ${JSON.stringify(reset)}`)
+    // Reset A returns A to options.mode; B stays light/config.
+    expectMode(await resetMode(sessionA), "light", "config", "A after resetMode")
+    expectMode(await getMode(sessionB), "light", "config", "B after A resetMode")
+    if ((await getTeam(sessionA)).available !== false) {
+      throw new Error("getTeam A after resetMode must be unavailable")
     }
-    const resetAgents = await agentNames()
-    for (const agent of KIT_AGENTS) {
-      if (!resetAgents.includes(agent)) {
-        throw new Error(`light mode lost kit agent ${agent} after reset: ${resetAgents.join(", ")}`)
-      }
-    }
-    const resetTeam = await getTeam()
-    if (resetTeam.available !== false) {
-      throw new Error(`getTeam after resetMode must be unavailable: ${JSON.stringify(resetTeam)}`)
-    }
-    console.log("live-mode-smoke: getTeam reset unavailable OK")
-    if (!(await commandNames()).includes("uni")) throw new Error("/uni disappeared after a mode switch")
+    await waitForModeEvent(sessionA, "light", "config", "A resetMode")
+    console.log("live-mode-smoke: resetMode A -> light/config OK")
 
-    console.log("live-mode-smoke: OK (light → team → full → light without restart)")
+    // RPC setMode in B changes only B; reset B again leaves A independent.
+    expectMode(await setMode(sessionB, "team"), "team", "stored", "B after setMode team")
+    expectMode(await getMode(sessionA), "light", "config", "A after B setMode team")
+    if ((await getTeam(sessionB)).available !== true) throw new Error("getTeam B must be available in team mode")
+    if ((await getTeam(sessionA)).available !== false) throw new Error("getTeam A must stay unavailable in light mode")
+    await waitForModeEvent(sessionB, "team", "stored", "B setMode team")
+    expectMode(await resetMode(sessionB), "light", "config", "B after resetMode")
+    expectMode(await getMode(sessionA), "light", "config", "A after B resetMode")
+    await waitForModeEvent(sessionB, "light", "config", "B resetMode")
+    console.log("live-mode-smoke: setMode/resetMode B isolated from A + changed sessionID OK")
+
+    if (!(await commandNames()).includes("uni")) throw new Error("/uni disappeared after mode switches")
+    await expectKitAgents("after all switches")
+    console.log("live-mode-smoke: OK (per-session light/team/full isolated between A and B)")
     return 0
   } catch (error) {
     console.error(`live-mode-smoke: FAIL (${(error as Error).message})`)
@@ -391,11 +507,12 @@ async function main(): Promise<number> {
     }
     return 1
   } finally {
+    eventAbort?.abort()
     if (handle !== undefined) {
       const api = apiClient(handle)
-      if (sessionID !== undefined) {
+      for (const id of createdSessions) {
         try {
-          await api.remove(`/api/session/${sessionID}`)
+          await api.remove(`/api/session/${id}`)
         } catch {
           // best-effort session cleanup
         }

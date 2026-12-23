@@ -53,6 +53,17 @@ export const DEFAULT_TEAM_CONFIG: TeamConfig = {
   maxLogEvents: 2000,
 }
 
+/**
+ * Explicit `options.team.requireEvidence` boolean, or `undefined` when absent
+ * (or invalid, in which case `readTeamOptions` already warned). Lets the
+ * runtime apply the per-root mode policy (full → true, team → false) only when
+ * the owner did not pin the evidence gate.
+ */
+export function explicitTeamRequireEvidence(options: unknown): boolean | undefined {
+  const raw = asRecord(asRecord(options)?.team)?.requireEvidence
+  return typeof raw === "boolean" ? raw : undefined
+}
+
 function readBoolean(raw: unknown, fallback: boolean, where: string, warn: Warn): boolean {
   if (raw === undefined) return fallback
   if (typeof raw === "boolean") return raw
