@@ -23,9 +23,12 @@ import plugin, {
   readModeOptions,
 } from "../index"
 import { type CommandModeController, registerKitCommands } from "../lib/commands"
+import { CONTEXT_NOTE_METADATA_KEY, CONTEXT_NOTE_METADATA_VALUE } from "../lib/context-notes"
 import { EventJournal, JOURNAL_KEY_PREFIX } from "../lib/event-journal"
 import { type ModeState, type PluginMode, sessionModeStorageKey } from "../lib/plugin-mode"
+import { teamProtocolNote } from "../lib/team/protocol-note"
 import { TEAM_TOOL_NAMES } from "../lib/team/tools"
+import { TEAM_LEDGER_KEY_PREFIX } from "../lib/team/types"
 import { emptyTeamBoard } from "../lib/team/ui-board"
 import { isTeamToolName } from "../lib/tool-visibility"
 import { SESSION_INDEX_KEY } from "../lib/tools"
@@ -2899,26 +2902,47 @@ describe("runtime mode switching (/uni, RPC, persistence, Desktop bridge)", () =
   test("Team auto tasks and goal mirror write only for team/full roots, never for a light root", async () => {
     const harness = await runSetup({ mode: "light", locale: "en" }, { liveEventStream: true })
     await executeUni(harness, "/uni team", "ses_team_auto")
-    harness.pushEvent({ type: "session.execution.started", created: 1, data: { sessionID: "ses_team_auto" } })
+    // Light root events come first so the later team ledger write proves they were processed.
     harness.pushEvent({ type: "session.execution.started", created: 2, data: { sessionID: "ses_light_auto" } })
-    harness.pushEvent({
-      type: "rpc.opencode.goal.changed",
-      data: { sessionID: "ses_team_auto", goal: { objective: "Team goal", status: "active" } },
-    })
     harness.pushEvent({
       type: "rpc.opencode.goal.changed",
       data: { sessionID: "ses_light_auto", goal: { objective: "Light goal", status: "active" } },
     })
-    let teamBoard: Record<string, unknown> = {}
+    // Root execution.started alone creates no main task; a /goal mirror creates a hidden auto-main.
+    harness.pushEvent({ type: "session.execution.started", created: 1, data: { sessionID: "ses_team_auto" } })
+    harness.pushEvent({
+      type: "rpc.opencode.goal.changed",
+      data: { sessionID: "ses_team_auto", goal: { objective: "Team goal", status: "active" } },
+    })
     for (let attempt = 0; attempt < 100; attempt += 1) {
-      teamBoard = (await callRpc(harness, "getTeam", { sessionID: "ses_team_auto" })) as Record<string, unknown>
-      if (teamBoard.total === 1) break
+      if (harness.storage.has(`${TEAM_LEDGER_KEY_PREFIX}ses_team_auto`)) break
       await sleep(10)
     }
-    expect(teamBoard).toMatchObject({ available: true, total: 1 })
-    const tasks = teamBoard.tasks as { readonly subject?: string; readonly goalLinked?: boolean }[]
-    expect(tasks[0]?.subject).toBe("Team goal")
+    expect(harness.storage.has(`${TEAM_LEDGER_KEY_PREFIX}ses_team_auto`)).toBe(true)
+    // Auto tasks (goal mirror; no started main) stay hidden from the board/total/counts.
+    const hiddenBoard = (await callRpc(harness, "getTeam", { sessionID: "ses_team_auto" })) as Record<string, unknown>
+    expect(hiddenBoard).toMatchObject({
+      available: true,
+      total: 0,
+      tasks: [],
+      counts: { pending: 0, in_progress: 0, completed: 0, deleted: 0 },
+    })
+    // Explicit tasks are visible and the hidden goal mirror did not consume task-1.
+    const created = await invokeTeamTool(
+      harness,
+      "team_task_create",
+      { subject: "Visible work", description: "d" },
+      "ses_team_auto",
+    )
+    expect(created).toMatchObject({ ok: true, task: { id: "task-1" } })
+    const visibleBoard = (await callRpc(harness, "getTeam", { sessionID: "ses_team_auto" })) as {
+      readonly total?: number
+      readonly tasks?: { readonly id?: string }[]
+    }
+    expect(visibleBoard.total).toBe(1)
+    expect(visibleBoard.tasks?.map((task) => task.id)).toEqual(["task-1"])
     // Light root gets no Team tools/board and no teamChanged events while light.
+    expect(harness.storage.has(`${TEAM_LEDGER_KEY_PREFIX}ses_light_auto`)).toBe(false)
     expect(await callRpc(harness, "getTeam", { sessionID: "ses_light_auto" })).toEqual(
       emptyTeamBoard() as unknown as Record<string, unknown>,
     )
@@ -2930,6 +2954,7 @@ describe("runtime mode switching (/uni, RPC, persistence, Desktop bridge)", () =
     await executeUni(harness, "/uni team", "ses_light_auto")
     const hidden = (await callRpc(harness, "getTeam", { sessionID: "ses_light_auto" })) as Record<string, unknown>
     expect(hidden).toMatchObject({ available: true, total: 0, tasks: [] })
+    expect(harness.storage.has(`${TEAM_LEDGER_KEY_PREFIX}ses_light_auto`)).toBe(false)
   })
 
   test("evidence gate follows each root's effective mode; explicit options.team.requireEvidence wins", async () => {
@@ -2998,6 +3023,249 @@ describe("runtime mode switching (/uni, RPC, persistence, Desktop bridge)", () =
     expect(
       await invokeTeamTool(strict, "team_task_create", { subject: "Explicit", description: "d" }, "ses_explicit"),
     ).toMatchObject({ ok: true, task: { evidenceRequired: true } })
+  })
+
+  test("teamProtocolNote covers the coordination cycle in ru/en without dynamic ids; light has none", () => {
+    expect(teamProtocolNote("ru", "light")).toBeUndefined()
+    expect(teamProtocolNote("en", "light")).toBeUndefined()
+    const tokens = [
+      "team_task_create",
+      "task_id",
+      "subagent",
+      "claim",
+      "complete",
+      "send_message",
+      "list_agents",
+      "wait_agent",
+      "team_task_list",
+      "team_task_get",
+      "team_task_update",
+    ]
+    const evidence = ["report:<schema>/v1", "test:<name>", "diff:<ref>", "snapshot:<sha256>"]
+    for (const locale of ["ru", "en"] as const) {
+      for (const mode of ["team", "full"] as const) {
+        const note = teamProtocolNote(locale, mode)
+        expect(note).toBeDefined()
+        for (const token of tokens) expect(note).toContain(token)
+        for (const ref of evidence) expect(note).toContain(ref)
+        expect(note).toMatch(locale === "ru" ? /не будят/ : /do not wake/)
+        expect(note).not.toMatch(/ses_[A-Za-z0-9]|task-\d|msg-\d|auto-/)
+        const words = (note ?? "").split(/\s+/).filter(Boolean).length
+        expect(words).toBeGreaterThanOrEqual(50)
+        expect(words).toBeLessThanOrEqual(100)
+      }
+    }
+    expect(teamProtocolNote("de", "team")).toBe(teamProtocolNote("en", "team"))
+  })
+
+  test("session.context appends the transient Team protocol note to root and child team/full sessions, never in light", async () => {
+    const shared = new Map<string, unknown>()
+    shared.set(SESSION_INDEX_KEY, { version: 2, children: { ses_child_note: "ses_root_note" }, evicted: 0 })
+    const harness = createHarness({ mode: "light", locale: "ru" }, {}, uniqueHarnessDirectory(), shared)
+    await trackSetup(harness.ctx)
+    await executeUni(harness, "/uni full", "ses_root_note")
+    const makeTools = () =>
+      Object.fromEntries(
+        [...CORE_TOOL_IDS, ...TEAM_TOOL_IDS].map((id) => [id, { description: "d", input: { type: "object" } }]),
+      )
+    const run = async (sessionID: string) => {
+      const payload = {
+        sessionID,
+        system: [] as unknown[],
+        messages: [{ role: "user", content: [{ type: "text", text: "hello" }] }] as unknown[],
+        tools: makeTools(),
+      }
+      for (const hook of harness.sessionHooks.get("context") ?? []) {
+        await (hook as (input: unknown) => Promise<void> | void)(payload)
+      }
+      return payload
+    }
+    const expectedNote = teamProtocolNote("ru", "full")
+    expect(expectedNote).toBeDefined()
+    const noteText = expectedNote ?? ""
+    const light = await run("ses_light_note")
+    expect(light.messages).toHaveLength(1)
+    expect(JSON.stringify(light.messages)).not.toContain("Протокол Team")
+    expect(Object.keys(light.tools).sort()).toEqual([...CORE_TOOL_IDS].sort())
+    for (const sessionID of ["ses_root_note", "ses_child_note"]) {
+      const payload = await run(sessionID)
+      const note = payload.messages.at(-1) as {
+        readonly role?: string
+        readonly metadata?: Record<string, unknown>
+        readonly content?: { readonly type?: string; readonly text?: string }[]
+      }
+      expect(note.role).toBe("system")
+      expect(note.metadata?.[CONTEXT_NOTE_METADATA_KEY]).toBe(CONTEXT_NOTE_METADATA_VALUE)
+      const text = (note.content ?? []).map((part) => part.text ?? "").join("\n")
+      expect(text).toContain(noteText)
+      expect(Object.keys(payload.tools).sort()).toEqual(Object.keys(makeTools()).sort())
+    }
+  })
+
+  test("F5: child of a team/full root sees Team tools and gets the evidence gate; child of a light root is hidden and refused", async () => {
+    const shared = new Map<string, unknown>()
+    shared.set(SESSION_INDEX_KEY, {
+      version: 2,
+      children: { ses_kid_full: "ses_root_full", ses_kid_team: "ses_root_team", ses_kid_light: "ses_root_light" },
+      evicted: 0,
+    })
+    const harness = createHarness({ mode: "light", locale: "en" }, {}, uniqueHarnessDirectory(), shared)
+    await trackSetup(harness.ctx)
+    await executeUni(harness, "/uni full", "ses_root_full")
+    await executeUni(harness, "/uni team", "ses_root_team")
+    const makeTools = () =>
+      Object.fromEntries(
+        [...CORE_TOOL_IDS, ...TEAM_TOOL_IDS].map((id) => [id, { description: "d", input: { type: "object" } }]),
+      )
+    const run = async (sessionID: string) => {
+      const payload = { sessionID, system: [] as unknown[], messages: [] as unknown[], tools: makeTools() }
+      for (const hook of harness.sessionHooks.get("context") ?? []) {
+        await (hook as (input: unknown) => Promise<void> | void)(payload)
+      }
+      return payload
+    }
+    const kidFull = await run("ses_kid_full")
+    expect(Object.keys(kidFull.tools).sort()).toEqual(Object.keys(makeTools()).sort())
+    expect(JSON.stringify(kidFull.messages)).toContain("Team protocol (team/full)")
+    const kidTeam = await run("ses_kid_team")
+    expect(Object.keys(kidTeam.tools).sort()).toEqual(Object.keys(makeTools()).sort())
+    const kidLight = await run("ses_kid_light")
+    expect(Object.keys(kidLight.tools).sort()).toEqual([...CORE_TOOL_IDS].sort())
+    expect(JSON.stringify(kidLight.messages)).not.toContain("Team protocol")
+
+    // Child member in full: claim by the child; complete without evidence is refused, with evidence passes.
+    const created = await invokeTeamTool(
+      harness,
+      "team_task_create",
+      { subject: "Child work", description: "d" },
+      "ses_kid_full",
+    )
+    expect(created).toMatchObject({ ok: true, task: { id: "task-1", evidenceRequired: true } })
+    expect(
+      await invokeTeamTool(
+        harness,
+        "team_task_update",
+        { task_id: "task-1", expected_revision: 1, action: "claim" },
+        "ses_kid_full",
+      ),
+    ).toMatchObject({ ok: true, task: { status: "in_progress", ownerId: "ses_kid_full" } })
+    expect(
+      await invokeTeamTool(
+        harness,
+        "team_task_update",
+        { task_id: "task-1", expected_revision: 2, action: "complete" },
+        "ses_kid_full",
+      ),
+    ).toMatchObject({ ok: false, code: "TEAM_EVIDENCE_REQUIRED" })
+    expect(
+      await invokeTeamTool(
+        harness,
+        "team_task_update",
+        { task_id: "task-1", expected_revision: 2, action: "complete", evidence: ["test:child"] },
+        "ses_kid_full",
+      ),
+    ).toMatchObject({ ok: true, task: { status: "completed", evidence: ["test:child"] } })
+
+    // Child member in team: claim/complete without evidence passes.
+    const createdTeam = await invokeTeamTool(
+      harness,
+      "team_task_create",
+      { subject: "Team child work", description: "d" },
+      "ses_kid_team",
+    )
+    expect(createdTeam).toMatchObject({ ok: true, task: { id: "task-1", evidenceRequired: false } })
+    await invokeTeamTool(
+      harness,
+      "team_task_update",
+      { task_id: "task-1", expected_revision: 1, action: "claim" },
+      "ses_kid_team",
+    )
+    expect(
+      await invokeTeamTool(
+        harness,
+        "team_task_update",
+        { task_id: "task-1", expected_revision: 2, action: "complete" },
+        "ses_kid_team",
+      ),
+    ).toMatchObject({ ok: true, task: { status: "completed", evidence: [] } })
+
+    // Child of a light root: Team tools are refused at execute (TEAM_MODE_UNAVAILABLE).
+    expect(await invokeTeamTool(harness, "team_task_list", {}, "ses_kid_light")).toMatchObject({
+      ok: false,
+      code: "TEAM_MODE_UNAVAILABLE",
+    })
+  })
+
+  test("E5: a light code-mode tools record without orch_uni names is untouched; execute still refuses Team tools", async () => {
+    const harness = await runSetup({ mode: "light", locale: "en" })
+    const hooks = harness.sessionHooks.get("context") ?? []
+    const payload = {
+      sessionID: "ses_light_codemode",
+      system: [] as unknown[],
+      messages: [] as unknown[],
+      tools: {
+        read: { description: "d", input: { type: "object" } },
+        bash: { description: "d", input: { type: "object" } },
+      },
+    }
+    for (const hook of hooks) await (hook as (input: unknown) => Promise<void> | void)(payload)
+    expect(Object.keys(payload.tools).sort()).toEqual(["bash", "read"])
+    expect(await invokeTeamTool(harness, "team_task_list", {}, "ses_light_codemode")).toMatchObject({
+      ok: false,
+      code: "TEAM_MODE_UNAVAILABLE",
+    })
+  })
+
+  test("F3: guards keep the last-known full mode while the mode storage read fails", async () => {
+    const harness = await runSetup({ mode: "light", locale: "en" }, { liveEventStream: true })
+    await executeUni(harness, "/uni full", "ses_guard_f3")
+    const storageApi = (harness.ctx as unknown as { storage: { get: (key: string) => Promise<unknown> } }).storage
+    const originalGet = storageApi.get
+    let modeReads = 0
+    storageApi.get = async (key: string) => {
+      if (key.startsWith("orchestrator.uni/plugin-mode/v2/session/")) {
+        modeReads += 1
+        throw new Error("storage offline")
+      }
+      return await originalGet(key)
+    }
+    const evaluate = harness.permissionHooks.get("evaluate")?.at(-1) as
+      | ((event: {
+          sessionID?: string
+          agent?: string
+          action: string
+          resources: string[]
+          effect: string
+          message?: string
+        }) => Promise<void>)
+      | undefined
+    expect(evaluate).toBeDefined()
+    const decide = async () => {
+      const event: {
+        sessionID: string
+        agent: string
+        action: string
+        resources: string[]
+        effect: string
+        message?: string
+      } = {
+        sessionID: "ses_guard_f3",
+        agent: "orchestrator",
+        action: "edit",
+        resources: ["src/index.ts"],
+        effect: "allow",
+      }
+      await evaluate?.(event)
+      return event
+    }
+    expect((await decide()).effect).toBe("deny")
+    // Invalidate the read caches: the next resolution has to read the failing storage.
+    harness.pushEvent({ type: "session.created", data: { sessionID: "ses_other_child", parentID: "ses_other_root" } })
+    for (let attempt = 0; attempt < 100 && modeReads === 0; attempt += 1) await sleep(10)
+    expect(modeReads).toBeGreaterThan(0)
+    const decision = await decide()
+    expect(decision.effect).toBe("deny")
+    expect(decision.message).toBe(WRITE_GUARD_MESSAGE)
   })
 })
 

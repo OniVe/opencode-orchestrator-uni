@@ -56,6 +56,7 @@
     "smoke:team": "bun tools/live-team-smoke.ts",
     "smoke:team:peer": "bun tools/live-team-peer-smoke.ts",
     "smoke:team:full": "bun tools/live-team-full-smoke.ts",
+    "smoke:team:natural": "bun tools/live-team-natural-smoke.ts",
     "smoke:team:lease": "bun tools/live-team-lease-smoke.ts",
     "smoke:team:interrupt": "bun tools/live-team-interrupt-smoke.ts",
     "smoke:mode": "bun tools/live-mode-smoke.ts",

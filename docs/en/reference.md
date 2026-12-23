@@ -57,7 +57,7 @@ case-insensitive; an invalid value warns and falls back to `"light"`.
 | `audit-kit` reference                                     | yes                                         | yes                                 | yes                       |
 | Read-only `orch_uni` tools                                | yes                                         | yes                                 | yes                       |
 | Team tools registered (ten, `orch_uni` namespace)         | yes (static superset)                       | yes                                 | yes                       |
-| Team tools visible/executable in the session              | no: hidden from `session.context`, execute refuses `TEAM_MODE_UNAVAILABLE` | yes (Team mode on for new roots) | yes (Team mode on for new roots) |
+| Team tools visible/executable in the session              | no: hidden from direct tools in `session.context`, execute refuses `TEAM_MODE_UNAVAILABLE`; code-mode hosts may keep them in the `search` catalog | yes (Team mode on for new roots) | yes (Team mode on for new roots) |
 | `/agents-md`, `/spec`, `/handoff`, `/uni`                 | yes                                         | yes                                 | yes                       |
 | Session hygiene (`sessionGuard`, handoff compaction, `toolOutputGuard`, `costGuard`, `auditBudget`, `sessionJournal`) | yes | yes               | yes                       |
 | `model` / `agents` / `costPolicy` option overrides        | yes                                         | yes                                 | yes                       |
@@ -224,15 +224,37 @@ by its children/subagents, so switching one session never changes another:
   `session.created` with a parent link (which can re-root existing sessions)
   clears cached roots/overrides, `session.deleted` invalidates that session,
   and `invalidate(sessionID)` drops both the cached root and the override of
-  the session/root.
+  the session/root. A session without `session.get` and without an index parent
+  entry is not a confirmed root (absence of index information is not proof: an
+  unindexed child looks the same): it resolves to its best-known ancestor as
+  unconfirmed, is never cached as a root, and is retried on the next lookup. A
+  valid non-empty `sessionID` the host does not know still answers with
+  `rootID === sessionID` and no error: with a working `session.get` that
+  returns no parent it is a confirmed root; when `session.get` fails it
+  answers the same root unconfirmed and is retried next time. Last-known mode
+  fallback: a confirmed root resolution plus a confirmed override read
+  (`found`/`miss`) — a successful set/reset of this process (`logical`) and a
+  cached `overrides` entry are equivalent confirmed facts — records the
+  last-known effective mode per session and root. When a storage read
+  errors/times out/returns an invalid document, or the parent chain stays
+  unconfirmed, `effectiveModeFor`/`getSessionModeState` answer the last-known
+  mode of the session / best-known ancestor / root (fail-closed relative to a
+  known `full` or `team`, so write/protocol guards keep seeing it); only a
+  session with no last-known mode falls back to `options.mode`. Unknown reads
+  are never written into any cache, and `invalidate()` drops the root/override
+  read caches but keeps the last-known mode.
 - Prompt-cache surface: the registered surface (tool definitions, registration
   order, descriptions and input schemas, kit-agent prompts, permissions,
   descriptions and configured models, and the `audit-kit` reference) is
   identical across sessions and across mode switches and never mutated by a
   request. The per-session visible tool subset is derived at request time in the
   `session.context` hook before the session-budget estimate: `light` sessions
-  lose Team tool keys from `input.tools`, while `team`/`full` keep the full
-  superset. The matcher hides only exact Team tool names or names under this
+  lose Team tool keys from `input.tools` when the host passes direct tool
+  definitions there, while `team`/`full` keep the full superset. Code-mode
+  hosts may not list this plugin's `orch_uni.*` tools in `input.tools` (models
+  reach them through the code-mode `search` catalog), so the hide pass is a
+  no-op there and the execute-time refusal `TEAM_MODE_UNAVAILABLE` is the
+  enforced boundary. The matcher hides only exact Team tool names or names under this
   plugin's own namespace (`orch_uni.`, `orch_uni_`, `tools.orch_uni.`,
   `tools.orch_uni_`); a foreign tool that merely shares a Team tool's suffix
   (for example `vendor.send_message` or `foo_wait_agent`) is kept. Changing a
@@ -246,7 +268,11 @@ by its children/subagents, so switching one session never changes another:
   on its last text part (or last content part) so inline-hint providers anchor
   one of the four host auto-cache breakpoints (`tools` + first/last `system` +
   tail) on the persisted conversation prefix instead of the transient note (a
-  message that already has a cache hint is left unchanged).
+  message that already has a cache hint is left unchanged). In `team`/`full`
+  sessions (root and children) the same `session.context` hook also appends
+  the Team protocol note (`lib/team/protocol-note.ts`) through this transient
+  tail message: static per locale/mode, no session or task ids, never added in
+  `light`; the registered surface and the static system prompt stay unchanged.
 
 ## Write Guard
 
@@ -1493,8 +1519,19 @@ member (`tools.orch_uni.list_agents`). Team mode is a per-root selection saved
 in the ledger (`tools.orch_uni.team_mode`, lead only), enabled by default for
 new roots in these modes (`options.team.defaultEnabled: false` restores
 opt-in); descendants follow the live root; while disabled every other Team tool
-answers `TEAM_DISABLED`. The core adds no system-prompt text, so the prefix
-cache stays stable; dynamic facts arrive only in tool results and peer messages.
+answers `TEAM_DISABLED`. The core adds no static system-prompt text, so the
+prefix cache stays stable; dynamic facts arrive in tool results and peer
+messages, plus a short Team protocol note appended to every request of a
+`team`/`full` session (root and children) as a transient tail `role:"system"`
+context-note message (not the static prompt, not part of the cached prefix; no
+note in `light`). Team tools plus that protocol are the coordination mechanism:
+there is no automatic teammate spawning, task assignment or auto-wake — the
+root decides whom to spawn and message; task and mode changes never wake a
+session, only `send_message` does; member names come from `list_agents`. Live
+checks in the repository: `tools/live-team-smoke.ts`,
+`tools/live-team-peer-smoke.ts`, `tools/live-team-full-smoke.ts` and the
+natural-prompt `tools/live-team-natural-smoke.ts` (`smoke:team:natural`); they
+need an authenticated OpenCode CLI (exit code 2 = skipped).
 
 The Desktop GUI part shows the same board in a read-only **Team tasks** panel
 fed by the `getTeam` RPC: up to the first 100 tasks plus the total, with status,
@@ -1560,19 +1597,24 @@ ledger.
   `ownerId` + immutable `ownerName`, `blockedBy` (DAG), advisory normalized
   `writeScopes`, `evidenceRequired`, `evidence`, `leaseUntil` and `generation`.
   Update actions: `claim`, `release`, `renew`, `complete`, `reopen`, `edit`,
-  `set_dependencies`, `reassign` (lead only), `delete`.
+  `set_dependencies`, `reassign` (lead only), `delete`. Internal bookkeeping
+  mirrors (`origin` set / `auto-*` ids) are hidden from list/total, answer
+  `TEAM_TASK_NOT_FOUND` on get/update and never appear in stats or the board.
 - `tools.orch_uni.send_message`, `tools.orch_uni.list_agents`,
   `tools.orch_uni.wait_agent`, `tools.orch_uni.interrupt_agent` — the peer inbox
   and tree control. `send_message` is idempotent by `request_id` (same text →
   the existing message, `deduplicated: true`; different text →
   `TEAM_REQUEST_CONFLICT`). `wait_agent` returns and marks read only the
   caller's unread inbox; task and mode changes never end a wait.
+  `timeout_ms` above `options.team.waitMaxMs` is clamped to that cap (not an
+  error); a non-integer or negative value answers `TEAM_INVALID_ARGUMENT`.
   `interrupt_agent` is ancestor-only (self, siblings and unrelated sessions
   answer `TEAM_FORBIDDEN`).
 - `tools.orch_uni.team_stats` — read-only coordination telemetry of the
   caller's root derived from the ledger: task counts by status and
   `{ claimCollisions, staleLeaseReclaims, wakes, duplicateWakes,
-  duplicateWakeRate }`. Works while Team mode is off.
+  duplicateWakeRate }`. Task counts include explicit tasks only (bookkeeping
+  mirrors are excluded). Works while Team mode is off.
 
 Task rules: every mutation requires `expected_revision` (a stale value answers
 `TEAM_TASK_STALE_REVISION` with `currentRevision`); only the owner or the lead
@@ -1683,7 +1725,10 @@ reached; explicit tasks remain the audited work items.
 - Messages: `queued` (committed before delivery) → `accepted` (delivered to the
   target session with steer) or `failed` (with the error, never lost) → `read`
   (returned by `wait_agent`). Delivery uses the host `session.synthetic` API
-  (fallback `session.prompt`). Per-recipient unread messages are capped by
+  (fallback `session.prompt`) with `delivery: "steer"` and no `resume: false`,
+  so whether an idle recipient wakes follows the host default (live idle-wake
+  behavior is host-defined and not asserted by unit tests; the durable message
+  states are the contract). Per-recipient unread messages are capped by
   `maxPendingMessagesPerMember`; retained snapshots by `maxMessagesKept`.
 - Telemetry: the ledger records durable metric events — `claim_collision` (a
   claim rejected on another member's live lease) and `stale_lease_reclaim` (a
@@ -1702,6 +1747,13 @@ reached; explicit tasks remain the audited work items.
   Invalid values warn with the option path and fall back to the default; an
   invalid `requireEvidence` under the dynamic policy is reported as ignored
   with the mode default (`full=true, team=false`).
+- Task numbering: the projected state keeps `nextTaskNumber` for explicit
+  `task-<n>` ids and `nextAutoNumber` for the bookkeeping `auto-main-<n>` /
+  `auto-session-<n>` namespace; auto-id events advance only `nextAutoNumber`,
+  `task-<n>` events advance only `nextTaskNumber`. Ledger decoding accepts both
+  id shapes and checkpoints written before `nextAutoNumber` existed default it
+  to 1; old auto tasks with `task-<n>` ids keep decoding and stay hidden by
+  origin.
 
 ### Team limits
 
@@ -1716,6 +1768,9 @@ reached; explicit tasks remain the audited work items.
   the plugin loaded is not listed by `list_agents` until it is indexed.
 - Deleted tasks stay as tombstones; the ledger folds into a checkpoint above
   `maxLogEvents` events. Nothing is purged automatically.
+- `maxTasks` caps explicit tasks (bookkeeping mirror creation is skipped once
+  the ledger already holds `maxTasks` non-deleted tasks); hidden bookkeeping
+  mirrors never appear in list/get/update/stats or the board.
 
 ## Models
 

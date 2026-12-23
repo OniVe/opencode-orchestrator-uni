@@ -73,6 +73,7 @@ import type { Agent, Model, Plugin, Reference } from "@opencode/plugin"
 import matter from "gray-matter"
 import { boundedWait, DEFAULT_BOUNDED_WAIT_MS, isTimeoutError } from "./lib/bounded"
 import { registerKitCommands } from "./lib/commands"
+import { appendContextNotes } from "./lib/context-notes"
 import { EventJournal, readSessionJournalOptions } from "./lib/event-journal"
 import { DEFAULT_LOCALE, type Locale, SUPPORTED_LOCALES } from "./lib/locale"
 import { createModeController } from "./lib/mode-controller"
@@ -82,6 +83,7 @@ import { warnUnknownPluginOptions } from "./lib/plugin-options"
 import { createProtocolGuard, type ProtocolGuardConfig, readProtocolGuardOptions } from "./lib/protocol-guard"
 import { createSessionBudget, readSessionBudgetOptions, type SessionBudgetConfig, safeJson } from "./lib/session-budget"
 import { explicitTeamRequireEvidence, readTeamOptions } from "./lib/team/options"
+import { teamProtocolNote } from "./lib/team/protocol-note"
 import { createTeamService, type TeamService } from "./lib/team/service"
 import { teamToolDefinitions } from "./lib/team/tools"
 import { buildTeamBoard } from "./lib/team/ui-board"
@@ -904,6 +906,10 @@ async function createInstance(ctx: Plugin.Context): Promise<Plugin.Cleanup> {
               if (typeof payload.sessionID !== "string" || payload.sessionID === "") return
               const mode = await modeOf(payload.sessionID)
               hideTeamToolsForMode(payload.tools, mode)
+              if (mode !== "light") {
+                const note = teamProtocolNote(locale, mode)
+                if (note !== undefined) appendContextNotes(payload, [note])
+              }
             } catch {
               // Fail-open: a visibility failure must not break the request.
             }

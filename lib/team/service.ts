@@ -28,6 +28,7 @@ import {
   EVIDENCE_REPORT,
   EVIDENCE_SNAPSHOT,
   inboxFor,
+  isBookkeepingTask,
   isLeaseExpired,
   MAX_DESCRIPTION,
   MAX_SUBJECT,
@@ -94,7 +95,6 @@ const MAX_MEMBERS = 128
 const MAX_ACTIVE_SESSIONS = 512
 const MAX_TREE_DEPTH = 32
 const WAIT_POLL_MS = 150
-const AUTO_MAIN_DESCRIPTION = "Auto-created main task for the root session (team mode)."
 
 function clampText(value: string, max: number): string {
   return value.length <= max ? value : value.slice(0, max)
@@ -685,7 +685,9 @@ export async function createTeamService(ctx: Plugin.Context, options: TeamServic
     const state = await ledger.read(rootId, signal)
     requireEnabled(state)
     const task = state.tasks.find((candidate) => candidate.id === id)
-    if (task === undefined) throw new TeamError("TEAM_TASK_NOT_FOUND", `team task "${id}" not found`, { taskId: id })
+    if (task === undefined || isBookkeepingTask(task)) {
+      throw new TeamError("TEAM_TASK_NOT_FOUND", `team task "${id}" not found`, { taskId: id })
+    }
     return projectTaskView(state, task, now())
   }
 
@@ -720,6 +722,7 @@ export async function createTeamService(ctx: Plugin.Context, options: TeamServic
     requireEnabled(state)
     const at = now()
     const filtered = state.tasks.filter((task) => {
+      if (isBookkeepingTask(task)) return false
       if (status !== undefined) {
         if (task.status !== status) return false
       } else if (task.status === "deleted") return false
@@ -952,7 +955,7 @@ export async function createTeamService(ctx: Plugin.Context, options: TeamServic
 
   const waitAgent = async (sessionID: string, args: unknown, signal?: AbortSignal): Promise<TeamWaitReport> => {
     const record = inputRecord(args)
-    const requested = optionalInteger(record.timeout_ms, "timeout_ms", 0, config.waitMaxMs)
+    const requested = optionalInteger(record.timeout_ms, "timeout_ms", 0, Number.MAX_SAFE_INTEGER)
     const timeout = Math.min(requested ?? config.waitDefaultMs, config.waitMaxMs)
     const { rootId } = await callerOf(sessionID)
     await requireTeamMode(rootId)
@@ -1062,7 +1065,10 @@ export async function createTeamService(ctx: Plugin.Context, options: TeamServic
     await requireTeamMode(rootId)
     const state = await ledger.read(rootId, signal)
     const tasks: Record<string, number> = { pending: 0, in_progress: 0, completed: 0, deleted: 0 }
-    for (const task of state.tasks) tasks[task.status] = (tasks[task.status] ?? 0) + 1
+    for (const task of state.tasks) {
+      if (isBookkeepingTask(task)) continue
+      tasks[task.status] = (tasks[task.status] ?? 0) + 1
+    }
     return { root: rootId, enabled: isEnabled(state), tasks, telemetry: deriveTeamTelemetry(state) }
   }
 
@@ -1078,8 +1084,9 @@ export async function createTeamService(ctx: Plugin.Context, options: TeamServic
     const state = await ledger.read(rootId, signal)
     const enabled = isEnabled(state)
     const counts: Record<string, number> = { pending: 0, in_progress: 0, completed: 0, deleted: 0 }
-    for (const task of state.tasks) counts[task.status] = (counts[task.status] ?? 0) + 1
-    const nonDeleted = state.tasks.filter((task) => task.status !== "deleted")
+    const explicit = state.tasks.filter((task) => !isBookkeepingTask(task))
+    for (const task of explicit) counts[task.status] = (counts[task.status] ?? 0) + 1
+    const nonDeleted = explicit.filter((task) => task.status !== "deleted")
     const at = now()
     const max = Number.isFinite(limit) && limit > 0 ? Math.floor(limit) : 0
     const tasks = enabled ? nonDeleted.slice(0, max).map((task) => projectTaskView(state, task, at)) : []
@@ -1199,66 +1206,17 @@ export async function createTeamService(ctx: Plugin.Context, options: TeamServic
   }
 
   /**
-   * Auto bookkeeping task for a started session: one main task for the root,
-   * one task per delegated child session. Bookkeeping mirrors never require
-   * evidence and are written directly (bypassing the audited task actions).
+   * Auto bookkeeping task for a started delegated child session. Bookkeeping
+   * mirrors never require evidence, use their own `auto-*` id namespace, stay
+   * hidden from tools/board/counts and are written directly (bypassing the
+   * audited task actions). A root session start creates no main task: the main
+   * mirror exists only for a `/goal` (`rpc.opencode.goal.changed`).
    */
   const handleAutoStarted = async (sessionID: string): Promise<void> => {
     const rootId = await rootOf(sessionID)
     if (!(await teamModeAllowed(rootId))) return
-    if (rootId === sessionID) {
-      // Resolve the root and its title outside the ledger lock: the transaction
-      // below must not await session.get while it holds the storage lock.
-      const rootInfo = await sessionInfo(sessionID)
-      if (rootInfo === undefined || !hasNoParent(rootInfo)) return
-      const state = await ledger.read(rootId)
-      if (!isEnabled(state)) return
-      const existingMain = state.tasks.find((task) => task.origin === "main" && task.status !== "deleted")
-      if (existingMain !== undefined && existingMain.status !== "in_progress") return
-      let committed: TeamState | undefined
-      await ledger.transact(rootId, (tx) => {
-        if (!isEnabled(tx.state)) return
-        const current = tx.state.tasks.find((task) => task.origin === "main" && task.status !== "deleted")
-        if (current !== undefined) {
-          if (current.status !== "in_progress") return
-          // Only the root-owned main is renewed; a reassigned main keeps its owner's lease.
-          if (current.ownerId !== rootId) return
-          const leaseUntil = tx.now + limits.leaseMs
-          // Renewal only extends the lease and never bumps the CAS revision.
-          if (current.leaseUntil !== undefined && current.leaseUntil >= leaseUntil) return
-          const next: TeamTaskSnapshot = { ...current, leaseUntil, updatedAt: tx.now }
-          const event: TeamEvent = { kind: "task", task: next }
-          tx.append(event)
-          committed = applyEvent(tx.state, event, config.maxMessagesKept)
-          return
-        }
-        if (activeTaskCount(tx.state) >= limits.maxTasks) return
-        const subject = clampText(sessionTitle(rootInfo) ?? "Main task", MAX_SUBJECT)
-        const next: TeamTaskSnapshot = {
-          id: `task-${tx.state.nextTaskNumber}`,
-          revision: 1,
-          subject,
-          description: AUTO_MAIN_DESCRIPTION,
-          status: "in_progress",
-          ownerId: rootId,
-          ownerName: "lead",
-          blockedBy: [],
-          writeScopes: [],
-          evidenceRequired: false,
-          evidence: [],
-          leaseUntil: tx.now + limits.leaseMs,
-          generation: 1,
-          createdAt: tx.now,
-          updatedAt: tx.now,
-          origin: "main",
-        }
-        const event: TeamEvent = { kind: "task", task: next }
-        tx.append(event)
-        committed = applyEvent(tx.state, event, config.maxMessagesKept)
-      })
-      await publishAutoState(rootId, committed)
-      return
-    }
+    // Root session start creates no main task (main mirrors `/goal` only).
+    if (rootId === sessionID) return
     const state = await ledger.read(rootId)
     if (!isEnabled(state)) return
     const info = await sessionInfo(sessionID)
@@ -1275,7 +1233,7 @@ export async function createTeamService(ctx: Plugin.Context, options: TeamServic
       if (existing === undefined) {
         if (activeTaskCount(tx.state) >= limits.maxTasks) return
         const next: TeamTaskSnapshot = {
-          id: `task-${tx.state.nextTaskNumber}`,
+          id: `auto-session-${tx.state.nextAutoNumber}`,
           revision: 1,
           subject,
           description,
@@ -1358,7 +1316,7 @@ export async function createTeamService(ctx: Plugin.Context, options: TeamServic
     await publishAutoState(rootId, committed)
   }
 
-  /** Mirror a session rename into the auto task subject (root main unless goal-linked, or child). */
+  /** Mirror a child session rename into its hidden auto task subject. */
   const handleAutoRenamed = async (sessionID: string, rawTitle: unknown): Promise<void> => {
     if (typeof rawTitle !== "string") return
     const trimmed = rawTitle.trim()
@@ -1366,33 +1324,8 @@ export async function createTeamService(ctx: Plugin.Context, options: TeamServic
     const subject = clampText(trimmed, MAX_SUBJECT)
     const rootId = await rootOf(sessionID)
     if (!(await teamModeAllowed(rootId))) return
-    if (rootId === sessionID) {
-      // Root-only decision: require a positively confirmed root and resolve it
-      // outside the ledger lock; an unresolvable session never mutates a ledger.
-      const rootInfo = await sessionInfo(sessionID)
-      if (rootInfo === undefined || !hasNoParent(rootInfo)) return
-      const state = await ledger.read(rootId)
-      if (!isEnabled(state)) return
-      const main = state.tasks.find((task) => task.origin === "main" && task.status !== "deleted")
-      if (main === undefined || main.goalLinked === true || main.subject === subject) return
-      let committed: TeamState | undefined
-      await ledger.transact(rootId, (tx) => {
-        if (!isEnabled(tx.state)) return
-        const current = tx.state.tasks.find((task) => task.origin === "main" && task.status !== "deleted")
-        if (current === undefined || current.goalLinked === true || current.subject === subject) return
-        const next: TeamTaskSnapshot = {
-          ...current,
-          subject,
-          revision: current.revision + 1,
-          updatedAt: tx.now,
-        }
-        const event: TeamEvent = { kind: "task", task: next }
-        tx.append(event)
-        committed = applyEvent(tx.state, event, config.maxMessagesKept)
-      })
-      await publishAutoState(rootId, committed)
-      return
-    }
+    // Root rename never touches the main task (main mirrors `/goal` only).
+    if (rootId === sessionID) return
     const state = await ledger.read(rootId)
     if (!isEnabled(state)) return
     const existing = state.tasks.find((task) => task.origin === "session" && task.sessionID === sessionID)
@@ -1476,7 +1409,7 @@ export async function createTeamService(ctx: Plugin.Context, options: TeamServic
         if (activeTaskCount(tx.state) >= limits.maxTasks) return
         const completed = status === "complete"
         const next: TeamTaskSnapshot = {
-          id: `task-${tx.state.nextTaskNumber}`,
+          id: `auto-main-${tx.state.nextAutoNumber}`,
           revision: 1,
           subject,
           description,

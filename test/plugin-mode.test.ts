@@ -1865,6 +1865,134 @@ describe("per-session mode controller and root inheritance", () => {
     parents.set("n00", "short_root")
     expect(await controller.resolveSessionRoot("n00")).toBe("short_root")
   })
+
+  test("F3: a last-known confirmed full/team survives storage read errors and timeouts (fail-closed guards)", async () => {
+    const store = memoryStorage()
+    let fail: "none" | "throw" | "hang" = "none"
+    const flaky: ModeStorage = {
+      get: async (key) => {
+        if (fail === "throw") throw new Error("storage offline")
+        if (fail === "hang") return await new Promise<never>(() => {})
+        return store.map.get(key)
+      },
+      set: store.set,
+      remove: store.remove,
+    }
+    const { controller } = controllerWith(flaky, {
+      configuredMode: "light",
+      timeoutMs: 30,
+      sessionGet: async ({ sessionID }) => ({ id: sessionID }),
+    })
+    expect(await controller.effectiveModeFor("ses_f3")).toBe("light")
+    await controller.setMode("ses_f3", "full")
+    expect(await controller.effectiveModeFor("ses_f3")).toBe("full")
+    // Drop the read caches, then fail storage reads: the last-known full stays effective.
+    controller.invalidate("ses_f3")
+    fail = "throw"
+    expect(await controller.effectiveModeFor("ses_f3")).toBe("full")
+    expect(await controller.getSessionModeState("ses_f3")).toMatchObject({ mode: "full", source: "stored" })
+    controller.invalidate()
+    fail = "hang"
+    expect(await controller.effectiveModeFor("ses_f3")).toBe("full")
+    // A committed reset to the configured mode survives the same outage.
+    fail = "none"
+    await controller.resetMode("ses_f3")
+    expect(await controller.effectiveModeFor("ses_f3")).toBe("light")
+    controller.invalidate()
+    fail = "throw"
+    expect(await controller.effectiveModeFor("ses_f3")).toBe("light")
+    // A successful stored read also seeds the last-known mode.
+    const pre = memoryStorage()
+    await pre.set?.(sessionModeStorageKey("ses_read_full"), storedModeRecord("team"))
+    let preFail = false
+    const readOnce: ModeStorage = {
+      get: async (key) => {
+        if (preFail) throw new Error("storage offline")
+        return pre.map.get(key)
+      },
+      set: pre.set,
+      remove: pre.remove,
+    }
+    const { controller: reader } = controllerWith(readOnce, {
+      configuredMode: "light",
+      sessionGet: async ({ sessionID }) => ({ id: sessionID }),
+    })
+    expect(await reader.effectiveModeFor("ses_read_full")).toBe("team")
+    reader.invalidate("ses_read_full")
+    preFail = true
+    expect(await reader.effectiveModeFor("ses_read_full")).toBe("team")
+  })
+
+  test("F2: an unconfirmed child keeps its last-known mode, is never cached as a root and recovers on retry", async () => {
+    const store = memoryStorage()
+    const parents: Record<string, string | undefined> = { ses_child: "ses_root" }
+    let fail = false
+    const { controller, warnings } = controllerWith(store, {
+      configuredMode: "light",
+      sessionGet: async ({ sessionID }) => {
+        if (fail) throw new Error("session store offline")
+        const parentID = parents[sessionID]
+        return parentID === undefined ? { id: sessionID } : { id: sessionID, parentID }
+      },
+    })
+    await store.set?.(sessionModeStorageKey("ses_root"), storedModeRecord("full"))
+    expect(await controller.effectiveModeFor("ses_child")).toBe("full")
+    controller.invalidate("ses_child")
+    fail = true
+    expect(await controller.resolveSessionRoot("ses_child")).toBe("ses_child")
+    expect(await controller.effectiveModeFor("ses_child")).toBe("full")
+    // Still retried on the next lookup (never pinned as a root), then recovers.
+    expect(await controller.resolveSessionRoot("ses_child")).toBe("ses_child")
+    fail = false
+    expect(await controller.resolveSessionRoot("ses_child")).toBe("ses_root")
+    expect(await controller.effectiveModeFor("ses_child")).toBe("full")
+    expect(warnings.length).toBeGreaterThan(0)
+  })
+
+  test("F2: without session.get an unindexed child is not cached as a confirmed root and retries", async () => {
+    const store = memoryStorage()
+    await store.set?.(sessionModeStorageKey("ses_root"), storedModeRecord("full"))
+    const parents = new Map<string, string>()
+    const index = {
+      parentOf: (id: string) => {
+        const parent = parents.get(id)
+        return parent === undefined || parent === "" ? undefined : parent
+      },
+      rootOf: (id: string) => {
+        let current = id
+        const seen = new Set<string>([current])
+        for (let depth = 0; depth < 64; depth += 1) {
+          const parent = parents.get(current)
+          if (parent === undefined || parent === "" || seen.has(parent)) return current
+          seen.add(parent)
+          current = parent
+        }
+        return current
+      },
+    }
+    const controller = createModeController({
+      storage: store,
+      configuredMode: "light",
+      sessionIndex: index,
+      warn: () => {},
+    })
+    // No index entry and no session.get: the child stays unconfirmed and reads its own (empty) key.
+    expect(await controller.effectiveModeFor("ses_child")).toBe("light")
+    expect(await controller.resolveSessionRoot("ses_child")).toBe("ses_child")
+    // Learning the parent later is picked up: the child was not cached as its own root.
+    parents.set("ses_child", "ses_root")
+    expect(await controller.resolveSessionRoot("ses_child")).toBe("ses_root")
+    expect(await controller.effectiveModeFor("ses_child")).toBe("full")
+    // Normal unknown session without index/session.get still resolves as itself without error.
+    const bare = controllerWith(memoryStorage(), { configuredMode: "team" })
+    expect(await bare.controller.resolveSessionRoot("ses_unknown")).toBe("ses_unknown")
+    expect(await bare.controller.effectiveModeFor("ses_unknown")).toBe("team")
+    expect(await bare.controller.state("ses_unknown")).toMatchObject({
+      mode: "team",
+      source: "config",
+      rootID: "ses_unknown",
+    })
+  })
 })
 
 function modeRpcStub(): ModeController {

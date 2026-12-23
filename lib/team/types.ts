@@ -197,7 +197,10 @@ export interface TeamState {
   readonly rootId: string
   /** Explicit Team mode selection; `undefined` means no selection was saved. */
   readonly enabled: boolean | undefined
+  /** Next explicit task number (`task-<n>`); bookkeeping tasks never consume it. */
   readonly nextTaskNumber: number
+  /** Next bookkeeping task number (`auto-main-<n>` / `auto-session-<n>`). */
+  readonly nextAutoNumber: number
   readonly nextMessageNumber: number
   readonly tasks: readonly TeamTaskSnapshot[]
   readonly messages: readonly TeamMessageSnapshot[]
