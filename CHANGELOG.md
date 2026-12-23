@@ -1,3 +1,13 @@
+## [0.21.1](https://github.com/OniVe/opencode-orchestrator-uni/compare/v0.21.0...v0.21.1) (2026-12-23)
+
+
+### Bug Fixes
+
+* **team:** close round-1 teamwork findings ([f2f40fc](https://github.com/OniVe/opencode-orchestrator-uni/commit/f2f40fc2cd7c534833aa8cd4699132ead57d65eb))
+* **team:** close round-2 teamwork findings ([b9c10a3](https://github.com/OniVe/opencode-orchestrator-uni/commit/b9c10a375dc269ec7d28b520d5467781095e5322))
+* **team:** harden natural smoke trace attribution ([d42b580](https://github.com/OniVe/opencode-orchestrator-uni/commit/d42b580b2b323c7677d0ad7c8cbbe07305045c41))
+* **team:** teamwork protocol, hidden bookkeeping tasks, mode fallback and smokes ([ecce8d9](https://github.com/OniVe/opencode-orchestrator-uni/commit/ecce8d9c95d129d4d4c4bd2d9ee27f9d6617b4dc))
+
 # [0.21.0](https://github.com/OniVe/opencode-orchestrator-uni/compare/v0.20.0...v0.21.0) (2026-12-23)
 
 
