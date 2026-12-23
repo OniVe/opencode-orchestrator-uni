@@ -134,7 +134,10 @@ by its children/subagents, so switching one session never changes another:
   every cached session sharing the event's `rootID` (a switch from a child
   updates its root and siblings without extra RPC calls); an event invalidates
   in-flight `getMode`/`setMode` responses for the updated entries (their stale
-  answers are ignored; `busy` resets when the active call settles). The
+  answers are ignored; `busy` resets when the active call settles). Already
+  loaded Team boards of that root (the root and its siblings) are reloaded too
+  (a child switch to `light` turns them unavailable); boards of other roots
+  and never-loaded sessions are left alone. The
   pill menu shows each mode's full description on a second line (wide two-line
   rows via `renderMenu`, with the host `rows` fallback). GUI `Server.RpcAsync`
   calls are bounded (10 s locally and a 10 s request `timeout`, in seconds), so
@@ -143,10 +146,18 @@ by its children/subagents, so switching one session never changes another:
 - A storage write/remove that exceeds its timeout is reconciled once after the
   late host call settles; the reconcile is one-shot (a persistently slow
   storage cannot loop) and stops writing once the store is disposed. The
-  reconcile re-asserts the current logical override of that root (whose
-  generation is bumped on every set/reset input), never the stale pre-timeout
-  snapshot, so a late settlement cannot roll back a newer successful switch
-  (set or reset) of the same root.
+  reconcile works from a logical override map separate from the read caches
+  (`invalidate()` clears `roots`/`overrides`/`loading` but not the logical
+  state nor the snapshot captured by a timed-out mutation): with no newer
+  mutation it restores the captured previous override (including "no key"),
+  and with a newer mutation (the root generation is bumped on every set/reset
+  input) it re-asserts the current logical value (the newer successful
+  switch), so a late settlement can neither roll back a newer switch nor
+  resurrect a failed write. An already issued `storage.set` cannot be
+  cancelled: after `dispose()` the reconcile never writes (in-memory state
+  stays the previous choice), but a late raw write from the timed-out call may
+  still land in host storage and become visible after a reload (accepted
+  semantics, pinned by a test).
 - Precedence: stored override of the session's root under
   `orchestrator.uni/plugin-mode/v2/session/<encoded rootSessionID>`
   (`{ version: 2, mode }`) → `options.mode` → `"light"`. Legacy per-location
@@ -170,6 +181,12 @@ by its children/subagents, so switching one session never changes another:
   the lexicographically smallest `sessionID` among the cycle nodes — so every
   node of the cycle (and chains leading into it) resolves to the same root and
   the same storage key; `SessionIndex.rootOf` follows the same rule.
+  Index-backed chains are jumped through `SessionIndex.rootOf`, so a deep
+  index cycle resolves canonically regardless of depth; the `session.get`
+  fallback stays bounded (32 levels) — a deeper unindexed chain answers the
+  best-known ancestor, is marked unconfirmed and is not cached. A resolve that
+  is in flight while `invalidate()` runs discards its stale answer and retries
+  against the fresh index instead of caching a child as its own root.
   `session.created` with a parent link (which can re-root existing sessions)
   clears cached roots/overrides, `session.deleted` invalidates that session,
   and `invalidate(sessionID)` drops both the cached root and the override of

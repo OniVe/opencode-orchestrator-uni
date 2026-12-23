@@ -2365,6 +2365,67 @@ describe("runtime mode switching (/uni, RPC, persistence, Desktop bridge)", () =
     })
   })
 
+  test("E4: a late timed-out write after session.created invalidation does not roll back a newer RPC switch", async () => {
+    const storage = new Map<string, unknown>()
+    const harness = createHarness({ mode: "light", locale: "en" }, { liveEventStream: true }, undefined, storage)
+    const ctxStorage = (
+      harness.ctx as unknown as {
+        storage: {
+          get: (key: string) => Promise<unknown>
+          set: (key: string, value: unknown) => Promise<void>
+          remove: (key: string) => Promise<void>
+        }
+      }
+    ).storage
+    const originalSet = ctxStorage.set.bind(ctxStorage)
+    let releaseRaw: (() => void) | undefined
+    const rawGate = new Promise<void>((resolve) => {
+      releaseRaw = resolve
+    })
+    let firstSet = true
+    ctxStorage.set = async (key, value) => {
+      if (firstSet && key === sessionModeStorageKey("ses_e4")) {
+        firstSet = false
+        await rawGate
+        await originalSet(key, value)
+        return
+      }
+      await originalSet(key, value)
+    }
+    await trackSetup(harness.ctx)
+    // T1: setMode(team) times out (raw storage call stays pending).
+    const t1 = (await callRpc(harness, "setMode", { sessionID: "ses_e4", mode: "team" })) as RpcError
+    expect(t1.type).toBe("mode_error")
+    expect(t1.message).toContain("timed out")
+    // T2: a newer setMode(full) succeeds.
+    expect(await callRpc(harness, "setMode", { sessionID: "ses_e4", mode: "full" })).toMatchObject({
+      mode: "full",
+      source: "stored",
+      sessionID: "ses_e4",
+      rootID: "ses_e4",
+    })
+    // T3: session.created with a parent invalidates all mode read caches.
+    harness.pushEvent({ type: "session.created", data: { sessionID: "ses_e4_child", parentID: "ses_e4" } })
+    await sleep(60)
+    // T4: the late raw write from T1 lands and writes "team".
+    releaseRaw?.()
+    await sleep(150)
+    expect(storage.get(sessionModeStorageKey("ses_e4"))).toEqual({ version: 2, mode: "full" })
+    expect(await callRpc(harness, "getMode", { sessionID: "ses_e4" })).toMatchObject({
+      mode: "full",
+      source: "stored",
+      rootID: "ses_e4",
+    })
+    // A fresh plugin instance over the same storage sees the newer choice.
+    const reloaded = createHarness({ mode: "light", locale: "en" }, {}, undefined, storage)
+    await trackSetup(reloaded.ctx)
+    expect(await callRpc(reloaded, "getMode", { sessionID: "ses_e4" })).toMatchObject({
+      mode: "full",
+      source: "stored",
+      rootID: "ses_e4",
+    })
+  })
+
   test("mode RPC validation and switch failures answer mode_error without changing the mode", async () => {
     const harness = createHarness({ mode: "light", locale: "en" })
     const handlers = () => {

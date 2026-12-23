@@ -591,6 +591,7 @@ module.exports = plugin.defineWindow((ctx) => {
         return
       }
       const entry = entryFor(sessionId, directory || "")
+      let fire = false
       if (next) {
         const apply = (target) => {
           target.request += 1
@@ -611,11 +612,25 @@ module.exports = plugin.defineWindow((ctx) => {
             }
           }
         }
-        changed.Fire()
+        fire = true
       }
-      // Team availability follows this session's mode (light ↔ team/full).
-      if (teamBoards.has(sessionId)) {
-        loadTeam(sessionId, entry.directory || directory || "", true)
+      // Team availability follows this session's root mode (light ↔ team/full):
+      // reload every already-loaded Team board of the same root (the event's
+      // session, plus cached root/sibling boards when rootID is known). Boards
+      // of other roots and never-loaded sessions are left alone.
+      const rootID = next && next.rootID ? next.rootID : sessionId
+      for (const [boardSessionId, boardEntry] of teamBoards) {
+        const belongs =
+          boardSessionId === sessionId ||
+          (boardEntry.board && boardEntry.board.root === rootID) ||
+          (sessions.get(boardSessionId)?.state?.rootID === next?.rootID && next?.rootID !== undefined)
+        if (!belongs) {
+          continue
+        }
+        loadTeam(boardSessionId, boardEntry.directory || entry.directory || directory || "", true)
+        fire = true
+      }
+      if (fire) {
         changed.Fire()
       }
     })

@@ -63,12 +63,16 @@ function fakeIndex(entries: Record<string, string> = {}): {
   const map = new Map(Object.entries(entries))
   return {
     rootOf: (sessionID: string) => {
+      const chain: string[] = [sessionID]
+      const positions = new Map<string, number>([[sessionID, 0]])
       let current = sessionID
-      const seen = new Set<string>([current])
       for (let depth = 0; depth < 64; depth += 1) {
         const parent = map.get(current)
-        if (parent === undefined || parent === "" || seen.has(parent)) return current
-        seen.add(parent)
+        if (parent === undefined || parent === "") return current
+        const seenAt = positions.get(parent)
+        if (seenAt !== undefined) return chain.slice(seenAt).reduce((min, id) => (id < min ? id : min))
+        chain.push(parent)
+        positions.set(parent, chain.length - 1)
         current = parent
       }
       return current
@@ -832,6 +836,320 @@ describe("per-session mode controller and root inheritance", () => {
     expect(rootA).toBe("ses_cycle_a")
     expect(rootB).toBe(rootA)
     expect(await controller.resolveSessionRoot("ses_cycle_a")).toBe("ses_cycle_a")
+  })
+
+  test("E4: reconcile after invalidate does not lose the target (timeout set → newer set → invalidate)", async () => {
+    const map = new Map<string, unknown>()
+    let release: (() => void) | undefined
+    let first = true
+    const lateStore: ModeStorage = {
+      get: async (key) => map.get(key),
+      set: async (key, value) => {
+        if (first) {
+          first = false
+          await new Promise<void>((resolve) => {
+            release = () => {
+              map.set(key, value)
+              resolve()
+            }
+          })
+          return
+        }
+        map.set(key, value)
+      },
+      remove: async (key) => {
+        map.delete(key)
+      },
+    }
+    const { controller } = controllerWith(lateStore, { configuredMode: "light", timeoutMs: 25 })
+    await expect(controller.setMode("ses_a", "team")).rejects.toThrow("timed out")
+    await controller.setMode("ses_a", "full")
+    // A session event (session.created with a parent) clears the read caches while the raw write is pending.
+    controller.invalidate()
+    release?.()
+    await sleep(40)
+    expect(map.get(sessionModeStorageKey("ses_a"))).toEqual({ version: 2, mode: "full" })
+    expect(await controller.state("ses_a")).toMatchObject({ mode: "full", source: "stored", rootID: "ses_a" })
+    const reloaded = controllerWith(lateStore, { configuredMode: "light" })
+    expect(await reloaded.controller.state("ses_a")).toMatchObject({ mode: "full", source: "stored" })
+  })
+
+  test("E4: reconcile after invalidate restores the captured previous snapshot when nothing newer happened", async () => {
+    const map = new Map<string, unknown>([[sessionModeStorageKey("ses_a"), storedModeRecord("team")]])
+    let release: (() => void) | undefined
+    let first = true
+    const lateStore: ModeStorage = {
+      get: async (key) => map.get(key),
+      set: async (key, value) => {
+        if (first) {
+          first = false
+          await new Promise<void>((resolve) => {
+            release = () => {
+              map.set(key, value)
+              resolve()
+            }
+          })
+          return
+        }
+        map.set(key, value)
+      },
+      remove: async (key) => {
+        map.delete(key)
+      },
+    }
+    const { controller } = controllerWith(lateStore, { configuredMode: "light", timeoutMs: 25 })
+    expect(await controller.state("ses_a")).toMatchObject({ mode: "team", source: "stored" })
+    await expect(controller.setMode("ses_a", "full")).rejects.toThrow("timed out")
+    controller.invalidate()
+    release?.()
+    await sleep(40)
+    // The late failed write is rolled back to the captured previous override (team).
+    expect(map.get(sessionModeStorageKey("ses_a"))).toEqual({ version: 2, mode: "team" })
+    expect(await controller.state("ses_a")).toMatchObject({ mode: "team", source: "stored" })
+    const reloaded = controllerWith(lateStore, { configuredMode: "light" })
+    expect(await reloaded.controller.state("ses_a")).toMatchObject({ mode: "team", source: "stored" })
+  })
+
+  test("E4: no-override previous snapshot is restored after invalidate (late failed set cannot stick)", async () => {
+    const map = new Map<string, unknown>()
+    let release: (() => void) | undefined
+    let first = true
+    const lateStore: ModeStorage = {
+      get: async (key) => map.get(key),
+      set: async (key, value) => {
+        if (first) {
+          first = false
+          await new Promise<void>((resolve) => {
+            release = () => {
+              map.set(key, value)
+              resolve()
+            }
+          })
+          return
+        }
+        map.set(key, value)
+      },
+      remove: async (key) => {
+        map.delete(key)
+      },
+    }
+    const { controller } = controllerWith(lateStore, { configuredMode: "light", timeoutMs: 25 })
+    await expect(controller.setMode("ses_a", "team")).rejects.toThrow("timed out")
+    controller.invalidate()
+    release?.()
+    await sleep(40)
+    expect(map.has(sessionModeStorageKey("ses_a"))).toBe(false)
+    expect(await controller.state("ses_a")).toMatchObject({ mode: "light", source: "config" })
+    const reloaded = controllerWith(lateStore, { configuredMode: "light" })
+    expect(await reloaded.controller.state("ses_a")).toMatchObject({ mode: "light", source: "config" })
+  })
+
+  test("E4: timeout reset → invalidate → late remove is reconciled back to the previous override", async () => {
+    const map = new Map<string, unknown>([[sessionModeStorageKey("ses_a"), storedModeRecord("full")]])
+    let release: (() => void) | undefined
+    let firstRemove = true
+    const store: ModeStorage = {
+      get: async (key) => map.get(key),
+      set: async (key, value) => {
+        map.set(key, value)
+      },
+      remove: async (key) => {
+        if (firstRemove) {
+          firstRemove = false
+          await new Promise<void>((resolve) => {
+            release = () => {
+              map.delete(key)
+              resolve()
+            }
+          })
+          return
+        }
+        map.delete(key)
+      },
+    }
+    const { controller } = controllerWith(store, { configuredMode: "light", timeoutMs: 25 })
+    expect(await controller.state("ses_a")).toMatchObject({ mode: "full", source: "stored" })
+    await expect(controller.resetMode("ses_a")).rejects.toThrow("timed out")
+    controller.invalidate()
+    release?.()
+    await sleep(40)
+    expect(map.get(sessionModeStorageKey("ses_a"))).toEqual({ version: 2, mode: "full" })
+    expect(await controller.state("ses_a")).toMatchObject({ mode: "full", source: "stored" })
+  })
+
+  test("E4: a read error before a timed-out set still restores the fail-open previous (no override)", async () => {
+    const map = new Map<string, unknown>()
+    let release: (() => void) | undefined
+    let firstSet = true
+    const store: ModeStorage = {
+      get: async () => {
+        throw new Error("storage offline")
+      },
+      set: async (key, value) => {
+        if (firstSet) {
+          firstSet = false
+          await new Promise<void>((resolve) => {
+            release = () => {
+              map.set(key, value)
+              resolve()
+            }
+          })
+          return
+        }
+        map.set(key, value)
+      },
+      remove: async (key) => {
+        map.delete(key)
+      },
+    }
+    const { controller } = controllerWith(store, { configuredMode: "light", timeoutMs: 25 })
+    await expect(controller.setMode("ses_a", "team")).rejects.toThrow("timed out")
+    controller.invalidate()
+    release?.()
+    await sleep(40)
+    expect(map.has(sessionModeStorageKey("ses_a"))).toBe(false)
+  })
+
+  test("E4: repeated timed-out mutations settle to the captured previous snapshot", async () => {
+    const map = new Map<string, unknown>([[sessionModeStorageKey("ses_a"), storedModeRecord("team")]])
+    let releaseRemove: (() => void) | undefined
+    let releaseSet: (() => void) | undefined
+    let firstRemove = true
+    let firstSet = true
+    const store: ModeStorage = {
+      get: async (key) => map.get(key),
+      set: async (key, value) => {
+        if (firstSet) {
+          firstSet = false
+          await new Promise<void>((resolve) => {
+            releaseSet = () => {
+              map.set(key, value)
+              resolve()
+            }
+          })
+          return
+        }
+        map.set(key, value)
+      },
+      remove: async (key) => {
+        if (firstRemove) {
+          firstRemove = false
+          await new Promise<void>((resolve) => {
+            releaseRemove = () => {
+              map.delete(key)
+              resolve()
+            }
+          })
+          return
+        }
+        map.delete(key)
+      },
+    }
+    const { controller } = controllerWith(store, { configuredMode: "light", timeoutMs: 25 })
+    expect(await controller.state("ses_a")).toMatchObject({ mode: "team", source: "stored" })
+    await expect(controller.resetMode("ses_a")).rejects.toThrow("timed out")
+    await expect(controller.setMode("ses_a", "full")).rejects.toThrow("timed out")
+    controller.invalidate()
+    releaseRemove?.()
+    await sleep(30)
+    releaseSet?.()
+    await sleep(40)
+    expect(map.get(sessionModeStorageKey("ses_a"))).toEqual({ version: 2, mode: "team" })
+    expect(await controller.state("ses_a")).toMatchObject({ mode: "team", source: "stored" })
+  })
+
+  test("E5: an in-flight resolve that settles after invalidate does not cache the child as a root", async () => {
+    const store = memoryStorage()
+    const parents = new Map<string, string>()
+    let release: (() => void) | undefined
+    let deferred = true
+    const index = {
+      parentOf: (id: string) => parents.get(id),
+      rootOf: (id: string) => {
+        let current = id
+        const seen = new Set<string>([current])
+        for (let depth = 0; depth < 64; depth += 1) {
+          const parent = parents.get(current)
+          if (parent === undefined || parent === "" || seen.has(parent)) return current
+          seen.add(parent)
+          current = parent
+        }
+        return current
+      },
+    }
+    const controller = createModeController({
+      storage: store,
+      configuredMode: "light",
+      sessionIndex: index,
+      sessionGet: async ({ sessionID }) => {
+        if (sessionID === "ses_c" && deferred) {
+          deferred = false
+          await new Promise<void>((resolve) => {
+            release = resolve
+          })
+          return { id: sessionID }
+        }
+        return { id: sessionID }
+      },
+      warn: () => {},
+      timeoutMs: 1000,
+    })
+    const pending = controller.resolveSessionRoot("ses_c")
+    // While session.get(ses_c) is in flight the index learns the parent link and invalidates caches.
+    parents.set("ses_c", "ses_r")
+    controller.invalidate()
+    release?.()
+    expect(await pending).toBe("ses_r")
+    expect(await controller.resolveSessionRoot("ses_c")).toBe("ses_r")
+    await controller.setMode("ses_c", "team")
+    expect(store.map.has(sessionModeStorageKey("ses_r"))).toBe(true)
+    expect(store.map.has(sessionModeStorageKey("ses_c"))).toBe(false)
+    expect(await controller.state("ses_c")).toMatchObject({
+      mode: "team",
+      source: "stored",
+      sessionID: "ses_c",
+      rootID: "ses_r",
+    })
+  })
+
+  test("I10: a deep index-backed parent cycle resolves to the same canonical root as SessionIndex.rootOf", async () => {
+    const entries: Record<string, string> = {}
+    for (let i = 0; i < 40; i += 1) {
+      const current = `s${String(i).padStart(2, "0")}`
+      const next = `s${String((i + 1) % 40).padStart(2, "0")}`
+      entries[current] = next
+    }
+    const store = memoryStorage()
+    const { controller } = controllerWith(store, { configuredMode: "light", index: entries })
+    const indexRoot = fakeIndex(entries).rootOf("s00")
+    expect(indexRoot).toBe("s00")
+    for (const id of ["s00", "s05", "s31", "s39"]) {
+      expect(await controller.resolveSessionRoot(id)).toBe(indexRoot)
+    }
+    await controller.setMode("s05", "team")
+    expect(store.map.has(sessionModeStorageKey("s00"))).toBe(true)
+    expect(store.map.has(sessionModeStorageKey("s05"))).toBe(false)
+    expect(await controller.state("s39")).toMatchObject({ mode: "team", rootID: "s00" })
+  })
+
+  test("I10: the unindexed session.get fallback stays bounded, unconfirmed and uncached beyond MAX_ROOT_DEPTH", async () => {
+    const store = memoryStorage()
+    const parents = new Map<string, string>()
+    for (let i = 0; i < 40; i += 1) {
+      parents.set(`n${String(i).padStart(2, "0")}`, `n${String(i + 1).padStart(2, "0")}`)
+    }
+    const { controller } = controllerWith(store, {
+      configuredMode: "light",
+      sessionGet: async ({ sessionID }) => {
+        const parentID = parents.get(sessionID)
+        return parentID === undefined ? { id: sessionID } : { id: sessionID, parentID }
+      },
+    })
+    const first = await controller.resolveSessionRoot("n00")
+    expect(first).toBe("n31")
+    // Unconfirmed results are not cached: a shorter chain is picked up next.
+    parents.set("n00", "short_root")
+    expect(await controller.resolveSessionRoot("n00")).toBe("short_root")
   })
 })
 
@@ -3549,6 +3867,48 @@ describe("Desktop GUI part", () => {
     }
     expect(mock.pill?.show({ sessionId: "ses_other", directory })?.label).toBe("Uni · light")
     expect(mock.calls.filter((call) => call.method === "getMode")).toHaveLength(before)
+  })
+
+  test("I9: a changed event for a child reloads the loaded Team boards of its root and leaves other roots alone", async () => {
+    const directory = path.join(ROOT, "work", "gui-root-team-boards")
+    const otherBoard = { ...activeBoard, root: "ses_other", tasks: [activeBoard.tasks[0]] }
+    const mock = guiMock({
+      dictionary,
+      directory,
+      teamBoards: { ses_root: activeBoard, ses_other: otherBoard },
+    })
+    loadGuiPlugin()(mock.ctx)
+    await mock.flush()
+    const renderRoot = () => mock.panel?.render(mock.view, { sessionId: "ses_root", directory }) as GuiNode
+    const renderOther = () => mock.panel?.render(mock.view, { sessionId: "ses_other", directory }) as GuiNode
+    renderRoot()
+    await mock.flush()
+    renderOther()
+    await mock.flush()
+    expect(textValues(renderRoot())).toContain("Audit the parser")
+    expect(textValues(renderOther())).toContain("Audit the parser")
+    const teamCalls = (sessionId: string) =>
+      mock.calls.filter(
+        (call) => call.method === "getTeam" && (call.input as { sessionID?: string }).sessionID === sessionId,
+      )
+    expect(teamCalls("ses_root")).toHaveLength(1)
+    expect(teamCalls("ses_other")).toHaveLength(1)
+
+    mock.setTeamBoard("ses_root", inactiveBoard)
+    mock.events
+      .find((entry) => entry.prefix === "rpc.orchestrator.uni.changed")
+      ?.callback({
+        type: "rpc.orchestrator.uni.changed",
+        directory,
+        data: { mode: "light", source: "stored", configuredMode: "light", sessionID: "ses_child", rootID: "ses_root" },
+      })
+    await mock.flush()
+    // The root board is reloaded and now renders the unavailable hint.
+    expect(teamCalls("ses_root")).toHaveLength(2)
+    expect(textValues(renderRoot())).toContain(dictionary["team.unavailable"])
+    // A foreign root is not touched; a never-loaded sibling board gets no RPC either.
+    expect(teamCalls("ses_other")).toHaveLength(1)
+    expect(teamCalls("ses_child")).toHaveLength(0)
   })
 
   test("a refresh failure stays visible over the cached Team board and cached mode state", async () => {

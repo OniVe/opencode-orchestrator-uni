@@ -33,7 +33,7 @@ export interface SessionModeServiceOptions {
   /** `options.mode`, the default for every new root session. */
   readonly configuredMode: PluginMode
   /** Session index used for synchronous parent links. */
-  readonly sessionIndex?: Pick<SessionIndex, "parentOf">
+  readonly sessionIndex?: Pick<SessionIndex, "parentOf" | "rootOf">
   /** Bounded `ctx.session.get` fallback for parents unknown to the index. */
   readonly sessionGet?: (input: { readonly sessionID: string }) => Promise<unknown>
   /** Warning sink (defaults to a silent sink; the plugin passes its warn). */
@@ -72,6 +72,12 @@ export function createSessionModeService(options: SessionModeServiceOptions): Se
   const roots = new Map<string, string>()
   /** rootID → stored override; `null` caches a confirmed "no override". */
   const overrides = new Map<string, PluginMode | null>()
+  /**
+   * rootID → last confirmed/committed logical override, independent of the
+   * read caches above: `invalidate()` clears `roots`/`overrides`/`loading` but
+   * must not make a pending reconcile forget the state to restore/assert.
+   */
+  const logical = new Map<string, PluginMode | null>()
   const loading = new Map<string, Promise<PluginMode | null>>()
   const warned = new Set<string>()
   /** rootID → mutation epoch; bumped on every set/reset attempt (even timed-out ones). */
@@ -103,22 +109,38 @@ export function createSessionModeService(options: SessionModeServiceOptions): Se
   }
 
   /**
-   * Walk the parent chain without trusting an unconfirmed answer. Only a chain
-   * that reached a confirmed root (no parent, or a cycle cut to its canonical
-   * representative) is cached; a `session.get` error/timeout returns the best
-   * known ancestor for this call but leaves the cache empty so a later retry
-   * can discover the real root.
+   * Walk the parent chain without trusting an unconfirmed answer. Index-backed
+   * chains are resolved through `SessionIndex.rootOf` in one jump, so a deep
+   * index cycle resolves to the same canonical representative as the index
+   * (lexicographically smallest node) instead of hitting the local depth bound.
+   * Only a chain that reached a confirmed root (no parent, or a cycle cut to
+   * its canonical representative) is cached; a `session.get` error/timeout
+   * returns the best known ancestor for this call but leaves the cache empty so
+   * a later retry can discover the real root. The `session.get` fallback itself
+   * stays bounded by `MAX_ROOT_DEPTH` (a deeper unindexed chain is unconfirmed
+   * and not cached).
    */
-  async function resolveRoot(sessionID: string): Promise<{ readonly root: string; readonly confirmed: boolean }> {
-    if (typeof sessionID !== "string" || sessionID === "") return { root: sessionID, confirmed: false }
-    const cached = roots.get(sessionID)
-    if (cached !== undefined) return { root: cached, confirmed: true }
+  async function walkRoot(sessionID: string): Promise<{ readonly root: string; readonly confirmed: boolean }> {
     const chain: string[] = [sessionID]
     const positions = new Map<string, number>([[sessionID, 0]])
     let current = sessionID
     let confirmed = true
     let root = sessionID
     for (let depth = 0; depth < MAX_ROOT_DEPTH; depth += 1) {
+      if (index !== undefined) {
+        const jump = index.rootOf(current)
+        if (jump !== current) {
+          const seenAt = positions.get(jump)
+          if (seenAt !== undefined) {
+            root = chain.slice(seenAt).reduce((min, id) => (id < min ? id : min))
+            return { root, confirmed }
+          }
+          chain.push(jump)
+          positions.set(jump, chain.length - 1)
+          current = jump
+          root = current
+        }
+      }
       let parentID: string | undefined
       const indexed = index?.parentOf(current)
       if (indexed !== undefined) {
@@ -139,18 +161,18 @@ export function createSessionModeService(options: SessionModeServiceOptions): Se
               current === sessionID ? "the session as its root" : "the last known ancestor"
             } (not cached)`,
           )
-          confirmed = false
-          break
+          return { root, confirmed: false }
         }
       } else {
         break
       }
       if (parentID === undefined) break
-      const cycleStart = positions.get(parentID)
+      const next = index !== undefined ? index.rootOf(parentID) : parentID
+      const cycleStart = positions.get(next)
       if (cycleStart !== undefined) {
-        // Canonical representative of a parent cycle: the lexicographically
-        // smallest session id among the cycle nodes (same rule as
-        // SessionIndex.rootOf), so every node of the cycle resolves to one root.
+        // Canonical representative of a cycle: the lexicographically smallest
+        // session id among the cycle nodes (same rule as SessionIndex.rootOf),
+        // so every node of the cycle resolves to one root.
         root = chain.slice(cycleStart).reduce((min, id) => (id < min ? id : min))
         break
       }
@@ -158,13 +180,30 @@ export function createSessionModeService(options: SessionModeServiceOptions): Se
         confirmed = false
         break
       }
-      chain.push(parentID)
-      positions.set(parentID, chain.length - 1)
-      current = parentID
+      chain.push(next)
+      positions.set(next, chain.length - 1)
+      current = next
       root = current
     }
-    if (confirmed) roots.set(sessionID, root)
     return { root, confirmed }
+  }
+
+  async function resolveRoot(sessionID: string): Promise<{ readonly root: string; readonly confirmed: boolean }> {
+    if (typeof sessionID !== "string" || sessionID === "") return { root: sessionID, confirmed: false }
+    const cached = roots.get(sessionID)
+    if (cached !== undefined) return { root: cached, confirmed: true }
+    let last: { readonly root: string; readonly confirmed: boolean } = { root: sessionID, confirmed: false }
+    for (let attempt = 0; attempt < 3; attempt += 1) {
+      const epoch = cacheEpoch
+      const resolution = await walkRoot(sessionID)
+      last = resolution
+      // Invalidated while the walk was awaiting `session.get`: retry against
+      // the fresh index instead of caching (or trusting) the stale answer.
+      if (cacheEpoch !== epoch) continue
+      if (resolution.confirmed) roots.set(sessionID, resolution.root)
+      return resolution
+    }
+    return last
   }
 
   async function resolveSessionRoot(sessionID: string): Promise<string> {
@@ -176,6 +215,7 @@ export function createSessionModeService(options: SessionModeServiceOptions): Se
     const pending = loading.get(rootID)
     if (pending !== undefined) return pending
     const epoch = cacheEpoch
+    const generation = generations.get(rootID) ?? 0
     const load = (async () => {
       const result = await readStoredSessionModeResult(
         storage,
@@ -183,12 +223,15 @@ export function createSessionModeService(options: SessionModeServiceOptions): Se
         (message) => warnOnce(`read:${rootID}`, message),
         timeoutMs,
       )
+      const fresh = cacheEpoch === epoch && (generations.get(rootID) ?? 0) === generation
       if (result.status === "found") {
-        if (cacheEpoch === epoch) overrides.set(rootID, result.mode)
+        if (fresh) overrides.set(rootID, result.mode)
+        if (fresh) logical.set(rootID, result.mode)
         return result.mode
       }
       if (result.status === "miss") {
-        if (cacheEpoch === epoch) overrides.set(rootID, null)
+        if (fresh) overrides.set(rootID, null)
+        if (fresh) logical.set(rootID, null)
         return null
       }
       // `invalid` and `error` are not confirmed overrides: stay fail-open for
@@ -258,20 +301,21 @@ export function createSessionModeService(options: SessionModeServiceOptions): Se
     return next
   }
 
-  function scheduleReconcile(rootID: string, generation: number): void {
+  function scheduleReconcile(rootID: string, generation: number, previous: PluginMode | null): void {
     if (disposed) return
     void serialize(async () => {
       if (disposed) return
       const newer = (generations.get(rootID) ?? 0) !== generation
-      const desired = overrides.get(rootID)
-      if (desired === undefined) return
-      // Reconcile always re-asserts the *current* logical override at settle
-      // time, never the stale pre-timeout snapshot. When a newer set/reset
-      // landed meanwhile (`newer`), the current override is the newer value:
-      // this repairs a late raw write from the timed-out call and can never
-      // roll back a newer successful switch. With no newer mutation the
-      // current override is exactly the previous choice being restored.
-      const target = newer ? (overrides.get(rootID) ?? undefined) : (desired ?? undefined)
+      // The reconcile target never depends on the read cache (`overrides` may
+      // be wiped by `invalidate()` while the timed-out write is still in
+      // flight). With no newer mutation the captured previous snapshot
+      // (including "no key") is restored; with a newer mutation the current
+      // logical value wins (falling back to the captured snapshot when the
+      // newer attempt never confirmed one), so a late settlement can neither
+      // roll back a newer successful switch nor resurrect a failed write.
+      const known = logical.get(rootID)
+      const current = newer ? (known === undefined ? previous : known) : previous
+      const target = current ?? undefined
       try {
         await boundedPersist(rootID, target, undefined, "plugin mode reconcile", false)
       } catch (error) {
@@ -283,7 +327,7 @@ export function createSessionModeService(options: SessionModeServiceOptions): Se
   async function boundedPersist(
     rootID: string,
     target: PluginMode | undefined,
-    reconcile: { readonly generation: number } | undefined,
+    reconcile: { readonly generation: number; readonly previous: PluginMode | null } | undefined,
     what: string,
     reconcileOnTimeout = true,
   ): Promise<void> {
@@ -292,8 +336,8 @@ export function createSessionModeService(options: SessionModeServiceOptions): Se
       await boundedWait(raw, timeoutMs, what)
     } catch (error) {
       if (reconcileOnTimeout && isTimeoutError(error) && reconcile !== undefined) {
-        const generation = reconcile.generation
-        const run = (): void => scheduleReconcile(rootID, generation)
+        const { generation, previous } = reconcile
+        const run = (): void => scheduleReconcile(rootID, generation, previous)
         raw.then(run, run)
       }
       throw error
@@ -313,8 +357,9 @@ export function createSessionModeService(options: SessionModeServiceOptions): Se
       const previousOverride = await loadOverride(rootID)
       const previousState = stateOf(sessionID, rootID, previousOverride)
       const generation = bumpGeneration(rootID)
-      await boundedPersist(rootID, nextMode, { generation }, "plugin mode write")
+      await boundedPersist(rootID, nextMode, { generation, previous: previousOverride }, "plugin mode write")
       overrides.set(rootID, nextMode)
+      logical.set(rootID, nextMode)
       const nextState: ModeState = { mode: nextMode, source: "stored", configuredMode, sessionID, rootID }
       if (nextState.mode !== previousState.mode || nextState.source !== previousState.source) {
         await notify(nextState)
@@ -335,8 +380,9 @@ export function createSessionModeService(options: SessionModeServiceOptions): Se
         throw new Error("plugin storage is unavailable; the mode cannot be reset")
       }
       const generation = bumpGeneration(rootID)
-      await boundedPersist(rootID, undefined, { generation }, "plugin mode clear")
+      await boundedPersist(rootID, undefined, { generation, previous: previousOverride }, "plugin mode clear")
       overrides.set(rootID, null)
+      logical.set(rootID, null)
       const nextState: ModeState = { mode: configuredMode, source: "config", configuredMode, sessionID, rootID }
       if (nextState.mode !== previousState.mode || nextState.source !== previousState.source) {
         await notify(nextState)
