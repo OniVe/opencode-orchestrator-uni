@@ -1,8 +1,12 @@
-# State — 2026-12-22 (goal met: full ready before PR; PR prepared)
+# State — 2026-12-23 (per-session mode audit; COMPLETE: ready + meta gate=pass)
 
-- Repo: `E:/projects/ai/opencode-orchestrator-uni`, branch `fix/cache-notes-1` (not pushed; `main`/`origin/main` = `8a7b6a2`), code Xn = `e0c64918c436cbe72ef0c40d23868f852313fb33` (tree `6c98ff033c8855727c798350e1a600de91cb6208`), plus artifact commit(s) after (this file/summary/risks/pr).
-- Audit `accept-2026-12-22` COMPLETE: round 7 verdicts — factcheck ok, empiric ready (`ses_d64276089ffej8Hk6TzSkLLkcc`), invariant ready (`ses_d64276089ffdGqxdlfo6y0bNTq`), redteam ready closing_list [] (`ses_d640eed87ffefvaHR9RBchR872`); **meta gate=pass, closing_list []** (`ses_d63f0e5b0ffe8nLC1RaSwFDTui`). Tests 1241/40 (1239 pass, 2 skip, 0 fail); verify:kit 6/6; locale 17/17; typecheck; node check.
-- Findings: closed C1–C7 (`2777124`), E4/I5 (`dd3eb91`), R1–R4 (`c418a38`), R5/I6 (`68ba3b5`), E6/E7/R7/I7/R6 (`e0c6491`); I8 NIT accepted root (risks engineering note); MAJOR=0, refuted empty.
-- Artifacts: `reports/summary-accept-2026-12-22.md` (final meta section), `reports/risks-accept-2026-12-22.md` (owner-level gaps #1–8), `reports/pr-accept-2026-12-22.md` (PR description), `reports/case-accept-2026-12-22.md`, `reports/context-*.md`; `docs/planning/handoff-2026-12-22.md`.
-- SHIP conditions satisfied: owner accepted coverage_gaps #1–8 and authorized push + PR creation («1, 2 - принимаю, да»). Pushed `fix/cache-notes-1`; **PR #25 created**: https://github.com/OniVe/opencode-orchestrator-uni/pull/25 (base `main`, head `6a7e1d2`, state OPEN, mergeable MERGEABLE; CI checks pending). Merge/release — later owner decision (not performed).
-- Restart OpenCode/Rune to load latest GUI/locales/defaults.
+- Repo: `E:/projects/ai/opencode-orchestrator-uni`, branch **`fix/session-mode-1`** (from main `3dccd288cc138312a919f69b2c0ad1fe9a599e87`), HEAD **`532d4f87fb670692e1ba3dd4507b96dec7f26123`** (tree `81f952a66fe16fcf64e17029307afde50149a576`), not pushed. Code/docs/tests == HEAD; working tree only root artifacts.
+- Read next: `docs/planning/handoff-2026-12-23.md`; summary `reports/summary-session-mode-2026-12-23.md`; risks `reports/risks-session-mode-2026-12-23.md`; brief `reports/case-session-mode-2026-12-23.md`; PR draft `reports/pr-session-mode-2026-12-23.md` (if created).
+- Task (owner): mode (light|team|full) per session; new root session defaults to `options.mode`; switching in one session must not affect others.
+- Commits: `850feee` → `4ee41e9` → `672e755`+`fd39e0f` → `4cd3080` → `176494e` → `532d4f8`. Tests **1286/40 = 1284 pass, 2 skip, 0 fail**; verify:kit 6/6; locale 17/17; typecheck; node check; live smoke 2.6.7 OK.
+- Audit rounds 1–6: both roles **ready** on `532d4f8`; MAJOR=0; all 20 findings closed (3 MAJOR, 10 MINOR, 7 NIT).
+- **Meta (Phase 6)**: first run gate=fail only report hygiene (M1 counter, N1 stale headers) → fixed summary/state/handoff → resume meta (`ses_d5f30db3effedy2XWS69ttQ09R`) → **verdict pass / gate=pass**, closing_list=[], issues=[]; reports pass.
+- **AUDIT COMPLETE.** SHIP requires: (1) explicit owner acceptance of owner-level coverage gaps in `reports/risks-session-mode-2026-12-23.md` #1–8; (2) owner confirmation for PR/merge/publish. Branch not pushed; audit artifacts uncommitted.
+- Sessions: empiric `ses_d5f7effb6ffeWUexX69CuxkDkD`; invariant `ses_d5f7effb6ffdII48zaU5ZMwGV5`; fix-runner `ses_d5f749f60ffet5V00xAjPWy7TJ`; fresh empiric `ses_d5f4bc380ffeCvvcE7Run3Jn7Z`; meta `ses_d5f30db3effedy2XWS69ttQ09R`.
+- Working tree: modified `state.md`, `docs/planning/handoff-2026-12-22.md`; untracked `docs/planning/handoff-2026-12-23.md`, `reports/{case,research,risks,summary,context-3dccd288cc13-850feee4cf86}*` (+ PR draft if created).
+- Prior: plugin switched to npm `opencode-orchestrator-uni` 0.20.0; PR #25 merged; `accept-2026-12-22` meta pass.
