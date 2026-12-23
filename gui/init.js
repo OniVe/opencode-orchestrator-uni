@@ -909,9 +909,24 @@ module.exports = plugin.defineWindow((ctx) => {
         activeDirectory(undefined, sessionId) ||
         ""
       const shell = (children) => ui.col({ w: "full", h: "full", scrollY: true, px: 14, py: 12, gap: 12 }, children)
+      const stateCard = (children) =>
+        ui.col({ w: "full", gap: 8, pad: 12, radius: 12, fill: "surface-1", border: "border-weak" }, children)
+      const loadingCard = () =>
+        stateCard([
+          ui.box({ w: "full", pad: 14, radius: 8, fill: "surface-2", align: "center" }, [
+            ui.text(t("team.loading"), { color: "text-weak", size: 12 }),
+          ]),
+        ])
+      const statusColor = {
+        in_progress: "accent",
+        pending: "status-warning",
+        completed: "status-success",
+        deleted: "surface-4",
+      }
+      const statusTone = { in_progress: "accent", pending: "warning", completed: "success" }
       return view.Memo("uni-team", `${sessionId}:${changed.Version()}`, () => {
         if (!sessionId || !directory) {
-          return shell([ui.text(t("team.loading"), { color: "text-weak", size: 12 })])
+          return shell([loadingCard()])
         }
         const entry = teamEntryFor(sessionId, directory)
         if (!entry.loaded && !entry.loading && !entry.board) {
@@ -927,33 +942,39 @@ module.exports = plugin.defineWindow((ctx) => {
             onPress: view.Handler(() => loadTeam(sessionId, directory, true)),
           })
         if (!entry.board && !entry.error) {
-          return shell([ui.text(t("team.loading"), { color: "text-weak", size: 12 })])
+          return shell([loadingCard()])
         }
         if (!entry.board) {
           return shell([
-            ui.col({ w: "full", gap: 8, pad: 10, fill: "surface-1" }, [
+            stateCard([
               ui.text(entry.error || t("error.teamUnavailable"), { color: "status-danger", size: 12 }),
-              refreshButton(),
+              ui.row({ w: "full", gap: 8, align: "center" }, [ui.spacer(), refreshButton()]),
             ]),
           ])
         }
-        const cachedError = entry.error ? [ui.text(entry.error, { color: "status-danger", size: 12 })] : []
+        const cachedError = entry.error
+          ? [
+              ui.box({ w: "full", pad: 8, radius: 8, fill: "status-danger-bg" }, [
+                ui.text(entry.error, { color: "status-danger", size: 11 }),
+              ]),
+            ]
+          : []
         const board = entry.board
         if (board.available === false) {
           return shell([
-            ui.col({ w: "full", gap: 8, pad: 10, fill: "surface-1" }, [
+            stateCard([
               ...cachedError,
               ui.text(t("team.unavailable"), { color: "text-weak", size: 12 }),
-              refreshButton(),
+              ui.row({ w: "full", gap: 8, align: "center" }, [ui.spacer(), refreshButton()]),
             ]),
           ])
         }
         if (board.enabled === false) {
           return shell([
-            ui.col({ w: "full", gap: 8, pad: 10, fill: "surface-1" }, [
+            stateCard([
               ...cachedError,
               ui.text(t("team.disabled"), { color: "text-weak", size: 12 }),
-              refreshButton(),
+              ui.row({ w: "full", gap: 8, align: "center" }, [ui.spacer(), refreshButton()]),
             ]),
           ])
         }
@@ -976,24 +997,6 @@ module.exports = plugin.defineWindow((ctx) => {
           return `${pad2(date.getDate())}.${pad2(date.getMonth() + 1)}.${date.getFullYear()} ${pad2(date.getHours())}:${pad2(date.getMinutes())}`
         }
         const metric = (value) => (typeof value === "number" && Number.isFinite(value) ? value : 0)
-        const pillSpecs = [
-          { key: "collisions", value: metric(telemetry.claimCollisions), tone: "danger" },
-          { key: "reclaims", value: metric(telemetry.staleLeaseReclaims), tone: "warning" },
-          { key: "wakes", value: metric(telemetry.wakes), tone: "accent" },
-          { key: "duplicates", value: metric(telemetry.duplicateWakes), tone: "danger" },
-        ]
-        const pillsRow = ui.row({ w: "full", gap: 6, align: "center" }, [
-          ...pillSpecs.map((pill) =>
-            ui.pill({
-              text: `${t(`team.telemetry.${pill.key}`)} ${pill.value}`,
-              tone: pill.value > 0 ? pill.tone : "success",
-              px: 6,
-              py: 2,
-            }),
-          ),
-          ui.spacer(),
-          refreshButton(),
-        ])
         const statusPriority = { in_progress: 0, pending: 1, completed: 2, deleted: 3 }
         const tasks = Array.isArray(board.tasks)
           ? board.tasks.filter((task) => task && typeof task === "object" && Object.hasOwn(statusPriority, task.status))
@@ -1005,6 +1008,20 @@ module.exports = plugin.defineWindow((ctx) => {
               statusPriority[left.task.status] - statusPriority[right.task.status] || left.index - right.index,
           )
           .map((entry) => entry.task)
+        const rawCounts = board.counts && typeof board.counts === "object" ? board.counts : {}
+        const countOf = (status) => {
+          const value = rawCounts[status]
+          if (typeof value === "number" && Number.isFinite(value)) {
+            return Math.max(0, value)
+          }
+          return tasks.filter((task) => task.status === status).length
+        }
+        const pendingCount = countOf("pending")
+        const inProgressCount = countOf("in_progress")
+        const completedCount = countOf("completed")
+        const deletedCount = countOf("deleted")
+        const taskCount = typeof board.total === "number" ? board.total : tasks.length
+        const percent = taskCount > 0 ? Math.min(100, Math.max(0, Math.round((completedCount / taskCount) * 100))) : 0
         const taskFields = (task) => {
           const blockedBy = Array.isArray(task.blockedBy) ? task.blockedBy : []
           const evidence = Array.isArray(task.evidence) ? task.evidence : []
@@ -1036,18 +1053,178 @@ module.exports = plugin.defineWindow((ctx) => {
         if (selectedTaskId !== undefined && selectedTask === undefined) {
           selectedTasks.delete(selectionKey)
         }
-        const taskCount = typeof board.total === "number" ? board.total : tasks.length
         const taskListKey = `${directory}:${sessionId}:tasks`
         const tasksExpanded = expandedLists.has(taskListKey)
         const visibleTasks = tasksExpanded ? sortedTasks : sortedTasks.slice(0, LIST_PREVIEW_LIMIT)
+        const legendItem = (label, count, fill) =>
+          ui.row({ gap: 4, align: "center" }, [
+            ui.box({ w: 6, h: 6, radius: 3, fill, shrink: 0 }),
+            ui.text(label, { size: 10, color: "text-weak", maxLines: 1 }),
+            ui.text(String(count), { size: 10, color: "text-weak", maxLines: 1 }),
+          ])
+        const segments = []
+        const pushSegment = (count, fill) => {
+          if (count > 0) {
+            segments.push(ui.box({ grow: count, h: 6, radius: 3, fill }))
+          }
+        }
+        pushSegment(completedCount, "status-success")
+        pushSegment(inProgressCount, "accent")
+        pushSegment(pendingCount, "status-warning")
+        pushSegment(deletedCount, "surface-4")
+        if (segments.length === 0) {
+          segments.push(ui.box({ grow: 1, h: 6, radius: 3, fill: "surface-3" }))
+        }
+        const legend = [
+          legendItem(t("team.status.completed"), completedCount, "status-success"),
+          legendItem(t("team.status.in_progress"), inProgressCount, "accent"),
+          legendItem(t("team.status.pending"), pendingCount, "status-warning"),
+        ]
+        if (deletedCount > 0) {
+          legend.push(legendItem(t("team.status.deleted"), deletedCount, "surface-4"))
+        }
+        const heroCard = ui.col({ w: "full", gap: 10, pad: 12, radius: 12, fill: "surface-1", border: "border-weak" }, [
+          ui.row({ w: "full", gap: 10, align: "center" }, [
+            ui.text(`${percent}%`, { size: 24, weight: "semibold" }),
+            ui.text(t("team.summary.caption", { completed: completedCount, total: taskCount }), {
+              size: 11,
+              color: "text-weak",
+              grow: 1,
+              shrink: true,
+            }),
+            refreshButton(),
+          ]),
+          ui.row({ w: "full", h: 6, gap: 2, align: "center" }, segments),
+          ui.row({ w: "full", gap: 10, align: "center", wrap: true }, legend),
+        ])
+        const statCard = (label, value, fill) =>
+          ui.col({ grow: 1, minW: 0, gap: 2, pad: 10, radius: 10, fill, border: "border-weak" }, [
+            ui.text(label, { size: 11, color: "text-weak", maxLines: 1 }),
+            ui.text(String(value), { size: 20, weight: "semibold" }),
+          ])
+        const statRowOne = ui.row({ w: "full", gap: 8 }, [
+          statCard(t("team.cards.tasks"), taskCount, "accent-subtle"),
+          statCard(t("team.cards.inProgress"), inProgressCount, "status-info-bg"),
+          statCard(t("team.cards.pending"), pendingCount, "status-warning-bg"),
+        ])
+        const statRowTwo = ui.row({ w: "full", gap: 8 }, [
+          statCard(t("team.cards.completed"), completedCount, "status-success-bg"),
+          statCard(t("team.cards.members"), members.length, "surface-2"),
+          statCard(t("team.cards.working"), workingCount, workingCount > 0 ? "status-info-bg" : "surface-2"),
+        ])
+        const telemetryTile = (key, value, kind) => {
+          const positive = value > 0
+          const tileFill =
+            kind === "wakes"
+              ? positive
+                ? "status-info-bg"
+                : "surface-2"
+              : kind === "reclaims"
+                ? positive
+                  ? "status-warning-bg"
+                  : "surface-2"
+                : positive
+                  ? "status-danger-bg"
+                  : "surface-2"
+          const dotFill =
+            kind === "wakes"
+              ? positive
+                ? "status-info"
+                : "status-success"
+              : kind === "reclaims"
+                ? positive
+                  ? "status-warning"
+                  : "status-success"
+                : positive
+                  ? "status-danger"
+                  : "status-success"
+          const tileChildren = [
+            ui.row({ w: "full", gap: 6, align: "center" }, [
+              ui.box({ w: 8, h: 8, radius: 4, fill: dotFill, shrink: 0 }),
+              ui.text(t(`team.telemetry.${key}`), {
+                size: 11,
+                color: "text-weak",
+                grow: 1,
+                shrink: true,
+                maxLines: 1,
+              }),
+            ]),
+            ui.text(String(value), { size: 20, weight: "semibold" }),
+          ]
+          if (kind === "wakes") {
+            const rate = telemetry.duplicateWakeRate
+            if (typeof rate === "number" && Number.isFinite(rate) && (positive || rate > 0)) {
+              tileChildren.push(
+                ui.text(t("team.telemetry.duplicateRate", { percent: Math.round(rate * 100) }), {
+                  size: 10,
+                  color: "text-weak",
+                  maxLines: 1,
+                }),
+              )
+            }
+          }
+          return ui.col(
+            { grow: 1, minW: 0, gap: 4, pad: 10, radius: 10, fill: tileFill, border: "border-weak" },
+            tileChildren,
+          )
+        }
+        const coordinationCard = ui.col(
+          { w: "full", gap: 8, pad: 12, radius: 12, fill: "surface-1", border: "border-weak" },
+          [
+            ui.text(t("team.coordination"), { weight: "semibold", size: 13 }),
+            ui.row({ w: "full", gap: 8 }, [
+              telemetryTile("collisions", metric(telemetry.claimCollisions), "collisions"),
+              telemetryTile("reclaims", metric(telemetry.staleLeaseReclaims), "reclaims"),
+            ]),
+            ui.row({ w: "full", gap: 8 }, [
+              telemetryTile("wakes", metric(telemetry.wakes), "wakes"),
+              telemetryTile("duplicates", metric(telemetry.duplicateWakes), "duplicates"),
+            ]),
+          ],
+        )
         let taskChildren
         if (selectedTask) {
           const task = selectedTask
           const { blockedBy, evidence, writeScopes, flags, description } = taskFields(task)
-          const active = task.status === "in_progress"
+          const metaCard = (text, fill) =>
+            ui.col({ grow: 1, minW: 0, gap: 2, pad: 8, radius: 8, fill }, [ui.text(text, { size: 11, maxLines: 2 })])
+          const chip = (text, fill) =>
+            ui.box({ pad: 6, radius: 6, fill }, [ui.text(text, { mono: true, size: 11, maxLines: 1 })])
+          const sections = []
+          if (blockedBy.length > 0) {
+            sections.push(
+              ui.col({ w: "full", gap: 4 }, [
+                ui.text(t("team.section.blockedBy"), { size: 11, color: "text-weak" }),
+                ui.row(
+                  { w: "full", gap: 6, wrap: true },
+                  blockedBy.map((id) => chip(id, "status-warning-bg")),
+                ),
+              ]),
+            )
+          }
+          if (writeScopes.length > 0) {
+            sections.push(
+              ui.col({ w: "full", gap: 4 }, [
+                ui.text(t("team.section.writeScopes"), { size: 11, color: "text-weak" }),
+                ui.row(
+                  { w: "full", gap: 6, wrap: true },
+                  writeScopes.map((scope) => chip(scope, "surface-2")),
+                ),
+              ]),
+            )
+          }
+          if (evidence.length > 0) {
+            sections.push(
+              ui.col({ w: "full", gap: 4 }, [
+                ui.text(t("team.section.evidence"), { size: 11, color: "text-weak" }),
+                ui.row(
+                  { w: "full", gap: 6, wrap: true },
+                  evidence.map((item) => chip(item, "status-success-bg")),
+                ),
+              ]),
+            )
+          }
           taskChildren = [
-            ui.text(t("team.task.title", { id: task.id }), { weight: "semibold", size: 12 }),
-            ui.divider({ w: "full" }),
             ui.row({ w: "full", gap: 8, align: "center" }, [
               ui.button({
                 text: t("team.task.back"),
@@ -1056,94 +1233,93 @@ module.exports = plugin.defineWindow((ctx) => {
                 onPress: view.Handler(() => clearTaskSelection(selectionKey)),
               }),
               ui.spacer(),
-              ui.text(t(`team.status.${task.status}`), {
-                size: 11,
-                color: active ? "accent" : "text-weak",
-              }),
+              ...(task.status === "deleted"
+                ? [ui.text(t("team.status.deleted"), { size: 11, color: "text-weaker" })]
+                : [ui.pill({ text: t(`team.status.${task.status}`), tone: statusTone[task.status], px: 6, py: 2 })]),
               ui.text(String(task.id ?? ""), { mono: true, size: 11, color: "text-weak" }),
             ]),
+            ui.text(t("team.task.title", { id: task.id }), { weight: "semibold", size: 13 }),
             ui.divider({ w: "full" }),
-            ui.text(String(task.subject ?? ""), { size: 13, weight: "semibold" }),
-          ]
-          if (flags.length > 0) {
-            taskChildren.push(ui.text(flags.join("; "), { size: 11, color: "text-weak" }))
-          }
-          taskChildren.push(
-            ui.text(t("team.owner", { name: task.owner || t("team.unassigned") }), { size: 12 }),
-            ui.text(t("team.revision", { revision: task.revision }), { size: 12 }),
-            ui.text(t("team.task.updated", { time: formatStamp(task.updatedAt) }), { size: 12, color: "text-weak" }),
-            ui.text(t("team.task.description"), { size: 11, color: "text-weak" }),
-            ui.col({ w: "full", maxH: 260, scrollY: true }, [
-              ui.text(description !== "" ? description : "—", { size: 12, selectable: true }),
-            ]),
-          )
-          if (blockedBy.length > 0) {
-            taskChildren.push(
-              ui.text(t("team.blocked", { ids: blockedBy.join(", ") }), { size: 11, color: "text-weak" }),
-            )
-          }
-          if (writeScopes.length > 0) {
-            taskChildren.push(
-              ui.text(t("team.writeScopes", { scopes: writeScopes.join(", ") }), { size: 11, color: "text-weak" }),
-            )
-          }
-          if (evidence.length > 0) {
-            taskChildren.push(ui.text(t("team.evidence", { items: evidence.join(", ") }), { size: 12 }))
-          }
-        } else {
-          taskChildren = [
-            ui.text(t("team.tasksTitle", { count: taskCount }), { weight: "semibold", size: 12 }),
-            ui.divider({ w: "full" }),
-          ]
-          if (sortedTasks.length === 0) {
-            taskChildren.push(ui.text(t("team.tasksEmpty"), { size: 12, color: "text-weak" }))
-          } else {
-            taskChildren.push(
-              ui.row({ w: "full", gap: 8, align: "center" }, [
-                ui.text(t("team.tasks.id"), { w: 58, size: 11, color: "text-weak", maxLines: 1 }),
-                ui.text(t("team.tasks.subject"), { grow: 1, shrink: true, maxLines: 1, size: 11, color: "text-weak" }),
-                ui.text(t("team.tasks.owner"), { w: 94, size: 11, color: "text-weak", maxLines: 1 }),
-                ui.text(t("team.tasks.status"), { w: 84, size: 11, color: "text-weak", maxLines: 1 }),
+            ui.text(String(task.subject ?? ""), { size: 14, weight: "semibold" }),
+            ui.col({ w: "full", gap: 4 }, [
+              ui.text(t("team.task.description"), { size: 11, color: "text-weak" }),
+              ui.box({ w: "full", maxH: 260, scrollY: true, fill: "surface-2", radius: 8, pad: 10 }, [
+                ui.text(description !== "" ? description : "—", { size: 12, selectable: true }),
               ]),
-              ui.divider({ w: "full" }),
+            ]),
+            ui.row({ w: "full", gap: 8 }, [
+              metaCard(t("team.owner", { name: task.owner || t("team.unassigned") }), "surface-2"),
+              metaCard(t("team.revision", { revision: task.revision }), "surface-2"),
+            ]),
+            ui.row({ w: "full", gap: 8 }, [
+              metaCard(t("team.task.updated", { time: formatStamp(task.updatedAt) }), "surface-2"),
+              metaCard(flags.length > 0 ? flags.join("; ") : "—", flags.length > 0 ? "status-warning-bg" : "surface-2"),
+            ]),
+            ...sections,
+          ]
+        } else {
+          const taskHeader = ui.row({ w: "full", gap: 6, align: "center" }, [
+            ui.text(t("team.tasksTitle", { count: taskCount }), { weight: "semibold", size: 13 }),
+            ui.spacer(),
+            ...(inProgressCount > 0
+              ? [ui.pill({ text: `${t("team.cards.inProgress")} ${inProgressCount}`, tone: "accent", px: 6, py: 2 })]
+              : []),
+          ])
+          taskChildren = [taskHeader, ui.divider({ w: "full" })]
+          if (sortedTasks.length === 0) {
+            taskChildren.push(
+              ui.box({ w: "full", pad: 14, radius: 8, fill: "surface-2", align: "center" }, [
+                ui.text(t("team.tasksEmpty"), { size: 12, color: "text-weak" }),
+              ]),
             )
+          } else {
             for (const task of visibleTasks) {
               const active = task.status === "in_progress"
+              const rowChildren = [
+                ui.box({ w: 6, h: 6, radius: 3, fill: statusColor[task.status], shrink: 0 }),
+                ui.text(String(task.id ?? ""), { mono: true, size: 11, w: 54, maxLines: 1, color: "text-weak" }),
+                ui.text(String(task.subject ?? ""), {
+                  size: 12,
+                  grow: 1,
+                  shrink: true,
+                  maxLines: 1,
+                  ...(active ? { weight: "semibold" } : {}),
+                }),
+                ui.text(String(task.owner || t("team.unassigned")), {
+                  size: 11,
+                  w: 76,
+                  maxLines: 1,
+                  color: "text-weak",
+                }),
+              ]
+              if (task.status === "deleted") {
+                rowChildren.push(ui.text(t("team.status.deleted"), { size: 11, color: "text-weaker", maxLines: 1 }))
+              } else {
+                rowChildren.push(
+                  ui.pill({
+                    text: t(`team.status.${task.status}`),
+                    tone: statusTone[task.status],
+                    px: 6,
+                    py: 2,
+                  }),
+                )
+              }
               taskChildren.push(
                 ui.row(
                   {
                     key: task.id,
                     w: "full",
-                    gap: 8,
+                    gap: 6,
                     align: "center",
-                    pad: 6,
+                    pad: 8,
+                    radius: 8,
+                    fill: active ? "accent-subtle" : "surface-2",
                     role: "button",
                     label: String(task.subject ?? ""),
                     help: taskHelp(task),
                     onPress: view.Handler(() => selectTask(selectionKey, task.id)),
                   },
-                  [
-                    ui.text(String(task.id ?? ""), { mono: true, size: 11, w: 58, maxLines: 1, color: "text-weak" }),
-                    ui.text(String(task.subject ?? ""), {
-                      size: 12,
-                      grow: 1,
-                      shrink: true,
-                      maxLines: 1,
-                      ...(active ? { weight: "semibold" } : {}),
-                    }),
-                    ui.text(String(task.owner || t("team.unassigned")), {
-                      size: 11,
-                      w: 94,
-                      maxLines: 1,
-                      color: "text-weak",
-                    }),
-                    ui.text(t(`team.status.${task.status}`), {
-                      size: 11,
-                      w: 84,
-                      maxLines: 1,
-                      color: active ? "accent" : "text-weak",
-                    }),
-                  ],
+                  rowChildren,
                 ),
               )
             }
@@ -1161,8 +1337,10 @@ module.exports = plugin.defineWindow((ctx) => {
             }
           }
         }
-        const children = [...cachedError, pillsRow]
-        children.push(ui.col({ w: "full", gap: 6, pad: 10, fill: "surface-1" }, taskChildren))
+        const children = [...cachedError, heroCard, statRowOne, statRowTwo, coordinationCard]
+        children.push(
+          ui.col({ w: "full", gap: 8, pad: 12, radius: 12, fill: "surface-1", border: "border-weak" }, taskChildren),
+        )
         if (typeof board.total === "number" && board.total > tasks.length) {
           children.push(
             ui.text(t("team.truncated", { shown: tasks.length, total: board.total }), {
@@ -1173,66 +1351,77 @@ module.exports = plugin.defineWindow((ctx) => {
         }
         if (members.length > 0) {
           const memberHeader = [
-            ui.text(t("team.membersTitle", { count: members.length }), { weight: "semibold", size: 12 }),
+            ui.text(t("team.membersTitle", { count: members.length }), { weight: "semibold", size: 13 }),
           ]
           if (workingCount > 0) {
             memberHeader.push(ui.spacer())
             memberHeader.push(
-              ui.text(t("team.workingAgents", { count: workingCount }), { size: 11, color: "text-weak" }),
+              ui.pill({
+                text: t("team.workingAgents", { count: workingCount }),
+                tone: "accent",
+                px: 6,
+                py: 2,
+              }),
             )
           }
-          const columnHeader = ui.row({ w: "full", gap: 8, align: "center" }, [
-            ui.text(t("team.members.mark"), { w: 42, size: 11, color: "text-weak", maxLines: 1 }),
-            ui.text(t("team.members.name"), { grow: 1, shrink: true, maxLines: 1, size: 11, color: "text-weak" }),
-            ui.text(t("team.members.lastMessage"), { w: 108, size: 11, color: "text-weak", maxLines: 1 }),
-            ui.text(t("team.members.status"), { w: 70, size: 11, color: "text-weak", maxLines: 1 }),
-          ])
           const memberListKey = `${directory}:${sessionId}:members`
           const membersExpanded = expandedLists.has(memberListKey)
           const visibleMembers = membersExpanded ? sortedMembers : sortedMembers.slice(0, LIST_PREVIEW_LIMIT)
           const memberRows = visibleMembers.map((member) => {
             const active = member.active === true
             const displayName = (typeof member.title === "string" ? member.title.trim() : "") || member.name
+            const subtitleParts = []
+            if (typeof member.role === "string" && member.role !== "") subtitleParts.push(member.role)
+            if (typeof member.agent === "string" && member.agent !== "") subtitleParts.push(member.agent)
+            const nameBlock = [
+              ui.text(displayName, {
+                size: 12,
+                maxLines: 1,
+                ...(active ? { weight: "semibold" } : {}),
+              }),
+            ]
+            if (subtitleParts.length > 0) {
+              nameBlock.push(ui.text(subtitleParts.join(" · "), { size: 10, color: "text-weak", maxLines: 1 }))
+            }
+            const statusNode = active
+              ? ui.pill({ text: t("team.memberWorking"), tone: "accent", px: 6, py: 2 })
+              : ui.box({ px: 6, py: 2, radius: 10, fill: "surface-3" }, [
+                  ui.text(t("team.memberIdle"), { size: 10, color: "text-weak", maxLines: 1 }),
+                ])
             return ui.row(
               {
                 key: member.sessionID || member.name,
                 w: "full",
                 gap: 8,
                 align: "center",
-                pad: 6,
+                pad: 8,
+                radius: 8,
+                fill: "surface-2",
                 role: "button",
                 label: displayName,
                 help: t("team.memberOpen", { name: displayName }),
                 onPress: view.Handler(() => openSession(member.sessionID)),
               },
               [
-                ui.text(active ? "●" : "○", {
-                  w: 42,
-                  size: 11,
-                  color: active ? "accent" : "text-weak",
-                  maxLines: 1,
-                }),
-                ui.text(displayName, {
-                  size: 12,
-                  grow: 1,
-                  shrink: true,
-                  maxLines: 1,
-                  ...(active ? { weight: "semibold" } : {}),
-                }),
-                ui.text(formatStamp(member.lastActiveAt), { w: 108, size: 11, color: "text-weak", maxLines: 1 }),
-                ui.text(active ? t("team.memberWorking") : t("team.memberIdle"), {
-                  w: 70,
-                  size: 11,
-                  color: active ? "accent" : "text-weak",
-                  maxLines: 1,
-                }),
+                ui.box(
+                  {
+                    w: 22,
+                    h: 22,
+                    radius: 11,
+                    fill: active ? "accent-subtle" : "surface-3",
+                    center: true,
+                    shrink: 0,
+                  },
+                  [ui.box({ w: 8, h: 8, radius: 4, fill: active ? "accent" : "surface-4" })],
+                ),
+                ui.col({ grow: 1, shrink: true, gap: 1 }, nameBlock),
+                ui.text(formatStamp(member.lastActiveAt), { w: 96, size: 10, color: "text-weak", maxLines: 1 }),
+                statusNode,
               ],
             )
           })
           const memberChildren = [
             ui.row({ w: "full", gap: 6, align: "center" }, memberHeader),
-            ui.divider({ w: "full" }),
-            columnHeader,
             ui.divider({ w: "full" }),
             ...memberRows,
           ]
@@ -1248,7 +1437,12 @@ module.exports = plugin.defineWindow((ctx) => {
               }),
             )
           }
-          children.push(ui.col({ w: "full", gap: 6, pad: 10, fill: "surface-1" }, memberChildren))
+          children.push(
+            ui.col(
+              { w: "full", gap: 8, pad: 12, radius: 12, fill: "surface-1", border: "border-weak" },
+              memberChildren,
+            ),
+          )
         }
         return shell(children)
       })
