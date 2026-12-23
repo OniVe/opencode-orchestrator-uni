@@ -1,3 +1,20 @@
+# [0.21.0](https://github.com/OniVe/opencode-orchestrator-uni/compare/v0.20.0...v0.21.0) (2026-12-23)
+
+
+### Bug Fixes
+
+* **session-mode:** bounded reconcile retry on late settle, test timeout, docs ([970e1bf](https://github.com/OniVe/opencode-orchestrator-uni/commit/970e1bf5d4efb608db07f5e9bb911fe2e506b918))
+* **session-mode:** close round-1 findings (reconcile, cache, GUI, matcher) ([f218861](https://github.com/OniVe/opencode-orchestrator-uni/commit/f21886179eb95a6b889c199a17ad3c4714fe9400))
+* **session-mode:** close round-2 findings (logical state, cache epoch, GUI boards) ([c4a3a43](https://github.com/OniVe/opencode-orchestrator-uni/commit/c4a3a435dbda404137610fb7181676b46de683ef))
+* **session-mode:** handle sync storage throws in reconcile, exhaustion docs ([8f4a144](https://github.com/OniVe/opencode-orchestrator-uni/commit/8f4a144a75ea0399898ff59b6f6ebb7d0fdcee1e))
+* **session-mode:** isolate logical override from read cache and E4 RPC test ([7457360](https://github.com/OniVe/opencode-orchestrator-uni/commit/7457360997f2e387f08d7bbea8f76ced6b796eb2))
+* **session-mode:** sync read cache after reconcile, unknown previous semantics ([1b5fc29](https://github.com/OniVe/opencode-orchestrator-uni/commit/1b5fc29897855caa666b0fe0212276f607d293bc))
+
+
+### Features
+
+* switch plugin modes per session root ([850feee](https://github.com/OniVe/opencode-orchestrator-uni/commit/850feee4cf868b9eaa8de924bb260d573c71b021))
+
 # [0.20.0](https://github.com/OniVe/opencode-orchestrator-uni/compare/v0.19.0...v0.20.0) (2026-12-22)
 
 
