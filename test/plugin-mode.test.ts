@@ -3068,28 +3068,52 @@ function loadGuiPlugin() {
       }
     }
     if (specifier === "@opencode/ui") {
+      const validateProps = (props?: Record<string, unknown>) => {
+        if (props === undefined) return
+        if (props.shrink !== undefined && typeof props.shrink !== "boolean") {
+          throw new Error(`shrink must be a boolean, got ${typeof props.shrink}`)
+        }
+        if (props.grow !== undefined && typeof props.grow !== "number") {
+          throw new Error(`grow must be a number, got ${typeof props.grow}`)
+        }
+      }
       return {
-        text: (text: string, props?: Record<string, unknown>): GuiNode => ({ kind: "text", text, props }),
-        segmented: (props: Record<string, unknown>): GuiNode => ({ kind: "segmented", props }),
-        button: (props: Record<string, unknown>): GuiNode => ({ kind: "button", props }),
-        pill: (props: Record<string, unknown>): GuiNode => ({ kind: "pill", props }),
-        divider: (props: Record<string, unknown>): GuiNode => ({ kind: "divider", props }),
-        spacer: (props?: Record<string, unknown>): GuiNode => ({ kind: "spacer", props }),
-        row: (props: Record<string, unknown>, children: readonly GuiNode[]): GuiNode => ({
-          kind: "row",
-          props,
-          children,
-        }),
-        col: (props: Record<string, unknown>, children: readonly GuiNode[]): GuiNode => ({
-          kind: "col",
-          props,
-          children,
-        }),
-        box: (props: Record<string, unknown>, children: readonly GuiNode[] = []): GuiNode => ({
-          kind: "box",
-          props,
-          children,
-        }),
+        text: (text: string, props?: Record<string, unknown>): GuiNode => {
+          validateProps(props)
+          return { kind: "text", text, props }
+        },
+        segmented: (props: Record<string, unknown>): GuiNode => {
+          validateProps(props)
+          return { kind: "segmented", props }
+        },
+        button: (props: Record<string, unknown>): GuiNode => {
+          validateProps(props)
+          return { kind: "button", props }
+        },
+        pill: (props: Record<string, unknown>): GuiNode => {
+          validateProps(props)
+          return { kind: "pill", props }
+        },
+        divider: (props: Record<string, unknown>): GuiNode => {
+          validateProps(props)
+          return { kind: "divider", props }
+        },
+        spacer: (props?: Record<string, unknown>): GuiNode => {
+          validateProps(props)
+          return { kind: "spacer", props }
+        },
+        row: (props: Record<string, unknown>, children: readonly GuiNode[]): GuiNode => {
+          validateProps(props)
+          return { kind: "row", props, children }
+        },
+        col: (props: Record<string, unknown>, children: readonly GuiNode[]): GuiNode => {
+          validateProps(props)
+          return { kind: "col", props, children }
+        },
+        box: (props: Record<string, unknown>, children: readonly GuiNode[] = []): GuiNode => {
+          validateProps(props)
+          return { kind: "box", props, children }
+        },
       }
     }
     throw new Error(`unexpected require ${specifier}`)
@@ -3989,9 +4013,9 @@ describe("Desktop GUI part", () => {
     expect(legendRow).toMatchObject({ kind: "row", props: { w: "full", gap: 10, align: "center", wrap: true } })
     expect(textValues(legendRow)).toEqual(["completed", "3", "in progress", "1", "pending", "2"])
     expect(collectNodes(legendRow, "box").map((dot) => dot.props)).toEqual([
-      { w: 6, h: 6, radius: 3, fill: "status-success", shrink: 0 },
-      { w: 6, h: 6, radius: 3, fill: "accent", shrink: 0 },
-      { w: 6, h: 6, radius: 3, fill: "status-warning", shrink: 0 },
+      { w: 6, h: 6, radius: 3, fill: "status-success", shrink: false },
+      { w: 6, h: 6, radius: 3, fill: "accent", shrink: false },
+      { w: 6, h: 6, radius: 3, fill: "status-warning", shrink: false },
     ])
 
     const statRowOne = rootChildren[1] as GuiNode
@@ -4110,11 +4134,11 @@ describe("Desktop GUI part", () => {
     expect(taskRows[1]?.children?.map((child) => child.kind)).toEqual(["box", "text", "text", "text", "pill"])
     expect(taskRows[0]?.children?.[0]).toMatchObject({
       kind: "box",
-      props: { w: 6, h: 6, radius: 3, fill: "accent", shrink: 0 },
+      props: { w: 6, h: 6, radius: 3, fill: "accent", shrink: false },
     })
     expect(taskRows[1]?.children?.[0]).toMatchObject({
       kind: "box",
-      props: { w: 6, h: 6, radius: 3, fill: "status-warning", shrink: 0 },
+      props: { w: 6, h: 6, radius: 3, fill: "status-warning", shrink: false },
     })
     expect(collectNodes(taskRows[0] as GuiNode, "pill").map((pill) => pill.props)).toEqual([
       { text: "in progress", tone: "accent", px: 6, py: 2 },
