@@ -7,6 +7,7 @@
  * artifact writes, denied edits and shell writes are not counted. The guard's
  * maps stay owned by the runtime; this module only computes the increment.
  */
+import type { PluginMode } from "../plugin-mode"
 import { decideEdit } from "../write-guard"
 
 /** Subset of a write-guard evaluation the attribution reads. */
@@ -54,5 +55,49 @@ export function attributeSourceWrites(
   } catch {
     // Fail-open: observation must never affect the guarded edit.
     return 0
+  }
+}
+
+export interface WriteRecorderDeps {
+  readonly modeOf?: (sessionID: string) => PluginMode | Promise<PluginMode>
+  readonly directoryOf: (sessionID: string) => string
+  readonly writes: Map<string, number>
+  readonly invalidateArtifacts: (directory: string | undefined) => void
+  readonly addRootWrites: (rootID: string, delta: number) => void
+  readonly rootOf: (sessionID: string) => string
+  readonly boundWrites: () => void
+}
+
+/**
+ * Build the write-guard observer: attribute source writes only while the
+ * session's root is in `full` mode; other modes (and lookup failures) are
+ * ignored fail-open. Async `modeOf` results are awaited by the write guard.
+ */
+export function createWriteRecorder(deps: WriteRecorderDeps): (event: WriteEvaluation) => void | Promise<void> {
+  return (event) => {
+    try {
+      if (event.action !== "edit" || event.effect === "deny") return
+      const sessionID = event.sessionID
+      if (typeof sessionID !== "string" || sessionID === "") return
+      const attribute = (): void => {
+        attributeSourceWrites(event, sessionID, deps.directoryOf(sessionID), deps)
+      }
+      if (deps.modeOf === undefined) {
+        attribute()
+        return
+      }
+      const mode = deps.modeOf(sessionID)
+      if (typeof (mode as Promise<unknown>)?.then === "function") {
+        return Promise.resolve(mode).then(
+          (resolved) => {
+            if (resolved === "full") attribute()
+          },
+          () => undefined,
+        )
+      }
+      if (mode === "full") attribute()
+    } catch {
+      // Fail-open: observation must never affect the guarded edit.
+    }
   }
 }

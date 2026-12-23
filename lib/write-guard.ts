@@ -58,6 +58,7 @@ import {
   isAbsoluteArtifactPath,
   relativeSegments,
 } from "./artifact-path"
+import type { PluginMode } from "./plugin-mode"
 
 export type { EditDecision } from "./artifact-path"
 export { ARTIFACT_FILE, SOURCE_ROOTS } from "./artifact-path"
@@ -317,6 +318,11 @@ export async function decideEditOnDisk(
 export interface WriteGuardOptions {
   /** Directory the session belongs to; relative resources resolve against it. */
   readonly locationDirectory: string
+  /**
+   * Effective plugin mode of a session; when present the guard acts only for
+   * `full` and leaves every other mode's permission event untouched.
+   */
+  readonly modeOf?: (sessionID: string) => PluginMode | Promise<PluginMode>
   /** Reports a missing host API or a registration failure (the guard stays no-op). */
   readonly warn: (message: string) => void
   /**
@@ -325,7 +331,7 @@ export interface WriteGuardOptions {
    * source writes; it never changes the guard's own decision, and a throwing
    * observer is reported once and ignored.
    */
-  readonly onEvaluate?: (event: WriteGuardEvaluation) => void
+  readonly onEvaluate?: (event: WriteGuardEvaluation) => void | Promise<void>
 }
 
 /** One edit evaluation as seen by the observer (final effect included). */
@@ -419,11 +425,11 @@ export async function createWriteGuard(ctx: Plugin.Context, options: WriteGuardO
     // A throwing observer must not influence the guard: it is reported once and
     // ignored, exactly like a host API failure.
     let observerWarned = false
-    const notify = (event: EvaluateEvent): void => {
+    const notify = async (event: EvaluateEvent): Promise<void> => {
       const observer = options.onEvaluate
       if (observer === undefined) return
       try {
-        observer({
+        await observer({
           ...(event.sessionID === undefined ? {} : { sessionID: event.sessionID }),
           ...(event.agent === undefined ? {} : { agent: event.agent }),
           action: event.action,
@@ -444,8 +450,21 @@ export async function createWriteGuard(ctx: Plugin.Context, options: WriteGuardO
       options.warn(message)
     }
     const registration = await permission.hook("evaluate", async (event: EvaluateEvent) => {
+      if (event.action !== "edit") return
+      if (options.modeOf !== undefined) {
+        if (typeof event.sessionID !== "string" || event.sessionID === "") return
+        let mode: PluginMode
+        try {
+          mode = await options.modeOf(event.sessionID)
+        } catch (error) {
+          warnSessionOnce(
+            `write guard: cannot resolve the session mode: ${error instanceof Error ? error.message : String(error)}`,
+          )
+          return
+        }
+        if (mode !== "full") return
+      }
       try {
-        if (event.action !== "edit") return
         if (event.agent === "orchestrator" && event.effect !== "deny") {
           // The session may have been moved since setup: the host resolves the
           // resource against the session's current directory, so the guard must too.
@@ -468,12 +487,12 @@ export async function createWriteGuard(ctx: Plugin.Context, options: WriteGuardO
         }
         // Every edit of every agent, after the decision: the protocol guard counts
         // source writes made by fix-runner/build/general too.
-        notify(event)
+        await notify(event)
       } catch (error) {
         // Fail-open: a broken guard must never break the session it protects.
         options.warn(`write guard: evaluation failed: ${error instanceof Error ? error.message : String(error)}`)
         // The observer still sees the final (unchanged) effect of this edit.
-        if (event.action === "edit") notify(event)
+        await notify(event)
       }
     })
     let disposed = false

@@ -1,13 +1,12 @@
 /**
- * plugin-mode — operating modes of the plugin, their per-location storage and
- * the pure helpers shared by `/uni`, the mode RPC and the Desktop GUI part.
+ * plugin-mode — operating modes of the plugin, their per-session-root storage
+ * and the pure helpers shared by `/uni`, the mode RPC and the Desktop GUI part.
  *
- * `options.mode` stays the configured default; an explicit `/uni` (or Desktop
- * UI/RPC) choice is stored per location under one plugin-storage key so two
- * workspaces on the same OpenCode server can run different modes and the eval
- * and live-smoke temporary projects keep their configured mode.
+ * `options.mode` stays the configured default for every new root session; an
+ * explicit `/uni` (or Desktop UI/RPC) choice is stored under the root session
+ * id and inherited by its descendants. Legacy per-location v1 keys are ignored
+ * on purpose (the mode is no longer a workspace setting).
  */
-import path from "node:path"
 import { boundedWait, DEFAULT_BOUNDED_WAIT_MS } from "./bounded"
 import { safeJson } from "./session-budget-options"
 import { encodeStorageKeySegment } from "./storage-keys"
@@ -30,23 +29,29 @@ export interface ModeState {
   readonly mode: PluginMode
   readonly source: ModeSource
   readonly configuredMode: PluginMode
+  /** Session the state was requested for (its root owns the stored override). */
+  readonly sessionID: string
+  /** Root session that owns the stored override (`sessionID` itself for a root). */
+  readonly rootID: string
 }
 
-/** Plugin storage prefix; the normalized location directory is appended as one encoded segment. */
-export const MODE_STORAGE_KEY_PREFIX = "orchestrator.uni/plugin-mode/v1/"
+/** Plugin storage prefix; the root session id is appended as one encoded segment. */
+export const MODE_STORAGE_KEY_PREFIX = "orchestrator.uni/plugin-mode/v2/session/"
+
+/** Legacy per-directory prefix; read nowhere and kept only for diagnostics/tests. */
+export const LEGACY_MODE_STORAGE_KEY_PREFIX = "orchestrator.uni/plugin-mode/v1/"
 
 /** Stored override record; `version` lets a future shape be rejected instead of misread. */
 export interface StoredModeRecord {
-  readonly version: 1
+  readonly version: 2
   readonly mode: PluginMode
 }
 
 /**
  * Minimal storage surface needed to read/write/clear the persisted mode choice.
- * Reads fail open without `get`; `setMode` requires both `set` and `remove`
- * (fail-closed on partial storage) and clearing an existing override
- * (`resetMode`) requires `remove` (fail-closed too); `resetMode` without an
- * override is a no-op even without `remove`.
+ * Reads fail open without `get`; setting an override requires `set` and
+ * clearing an existing override requires `remove` (both fail closed on partial
+ * storage); `resetMode` without an override is a no-op even without `remove`.
  */
 export interface ModeStorage {
   readonly get?: (key: string) => Promise<unknown> | unknown
@@ -78,52 +83,82 @@ export function readModeOptions(options: unknown, warn: (message: string) => voi
   return DEFAULT_PLUGIN_MODE
 }
 
-/** Normalize a workspace directory for the per-location storage key (Windows paths are case-insensitive). */
-export function normalizeModeDirectory(directory: string): string {
-  const resolved = path.resolve(directory)
-  return process.platform === "win32" ? resolved.toLowerCase() : resolved
+/** Longest accepted session id for a per-session mode key. */
+export const MODE_SESSION_ID_MAX_LENGTH = 512
+
+/** Validation message for a session-mode id, or `undefined` when valid. */
+export function modeSessionIDError(sessionID: unknown): string | undefined {
+  if (typeof sessionID !== "string" || sessionID.trim() === "") return "sessionID must be a non-empty string"
+  if (sessionID.length > MODE_SESSION_ID_MAX_LENGTH) {
+    return `sessionID must be at most ${MODE_SESSION_ID_MAX_LENGTH} characters`
+  }
+  return undefined
 }
 
-/** Storage key of the persisted mode override for one location directory. */
-export function modeStorageKey(directory: string): string {
-  return `${MODE_STORAGE_KEY_PREFIX}${encodeStorageKeySegment(normalizeModeDirectory(directory))}`
+/** Storage key of the persisted mode override for one root session. */
+export function sessionModeStorageKey(sessionID: string): string {
+  return `${MODE_STORAGE_KEY_PREFIX}${encodeStorageKeySegment(sessionID)}`
 }
 
 /** Storage document written by an explicit mode selection. */
 export function storedModeRecord(mode: PluginMode): StoredModeRecord {
-  return { version: 1, mode }
+  return { version: 2, mode }
 }
 
-/** Decode a stored record; `undefined` for anything that is not `{version:1, mode}`. */
+/** Decode a stored record; `undefined` for anything that is not `{version:2, mode}`. */
 export function parseStoredModeRecord(raw: unknown): PluginMode | undefined {
   const record = asRecord(raw)
-  if (record === undefined || record.version !== 1) return undefined
+  if (record === undefined || record.version !== 2) return undefined
   return parsePluginMode(record.mode)
 }
 
+/** Outcome of reading the persisted override of one root session. */
+export type StoredModeReadResult =
+  | { readonly status: "found"; readonly mode: PluginMode }
+  | { readonly status: "miss" }
+  | { readonly status: "invalid" }
+  | { readonly status: "error" }
+
 /**
- * Read the persisted override for one location. Storage failures, timeouts and
- * malformed documents are reported once and treated as "no override" so setup
- * stays fail-open and `options.mode` applies.
+ * Read the persisted override for one root session as a tagged result so
+ * callers can tell a confirmed miss from an invalid document or a failed read.
+ * Only `found`/`miss` are safe to cache; `error` (and `invalid`) must not be
+ * cached forever — a later read retries. Legacy v1 keys are never consulted.
  */
-export async function readStoredPluginMode(
+export async function readStoredSessionModeResult(
   storage: ModeStorage | undefined,
-  directory: string,
+  sessionID: string,
+  warn: (message: string) => void = defaultWarn,
+  timeoutMs: number = DEFAULT_BOUNDED_WAIT_MS,
+): Promise<StoredModeReadResult> {
+  if (storage === undefined || typeof storage.get !== "function") return { status: "miss" }
+  const key = sessionModeStorageKey(sessionID)
+  try {
+    const raw = await boundedWait(Promise.resolve(storage.get(key)), timeoutMs, "plugin mode read")
+    if (raw === undefined || raw === null) return { status: "miss" }
+    const mode = parseStoredModeRecord(raw)
+    if (mode === undefined) {
+      warn(`plugin mode: stored value for session ${JSON.stringify(sessionID)} is invalid, ignored`)
+      return { status: "invalid" }
+    }
+    return { status: "found", mode }
+  } catch (error) {
+    warn(`plugin mode: cannot read the stored mode (${errorMessage(error)}); using options.mode`)
+    return { status: "error" }
+  }
+}
+
+/**
+ * Read the persisted override for one root session. Storage failures, timeouts
+ * and malformed documents are treated as "no override" so reads stay fail-open
+ * and `options.mode` applies. Legacy v1 per-directory keys are never consulted.
+ */
+export async function readStoredSessionMode(
+  storage: ModeStorage | undefined,
+  sessionID: string,
   warn: (message: string) => void = defaultWarn,
   timeoutMs: number = DEFAULT_BOUNDED_WAIT_MS,
 ): Promise<PluginMode | undefined> {
-  if (storage === undefined || typeof storage.get !== "function") return undefined
-  const key = modeStorageKey(directory)
-  try {
-    const raw = await boundedWait(Promise.resolve(storage.get(key)), timeoutMs, "plugin mode read")
-    if (raw === undefined || raw === null) return undefined
-    const mode = parseStoredModeRecord(raw)
-    if (mode === undefined) {
-      warn(`plugin mode: stored value for ${JSON.stringify(normalizeModeDirectory(directory))} is invalid, ignored`)
-    }
-    return mode
-  } catch (error) {
-    warn(`plugin mode: cannot read the stored mode (${errorMessage(error)}); using options.mode`)
-    return undefined
-  }
+  const result = await readStoredSessionModeResult(storage, sessionID, warn, timeoutMs)
+  return result.status === "found" ? result.mode : undefined
 }

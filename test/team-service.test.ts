@@ -36,6 +36,8 @@ interface HostOptions {
   readonly onActivityChange?: (sessionID: string) => void
   readonly storageGetHook?: (key: string, value: unknown) => unknown
   readonly storageSetHook?: (key: string, value: unknown) => void
+  readonly modeOf?: (sessionID: string) => "light" | "team" | "full"
+  readonly requireEvidenceFor?: (rootID: string) => boolean
 }
 
 async function host(options: HostOptions = {}) {
@@ -104,6 +106,8 @@ async function host(options: HostOptions = {}) {
     ...(options.writerId === undefined ? {} : { writerId: options.writerId }),
     ...(options.now === undefined ? {} : { now: options.now }),
     ...(options.timeoutMs === undefined ? {} : { timeoutMs: options.timeoutMs }),
+    ...(options.modeOf === undefined ? {} : { modeOf: options.modeOf }),
+    ...(options.requireEvidenceFor === undefined ? {} : { requireEvidenceFor: options.requireEvidenceFor }),
     onActivityChange: (sessionID: string) => {
       activityChanges.push(sessionID)
       options.onActivityChange?.(sessionID)
@@ -251,6 +255,109 @@ describe("team service: modes and identity", () => {
     ])
     // An unrelated root has its own team.
     expect((await service.listAgents("ses_other")).teamRoot).toBe("ses_other")
+  })
+
+  test("light mode refuses every Team operation and suppresses events/ledger writes for its root", async () => {
+    let light = true
+    const h = await host({
+      sessions: TREE,
+      index: INDEX,
+      modeOf: (sessionID) => (sessionID === "ses_other" && light ? "light" : "team"),
+    })
+    const refused = await errorOf(h.service.mode("ses_other", {}))
+    expect(refused?.code).toBe("TEAM_MODE_UNAVAILABLE")
+    for (const operation of [
+      h.service.createTask("ses_other", { subject: "s", description: "d" }),
+      h.service.getTask("ses_other", "task-1"),
+      h.service.listTasks("ses_other", {}),
+      h.service.updateTask("ses_other", { task_id: "task-1", expected_revision: 1, action: "claim" }),
+      h.service.sendMessage("ses_other", { to: "lead", text: "x" }),
+      h.service.listAgents("ses_other"),
+      h.service.waitAgent("ses_other", { timeout_ms: 0 }),
+      h.service.interruptAgent("ses_other", { agent: "empiric" }),
+      h.service.teamStats("ses_other", {}),
+      h.service.boardSnapshot("ses_other", 10),
+    ]) {
+      expect((await errorOf(operation))?.code).toBe("TEAM_MODE_UNAVAILABLE")
+    }
+    // Events for a light root write no ledger, no auto task and emit no activity change.
+    await h.service.handleEvent({ type: "session.execution.started", created: 1, data: { sessionID: "ses_other" } })
+    await h.service.handleEvent({
+      type: "rpc.opencode.goal.changed",
+      data: { sessionID: "ses_other", goal: { objective: "Hidden", status: "active" } },
+    })
+    await h.service.handleEvent({ type: "session.renamed", data: { sessionID: "ses_other", title: "Renamed" } })
+    await h.service.handleEvent({ type: "session.execution.failed", data: { sessionID: "ses_other" } })
+    await h.service.handleEvent({ type: "session.deleted", data: { sessionID: "ses_other" } })
+    await h.service.handleEvent({ type: "session.execution.succeeded", data: { sessionID: "ses_other" } })
+    expect([...h.storage.keys()].filter((key) => key.startsWith(TEAM_LEDGER_KEY_PREFIX))).toEqual([])
+    expect(h.activityChanges).toEqual([])
+    // buildTeamBoard with the mode predicate answers the unavailable board without touching the service.
+    const board = await buildTeamBoard(h.service, "ses_other", undefined, (sessionID) =>
+      sessionID === "ses_other" && light ? "light" : "team",
+    )
+    expect(board.available).toBe(false)
+    // Switching the same root to team later has no hidden state from its light phase.
+    light = false
+    expect(await h.service.createTask("ses_other", { subject: "visible", description: "d" })).toMatchObject({
+      id: "task-1",
+      subject: "visible",
+    })
+    // A light root suppresses lease/terminal bookkeeping even for an existing
+    // in-progress task: the ledger and activity stream stay unchanged.
+    const claimed = await h.service.updateTask("ses_other", {
+      task_id: "task-1",
+      expected_revision: 1,
+      action: "claim",
+    })
+    expect(claimed.status).toBe("in_progress")
+    const ledgerKey = `${TEAM_LEDGER_KEY_PREFIX}ses_other`
+    const ledgerEvents = () => (h.storage.get(ledgerKey) as { readonly events: unknown[] }).events.length
+    const beforeEvents = ledgerEvents()
+    const beforeChanges = h.activityChanges.length
+    light = true
+    await h.service.handleEvent({ type: "session.execution.started", created: 2, data: { sessionID: "ses_other" } })
+    await h.service.handleEvent({ type: "session.execution.failed", data: { sessionID: "ses_other" } })
+    await h.service.handleEvent({ type: "session.deleted", data: { sessionID: "ses_other" } })
+    await h.service.handleEvent({ type: "session.idle", data: { sessionID: "ses_other" } })
+    await h.service.handleEvent({ type: "session.renamed", data: { sessionID: "ses_other", title: "Renamed again" } })
+    await h.service.handleEvent({
+      type: "rpc.opencode.goal.changed",
+      data: { sessionID: "ses_other", goal: { objective: "Hidden", status: "active" } },
+    })
+    expect(ledgerEvents()).toBe(beforeEvents)
+    expect(h.activityChanges).toHaveLength(beforeChanges)
+  })
+
+  test("requireEvidenceFor resolves the evidence gate per root for create and complete", async () => {
+    const h = await host({
+      sessions: TREE,
+      index: INDEX,
+      requireEvidenceFor: (rootID) => rootID === "ses_root",
+    })
+    const strict = await h.service.createTask("ses_root", { subject: "strict", description: "d" })
+    expect(strict.evidenceRequired).toBe(true)
+    await h.service.updateTask("ses_root", { task_id: strict.id, expected_revision: 1, action: "claim" })
+    expect(
+      (
+        await errorOf(
+          h.service.updateTask("ses_root", { task_id: strict.id, expected_revision: 2, action: "complete" }),
+        )
+      )?.code,
+    ).toBe("TEAM_EVIDENCE_REQUIRED")
+    await h.service.updateTask("ses_root", {
+      task_id: strict.id,
+      expected_revision: 2,
+      action: "complete",
+      evidence: ["test:unit"],
+    })
+
+    const relaxed = await h.service.createTask("ses_other", { subject: "relaxed", description: "d" })
+    expect(relaxed.evidenceRequired).toBe(false)
+    await h.service.updateTask("ses_other", { task_id: relaxed.id, expected_revision: 1, action: "claim" })
+    expect(
+      await h.service.updateTask("ses_other", { task_id: relaxed.id, expected_revision: 2, action: "complete" }),
+    ).toMatchObject({ status: "completed" })
   })
 })
 

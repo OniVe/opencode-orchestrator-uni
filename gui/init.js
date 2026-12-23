@@ -6,8 +6,8 @@
  * `resetMode`) and follow `rpc.orchestrator.uni.changed` events, plus a
  * read-only Team tasks panel that reads `orchestrator.uni.getTeam` and follows
  * `rpc.orchestrator.uni.teamChanged`. The mode is persisted by the server
- * plugin per workspace directory; this window keeps only a read-through cache
- * and never stores a second copy of the state.
+ * plugin per session root; this window keeps only a per-session read-through
+ * cache and never stores a second copy of the state.
  */
 const plugin = require("@opencode/plugin")
 const ui = require("@opencode/ui")
@@ -51,7 +51,7 @@ function unwrapModeState(value, depth) {
 
 /**
  * @param {any} value
- * @returns {{ mode: "light" | "team" | "full"; source: "config" | "stored"; configuredMode: "light" | "team" | "full" } | undefined}
+ * @returns {{ mode: "light" | "team" | "full"; source: "config" | "stored"; configuredMode: "light" | "team" | "full"; rootID: string | undefined } | undefined}
  */
 function parseModeState(value) {
   const state = unwrapModeState(value)
@@ -62,6 +62,7 @@ function parseModeState(value) {
     mode: state.mode,
     source: state.source === "stored" ? "stored" : "config",
     configuredMode: isMode(state.configuredMode) ? state.configuredMode : "light",
+    rootID: typeof state.rootID === "string" && state.rootID !== "" ? state.rootID : undefined,
   }
 }
 
@@ -271,17 +272,18 @@ module.exports = plugin.defineWindow((ctx) => {
 
   /**
    * @typedef {{
-   *   state: { mode: "light" | "team" | "full"; source: "config" | "stored"; configuredMode: "light" | "team" | "full" } | null;
+   *   directory: string;
+   *   state: { mode: "light" | "team" | "full"; source: "config" | "stored"; configuredMode: "light" | "team" | "full"; rootID: string | undefined } | null;
    *   error: string | null;
    *   loaded: boolean;
    *   loading: boolean;
    *   busy: boolean;
    *   pending: boolean;
    *   request: number;
-   * }} DirectoryEntry
+   * }} SessionModeEntry
    */
-  /** @type {Map<string, DirectoryEntry>} */
-  const directories = new Map()
+  /** @type {Map<string, SessionModeEntry>} */
+  const sessions = new Map()
 
   /**
    * @typedef {{
@@ -305,12 +307,23 @@ module.exports = plugin.defineWindow((ctx) => {
     return key
   }
 
-  /** @param {string} directory @returns {DirectoryEntry} */
-  function entryFor(directory) {
-    let entry = directories.get(directory)
+  /** @param {string} sessionId @param {string} directory @returns {SessionModeEntry} */
+  function entryFor(sessionId, directory) {
+    let entry = sessions.get(sessionId)
     if (!entry) {
-      entry = { state: null, error: null, loaded: false, loading: false, busy: false, pending: false, request: 0 }
-      directories.set(directory, entry)
+      entry = {
+        directory: directory || "",
+        state: null,
+        error: null,
+        loaded: false,
+        loading: false,
+        busy: false,
+        pending: false,
+        request: 0,
+      }
+      sessions.set(sessionId, entry)
+    } else if (directory) {
+      entry.directory = directory
     }
     return entry
   }
@@ -335,25 +348,43 @@ module.exports = plugin.defineWindow((ctx) => {
     return t("settings.sourceConfig", { mode: state.configuredMode })
   }
 
-  /** @param {string} directory */
-  function activeDirectory(directory) {
+  /** @param {string} [sessionId] */
+  function activeSessionId(sessionId) {
+    if (typeof sessionId === "string" && sessionId !== "") {
+      return sessionId
+    }
+    const routed = Sessions && typeof Sessions.Routed === "function" ? Sessions.Routed() : undefined
+    if (routed && typeof routed.id === "string" && routed.id !== "") {
+      return routed.id
+    }
+    return undefined
+  }
+
+  /** @param {string | undefined} directory @param {string | undefined} [sessionId] */
+  function activeDirectory(directory, sessionId) {
     if (typeof directory === "string" && directory !== "") {
       return directory
     }
     const routed = Sessions && typeof Sessions.Routed === "function" ? Sessions.Routed() : undefined
     if (routed && typeof routed.directory === "string" && routed.directory !== "") {
-      return routed.directory
+      if (!sessionId || routed.id === sessionId) {
+        return routed.directory
+      }
     }
     const composerDirectory = Composer && typeof Composer.Directory === "function" ? Composer.Directory() : undefined
     return typeof composerDirectory === "string" && composerDirectory !== "" ? composerDirectory : undefined
   }
 
   /**
+   * @param {string} sessionId
    * @param {string} directory
    * @param {boolean} [force]
    */
-  function loadMode(directory, force) {
-    const entry = entryFor(directory)
+  function loadMode(sessionId, directory, force) {
+    if (!sessionId || !directory) {
+      return
+    }
+    const entry = entryFor(sessionId, directory)
     if (!force && entry.loaded) {
       return
     }
@@ -373,7 +404,7 @@ module.exports = plugin.defineWindow((ctx) => {
     const attempt = ++entry.request
     spawn(async () => {
       try {
-        const res = await rpcCall("getMode", {}, directory)
+        const res = await rpcCall("getMode", { sessionID: sessionId }, directory)
         if (attempt !== entry.request) {
           return
         }
@@ -395,7 +426,7 @@ module.exports = plugin.defineWindow((ctx) => {
           changed.Fire()
           if (entry.pending) {
             entry.pending = false
-            loadMode(directory, true)
+            loadMode(sessionId, entry.directory, true)
           }
         }
       }
@@ -471,12 +502,16 @@ module.exports = plugin.defineWindow((ctx) => {
   }
 
   /**
+   * @param {string} sessionId
    * @param {string} directory
    * @param {"setMode" | "resetMode"} method
    * @param {Record<string, unknown>} input
    */
-  function applyMode(directory, method, input) {
-    const entry = entryFor(directory)
+  function applyMode(sessionId, directory, method, input) {
+    if (!sessionId || !directory) {
+      return
+    }
+    const entry = entryFor(sessionId, directory)
     if (entry.busy) {
       return
     }
@@ -493,13 +528,16 @@ module.exports = plugin.defineWindow((ctx) => {
     changed.Fire()
     spawn(async () => {
       try {
-        const res = await rpcCall(method, input, directory)
+        const res = await rpcCall(method, { ...input, sessionID: sessionId }, directory)
         const next = res?.ok ? parseModeState(res.json) : undefined
         if (attempt === entry.request) {
           if (next) {
             entry.state = next
             entry.error = null
             entry.loaded = true
+            if (teamBoards.has(sessionId)) {
+              loadTeam(sessionId, entry.directory || directory, true)
+            }
           } else {
             const failure = res && !res.ok && res.error ? res.error : t("error.unavailable")
             entry.error = failure
@@ -524,14 +562,19 @@ module.exports = plugin.defineWindow((ctx) => {
         changed.Fire()
         if (entry.pending && !entry.loading) {
           entry.pending = false
-          loadMode(directory, true)
+          loadMode(sessionId, entry.directory || directory, true)
         }
       }
     })
   }
 
   // Server-pushed switches (another window, /uni in the CLI, an RPC client)
-  // update the cache for the event's workspace directory.
+  // update the cache entry of the event's session; when the state carries the
+  // owning `rootID`, other cached sessions of the same root are updated too
+  // (a switch in a child changes the root and its siblings). Every updated
+  // entry invalidates in-flight getMode/setMode responses (`request += 1`,
+  // `loading`/`pending` reset) so an older RPC answer cannot overwrite the
+  // event; `busy` stays until an active setMode settles in its own finally.
   const modeEvents = Server.OnEvent("rpc.orchestrator.uni.changed")
   if (modeEvents && typeof modeEvents.Connect === "function") {
     modeEvents.Connect((event) => {
@@ -540,26 +583,54 @@ module.exports = plugin.defineWindow((ctx) => {
       }
       const directory = eventDirectory(event)
       const next = parseModeState(event.data)
+      const sessionId =
+        event.data && typeof event.data.sessionID === "string" && event.data.sessionID !== ""
+          ? event.data.sessionID
+          : undefined
+      if (!sessionId) {
+        return
+      }
+      const entry = entryFor(sessionId, directory || "")
+      let fire = false
       if (next) {
-        if (directory) {
-          const entry = entryFor(directory)
-          entry.state = next
-          entry.error = null
-          entry.loaded = true
-          changed.Fire()
-        } else if (directories.size === 1) {
-          const entry = directories.values().next().value
-          if (entry) {
-            entry.state = next
-            entry.error = null
-            entry.loaded = true
-            changed.Fire()
+        const apply = (target) => {
+          target.request += 1
+          target.loading = false
+          target.pending = false
+          target.state = { ...next }
+          target.error = null
+          target.loaded = true
+        }
+        apply(entry)
+        if (next.rootID) {
+          for (const [cachedId, cached] of sessions) {
+            if (cachedId === sessionId) {
+              continue
+            }
+            if (cached.state && cached.state.rootID === next.rootID) {
+              apply(cached)
+            }
           }
         }
+        fire = true
       }
-      // Team availability follows the mode layer (light ↔ team/full).
-      if (teamBoards.size > 0) {
-        reloadTeamBoards(directory)
+      // Team availability follows this session's root mode (light ↔ team/full):
+      // reload every already-loaded Team board of the same root (the event's
+      // session, plus cached root/sibling boards when rootID is known). Boards
+      // of other roots and never-loaded sessions are left alone.
+      const rootID = next && next.rootID ? next.rootID : sessionId
+      for (const [boardSessionId, boardEntry] of teamBoards) {
+        const belongs =
+          boardSessionId === sessionId ||
+          (boardEntry.board && boardEntry.board.root === rootID) ||
+          (sessions.get(boardSessionId)?.state?.rootID === next?.rootID && next?.rootID !== undefined)
+        if (!belongs) {
+          continue
+        }
+        loadTeam(boardSessionId, boardEntry.directory || entry.directory || directory || "", true)
+        fire = true
+      }
+      if (fire) {
         changed.Fire()
       }
     })
@@ -579,30 +650,40 @@ module.exports = plugin.defineWindow((ctx) => {
 
   if (Sessions?.RoutedChanged && typeof Sessions.RoutedChanged.Connect === "function") {
     Sessions.RoutedChanged.Connect((session) => {
-      if (session && typeof session.directory === "string" && session.directory !== "") {
-        loadMode(session.directory)
+      const sessionId = activeSessionId(session && session.id)
+      const directory =
+        session && typeof session.directory === "string" && session.directory !== ""
+          ? session.directory
+          : activeDirectory(undefined, sessionId)
+      if (sessionId && directory) {
+        loadMode(sessionId, directory)
       }
       changed.Fire()
     })
   }
   const initialRouted = Sessions && typeof Sessions.Routed === "function" ? Sessions.Routed() : undefined
-  if (initialRouted && typeof initialRouted.directory === "string" && initialRouted.directory !== "") {
-    loadMode(initialRouted.directory)
+  const initialSessionId = activeSessionId(initialRouted && initialRouted.id)
+  if (
+    initialSessionId &&
+    initialRouted &&
+    typeof initialRouted.directory === "string" &&
+    initialRouted.directory !== ""
+  ) {
+    loadMode(initialSessionId, initialRouted.directory)
   }
   if (Server.Connected && typeof Server.Connected.Connect === "function") {
     Server.Connected.Connect((connected) => {
       if (connected === false) {
         return
       }
-      for (const directory of directories.keys()) {
-        loadMode(directory, true)
+      for (const [sessionId, entry] of sessions) {
+        loadMode(sessionId, entry.directory, true)
       }
       changed.Fire()
     })
   }
   // The server plugin is loaded lazily on the first prompt of a location;
-  // after a prompt, re-read the cached directories once (the plugin also
-  // emits `rpc.orchestrator.uni.changed` as soon as its RPC is registered).
+  // after a prompt, re-read the cached sessions once.
   if (Composer?.Submitted && typeof Composer.Submitted.Connect === "function") {
     Composer.Submitted.Connect(() => {
       spawn(async () => {
@@ -611,8 +692,8 @@ module.exports = plugin.defineWindow((ctx) => {
         } else {
           await new Promise((resolve) => setTimeout(resolve, 500))
         }
-        for (const directory of directories.keys()) {
-          loadMode(directory, true)
+        for (const [sessionId, entry] of sessions) {
+          loadMode(sessionId, entry.directory, true)
         }
       })
     })
@@ -621,19 +702,20 @@ module.exports = plugin.defineWindow((ctx) => {
   /**
    * Mode menu entries shared by the pill's `rows` fallback and `renderMenu`
    * content so both views never diverge.
+   * @param {string} sessionId
    * @param {string} directory
    * @param {{ mode: string; source: string; configuredMode: string }} state
    */
-  function menuEntries(directory, state) {
+  function menuEntries(sessionId, directory, state) {
     const entries = MODES.map((mode) => ({
       id: mode,
       label: t(`mode.${mode}`),
       detail: t(`mode.${mode}.detail`),
       selected: mode === state.mode,
       run: () => {
-        const entry = entryFor(directory)
+        const entry = entryFor(sessionId, directory)
         if (entry.state && entry.state.mode !== mode) {
-          applyMode(directory, "setMode", { mode })
+          applyMode(sessionId, directory, "setMode", { mode })
         }
       },
     }))
@@ -644,7 +726,7 @@ module.exports = plugin.defineWindow((ctx) => {
         detail: t("menu.resetDetail"),
         selected: false,
         run: () => {
-          applyMode(directory, "resetMode", {})
+          applyMode(sessionId, directory, "resetMode", {})
         },
       })
     }
@@ -655,19 +737,23 @@ module.exports = plugin.defineWindow((ctx) => {
     id: "uni",
     order: 10,
     show: (props) => {
-      const directory = activeDirectory(props.directory)
+      const sessionId = activeSessionId(props && props.sessionId)
+      if (!sessionId) {
+        return null
+      }
+      const directory = activeDirectory(props && props.directory, sessionId) || sessions.get(sessionId)?.directory
       if (!directory) {
         return null
       }
-      const entry = entryFor(directory)
+      const entry = entryFor(sessionId, directory)
       if (!entry.loaded && !entry.loading && !entry.state) {
-        loadMode(directory)
+        loadMode(sessionId, directory)
       }
       if (!entry.state) {
         return null
       }
       const state = entry.state
-      const rows = menuEntries(directory, state).map((item) => ({
+      const rows = menuEntries(sessionId, directory, state).map((item) => ({
         id: item.id,
         label: item.label,
         detail: item.detail,
@@ -686,24 +772,28 @@ module.exports = plugin.defineWindow((ctx) => {
       }
     },
     renderMenu: (view, props) => {
-      const directory = activeDirectory(props?.directory)
+      const sessionId = activeSessionId(props && props.sessionId)
+      if (!sessionId) {
+        return null
+      }
+      const directory = activeDirectory(props && props.directory, sessionId) || sessions.get(sessionId)?.directory
       if (!directory) {
         return null
       }
-      const entry = entryFor(directory)
+      const entry = entryFor(sessionId, directory)
       if (!entry.loaded && !entry.loading && !entry.state) {
-        loadMode(directory)
+        loadMode(sessionId, directory)
       }
       if (!entry.state) {
         return null
       }
       const state = entry.state
       return view.Memo(
-        `uni-menu-${directory}`,
+        `uni-menu-${sessionId}`,
         `${changed.Version()}:${state.mode}:${state.source}:${state.configuredMode}`,
         () => {
           const rows = []
-          for (const item of menuEntries(directory, state)) {
+          for (const item of menuEntries(sessionId, directory, state)) {
             if (item.id === "reset") {
               rows.push(ui.divider({ w: "full" }))
             }
@@ -755,14 +845,15 @@ module.exports = plugin.defineWindow((ctx) => {
     description: t("settings.description"),
     keywords: "mode light team full ensemble uni orchestrator",
     render: (view) => {
-      const directory = activeDirectory()
-      return view.Memo("uni-settings", `${directory || ""}:${changed.Version()}`, () => {
-        if (!directory) {
+      const sessionId = activeSessionId()
+      const directory = activeDirectory(undefined, sessionId)
+      return view.Memo("uni-settings", `${sessionId || ""}:${changed.Version()}`, () => {
+        if (!sessionId || !directory) {
           return ui.text(t("settings.noWorkspace"), { color: "text-weak", size: 12 })
         }
-        const entry = entryFor(directory)
+        const entry = entryFor(sessionId, directory)
         if (!entry.loaded && !entry.loading && !entry.state) {
-          loadMode(directory)
+          loadMode(sessionId, directory)
         }
         if (!entry.state) {
           const message = entry.error || t("settings.loading")
@@ -777,7 +868,7 @@ module.exports = plugin.defineWindow((ctx) => {
             onChange: view.Handler((event) => {
               const next = event?.value
               if (isMode(next) && next !== state.mode) {
-                applyMode(directory, "setMode", { mode: next })
+                applyMode(sessionId, directory, "setMode", { mode: next })
               }
             }),
           }),
@@ -790,7 +881,7 @@ module.exports = plugin.defineWindow((ctx) => {
               size: "small",
               disabled: entry.busy,
               onPress: view.Handler(() => {
-                applyMode(directory, "resetMode", {})
+                applyMode(sessionId, directory, "resetMode", {})
               }),
             }),
           )
@@ -812,8 +903,11 @@ module.exports = plugin.defineWindow((ctx) => {
     order: 20,
     width: 420,
     render: (view, props) => {
-      const sessionId = props && typeof props.sessionId === "string" ? props.sessionId : ""
-      const directory = props && typeof props.directory === "string" ? props.directory : ""
+      const sessionId = activeSessionId(props && props.sessionId) || ""
+      const directory =
+        (props && typeof props.directory === "string" && props.directory !== "" ? props.directory : "") ||
+        activeDirectory(undefined, sessionId) ||
+        ""
       const shell = (children) => ui.col({ w: "full", h: "full", scrollY: true, px: 14, py: 12, gap: 12 }, children)
       return view.Memo("uni-team", `${sessionId}:${changed.Version()}`, () => {
         if (!sessionId || !directory) {

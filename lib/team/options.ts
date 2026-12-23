@@ -31,6 +31,10 @@ export interface TeamConfig {
   /**
    * Require evidence on `complete` when `options.team.requireEvidence` is true; a task's
    * `evidence_required` can add the requirement but cannot disable this policy.
+   * This field is the static/team-mode default only: the plugin passes a dynamic
+   * `requireEvidenceFor(rootID)` policy (`full` → true, `team` → false, an
+   * explicit boolean option wins), so `limits.requireEvidence` at runtime comes
+   * from that policy rather than from this config value.
    */
   readonly requireEvidence: boolean
   /** A foreign writer's claim is considered live for this long, ms (default 30000). */
@@ -53,9 +57,33 @@ export const DEFAULT_TEAM_CONFIG: TeamConfig = {
   maxLogEvents: 2000,
 }
 
+/**
+ * Explicit `options.team.requireEvidence` boolean, or `undefined` when absent
+ * (or invalid, in which case `readTeamOptions` already warned). Lets the
+ * runtime apply the per-root mode policy (full → true, team → false) only when
+ * the owner did not pin the evidence gate.
+ */
+export function explicitTeamRequireEvidence(options: unknown): boolean | undefined {
+  const raw = asRecord(asRecord(options)?.team)?.requireEvidence
+  return typeof raw === "boolean" ? raw : undefined
+}
+
 function readBoolean(raw: unknown, fallback: boolean, where: string, warn: Warn): boolean {
   if (raw === undefined) return fallback
   if (typeof raw === "boolean") return raw
+  warn(`${where}: expected a boolean, got ${JSON.stringify(raw)}, using ${fallback}`)
+  return fallback
+}
+
+function readRequireEvidence(raw: unknown, fallback: boolean, where: string, warn: Warn, dynamic: boolean): boolean {
+  if (raw === undefined) return fallback
+  if (typeof raw === "boolean") return raw
+  if (dynamic) {
+    warn(
+      `${where}: expected a boolean, got ${JSON.stringify(raw)}, ignored; using the mode default (full=true, team=false)`,
+    )
+    return fallback
+  }
   warn(`${where}: expected a boolean, got ${JSON.stringify(raw)}, using ${fallback}`)
   return fallback
 }
@@ -70,9 +98,16 @@ function readInteger(raw: unknown, fallback: number, min: number, max: number, w
 /**
  * Parse `options.team`. `requireEvidenceDefault` is true in `full` mode (the
  * audit profile gates task completion on evidence); an explicit
- * `options.team.requireEvidence` wins.
+ * `options.team.requireEvidence` wins. With `requireEvidenceDynamic` the plugin
+ * resolves the gate per root mode at runtime, so an invalid option value warns
+ * that it is ignored and the mode default applies (not a static "using false").
  */
-export function readTeamOptions(options: unknown, warn: Warn = () => {}, requireEvidenceDefault = false): TeamConfig {
+export function readTeamOptions(
+  options: unknown,
+  warn: Warn = () => {},
+  requireEvidenceDefault = false,
+  requireEvidenceDynamic = false,
+): TeamConfig {
   const root = asRecord(options)
   const raw = root?.team
   if (raw !== undefined && asRecord(raw) === undefined) {
@@ -128,11 +163,12 @@ export function readTeamOptions(options: unknown, warn: Warn = () => {}, require
       "options.team.waitMaxMs",
       warn,
     ),
-    requireEvidence: readBoolean(
+    requireEvidence: readRequireEvidence(
       record?.requireEvidence,
       requireEvidenceDefault ? true : DEFAULT_TEAM_CONFIG.requireEvidence,
       "options.team.requireEvidence",
       warn,
+      requireEvidenceDynamic,
     ),
     writerTtlMs: readInteger(
       record?.writerTtlMs,

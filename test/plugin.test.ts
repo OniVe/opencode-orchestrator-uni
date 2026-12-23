@@ -24,9 +24,10 @@ import plugin, {
 } from "../index"
 import { type CommandModeController, registerKitCommands } from "../lib/commands"
 import { EventJournal, JOURNAL_KEY_PREFIX } from "../lib/event-journal"
-import type { ModeState, PluginMode } from "../lib/plugin-mode"
+import { type ModeState, type PluginMode, sessionModeStorageKey } from "../lib/plugin-mode"
 import { TEAM_TOOL_NAMES } from "../lib/team/tools"
 import { emptyTeamBoard } from "../lib/team/ui-board"
+import { isTeamToolName } from "../lib/tool-visibility"
 import { SESSION_INDEX_KEY } from "../lib/tools"
 import { WRITE_GUARD_MESSAGE } from "../lib/write-guard"
 import { agentFiles, docFiles } from "./support/locales"
@@ -783,9 +784,19 @@ describe("opencode-orchestrator-uni", () => {
     }
   })
 
-  test("default mode (no options) is light: the orchestrator kit is active, Team and guards stay off", async () => {
+  test("default mode (no options) is light: static superset layer is registered once and light sessions hide Team tools", async () => {
+    const allTools = [
+      "orch_uni.context_lint",
+      "orch_uni.list_tools",
+      "orch_uni.session_stats",
+      "orch_uni.sessions",
+      "orch_uni.snapshot",
+      "orch_uni.validate_report",
+      "orch_uni_validate_report",
+      ...TEAM_TOOL_NAMES.map((name) => `orch_uni.${name}`),
+    ].sort()
     for (const options of [undefined, {}]) {
-      const { agents, references, tools, commands, registrations, warnings } = await runSetup(options)
+      const { agents, references, tools, commands, registrations, warnings, sessionHooks } = await runSetup(options)
       expect(warnings).toEqual([])
       expect(agents.size).toBe(9)
       expect(agents.has("orchestrator")).toBe(true)
@@ -794,20 +805,43 @@ describe("opencode-orchestrator-uni", () => {
       expect(references.has(REFERENCE_NAME)).toBe(true)
       expect(registrations.tool).toBe(1)
       expect(tools.has("orch_uni.session_stats")).toBe(true)
-      expect(tools.has("orch_uni.team_mode")).toBe(false)
+      expect([...tools.keys()].sort()).toEqual(allTools)
       expect([...commands.keys()].sort()).toEqual(["agents-md", "handoff", "spec", "uni"])
-      expect(registrations.permissionHooks).toBe(0)
+      expect(registrations.permissionHooks).toBe(1)
       expect(registrations.sessionHooks).toBeGreaterThan(0)
       expect(registrations.toolHooks).toBeGreaterThan(0)
+      // Per-request visibility: a light session's tools record loses Team tools.
+      const hooks = sessionHooks.get("context") ?? []
+      const payload = {
+        sessionID: "ses_light_default",
+        system: [] as unknown[],
+        messages: [] as unknown[],
+        tools: Object.fromEntries(
+          allTools.map((name) => [name, { description: "d", input: { type: "object" } }]),
+        ) as Record<string, unknown>,
+      }
+      for (const hook of hooks) await (hook as (input: unknown) => Promise<void> | void)(payload)
+      expect(Object.keys(payload.tools).sort()).toEqual(
+        [
+          "orch_uni.context_lint",
+          "orch_uni.list_tools",
+          "orch_uni.session_stats",
+          "orch_uni.sessions",
+          "orch_uni.snapshot",
+          "orch_uni.validate_report",
+          "orch_uni_validate_report",
+        ].sort(),
+      )
     }
-    // `"full"` adds Team, the write/protocol guards and the evidence gate.
+    // `options.mode: "full"` keeps the same static registrations; only the rollback mode differs.
     const full = await runSetup({ mode: "full" })
     expect(full.warnings).toEqual([])
     expect(full.agents.size).toBe(9)
     expect(full.registrations.agent).toBe(1)
+    expect(full.registrations.tool).toBe(1)
   })
 
-  test("light mode keeps the orchestrator kit and read-only tools without Team tools or guards", async () => {
+  test("light mode keeps the orchestrator kit and gates Team tools/guards per session", async () => {
     const { agents, references, tools, commands, registrations, warnings } = await runSetup({ mode: "light" })
     expect(warnings).toEqual([])
     expect(agents.size).toBe(9)
@@ -817,18 +851,10 @@ describe("opencode-orchestrator-uni", () => {
     expect(registrations.reference).toBe(1)
     expect(references.has(REFERENCE_NAME)).toBe(true)
     expect(registrations.tool).toBe(1)
-    expect([...tools.keys()].sort()).toEqual([
-      "orch_uni.context_lint",
-      "orch_uni.list_tools",
-      "orch_uni.session_stats",
-      "orch_uni.sessions",
-      "orch_uni.snapshot",
-      "orch_uni.validate_report",
-      "orch_uni_validate_report",
-    ])
+    expect(tools.size).toBe(17)
     expect([...commands.keys()].sort()).toEqual(["agents-md", "handoff", "spec", "uni"])
     expect(registrations.command).toBe(1)
-    expect(registrations.permissionHooks).toBe(0)
+    expect(registrations.permissionHooks).toBe(1)
     expect(registrations.sessionHooks).toBeGreaterThan(0)
     expect(registrations.toolHooks).toBeGreaterThan(0)
 
@@ -839,6 +865,12 @@ describe("opencode-orchestrator-uni", () => {
     const body = JSON.parse(String(response?.content)) as Record<string, unknown>
     expect(body.protocol).toBeNull()
     expect((body.limits as Record<string, unknown>).costPolicy).toBeDefined()
+    // Team tools refuse direct calls in a light session.
+    const teamMode = tools.get("orch_uni.team_mode") as
+      | { execute: (input: unknown, context: unknown) => Promise<{ content: string }> }
+      | undefined
+    const refused = await teamMode?.execute({}, { sessionID: "ses_light", signal: new AbortController().signal })
+    expect(JSON.parse(String(refused?.content))).toMatchObject({ ok: false, code: "TEAM_MODE_UNAVAILABLE" })
   })
 
   test("an invalid options.mode warns and falls back to light; mode is case-insensitive and trimmed", async () => {
@@ -908,7 +940,8 @@ describe("opencode-orchestrator-uni", () => {
   })
 
   test("registers the write guard permission hook", async () => {
-    const { permissionHooks } = await runSetup({ mode: "full", locale: "ru" })
+    const harness = await runSetup({ mode: "full", locale: "ru" })
+    const { permissionHooks } = harness
     interface EvaluateEventDraft {
       sessionID?: string
       agent?: string
@@ -923,8 +956,14 @@ describe("opencode-orchestrator-uni", () => {
     expect(evaluate).toBeDefined()
     if (evaluate === undefined) return
 
-    const decide = async (resources: readonly string[], agent = "orchestrator", effect = "allow", action = "edit") => {
-      const event: EvaluateEventDraft = { agent, action, resources, effect }
+    const decide = async (
+      resources: readonly string[],
+      agent = "orchestrator",
+      effect = "allow",
+      action = "edit",
+      sessionID = "ses_full",
+    ) => {
+      const event: EvaluateEventDraft = { sessionID, agent, action, resources, effect }
       await evaluate(event)
       return event
     }
@@ -945,6 +984,23 @@ describe("opencode-orchestrator-uni", () => {
     expect(alreadyDenied.effect).toBe("deny")
     expect(alreadyDenied.message).toBeUndefined()
     expect((await decide(["src/index.ts"], "orchestrator", "allow", "shell")).effect).toBe("allow")
+
+    // Per-session gate: team and light sessions are not blocked; full still is.
+    const uni = harness.commands.get("uni") as CommandDraft | undefined
+    await uni?.execute({ sessionID: "ses_team", prompt: { text: "/uni team" }, delivery: "queue" })
+    await uni?.execute({ sessionID: "ses_light", prompt: { text: "/uni light" }, delivery: "queue" })
+    expect((await decide(["src/index.ts"], "orchestrator", "allow", "edit", "ses_team")).effect).toBe("allow")
+    expect((await decide(["src/index.ts"], "orchestrator", "allow", "edit", "ses_light")).effect).toBe("allow")
+    expect((await decide(["src/index.ts"], "orchestrator", "allow", "edit", "ses_full")).effect).toBe("deny")
+    // A missing sessionID cannot be resolved to full and is left untouched.
+    const noSession: EvaluateEventDraft = {
+      agent: "orchestrator",
+      action: "edit",
+      resources: ["src/index.ts"],
+      effect: "allow",
+    }
+    await evaluate(noSession)
+    expect(noSession.effect).toBe("allow")
   })
 
   test("audit subagents are read-only, fix-runner may write", async () => {
@@ -1179,11 +1235,21 @@ describe("opencode-orchestrator-uni", () => {
     expect(warnings).toEqual([])
     expect([...tools.keys()].sort()).toEqual([
       "orch_uni.context_lint",
+      "orch_uni.interrupt_agent",
+      "orch_uni.list_agents",
       "orch_uni.list_tools",
+      "orch_uni.send_message",
       "orch_uni.session_stats",
       "orch_uni.sessions",
       "orch_uni.snapshot",
+      "orch_uni.team_mode",
+      "orch_uni.team_stats",
+      "orch_uni.team_task_create",
+      "orch_uni.team_task_get",
+      "orch_uni.team_task_list",
+      "orch_uni.team_task_update",
       "orch_uni.validate_report",
+      "orch_uni.wait_agent",
       "orch_uni_validate_report",
     ])
   })
@@ -1193,9 +1259,10 @@ describe("opencode-orchestrator-uni", () => {
     // The compaction hook is registered on every host (it counts attempts and
     // provides liveness when the stream dies); the event stream is the primary
     // source for confirmed compactions. The protocol guard registers a second
-    // context hook for its loop/artifact warning.
+    // context hook for its loop/artifact warning, plus the per-request tool
+    // visibility hook registered before the session guard's context hook.
     expect([...sessionHooks.keys()].sort()).toEqual(["compaction", "context"])
-    expect(sessionHooks.get("context")).toHaveLength(2)
+    expect(sessionHooks.get("context")).toHaveLength(3)
     expect([...toolHooks.keys()]).toEqual(["execute.after"])
     // session index + compaction events + protocol guard + team service (team/full modes)
     expect(subscriptionSignals).toHaveLength(4)
@@ -1456,7 +1523,7 @@ describe("opencode-orchestrator-uni", () => {
     expect(harness.permissionDisposals).toBe(1)
   })
 
-  test("a hung initial mode changed event is bounded and setup still completes", async () => {
+  test("setup emits no global initial changed event; a hung changed emit on /uni is bounded", async () => {
     const harness = createHarness({ locale: "en" }, { hangingChangedEmit: true })
     const warnings: string[] = []
     const original = console.warn
@@ -1466,12 +1533,23 @@ describe("opencode-orchestrator-uni", () => {
     try {
       const outcome = await outcomeWithin(trackSetup(harness.ctx), 2500)
       timedOut = outcome.timedOut
+      expect(timedOut).toBe(false)
+      expect(harness.rpcEvents.filter((event) => event.name === "changed")).toEqual([])
+      const uni = harness.commands.get("uni")
+      expect(uni).toBeDefined()
+      const switched = await outcomeWithin(
+        uni!.execute({ sessionID: "ses_emit_hang", prompt: { text: "/uni team" }, delivery: "queue" }),
+        2500,
+      )
+      expect(switched.timedOut).toBe(false)
     } finally {
       console.warn = original
     }
     expect(timedOut).toBe(false)
     expect(Date.now() - started).toBeLessThan(2500)
-    expect(warnings.some((line) => line.includes("initial mode event timed out"))).toBe(true)
+    expect(warnings.some((line) => line.includes("change listener timed out") || line.includes("changed event"))).toBe(
+      true,
+    )
     expect([...harness.commands.keys()].sort()).toEqual(["agents-md", "handoff", "spec", "uni"])
   })
 
@@ -1688,7 +1766,7 @@ describe("team mode: the Team core inside the plugin", () => {
     expect(warnings.some((line) => line.includes('expected "full"|"team"|"light"'))).toBe(true)
   })
 
-  test("team mode registers the ten team tools, keeps the orchestrator kit and registers no guards", async () => {
+  test("team mode registers the ten team tools on the static superset layer, keeps the orchestrator kit and uses per-session guards", async () => {
     const { tools, agents, registrations, warnings } = await runSetup({ mode: "team" })
     expect(warnings).toEqual([])
     expect(agents.size).toBe(9)
@@ -1696,7 +1774,7 @@ describe("team mode: the Team core inside the plugin", () => {
     expect(registrations.agent).toBe(1)
     expect(registrations.reference).toBe(1)
     expect(registrations.tool).toBe(1)
-    expect(registrations.permissionHooks).toBe(0)
+    expect(registrations.permissionHooks).toBe(1)
     expect([...tools.keys()].sort()).toEqual([...CORE_TOOL_IDS, ...TEAM_TOOL_IDS].sort())
     for (const id of TEAM_TOOL_IDS) {
       expect((tools.get(id) as { options?: { namespace?: string; codemode?: boolean } }).options, id).toMatchObject({
@@ -1809,18 +1887,43 @@ describe("team mode: the Team core inside the plugin", () => {
     expect(completed).toMatchObject({ ok: true, task: { status: "completed", evidence: ["report:empiric/v1"] } })
   })
 
-  test("light mode keeps exactly the read-only tools: no team tools and no team subscription", async () => {
+  test("light mode keeps the static superset registered but hides Team tools and gates Team execution per request", async () => {
     const light = await runSetup({ mode: "light" })
-    expect([...light.tools.keys()].sort()).toEqual([...CORE_TOOL_IDS].sort())
-    expect(light.tools.has("orch_uni.team_mode")).toBe(false)
-    expect(light.subscriptionSignals).toHaveLength(2) // session index + compaction events
+    expect([...light.tools.keys()].sort()).toEqual([...CORE_TOOL_IDS, ...TEAM_TOOL_IDS].sort())
+    expect(light.tools.has("orch_uni.team_mode")).toBe(true)
+    expect(light.subscriptionSignals).toHaveLength(4) // index + compaction + protocol + team (all static)
     const team = await runSetup({ mode: "team" })
-    expect(team.subscriptionSignals).toHaveLength(3) // + the team service subscription
+    expect(team.subscriptionSignals).toHaveLength(4)
     expect(team.tools.has("orch_uni.team_mode")).toBe(true)
-    // The Team core adds no system-prompt text or session hooks: the prompt and
-    // hook surface of team mode equals light mode (the prefix cache stays stable).
+    // Static registrations are identical across configured modes.
     expect(team.registrations.sessionHooks).toBe(light.registrations.sessionHooks)
     expect(team.registrations.toolHooks).toBe(light.registrations.toolHooks)
+    expect(team.registrations.agent).toBe(light.registrations.agent)
+    expect(team.registrations.reference).toBe(light.registrations.reference)
+    expect(team.registrations.permissionHooks).toBe(light.registrations.permissionHooks)
+
+    // Team tools execute-refuse for a light session instead of touching the ledger.
+    const refused = await invoke(
+      light.tools,
+      "orch_uni.team_task_create",
+      { subject: "s", description: "d" },
+      "ses_light",
+    )
+    expect(refused).toMatchObject({ ok: false, code: "TEAM_MODE_UNAVAILABLE" })
+    const lightStats = await invoke(light.tools, "orch_uni.session_stats", {}, "ses_light")
+    expect(lightStats.protocol).toBeNull()
+
+    // A full session on the same location gets evidence-gated Team behavior.
+    const full = await runSetup({ mode: "light", locale: "en" })
+    const uni = full.commands.get("uni") as CommandDraft | undefined
+    await uni?.execute({ sessionID: "ses_full_one", prompt: { text: "/uni full" }, delivery: "queue" })
+    const created = await invoke(
+      full.tools,
+      "orch_uni.team_task_create",
+      { subject: "s", description: "d" },
+      "ses_full_one",
+    )
+    expect(created).toMatchObject({ ok: true, task: { evidenceRequired: true } })
   })
 
   test("options.team.requireEvidence false overrides the full-mode default; invalid team options warn without failing setup", async () => {
@@ -1832,6 +1935,24 @@ describe("team mode: the Team core inside the plugin", () => {
     const warned = await runSetup({ mode: "team", team: { maxTasks: 0 } })
     expect(warned.warnings.some((line) => line.includes("options.team.maxTasks:"))).toBe(true)
     expect(warned.tools.has("orch_uni.team_mode")).toBe(true)
+  })
+
+  test("I6: invalid options.team.requireEvidence warns ignored/mode default and the runtime gate follows the mode", async () => {
+    const full = await runSetup({ mode: "full", locale: "en", team: { requireEvidence: "yes" } })
+    const fullWarn = full.warnings.find((line) => line.includes("options.team.requireEvidence:"))
+    expect(fullWarn).toBeDefined()
+    expect(fullWarn).toContain("ignored")
+    expect(fullWarn).toContain("full=true, team=false")
+    expect(fullWarn).not.toContain("using false")
+    const createdFull = await invoke(full.tools, "orch_uni.team_task_create", { subject: "s", description: "d" })
+    expect(createdFull).toMatchObject({ ok: true, task: { evidenceRequired: true } })
+
+    const team = await runSetup({ mode: "team", locale: "en", team: { requireEvidence: "yes" } })
+    expect(
+      team.warnings.some((line) => line.includes("options.team.requireEvidence:") && line.includes("ignored")),
+    ).toBe(true)
+    const createdTeam = await invoke(team.tools, "orch_uni.team_task_create", { subject: "s", description: "d" })
+    expect(createdTeam).toMatchObject({ ok: true, task: { evidenceRequired: false } })
   })
 })
 
@@ -1882,56 +2003,97 @@ describe("runtime mode switching (/uni, RPC, persistence, Desktop bridge)", () =
   const activeSubscriptions = (harness: ReturnType<typeof createHarness>): number =>
     harness.subscriptionSignals.filter((signal) => !signal.aborted).length
 
-  test("/uni switches light -> team -> full -> light with clean layer disposal and a silent notice", async () => {
+  test("per-session /uni switches never rebuild the static layer and never affect another session", async () => {
     const harness = await runSetup({ mode: "light", locale: "en" })
-    expect([...harness.tools.keys()].sort()).toEqual([...CORE_TOOL_IDS].sort())
+    const allTools = [...CORE_TOOL_IDS, ...TEAM_TOOL_IDS].sort()
+    const initialRegistrations = { ...harness.registrations }
+    expect([...harness.tools.keys()].sort()).toEqual(allTools)
     expect(harness.agents.size).toBe(9)
-    expect(harness.agents.has("orchestrator")).toBe(true)
     expect(harness.registrations.agent).toBe(1)
-    expect(harness.registrations.permissionHooks).toBe(0)
-    expect(activeSubscriptions(harness)).toBe(2)
-    const lightHooks = harness.registrations.sessionHooks
+    expect(harness.registrations.reference).toBe(1)
+    expect(harness.registrations.tool).toBe(1)
+    expect(harness.registrations.permissionHooks).toBe(1)
+    expect(activeSubscriptions(harness)).toBe(4)
+    expect(harness.rpcEvents).toHaveLength(0)
 
-    await executeUni(harness, "/uni team")
-    expect([...harness.tools.keys()].sort()).toEqual([...CORE_TOOL_IDS, ...TEAM_TOOL_IDS].sort())
-    expect(harness.agents.size).toBe(9)
-    expect(harness.agents.has("orchestrator")).toBe(true)
-    expect(harness.registrations.agent).toBe(1)
-    expect(harness.agentTransformDisposals).toBe(0)
-    expect(harness.registrations.permissionHooks).toBe(0)
-    expect(activeSubscriptions(harness)).toBe(3)
-    expect(harness.registrations.sessionHooks).toBe(lightHooks)
+    await executeUni(harness, "/uni team", "ses_a")
     expect(harness.syntheticNotices).toHaveLength(1)
     expect(harness.syntheticNotices[0]).toMatchObject({
-      sessionID: "ses_mode",
+      sessionID: "ses_a",
       description: "Ensemble mode: team",
       resume: false,
       metadata: { source: "orchestrator.uni.mode", mode: "team" },
     })
     expect(String((harness.syntheticNotices[0] as { text?: string }).text)).toContain("light → team")
-    // The notice is an inbox remark, not a model turn.
-    expect(harness.prompts).toEqual([])
-
-    await executeUni(harness, "/uni full")
-    expect([...harness.tools.keys()].sort()).toEqual([...CORE_TOOL_IDS, ...TEAM_TOOL_IDS].sort())
-    expect(harness.agents.size).toBe(9)
-    expect(harness.registrations.agent).toBe(1)
-    expect(harness.registrations.permissionHooks).toBeGreaterThan(0)
+    expect([...harness.tools.keys()].sort()).toEqual(allTools)
+    expect(harness.registrations).toEqual(initialRegistrations)
+    expect(harness.toolTransformDisposals).toBe(0)
     expect(activeSubscriptions(harness)).toBe(4)
+    expect(await callRpc(harness, "getMode", { sessionID: "ses_a" })).toEqual({
+      mode: "team",
+      source: "stored",
+      configuredMode: "light",
+      sessionID: "ses_a",
+      rootID: "ses_a",
+    })
+    expect(await callRpc(harness, "getMode", { sessionID: "ses_b" })).toEqual({
+      mode: "light",
+      source: "config",
+      configuredMode: "light",
+      sessionID: "ses_b",
+      rootID: "ses_b",
+    })
 
-    await executeUni(harness, "/uni light")
-    expect([...harness.tools.keys()].sort()).toEqual([...CORE_TOOL_IDS].sort())
-    expect(harness.agents.size).toBe(9)
-    expect(harness.agents.has("orchestrator")).toBe(true)
-    expect(harness.registrations.agent).toBe(1)
+    // Team tools succeed in the team session and refuse in the light session.
+    expect(
+      await invokeTeamTool(harness, "team_task_create", { subject: "Session A", description: "d" }, "ses_a"),
+    ).toMatchObject({ ok: true, task: { id: "task-1" } })
+    expect(
+      await invokeTeamTool(harness, "team_task_create", { subject: "Session B", description: "d" }, "ses_b"),
+    ).toMatchObject({ ok: false, code: "TEAM_MODE_UNAVAILABLE" })
+    expect(await callRpc(harness, "getTeam", { sessionID: "ses_a" })).toMatchObject({ available: true, total: 1 })
+    expect(await callRpc(harness, "getTeam", { sessionID: "ses_b" })).toEqual(
+      emptyTeamBoard() as unknown as Record<string, unknown>,
+    )
+
+    await executeUni(harness, "/uni full", "ses_a")
+    expect(await callRpc(harness, "getMode", { sessionID: "ses_a" })).toMatchObject({
+      mode: "full",
+      source: "stored",
+      sessionID: "ses_a",
+    })
+    expect(await callRpc(harness, "getMode", { sessionID: "ses_b" })).toMatchObject({
+      mode: "light",
+      source: "config",
+      sessionID: "ses_b",
+    })
+
+    await executeUni(harness, "/uni team", "ses_b")
+    expect(await callRpc(harness, "getMode", { sessionID: "ses_a" })).toMatchObject({ mode: "full" })
+    expect(await callRpc(harness, "getMode", { sessionID: "ses_b" })).toMatchObject({ mode: "team" })
+
+    await executeUni(harness, "/uni reset", "ses_a")
+    expect(await callRpc(harness, "getMode", { sessionID: "ses_a" })).toEqual({
+      mode: "light",
+      source: "config",
+      configuredMode: "light",
+      sessionID: "ses_a",
+      rootID: "ses_a",
+    })
+    expect(await callRpc(harness, "getMode", { sessionID: "ses_b" })).toMatchObject({
+      mode: "team",
+      source: "stored",
+      sessionID: "ses_b",
+    })
+    expect([...harness.tools.keys()].sort()).toEqual(allTools)
+    expect(harness.registrations).toEqual(initialRegistrations)
+    expect(harness.toolTransformDisposals).toBe(0)
     expect(harness.agentTransformDisposals).toBe(0)
-    expect(harness.registrations.permissionHooks).toBe(0)
-    expect(harness.permissionDisposals).toBe(1)
-    expect(activeSubscriptions(harness)).toBe(2)
-    expect(harness.registrations.sessionHooks).toBe(lightHooks)
+    expect(harness.referenceTransformDisposals).toBe(0)
+    expect(activeSubscriptions(harness)).toBe(4)
   })
 
-  test("CS1: prompt-cache surface stays identical across requests, same-mode mode calls and real switches", async () => {
+  test("CS1: static agent/reference/tool surface stays identical across per-session switches", async () => {
     const harness = await runSetup({
       mode: "team",
       locale: "en",
@@ -1939,230 +2101,351 @@ describe("runtime mode switching (/uni, RPC, persistence, Desktop bridge)", () =
       agents: { meta: "deepseek/deepseek-reasoner" },
     })
     type ToolSnapshot = { readonly description: unknown; readonly input: unknown; readonly options: unknown }
-    type SurfaceSnapshot = {
-      readonly agents: readonly (readonly [string, AgentDraft])[]
-      readonly models: readonly (readonly [string, unknown])[]
-      readonly references: readonly (readonly [string, unknown])[]
-      readonly toolOrder: readonly string[]
-      readonly tools: Readonly<Record<string, ToolSnapshot>>
-    }
-    const snapshot = (target: ReturnType<typeof createHarness>): SurfaceSnapshot => {
+    const snapshot = (target: ReturnType<typeof createHarness>) => {
       const agents = [...target.agents.entries()]
         .sort(([left], [right]) => (left < right ? -1 : left > right ? 1 : 0))
         .map(([id, draft]) => [id, structuredClone(draft)] as const)
-      const models = agents.map(([id, draft]) => [id, structuredClone(draft.model)] as const)
       const references = [...target.references.entries()]
         .sort(([left], [right]) => (left < right ? -1 : left > right ? 1 : 0))
         .map(([name, source]) => [name, structuredClone(source)] as const)
-      const toolOrder = [...target.tools.keys()]
       const tools: Record<string, ToolSnapshot> = {}
-      for (const id of toolOrder) {
-        const tool = target.tools.get(id) as ToolSnapshot
+      for (const [id, tool] of [...target.tools.entries()].sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))) {
+        const record = tool as ToolSnapshot
         tools[id] = {
-          description: tool.description,
-          input: structuredClone(tool.input),
-          options: structuredClone(tool.options),
+          description: record.description,
+          input: structuredClone(record.input),
+          options: structuredClone(record.options),
         }
       }
-      return { agents, models, references, toolOrder, tools }
+      return { agents, references, tools, order: [...target.tools.keys()] }
     }
-    const coreToolPart = (surface: SurfaceSnapshot) => {
-      const toolOrder = surface.toolOrder.filter((id) => CORE_TOOL_IDS.includes(id))
-      return {
-        toolOrder,
-        tools: Object.fromEntries(toolOrder.map((id) => [id, surface.tools[id]])),
-      }
-    }
-    const invokeContext = async (target: ReturnType<typeof createHarness>): Promise<void> => {
-      const hooks = target.sessionHooks.get("context") ?? []
-      expect(hooks.length).toBeGreaterThan(0)
-      for (let round = 0; round < 3; round += 1) {
-        const payload = {
-          sessionID: "ses_surface",
-          system: [] as { readonly type: "text"; readonly text: string }[],
-          messages: [] as unknown[],
-          tools: {} as Record<string, unknown>,
-        }
-        for (const hook of hooks) await (hook as (input: unknown) => Promise<void> | void)(payload)
-        expect(payload.system).toEqual([])
-      }
-    }
-
     const initial = snapshot(harness)
-    const initialRegistrations = { ...harness.registrations }
     expect(harness.tools.size).toBe(17)
-    expect(harness.tools.size).toBe(CORE_TOOL_IDS.length + TEAM_TOOL_IDS.length)
-    expect([...harness.tools.keys()].sort()).toEqual([...CORE_TOOL_IDS, ...TEAM_TOOL_IDS].sort())
-    expect(initial.toolOrder.filter((id) => CORE_TOOL_IDS.includes(id))).toEqual(
-      initial.toolOrder.slice(0, CORE_TOOL_IDS.length),
-    )
-    expect(harness.references.has(REFERENCE_NAME)).toBe(true)
     expect(harness.agents.size).toBe(9)
     expect(harness.agents.get("meta")?.model).toEqual({ providerID: "deepseek", id: "deepseek-reasoner" })
-    expect(harness.agents.get("empiric")?.model).toEqual({ providerID: "deepseek", id: "deepseek-flash" })
-    expect(initialRegistrations.agent).toBe(1)
-    expect(initialRegistrations.reference).toBe(1)
-    expect(initialRegistrations.tool).toBe(1)
-
-    // Repeated requests run the context hooks but must not mutate the cached surface.
-    await invokeContext(harness)
+    await executeUni(harness, "/uni light", "ses_surface_a")
     expect(snapshot(harness)).toEqual(initial)
-    expect({ ...harness.registrations }).toEqual(initialRegistrations)
+    await executeUni(harness, "/uni full", "ses_surface_b")
+    expect(snapshot(harness)).toEqual(initial)
+    // Same registered definitions stay shared for both sessions.
+    expect(harness.registrations.agent).toBe(1)
+    expect(harness.registrations.reference).toBe(1)
+    expect(harness.registrations.tool).toBe(1)
     expect(harness.agentTransformDisposals).toBe(0)
     expect(harness.referenceTransformDisposals).toBe(0)
-
-    // Same-mode /uni and RPC setMode keep the source/config store in sync without rebuilding the layer.
-    await executeUni(harness, "/uni team")
-    expect(snapshot(harness)).toEqual(initial)
-    expect({ ...harness.registrations }).toEqual(initialRegistrations)
     expect(harness.toolTransformDisposals).toBe(0)
-    expect(await callRpc(harness, "setMode", { mode: "team" })).toEqual({
-      mode: "team",
-      source: "stored",
-      configuredMode: "team",
-    })
-    expect(snapshot(harness)).toEqual(initial)
-    expect({ ...harness.registrations }).toEqual(initialRegistrations)
-    expect(harness.toolTransformDisposals).toBe(0)
-
-    // A real switch replaces only the mode layer: the light tool map is the core subset of team's.
-    await executeUni(harness, "/uni light")
-    const light = snapshot(harness)
-    expect(harness.tools.size).toBe(CORE_TOOL_IDS.length)
-    expect([...harness.tools.keys()].sort()).toEqual([...CORE_TOOL_IDS].sort())
-    expect(light.agents).toEqual(initial.agents)
-    expect(light.models).toEqual(initial.models)
-    expect(light.references).toEqual(initial.references)
-    expect(light.toolOrder).toEqual(coreToolPart(initial).toolOrder)
-    expect(light.tools).toEqual(coreToolPart(initial).tools)
-    expect(harness.registrations.agent).toBe(1)
-    expect(harness.registrations.reference).toBe(1)
-    expect(harness.agentTransformDisposals).toBe(0)
-    expect(harness.referenceTransformDisposals).toBe(0)
-
-    await executeUni(harness, "/uni team")
-    const teamAgain = snapshot(harness)
-    expect(teamAgain.agents).toEqual(initial.agents)
-    expect(teamAgain.models).toEqual(initial.models)
-    expect(teamAgain.references).toEqual(initial.references)
-    expect(teamAgain.toolOrder).toEqual(initial.toolOrder)
-    expect(teamAgain.tools).toEqual(initial.tools)
-    expect(harness.registrations.agent).toBe(1)
-    expect(harness.registrations.reference).toBe(1)
-    expect(harness.agentTransformDisposals).toBe(0)
-    expect(harness.referenceTransformDisposals).toBe(0)
-
-    // Full adds guards/hooks but keeps the same kit agents, reference, models and tool definitions.
-    await executeUni(harness, "/uni full")
-    const full = snapshot(harness)
-    expect(full.agents).toEqual(initial.agents)
-    expect(full.models).toEqual(initial.models)
-    expect(full.references).toEqual(initial.references)
-    expect(full.toolOrder).toEqual(initial.toolOrder)
-    expect(full.tools).toEqual(initial.tools)
-    expect(harness.registrations.permissionHooks).toBeGreaterThan(0)
-    await invokeContext(harness)
-    expect(snapshot(harness)).toEqual(full)
-    expect(harness.registrations.agent).toBe(1)
-    expect(harness.registrations.reference).toBe(1)
-    expect(harness.agentTransformDisposals).toBe(0)
-    expect(harness.referenceTransformDisposals).toBe(0)
-
-    await executeUni(harness, "/uni light")
-    const lightAgain = snapshot(harness)
-    expect(lightAgain.agents).toEqual(initial.agents)
-    expect(lightAgain.models).toEqual(initial.models)
-    expect(lightAgain.references).toEqual(initial.references)
-    expect(lightAgain.toolOrder).toEqual(light.toolOrder)
-    expect(lightAgain.tools).toEqual(light.tools)
-    expect(harness.registrations.agent).toBe(1)
-    expect(harness.registrations.reference).toBe(1)
-    expect(harness.agentTransformDisposals).toBe(0)
-    expect(harness.referenceTransformDisposals).toBe(0)
   })
 
-  test("/uni with no argument reports status; invalid arguments reject and change nothing", async () => {
+  test("session.context filters Team tools only for light sessions and keeps core tools", async () => {
     const harness = await runSetup({ mode: "light", locale: "en" })
-    await executeUni(harness, "/uni")
+    await executeUni(harness, "/uni team", "ses_team")
+    await executeUni(harness, "/uni full", "ses_full")
+    const hooks = harness.sessionHooks.get("context") ?? []
+    expect(hooks.length).toBeGreaterThan(0)
+    const shapeTools = () => {
+      const record: Record<string, { description: string; input: Record<string, unknown> }> = {}
+      for (const id of [...CORE_TOOL_IDS, ...TEAM_TOOL_IDS]) {
+        record[id] = { description: "d", input: { type: "object" } }
+      }
+      record["orch_uni_team_mode"] = { description: "flat team", input: { type: "object" } }
+      record["tools.orch_uni.send_message"] = { description: "canonical team call", input: { type: "object" } }
+      record["vendor.send_message"] = { description: "foreign dot suffix", input: { type: "object" } }
+      record["foo_wait_agent"] = { description: "foreign underscore suffix", input: { type: "object" } }
+      record["orch_uni.context_lint"] = { description: "core dot", input: { type: "object" } }
+      record["orch_uni_context_lint"] = { description: "core flat", input: { type: "object" } }
+      return record
+    }
+    const run = async (sessionID: string) => {
+      const payload = { sessionID, system: [] as unknown[], messages: [] as unknown[], tools: shapeTools() }
+      for (const hook of hooks) await (hook as (input: unknown) => Promise<void> | void)(payload)
+      return payload.tools
+    }
+    const light = await run("ses_light")
+    expect(Object.keys(light).sort()).toEqual(
+      [...CORE_TOOL_IDS, "foo_wait_agent", "orch_uni_context_lint", "vendor.send_message"].sort(),
+    )
+    const team = await run("ses_team")
+    expect(Object.keys(team).sort()).toEqual(Object.keys(shapeTools()).sort())
+    const full = await run("ses_full")
+    expect(Object.keys(full).sort()).toEqual(Object.keys(shapeTools()).sort())
+    expect(isTeamToolName("team_mode")).toBe(true)
+    expect(isTeamToolName("orch_uni.team_mode")).toBe(true)
+    expect(isTeamToolName("orch_uni_team_mode")).toBe(true)
+    expect(isTeamToolName("tools.orch_uni.send_message")).toBe(true)
+    expect(isTeamToolName("vendor.send_message")).toBe(false)
+    expect(isTeamToolName("foo_wait_agent")).toBe(false)
+  })
+
+  test("tool visibility hook runs before session-budget context estimation", async () => {
+    const harness = await runSetup({ mode: "light", locale: "en" })
+    const hooks = harness.sessionHooks.get("context") ?? []
+    const huge = "x".repeat(20_000)
+    const tools = Object.fromEntries(
+      [...CORE_TOOL_IDS, ...TEAM_TOOL_IDS].map((id) => [
+        id,
+        { description: TEAM_TOOL_IDS.includes(id) ? huge : "", input: { type: "object" } },
+      ]),
+    )
+    const payload = { sessionID: "ses_order", system: [] as unknown[], messages: [] as unknown[], tools }
+    for (const hook of hooks) await (hook as (input: unknown) => Promise<void> | void)(payload)
+    expect(Object.keys(payload.tools).sort()).toEqual([...CORE_TOOL_IDS].sort())
+    const stats = harness.tools.get("orch_uni.session_stats") as Tool | undefined
+    const response = await stats?.execute(
+      { sessionID: "ses_order" },
+      { sessionID: "ses_order", signal: new AbortController().signal },
+    )
+    const body = JSON.parse(String(response?.content)) as {
+      readonly counters?: { readonly promptTokensLast?: number }
+    }
+    // Ten 20k-char Team descriptions would be >50k estimated tokens; after filtering the estimate stays small.
+    expect(body.counters?.promptTokensLast).toBeLessThan(10_000)
+  })
+
+  test("/uni with no argument reports this session's status; invalid arguments reject and change nothing", async () => {
+    const harness = await runSetup({ mode: "light", locale: "en" })
+    await executeUni(harness, "/uni", "ses_status")
     expect(harness.syntheticNotices).toHaveLength(1)
     expect(String((harness.syntheticNotices[0] as { text?: string }).text)).toContain(
-      "orchestrator.uni mode: light (from options.mode; options.mode: light)",
+      "orchestrator.uni mode for this session: light (from options.mode; options.mode: light)",
     )
     expect(harness.syntheticNotices[0]).toMatchObject({ description: "Ensemble mode: light", resume: false })
-    expect([...harness.tools.keys()].sort()).toEqual([...CORE_TOOL_IDS].sort())
 
-    await expect(executeUni(harness, "/uni turbo")).rejects.toThrow('Unknown mode "turbo"')
+    await expect(executeUni(harness, "/uni turbo", "ses_status")).rejects.toThrow('Unknown mode "turbo"')
     expect(harness.syntheticNotices).toHaveLength(1)
-    expect([...harness.tools.keys()].sort()).toEqual([...CORE_TOOL_IDS].sort())
-    // The failed attempt is journaled as a skipped command fact.
-    const document = harness.storage.get(`${JOURNAL_KEY_PREFIX}ses_mode`) as {
+    const document = harness.storage.get(`${JOURNAL_KEY_PREFIX}ses_status`) as {
       events?: { command?: string; skipped?: boolean }[]
     }
     expect(document.events?.at(-1)).toMatchObject({ kind: "command", command: "uni", skipped: true })
+    expect(await callRpc(harness, "getMode", { sessionID: "ses_status" })).toMatchObject({
+      mode: "light",
+      source: "config",
+    })
   })
 
-  test("/uni reset clears the stored choice and returns to options.mode", async () => {
+  test("/uni reset clears only this session's stored choice and returns to options.mode", async () => {
     const harness = await createHarness({ mode: "team", locale: "en" })
     const cleanup = await plugin.setup(harness.ctx)
     try {
-      await executeUni(harness, "/uni full")
-      expect(harness.agents.size).toBe(9)
-      // The key is normalized/encoded by lib/plugin-mode; at least one mode key exists and is removed by reset.
-      const modeKeys = [...harness.storage.keys()].filter((key) => key.startsWith("orchestrator.uni/plugin-mode/v1/"))
-      expect(modeKeys).toHaveLength(1)
-      await executeUni(harness, "/uni reset")
-      expect(harness.agents.size).toBe(9)
-      expect(harness.agents.has("orchestrator")).toBe(true)
-      expect([...harness.tools.keys()].sort()).toEqual([...CORE_TOOL_IDS, ...TEAM_TOOL_IDS].sort())
-      expect([...harness.storage.keys()].filter((key) => key.startsWith("orchestrator.uni/plugin-mode/v1/"))).toEqual(
-        [],
+      await executeUni(harness, "/uni full", "ses_reset_a")
+      await executeUni(harness, "/uni light", "ses_reset_b")
+      const modeKeys = [...harness.storage.keys()].filter((key) =>
+        key.startsWith("orchestrator.uni/plugin-mode/v2/session/"),
       )
-      expect(await callRpc(harness, "getMode")).toEqual({ mode: "team", source: "config", configuredMode: "team" })
+      expect(modeKeys).toHaveLength(2)
+      await executeUni(harness, "/uni reset", "ses_reset_a")
+      expect(
+        [...harness.storage.keys()].filter((key) => key.startsWith("orchestrator.uni/plugin-mode/v2/session/")),
+      ).toHaveLength(1)
+      expect(await callRpc(harness, "getMode", { sessionID: "ses_reset_a" })).toEqual({
+        mode: "team",
+        source: "config",
+        configuredMode: "team",
+        sessionID: "ses_reset_a",
+        rootID: "ses_reset_a",
+      })
+      expect(await callRpc(harness, "getMode", { sessionID: "ses_reset_b" })).toMatchObject({
+        mode: "light",
+        source: "stored",
+      })
       expect(String((harness.syntheticNotices.at(-1) as { text?: string }).text)).toContain("full → team")
+      expect([...harness.tools.keys()].sort()).toEqual([...CORE_TOOL_IDS, ...TEAM_TOOL_IDS].sort())
     } finally {
       await cleanup()
     }
   })
 
-  test("mode RPC exposes getMode/setMode/resetMode and emits changed events", async () => {
+  test("mode RPC requires sessionID, isolates sessions and emits changed events with sessionID", async () => {
     const harness = await runSetup({ mode: "light", locale: "en" })
     expect(harness.rpcDefinitions.has("orchestrator.uni")).toBe(true)
-    expect(await callRpc(harness, "getMode")).toEqual({ mode: "light", source: "config", configuredMode: "light" })
+    expect(harness.rpcEvents).toHaveLength(0)
+    expect(await callRpc(harness, "getMode", { sessionID: "ses_a" })).toEqual({
+      mode: "light",
+      source: "config",
+      configuredMode: "light",
+      sessionID: "ses_a",
+      rootID: "ses_a",
+    })
+    const missing = (await callRpc(harness, "getMode", {})) as RpcError
+    expect(missing).toMatchObject({ type: "mode_error", message: "sessionID must be a non-empty string" })
+
+    expect(await callRpc(harness, "setMode", { sessionID: "ses_a", mode: "team" })).toEqual({
+      mode: "team",
+      source: "stored",
+      configuredMode: "light",
+      sessionID: "ses_a",
+      rootID: "ses_a",
+    })
     expect(harness.rpcEvents).toHaveLength(1)
     expect(harness.rpcEvents[0]).toMatchObject({
       id: "orchestrator.uni",
       name: "changed",
-      data: { mode: "light", source: "config", configuredMode: "light" },
+      data: { mode: "team", source: "stored", configuredMode: "light", sessionID: "ses_a" },
     })
-
-    expect(await callRpc(harness, "setMode", { mode: "team" })).toEqual({
-      mode: "team",
-      source: "stored",
-      configuredMode: "light",
+    expect(await callRpc(harness, "getMode", { sessionID: "ses_b" })).toMatchObject({
+      mode: "light",
+      source: "config",
+      sessionID: "ses_b",
     })
-    expect(harness.rpcEvents).toHaveLength(2)
-    expect(harness.rpcEvents[1]).toMatchObject({
-      id: "orchestrator.uni",
-      name: "changed",
-      data: { mode: "team", source: "stored", configuredMode: "light" },
-    })
-    expect(harness.tools.has("orch_uni.team_mode")).toBe(true)
 
     // A repeated choice keeps the stored source without emitting a duplicate event.
-    expect(await callRpc(harness, "setMode", { mode: "team" })).toEqual({
+    expect(await callRpc(harness, "setMode", { sessionID: "ses_a", mode: "team" })).toMatchObject({
       mode: "team",
       source: "stored",
-      configuredMode: "light",
+    })
+    expect(harness.rpcEvents).toHaveLength(1)
+
+    expect(await callRpc(harness, "setMode", { sessionID: "ses_b", mode: "full" })).toMatchObject({
+      mode: "full",
+      source: "stored",
+      sessionID: "ses_b",
     })
     expect(harness.rpcEvents).toHaveLength(2)
-
-    expect(await callRpc(harness, "resetMode")).toEqual({
+    expect(await callRpc(harness, "resetMode", { sessionID: "ses_a" })).toEqual({
       mode: "light",
       source: "config",
       configuredMode: "light",
+      sessionID: "ses_a",
+      rootID: "ses_a",
     })
     expect(harness.rpcEvents).toHaveLength(3)
-    expect(harness.tools.has("orch_uni.team_mode")).toBe(false)
+    expect(harness.rpcEvents[2]).toMatchObject({
+      name: "changed",
+      data: { mode: "light", source: "config", configuredMode: "light", sessionID: "ses_a" },
+    })
+    expect(await callRpc(harness, "getMode", { sessionID: "ses_b" })).toMatchObject({ mode: "full" })
+  })
+
+  test("I3: session events invalidate cached mode roots (a new parent link and session.deleted)", async () => {
+    const storage = new Map<string, unknown>()
+    const harness = createHarness({ mode: "light", locale: "en" }, { liveEventStream: true }, undefined, storage)
+    const sessionApi = (
+      harness.ctx as unknown as {
+        session: { get: (input: { sessionID: string }) => Promise<unknown> }
+      }
+    ).session
+    const parents: Record<string, string | undefined> = {}
+    const originalGet = sessionApi.get
+    sessionApi.get = async (input: { sessionID: string }) => {
+      const parentID = parents[input.sessionID]
+      const base = (await originalGet.call(sessionApi, input)) as Record<string, unknown>
+      return parentID === undefined ? base : { ...base, parentID }
+    }
+    await trackSetup(harness.ctx)
+    // Unknown parent first: the child is (confirmed) its own root and cached.
+    await executeUni(harness, "/uni team", "ses_child_event")
+    expect(await callRpc(harness, "getMode", { sessionID: "ses_child_event" })).toMatchObject({
+      mode: "team",
+      rootID: "ses_child_event",
+      sessionID: "ses_child_event",
+    })
+    // The parent link appears and the host announces session.created.
+    parents.ses_child_event = "ses_root_event"
+    harness.pushEvent({
+      type: "session.created",
+      data: { sessionID: "ses_child_event", parentID: "ses_root_event" },
+    })
+    await sleep(60)
+    // The cached "child is a root" answer is gone: it now inherits the root.
+    expect(await callRpc(harness, "getMode", { sessionID: "ses_child_event" })).toMatchObject({
+      mode: "light",
+      source: "config",
+      rootID: "ses_root_event",
+      sessionID: "ses_child_event",
+    })
+    await executeUni(harness, "/uni full", "ses_child_event")
+    expect(storage.has(sessionModeStorageKey("ses_root_event"))).toBe(true)
+    expect(storage.has(sessionModeStorageKey("ses_child_event"))).toBe(true) // the stale pre-link key stays untouched
+    // Deletion drops the cached chain: the child is its own root again.
+    harness.pushEvent({ type: "session.deleted", data: { sessionID: "ses_child_event" } })
+    await sleep(60)
+    delete parents.ses_child_event
+    expect(await callRpc(harness, "getMode", { sessionID: "ses_child_event" })).toMatchObject({
+      rootID: "ses_child_event",
+      sessionID: "ses_child_event",
+    })
+  })
+
+  test("E4: a late timed-out write after session.created invalidation does not roll back a newer RPC switch", async () => {
+    const storage = new Map<string, unknown>()
+    const harness = createHarness({ mode: "light", locale: "en" }, { liveEventStream: true }, undefined, storage)
+    const ctxStorage = (
+      harness.ctx as unknown as {
+        storage: {
+          get: (key: string) => Promise<unknown>
+          set: (key: string, value: unknown) => Promise<void>
+          remove: (key: string) => Promise<void>
+        }
+      }
+    ).storage
+    const originalSet = ctxStorage.set.bind(ctxStorage)
+    let releaseRaw: (() => void) | undefined
+    const rawGate = new Promise<void>((resolve) => {
+      releaseRaw = resolve
+    })
+    let releaseReconcile: (() => void) | undefined
+    const reconcileGate = new Promise<void>((resolve) => {
+      releaseReconcile = resolve
+    })
+    let modeSetCalls = 0
+    ctxStorage.set = async (key, value) => {
+      if (key === sessionModeStorageKey("ses_e4")) {
+        modeSetCalls += 1
+        if (modeSetCalls === 1) {
+          await rawGate
+          await originalSet(key, value)
+          return
+        }
+        if (modeSetCalls === 3) {
+          await reconcileGate
+          await originalSet(key, value)
+          return
+        }
+      }
+      await originalSet(key, value)
+    }
+    await trackSetup(harness.ctx)
+    // T1: setMode(team) times out (raw storage call stays pending).
+    const t1 = (await callRpc(harness, "setMode", { sessionID: "ses_e4", mode: "team" })) as RpcError
+    expect(t1.type).toBe("mode_error")
+    expect(t1.message).toContain("timed out")
+    // T2: a newer setMode(full) succeeds.
+    expect(await callRpc(harness, "setMode", { sessionID: "ses_e4", mode: "full" })).toMatchObject({
+      mode: "full",
+      source: "stored",
+      sessionID: "ses_e4",
+      rootID: "ses_e4",
+    })
+    // T3: the late raw write from T1 lands and writes "team"; the reconcile
+    // write ("full") is still pending, so E6's read window is open.
+    releaseRaw?.()
+    await sleep(30)
+    expect(storage.get(sessionModeStorageKey("ses_e4"))).toEqual({ version: 2, mode: "team" })
+    // T4: session.created with a parent invalidates mode read caches and makes
+    // the event consumers read this session's mode (caching the stale team).
+    harness.pushEvent({ type: "session.created", data: { sessionID: "ses_e4_child", parentID: "ses_e4" } })
+    await sleep(60)
+    expect(await callRpc(harness, "getMode", { sessionID: "ses_e4" })).toMatchObject({
+      mode: "team",
+      source: "stored",
+      rootID: "ses_e4",
+    })
+    // The reconcile write completes and syncs the read cache to the target.
+    releaseReconcile?.()
+    await sleep(80)
+    expect(storage.get(sessionModeStorageKey("ses_e4"))).toEqual({ version: 2, mode: "full" })
+    expect(await callRpc(harness, "getMode", { sessionID: "ses_e4" })).toMatchObject({
+      mode: "full",
+      source: "stored",
+      rootID: "ses_e4",
+    })
+    // A fresh plugin instance over the same storage sees the newer choice.
+    const reloaded = createHarness({ mode: "light", locale: "en" }, {}, undefined, storage)
+    await trackSetup(reloaded.ctx)
+    expect(await callRpc(reloaded, "getMode", { sessionID: "ses_e4" })).toMatchObject({
+      mode: "full",
+      source: "stored",
+      rootID: "ses_e4",
+    })
   })
 
   test("mode RPC validation and switch failures answer mode_error without changing the mode", async () => {
@@ -2174,10 +2457,13 @@ describe("runtime mode switching (/uni, RPC, persistence, Desktop bridge)", () =
     }
     const cleanup = await plugin.setup(harness.ctx)
     try {
-      const invalid = (await handlers().setMode!({ mode: "turbo" }, rpcContext)) as RpcError
+      const invalid = (await handlers().setMode!({ sessionID: "ses_err", mode: "turbo" }, rpcContext)) as RpcError
       expect(invalid.type).toBe("mode_error")
       expect(invalid.message).toContain("mode must be one of light, team, full")
-      expect(harness.tools.has("orch_uni.team_mode")).toBe(false)
+      const missingSet = (await handlers().setMode!({ mode: "team" }, rpcContext)) as RpcError
+      expect(missingSet).toMatchObject({ type: "mode_error", message: "sessionID must be a non-empty string" })
+      const missingReset = (await handlers().resetMode!({}, rpcContext)) as RpcError
+      expect(missingReset).toMatchObject({ type: "mode_error", message: "sessionID must be a non-empty string" })
 
       // A failing storage write fails the RPC call closed: the mode stays unchanged.
       const originalSet = (harness.ctx.storage as { set: (key: string, value: unknown) => Promise<void> }).set
@@ -2185,54 +2471,57 @@ describe("runtime mode switching (/uni, RPC, persistence, Desktop bridge)", () =
         async () => {
           throw new Error("storage offline")
         }
-      const failed = (await handlers().setMode!({ mode: "full" }, rpcContext)) as RpcError
+      const failed = (await handlers().setMode!({ sessionID: "ses_err", mode: "full" }, rpcContext)) as RpcError
       expect(failed.type).toBe("mode_error")
       expect(failed.message).toContain("storage offline")
       expect(harness.agents.size).toBe(9)
-      expect(harness.agents.has("orchestrator")).toBe(true)
-      expect(harness.tools.has("orch_uni.team_mode")).toBe(false)
       ;(harness.ctx as unknown as { storage: { set: (key: string, value: unknown) => Promise<void> } }).storage.set =
         originalSet
+      expect(await callRpc(harness, "getMode", { sessionID: "ses_err" })).toMatchObject({
+        mode: "light",
+        source: "config",
+      })
     } finally {
       await cleanup()
     }
   })
 
-  test("stored mode survives cleanup/reload; another location on the same storage stays independent", async () => {
+  test("stored mode survives cleanup/reload per session; legacy v1 location keys are ignored", async () => {
     const sharedStorage = new Map<string, unknown>()
     const first = createHarness({ mode: "light", locale: "en" }, {}, undefined, sharedStorage)
     const cleanupFirst = await plugin.setup(first.ctx)
-    await executeUni(first, "/uni full")
-    expect(first.agents.size).toBe(9)
+    await executeUni(first, "/uni full", "ses_persist")
     await cleanupFirst()
 
-    // Reload the same location: the stored full choice wins over options.mode light.
+    // Reload the same location: the session's v2 override wins over options.mode light.
     const reloaded = createHarness({ mode: "light", locale: "en" }, {}, first.ctx.location.directory, sharedStorage)
     const cleanupReloaded = await plugin.setup(reloaded.ctx)
     try {
-      expect(reloaded.agents.size).toBe(9)
-      expect(await callRpc(reloaded, "getMode")).toEqual({
+      expect(await callRpc(reloaded, "getMode", { sessionID: "ses_persist" })).toEqual({
         mode: "full",
         source: "stored",
         configuredMode: "light",
+        sessionID: "ses_persist",
+        rootID: "ses_persist",
       })
-    } finally {
-      await cleanupReloaded()
-    }
-
-    // Another location sharing the same storage map has its own key and keeps its config mode.
-    const other = createHarness({ mode: "light", locale: "en" }, {}, undefined, sharedStorage)
-    const cleanupOther = await plugin.setup(other.ctx)
-    try {
-      expect(other.agents.size).toBe(9)
-      expect(other.agents.has("orchestrator")).toBe(true)
-      expect(await callRpc(other, "getMode")).toEqual({
+      expect(await callRpc(reloaded, "getMode", { sessionID: "ses_fresh" })).toEqual({
         mode: "light",
         source: "config",
         configuredMode: "light",
+        sessionID: "ses_fresh",
+        rootID: "ses_fresh",
+      })
+      // A legacy per-location v1 key never overrides the session default.
+      sharedStorage.set("orchestrator.uni/plugin-mode/v1/legacy-directory", { version: 1, mode: "full" })
+      expect(await callRpc(reloaded, "getMode", { sessionID: "ses_v1_only" })).toEqual({
+        mode: "light",
+        source: "config",
+        configuredMode: "light",
+        sessionID: "ses_v1_only",
+        rootID: "ses_v1_only",
       })
     } finally {
-      await cleanupOther()
+      await cleanupReloaded()
     }
   })
 
@@ -2556,6 +2845,160 @@ describe("runtime mode switching (/uni, RPC, persistence, Desktop bridge)", () =
       code: "TEAM_UNAVAILABLE",
     })
   })
+
+  test("protocol guard observes, classifies and reports only full-mode roots", async () => {
+    const harness = await runSetup({ mode: "light", locale: "en" }, { liveEventStream: true })
+    await executeUni(harness, "/uni full", "ses_proto_full")
+    harness.pushEvent({
+      type: "session.created",
+      data: { sessionID: "ses_proto_full", agent: "orchestrator" },
+    })
+    harness.pushEvent({
+      type: "session.created",
+      data: { sessionID: "ses_proto_light", agent: "orchestrator" },
+    })
+    await sleep(20)
+    const evaluate = harness.permissionHooks.get("evaluate")?.at(-1) as
+      | ((event: Record<string, unknown>) => Promise<void>)
+      | undefined
+    expect(evaluate).toBeDefined()
+    // A source write by fix-runner is attributed only for the full root.
+    await evaluate?.({
+      sessionID: "ses_proto_full",
+      agent: "fix-runner",
+      action: "edit",
+      resources: ["src/index.ts"],
+      effect: "allow",
+    })
+    await evaluate?.({
+      sessionID: "ses_proto_light",
+      agent: "fix-runner",
+      action: "edit",
+      resources: ["src/index.ts"],
+      effect: "allow",
+    })
+    harness.pushEvent({ type: "session.execution.succeeded", data: { sessionID: "ses_proto_full" } })
+    harness.pushEvent({ type: "session.execution.succeeded", data: { sessionID: "ses_proto_light" } })
+    let fullProtocol: unknown = null
+    for (let attempt = 0; attempt < 100; attempt += 1) {
+      const body = await invokeTeamTool(harness, "session_stats", { sessionID: "ses_proto_full" }, "ses_proto_full")
+      fullProtocol = body.protocol
+      if (fullProtocol !== null && fullProtocol !== undefined) break
+      await sleep(10)
+    }
+    expect(fullProtocol).toMatchObject({ writes: 1, loop: "none" })
+    const lightBody = await invokeTeamTool(
+      harness,
+      "session_stats",
+      { sessionID: "ses_proto_light" },
+      "ses_proto_light",
+    )
+    expect(lightBody.protocol).toBeNull()
+  })
+
+  test("Team auto tasks and goal mirror write only for team/full roots, never for a light root", async () => {
+    const harness = await runSetup({ mode: "light", locale: "en" }, { liveEventStream: true })
+    await executeUni(harness, "/uni team", "ses_team_auto")
+    harness.pushEvent({ type: "session.execution.started", created: 1, data: { sessionID: "ses_team_auto" } })
+    harness.pushEvent({ type: "session.execution.started", created: 2, data: { sessionID: "ses_light_auto" } })
+    harness.pushEvent({
+      type: "rpc.opencode.goal.changed",
+      data: { sessionID: "ses_team_auto", goal: { objective: "Team goal", status: "active" } },
+    })
+    harness.pushEvent({
+      type: "rpc.opencode.goal.changed",
+      data: { sessionID: "ses_light_auto", goal: { objective: "Light goal", status: "active" } },
+    })
+    let teamBoard: Record<string, unknown> = {}
+    for (let attempt = 0; attempt < 100; attempt += 1) {
+      teamBoard = (await callRpc(harness, "getTeam", { sessionID: "ses_team_auto" })) as Record<string, unknown>
+      if (teamBoard.total === 1) break
+      await sleep(10)
+    }
+    expect(teamBoard).toMatchObject({ available: true, total: 1 })
+    const tasks = teamBoard.tasks as { readonly subject?: string; readonly goalLinked?: boolean }[]
+    expect(tasks[0]?.subject).toBe("Team goal")
+    // Light root gets no Team tools/board and no teamChanged events while light.
+    expect(await callRpc(harness, "getTeam", { sessionID: "ses_light_auto" })).toEqual(
+      emptyTeamBoard() as unknown as Record<string, unknown>,
+    )
+    const lightEvents = harness.rpcEvents.filter(
+      (event) => event.name === "teamChanged" && (event.data as { sessionID?: string })?.sessionID === "ses_light_auto",
+    )
+    expect(lightEvents).toHaveLength(0)
+    // Switching the light root later must not resurrect hidden auto tasks/goal mirror writes.
+    await executeUni(harness, "/uni team", "ses_light_auto")
+    const hidden = (await callRpc(harness, "getTeam", { sessionID: "ses_light_auto" })) as Record<string, unknown>
+    expect(hidden).toMatchObject({ available: true, total: 0, tasks: [] })
+  })
+
+  test("evidence gate follows each root's effective mode; explicit options.team.requireEvidence wins", async () => {
+    const harness = await runSetup({ mode: "light", locale: "en" })
+    await executeUni(harness, "/uni team", "ses_ev_team")
+    await executeUni(harness, "/uni full", "ses_ev_full")
+    const createdTeam = await invokeTeamTool(
+      harness,
+      "team_task_create",
+      { subject: "Team task", description: "d" },
+      "ses_ev_team",
+    )
+    expect(createdTeam).toMatchObject({ ok: true, task: { id: "task-1", evidenceRequired: false } })
+    await invokeTeamTool(
+      harness,
+      "team_task_update",
+      { task_id: "task-1", expected_revision: 1, action: "claim" },
+      "ses_ev_team",
+    )
+    expect(
+      await invokeTeamTool(
+        harness,
+        "team_task_update",
+        { task_id: "task-1", expected_revision: 2, action: "complete" },
+        "ses_ev_team",
+      ),
+    ).toMatchObject({ ok: true, task: { status: "completed" } })
+
+    const createdFull = await invokeTeamTool(
+      harness,
+      "team_task_create",
+      { subject: "Full task", description: "d" },
+      "ses_ev_full",
+    )
+    expect(createdFull).toMatchObject({ ok: true, task: { id: "task-1", evidenceRequired: true } })
+    await invokeTeamTool(
+      harness,
+      "team_task_update",
+      { task_id: "task-1", expected_revision: 1, action: "claim" },
+      "ses_ev_full",
+    )
+    expect(
+      await invokeTeamTool(
+        harness,
+        "team_task_update",
+        { task_id: "task-1", expected_revision: 2, action: "complete" },
+        "ses_ev_full",
+      ),
+    ).toMatchObject({ ok: false, code: "TEAM_EVIDENCE_REQUIRED" })
+    expect(
+      await invokeTeamTool(
+        harness,
+        "team_task_update",
+        { task_id: "task-1", expected_revision: 2, action: "complete", evidence: ["test:unit"] },
+        "ses_ev_full",
+      ),
+    ).toMatchObject({ ok: true, task: { status: "completed" } })
+
+    // Switching the team session to full changes the evidence default dynamically.
+    await executeUni(harness, "/uni full", "ses_ev_team")
+    expect(
+      await invokeTeamTool(harness, "team_task_create", { subject: "Now full", description: "d" }, "ses_ev_team"),
+    ).toMatchObject({ ok: true, task: { evidenceRequired: true } })
+
+    const strict = await runSetup({ mode: "team", team: { requireEvidence: true } })
+    expect(
+      await invokeTeamTool(strict, "team_task_create", { subject: "Explicit", description: "d" }, "ses_explicit"),
+    ).toMatchObject({ ok: true, task: { evidenceRequired: true } })
+  })
 })
 
 // ---------------------------------------------------------------------------
@@ -2596,18 +3039,35 @@ describe("R2 bounded command host awaits", () => {
     initial: PluginMode = "light",
     failSet?: Error,
   ): CommandModeController & { current: () => ModeState } {
-    let state: ModeState = { mode: initial, source: "config", configuredMode: "light" }
+    const states = new Map<string, ModeState>()
+    const forSession = (sessionID: string): ModeState =>
+      states.get(sessionID) ?? {
+        mode: initial,
+        source: "config",
+        configuredMode: "light",
+        sessionID,
+        rootID: sessionID,
+      }
+    let last: ModeState = {
+      mode: initial,
+      source: "config",
+      configuredMode: "light",
+      sessionID: "ses_default",
+      rootID: "ses_default",
+    }
     return {
-      current: () => state,
-      state: () => state,
-      setMode: async (mode: PluginMode) => {
+      current: () => last,
+      state: (sessionID: string) => forSession(sessionID),
+      setMode: async (sessionID: string, mode: PluginMode) => {
         if (failSet !== undefined) throw failSet
-        state = { mode, source: "stored", configuredMode: "light" }
-        return state
+        last = { mode, source: "stored", configuredMode: "light", sessionID, rootID: sessionID }
+        states.set(sessionID, last)
+        return last
       },
-      resetMode: async () => {
-        state = { mode: "light", source: "config", configuredMode: "light" }
-        return state
+      resetMode: async (sessionID: string) => {
+        last = { mode: "light", source: "config", configuredMode: "light", sessionID, rootID: sessionID }
+        states.set(sessionID, last)
+        return last
       },
     }
   }

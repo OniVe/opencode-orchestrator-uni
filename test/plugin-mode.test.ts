@@ -1,7 +1,7 @@
 /**
- * Unit tests for runtime plugin modes: option/storage helpers, the serialized
- * mode controller (persist/reset/rollback/concurrency), the mode RPC contract
- * and the Desktop GUI part executed against a mocked host.
+ * Unit tests for per-session plugin modes: option/storage helpers, root-tree
+ * inheritance, the serialized mode store, the session-aware RPC contract and
+ * the Desktop GUI part executed against a mocked host.
  */
 import { describe, expect, test } from "bun:test"
 import { readFileSync } from "node:fs"
@@ -12,14 +12,17 @@ import { createModeController, type ModeController } from "../lib/mode-controlle
 import { MODE_RPC_ID, PluginModeRpc, registerModeRpc } from "../lib/mode-rpc"
 import {
   DEFAULT_PLUGIN_MODE,
+  LEGACY_MODE_STORAGE_KEY_PREFIX,
+  MODE_SESSION_ID_MAX_LENGTH,
   MODE_STORAGE_KEY_PREFIX,
+  type ModeState,
   type ModeStorage,
-  modeStorageKey,
-  normalizeModeDirectory,
+  modeSessionIDError,
   parsePluginMode,
   parseStoredModeRecord,
   readModeOptions,
-  readStoredPluginMode,
+  readStoredSessionMode,
+  sessionModeStorageKey,
   storedModeRecord,
 } from "../lib/plugin-mode"
 import { safeJson } from "../lib/session-budget"
@@ -53,54 +56,55 @@ function memoryStorage(): ModeStorage & { readonly map: Map<string, unknown> } {
   }
 }
 
-function recorder(options: { readonly failOn?: (mode: string) => boolean; readonly delayMs?: number } = {}) {
-  const applied: string[] = []
-  const disposed: string[] = []
-  const active = new Set<string>()
-  const apply = async (mode: string): Promise<(() => Promise<void>) | void> => {
-    if (options.delayMs !== undefined) await new Promise((resolve) => setTimeout(resolve, options.delayMs))
-    if (options.failOn?.(mode) === true) throw new Error(`cannot activate ${mode}`)
-    applied.push(mode)
-    active.add(mode)
-    let cleaned = false
-    return async () => {
-      if (cleaned) return
-      cleaned = true
-      active.delete(mode)
-      disposed.push(mode)
-    }
+function fakeIndex(entries: Record<string, string> = {}): {
+  rootOf: (sessionID: string) => string
+  parentOf: (sessionID: string) => string | undefined
+} {
+  const map = new Map(Object.entries(entries))
+  return {
+    rootOf: (sessionID: string) => {
+      const chain: string[] = [sessionID]
+      const positions = new Map<string, number>([[sessionID, 0]])
+      let current = sessionID
+      for (let depth = 0; depth < 64; depth += 1) {
+        const parent = map.get(current)
+        if (parent === undefined || parent === "") return current
+        const seenAt = positions.get(parent)
+        if (seenAt !== undefined) return chain.slice(seenAt).reduce((min, id) => (id < min ? id : min))
+        chain.push(parent)
+        positions.set(parent, chain.length - 1)
+        current = parent
+      }
+      return current
+    },
+    parentOf: (sessionID: string) => {
+      const parent = map.get(sessionID)
+      return parent === undefined || parent === "" ? undefined : parent
+    },
   }
-  return { apply, applied, disposed, active }
 }
 
 function controllerWith(
   store: ModeStorage,
-  rec: ReturnType<typeof recorder>,
   options: {
     readonly configuredMode?: "light" | "team" | "full"
-    readonly initialMode?: "light" | "team" | "full"
-    readonly initialSource?: "config" | "stored"
     readonly timeoutMs?: number
-    readonly layerTimeoutMs?: number
-    readonly directory?: string
+    readonly index?: Record<string, string>
+    readonly sessionGet?: (input: { readonly sessionID: string }) => Promise<unknown>
   } = {},
 ) {
   const warnings: string[] = []
-  const events: { mode: string; source: string; configuredMode: string }[] = []
-  const configuredMode = options.configuredMode ?? "light"
+  const events: ModeState[] = []
   const controller = createModeController({
-    directory: options.directory ?? path.join(ROOT, "test-workdir"),
     storage: store,
-    configuredMode,
-    initialMode: options.initialMode ?? configuredMode,
-    initialSource: options.initialSource ?? "config",
-    apply: rec.apply as (mode: "light" | "team" | "full") => Promise<() => Promise<void> | void>,
+    configuredMode: options.configuredMode ?? "light",
+    ...(options.index === undefined ? {} : { sessionIndex: fakeIndex(options.index) }),
+    ...(options.sessionGet === undefined ? {} : { sessionGet: options.sessionGet }),
     warn: (message) => warnings.push(message),
     ...(options.timeoutMs === undefined ? {} : { timeoutMs: options.timeoutMs }),
-    ...(options.layerTimeoutMs === undefined ? {} : { layerTimeoutMs: options.layerTimeoutMs }),
   })
   controller.setOnChange((state) => {
-    events.push({ mode: state.mode, source: state.source, configuredMode: state.configuredMode })
+    events.push(state)
   })
   return { controller, warnings, events }
 }
@@ -133,55 +137,65 @@ describe("plugin mode helpers", () => {
     expect(captured[0]).toContain(safeJson({ weird: true }))
   })
 
-  test("mode storage keys are per location, path-safe and case-normalized on Windows", () => {
-    const left = path.join(ROOT, "work", "a")
-    const right = path.join(ROOT, "work", "b")
-    const keyLeft = modeStorageKey(left)
+  test("mode storage keys are per root session, path-safe and use the v2/session prefix", () => {
+    const left = "ses_left/with:odd\\chars"
+    const right = "ses_right"
+    const keyLeft = sessionModeStorageKey(left)
+    expect(MODE_STORAGE_KEY_PREFIX).toBe("orchestrator.uni/plugin-mode/v2/session/")
+    expect(LEGACY_MODE_STORAGE_KEY_PREFIX).toBe("orchestrator.uni/plugin-mode/v1/")
     expect(keyLeft.startsWith(MODE_STORAGE_KEY_PREFIX)).toBe(true)
-    expect(keyLeft).not.toBe(modeStorageKey(right))
-    expect(keyLeft).toBe(modeStorageKey(path.join(left, ".")))
-    if (process.platform === "win32") {
-      expect(modeStorageKey(left.toUpperCase())).toBe(modeStorageKey(left.toLowerCase()))
-    }
-    expect(normalizeModeDirectory(left)).toContain(path.basename(left))
+    expect(keyLeft).not.toBe(sessionModeStorageKey(right))
+    expect(keyLeft).toBe(sessionModeStorageKey("ses_left/with:odd\\chars"))
+    expect(keyLeft).toBe(`${MODE_STORAGE_KEY_PREFIX}${encodeURIComponent(left).replace(/%2F/gi, "%2F")}`)
     const segment = keyLeft.slice(MODE_STORAGE_KEY_PREFIX.length)
     expect(segment).not.toContain("/")
     expect(segment).not.toContain(":")
     expect(segment).not.toContain("\\")
+    expect(MODE_SESSION_ID_MAX_LENGTH).toBe(512)
+    expect(modeSessionIDError("ses_ok")).toBeUndefined()
+    expect(modeSessionIDError("")).toContain("non-empty")
+    expect(modeSessionIDError("x".repeat(513))).toContain("at most 512")
   })
 
-  test("stored records are validated strictly", () => {
-    expect(storedModeRecord("team")).toEqual({ version: 1, mode: "team" })
-    expect(parseStoredModeRecord({ version: 1, mode: "team" })).toBe("team")
-    expect(parseStoredModeRecord({ version: 1, mode: " TEAM " })).toBe("team")
+  test("stored records are validated strictly as version 2", () => {
+    expect(storedModeRecord("team")).toEqual({ version: 2, mode: "team" })
+    expect(parseStoredModeRecord({ version: 2, mode: "team" })).toBe("team")
+    expect(parseStoredModeRecord({ version: 2, mode: " TEAM " })).toBe("team")
     for (const raw of [
       undefined,
       null,
       "team",
       { mode: "team" },
-      { version: 2, mode: "team" },
-      { version: 1, mode: "turbo" },
-      { version: 1 },
+      { version: 1, mode: "team" },
+      { version: 2, mode: "turbo" },
+      { version: 2 },
     ]) {
       expect(parseStoredModeRecord(raw)).toBeUndefined()
     }
   })
 
-  test("readStoredPluginMode reads, warns on corrupt/storage failures and never hangs setup", async () => {
+  test("readStoredSessionMode reads v2 session keys, ignores legacy v1 location keys and fails open", async () => {
     const store = memoryStorage()
-    const directory = path.join(ROOT, "work", "read")
-    expect(await readStoredPluginMode(undefined, directory)).toBeUndefined()
-    expect(await readStoredPluginMode(store, directory)).toBeUndefined()
+    const sessionID = "ses_read"
+    expect(await readStoredSessionMode(undefined, sessionID)).toBeUndefined()
+    expect(await readStoredSessionMode(store, sessionID)).toBeUndefined()
 
-    await store.set?.(modeStorageKey(directory), storedModeRecord("full"))
-    expect(await readStoredPluginMode(store, directory)).toBe("full")
+    // Legacy per-directory v1 keys are ignored on purpose.
+    await (store.set as (key: string, value: unknown) => Promise<void>)(
+      `${LEGACY_MODE_STORAGE_KEY_PREFIX}${encodeURIComponent(path.join(ROOT, "work"))}`,
+      { version: 1, mode: "full" },
+    )
+    expect(await readStoredSessionMode(store, sessionID)).toBeUndefined()
+
+    await store.set?.(sessionModeStorageKey(sessionID), storedModeRecord("full"))
+    expect(await readStoredSessionMode(store, sessionID)).toBe("full")
 
     const warnings: string[] = []
-    await (store.set as (key: string, value: unknown) => Promise<void>)(modeStorageKey(directory), {
+    await (store.set as (key: string, value: unknown) => Promise<void>)(sessionModeStorageKey(sessionID), {
       version: 9,
       mode: "full",
     })
-    expect(await readStoredPluginMode(store, directory, (message) => warnings.push(message))).toBeUndefined()
+    expect(await readStoredSessionMode(store, sessionID, (message: string) => warnings.push(message))).toBeUndefined()
     expect(warnings.some((line) => line.includes("stored value") && line.includes("invalid"))).toBe(true)
 
     const failing: ModeStorage = {
@@ -190,7 +204,7 @@ describe("plugin mode helpers", () => {
       },
     }
     warnings.length = 0
-    expect(await readStoredPluginMode(failing, directory, (message) => warnings.push(message))).toBeUndefined()
+    expect(await readStoredSessionMode(failing, sessionID, (message: string) => warnings.push(message))).toBeUndefined()
     expect(
       warnings.some((line) => line.includes("cannot read the stored mode") && line.includes("storage offline")),
     ).toBe(true)
@@ -198,667 +212,1722 @@ describe("plugin mode helpers", () => {
     const hanging: ModeStorage = { get: () => new Promise<never>(() => {}) }
     warnings.length = 0
     const started = Date.now()
-    expect(await readStoredPluginMode(hanging, directory, (message) => warnings.push(message), 30)).toBeUndefined()
+    expect(
+      await readStoredSessionMode(hanging, sessionID, (message: string) => warnings.push(message), 30),
+    ).toBeUndefined()
     expect(Date.now() - started).toBeLessThan(1000)
     expect(warnings.some((line) => line.includes("cannot read the stored mode"))).toBe(true)
   })
 })
 
-describe("mode controller", () => {
-  test("start applies the initial layer once; dispose is idempotent and blocks later switches", async () => {
+describe("per-session mode controller and root inheritance", () => {
+  test("defaults come from options.mode for every session and expose the full service API", async () => {
     const store = memoryStorage()
-    const rec = recorder()
-    const { controller } = controllerWith(store, rec, { configuredMode: "light" })
-    expect(controller.state()).toEqual({ mode: "light", source: "config", configuredMode: "light" })
-    await controller.start()
-    await controller.start()
-    expect(rec.applied).toEqual(["light"])
-    expect([...rec.active]).toEqual(["light"])
-    await controller.dispose()
-    await controller.dispose()
-    expect(rec.disposed).toEqual(["light"])
-    expect(rec.active.size).toBe(0)
-    await expect(controller.setMode("team")).rejects.toThrow("disposed")
-  })
-
-  test("start propagates an activation failure and leaves no layer behind", async () => {
-    const store = memoryStorage()
-    const rec = recorder({ failOn: (mode) => mode === "full" })
-    const { controller } = controllerWith(store, rec, {
-      configuredMode: "light",
-      initialMode: "full",
-      initialSource: "stored",
+    const { controller } = controllerWith(store, { configuredMode: "team" })
+    expect(await controller.state("ses_a")).toEqual({
+      mode: "team",
+      source: "config",
+      configuredMode: "team",
+      sessionID: "ses_a",
+      rootID: "ses_a",
     })
-    await expect(controller.start()).rejects.toThrow("cannot activate full")
-    expect(rec.active.size).toBe(0)
+    expect(await controller.getSessionModeState("ses_a")).toEqual(await controller.state("ses_a"))
+    expect(await controller.effectiveModeFor("ses_a")).toBe("team")
+    expect(await controller.resolve("ses_a")).toBe("team")
+    expect(await controller.resolveSessionRoot("ses_a")).toBe("ses_a")
+    await controller.invalidate("ses_a")
     await controller.dispose()
-    expect(rec.disposed).toEqual([])
+    await controller.dispose()
   })
 
-  test("setMode persists, replaces the layer, emits changed only on real changes; resetMode clears the key", async () => {
+  test("setMode stores a v2 override on one root session and never changes another session", async () => {
     const store = memoryStorage()
-    const rec = recorder()
-    const directory = path.join(ROOT, "work", "set")
-    const { controller, events } = controllerWith(store, rec, { directory })
-    await controller.start()
+    const { controller, events } = controllerWith(store, { configuredMode: "light" })
+    const next = await controller.setMode("ses_a", "team")
+    expect(next).toEqual({
+      mode: "team",
+      source: "stored",
+      configuredMode: "light",
+      sessionID: "ses_a",
+      rootID: "ses_a",
+    })
+    expect(store.map.get(sessionModeStorageKey("ses_a"))).toEqual({ version: 2, mode: "team" })
+    expect(await controller.state("ses_b")).toEqual({
+      mode: "light",
+      source: "config",
+      configuredMode: "light",
+      sessionID: "ses_b",
+      rootID: "ses_b",
+    })
+    expect(events).toEqual([next])
 
-    expect(await controller.setMode("team")).toEqual({ mode: "team", source: "stored", configuredMode: "light" })
-    expect(store.map.get(modeStorageKey(directory))).toEqual({ version: 1, mode: "team" })
-    expect(rec.applied).toEqual(["light", "team"])
-    expect(rec.disposed).toEqual(["light"])
-    expect(events).toEqual([{ mode: "team", source: "stored", configuredMode: "light" }])
-
-    expect(await controller.setMode("team")).toEqual({ mode: "team", source: "stored", configuredMode: "light" })
-    expect(rec.applied).toEqual(["light", "team"])
+    // Repeated same choice keeps the stored source without a duplicate event.
+    expect(await controller.setMode("ses_a", "team")).toEqual(next)
     expect(events).toHaveLength(1)
 
-    expect(await controller.setMode("full")).toEqual({ mode: "full", source: "stored", configuredMode: "light" })
-    expect(rec.applied).toEqual(["light", "team", "full"])
+    expect(await controller.setMode("ses_b", "full")).toMatchObject({ mode: "full", source: "stored" })
+    expect(await controller.state("ses_a")).toMatchObject({ mode: "team", source: "stored" })
     expect(events).toHaveLength(2)
 
-    expect(await controller.resetMode()).toEqual({ mode: "light", source: "config", configuredMode: "light" })
-    expect(store.map.has(modeStorageKey(directory))).toBe(false)
-    expect(rec.applied).toEqual(["light", "team", "full", "light"])
-    expect(rec.active).toEqual(new Set(["light"]))
-    expect(events.at(-1)).toEqual({ mode: "light", source: "config", configuredMode: "light" })
-
-    // Resetting again is a no-op and does not emit.
-    expect(await controller.resetMode()).toEqual({ mode: "light", source: "config", configuredMode: "light" })
+    expect(await controller.resetMode("ses_a")).toEqual({
+      mode: "light",
+      source: "config",
+      configuredMode: "light",
+      sessionID: "ses_a",
+      rootID: "ses_a",
+    })
+    expect(store.map.has(sessionModeStorageKey("ses_a"))).toBe(false)
+    expect(await controller.state("ses_b")).toMatchObject({ mode: "full", source: "stored" })
     expect(events).toHaveLength(3)
-    await controller.dispose()
   })
 
-  test("setMode stores an explicit choice without a layer swap when it equals the current mode", async () => {
+  test("setting the configured mode still persists source=stored and emits a source change", async () => {
     const store = memoryStorage()
-    const rec = recorder()
-    const directory = path.join(ROOT, "work", "same")
-    const { controller, events } = controllerWith(store, rec, { directory })
-    await controller.start()
-    expect(await controller.setMode("light")).toEqual({ mode: "light", source: "stored", configuredMode: "light" })
-    expect(rec.applied).toEqual(["light"])
-    expect(store.map.get(modeStorageKey(directory))).toEqual({ version: 1, mode: "light" })
-    expect(events).toEqual([{ mode: "light", source: "stored", configuredMode: "light" }])
-    await controller.dispose()
-  })
-
-  test("a failing storage write fails the switch without touching the layer", async () => {
-    const rec = recorder()
-    const controller = createModeController({
-      directory: path.join(ROOT, "work", "write-fail"),
-      storage: {
-        set: async () => {
-          throw new Error("storage offline")
-        },
-        remove: async () => {},
-        get: async () => undefined,
+    const { controller, events } = controllerWith(store, { configuredMode: "light" })
+    expect(await controller.setMode("ses_a", "light")).toEqual({
+      mode: "light",
+      source: "stored",
+      configuredMode: "light",
+      sessionID: "ses_a",
+      rootID: "ses_a",
+    })
+    expect(store.map.get(sessionModeStorageKey("ses_a"))).toEqual({ version: 2, mode: "light" })
+    expect(events).toHaveLength(1)
+    // Reset without override is a no-op and works even without remove.
+    const noRemove: ModeStorage = {
+      get: async (key) => store.map.get(key),
+      set: async (key, value) => {
+        store.map.set(key, value)
       },
+    }
+    const { controller: resetOnly } = controllerWith(noRemove, { configuredMode: "light" })
+    expect(await resetOnly.resetMode("ses_never_stored")).toEqual({
+      mode: "light",
+      source: "config",
       configuredMode: "light",
-      initialMode: "light",
-      initialSource: "config",
-      apply: rec.apply as (mode: "light" | "team" | "full") => Promise<() => Promise<void> | void>,
+      sessionID: "ses_never_stored",
+      rootID: "ses_never_stored",
     })
-    await controller.start()
-    await expect(controller.setMode("team")).rejects.toThrow("storage offline")
-    expect(rec.applied).toEqual(["light"])
-    expect(controller.state()).toEqual({ mode: "light", source: "config", configuredMode: "light" })
-    await controller.dispose()
   })
 
-  test("missing storage makes explicit switches fail closed but leaves reset/status usable", async () => {
-    const rec = recorder()
-    const controller = createModeController({
-      directory: path.join(ROOT, "work", "no-storage"),
+  test("root-tree inheritance: child set writes the root key and siblings/descendants inherit", async () => {
+    const store = memoryStorage()
+    const { controller } = controllerWith(store, {
       configuredMode: "light",
-      initialMode: "light",
-      initialSource: "config",
-      apply: rec.apply as (mode: "light" | "team" | "full") => Promise<() => Promise<void> | void>,
+      index: { ses_child: "ses_root", ses_grand: "ses_child", ses_sibling: "ses_root" },
     })
-    await controller.start()
-    await expect(controller.setMode("team")).rejects.toThrow(
-      "plugin storage is unavailable; the mode cannot be persisted",
-    )
-    expect(rec.applied).toEqual(["light"])
-    expect(controller.state()).toEqual({ mode: "light", source: "config", configuredMode: "light" })
-    expect(await controller.resetMode()).toEqual({ mode: "light", source: "config", configuredMode: "light" })
-    await controller.dispose()
-  })
-
-  test("a failing apply rolls back both the layer and the stored choice", async () => {
-    const store = memoryStorage()
-    const rec = recorder({ failOn: (mode) => mode === "full" })
-    const directory = path.join(ROOT, "work", "rollback")
-    const { controller, events } = controllerWith(store, rec, { directory })
-    await controller.start()
-    await controller.setMode("team")
-    events.length = 0
-    rec.applied.length = 0
-    rec.disposed.length = 0
-
-    await expect(controller.setMode("full")).rejects.toThrow("cannot activate full")
-    // The failed full never became active; the previous team layer is active again.
-    expect(controller.state()).toEqual({ mode: "team", source: "stored", configuredMode: "light" })
-    expect(store.map.get(modeStorageKey(directory))).toEqual({ version: 1, mode: "team" })
-    expect(rec.active).toEqual(new Set(["team"]))
-    expect(rec.applied).toEqual(["team"])
-    expect(events).toEqual([])
-    await controller.dispose()
-  })
-
-  test("a failing apply with no previous override removes the written override", async () => {
-    const store = memoryStorage()
-    const rec = recorder({ failOn: (mode) => mode === "full" })
-    const directory = path.join(ROOT, "work", "rollback-remove")
-    const key = modeStorageKey(directory)
-    const { controller, events } = controllerWith(store, rec, { directory })
-    await controller.start()
-    await expect(controller.setMode("full")).rejects.toThrow("cannot activate full")
-    expect(controller.state()).toEqual({ mode: "light", source: "config", configuredMode: "light" })
-    expect(store.map.has(key)).toBe(false)
-    expect(rec.active).toEqual(new Set(["light"]))
-    expect(events).toEqual([])
-    await controller.dispose()
-  })
-
-  test("a failing reset restores the stored choice and the previous layer", async () => {
-    const store = memoryStorage()
-    const directory = path.join(ROOT, "work", "reset-fail")
-    await store.set?.(modeStorageKey(directory), storedModeRecord("full"))
-    const rec = recorder({ failOn: (mode) => mode === "light" })
-    const { controller, events } = controllerWith(store, rec, {
-      directory,
+    expect(await controller.resolveSessionRoot("ses_grand")).toBe("ses_root")
+    expect(await controller.setMode("ses_child", "team")).toEqual({
+      mode: "team",
+      source: "stored",
       configuredMode: "light",
-      initialMode: "full",
-      initialSource: "stored",
+      sessionID: "ses_child",
+      rootID: "ses_root",
     })
-    await controller.start()
-    await expect(controller.resetMode()).rejects.toThrow("cannot activate light")
-    expect(controller.state()).toEqual({ mode: "full", source: "stored", configuredMode: "light" })
-    expect(store.map.get(modeStorageKey(directory))).toEqual({ version: 1, mode: "full" })
-    expect(rec.active).toEqual(new Set(["full"]))
+    expect(store.map.has(sessionModeStorageKey("ses_root"))).toBe(true)
+    expect(store.map.has(sessionModeStorageKey("ses_child"))).toBe(false)
+    for (const sessionID of ["ses_root", "ses_child", "ses_grand", "ses_sibling"]) {
+      expect(await controller.state(sessionID)).toEqual({
+        mode: "team",
+        source: "stored",
+        configuredMode: "light",
+        sessionID,
+        rootID: "ses_root",
+      })
+      expect(await controller.effectiveModeFor(sessionID)).toBe("team")
+    }
+    // A new root session still starts from options.mode.
+    expect(await controller.state("ses_new")).toMatchObject({ mode: "light", source: "config" })
+    expect(await controller.resetMode("ses_grand")).toEqual({
+      mode: "light",
+      source: "config",
+      configuredMode: "light",
+      sessionID: "ses_grand",
+      rootID: "ses_root",
+    })
+    expect(store.map.has(sessionModeStorageKey("ses_root"))).toBe(false)
+    expect(await controller.state("ses_root")).toMatchObject({ mode: "light", source: "config" })
+  })
+
+  test("bounded session.get fallback resolves parents missing from the index, cuts cycles and fails open", async () => {
+    const store = memoryStorage()
+    const parents: Record<string, string | undefined> = {
+      ses_unknown: "ses_parent",
+      ses_parent: "ses_top",
+      ses_top: undefined,
+      ses_cycle_a: "ses_cycle_b",
+      ses_cycle_b: "ses_cycle_a",
+    }
+    const { controller, warnings } = controllerWith(store, {
+      configuredMode: "light",
+      sessionGet: async ({ sessionID }) => {
+        const parentID = parents[sessionID]
+        return parentID === undefined ? { id: sessionID } : { id: sessionID, parentID }
+      },
+    })
+    expect(await controller.resolveSessionRoot("ses_unknown")).toBe("ses_top")
+    await controller.setMode("ses_unknown", "full")
+    expect(store.map.has(sessionModeStorageKey("ses_top"))).toBe(true)
+    expect(await controller.effectiveModeFor("ses_unknown")).toBe("full")
+    const cycleRoot = await controller.resolveSessionRoot("ses_cycle_a")
+    expect(["ses_cycle_a", "ses_cycle_b"]).toContain(cycleRoot)
+
+    const failing = controllerWith(store, {
+      configuredMode: "light",
+      sessionGet: async () => {
+        throw new Error("session store offline")
+      },
+    })
+    expect(await failing.controller.resolveSessionRoot("ses_orphan")).toBe("ses_orphan")
+    expect(await failing.controller.effectiveModeFor("ses_orphan")).toBe("light")
+    expect(failing.warnings.length).toBeGreaterThan(0)
+    expect(warnings).toEqual([])
+  })
+
+  test("missing storage makes set fail closed but leaves reads/config and no-op reset usable", async () => {
+    const { controller } = controllerWith(undefined as unknown as ModeStorage)
+    expect(await controller.state("ses_a")).toMatchObject({ mode: "light", source: "config" })
+    await expect(controller.setMode("ses_a", "team")).rejects.toThrow("plugin storage is unavailable")
+    expect(await controller.resetMode("ses_a")).toEqual({
+      mode: "light",
+      source: "config",
+      configuredMode: "light",
+      sessionID: "ses_a",
+      rootID: "ses_a",
+    })
+  })
+
+  test("setMode needs only set; resetting a stored override fails closed without remove", async () => {
+    const map = new Map<string, unknown>()
+    const partial: ModeStorage = {
+      get: async (key) => map.get(key),
+      set: async (key, value) => {
+        map.set(key, value)
+      },
+    }
+    const { controller } = controllerWith(partial, { configuredMode: "light" })
+    expect(await controller.setMode("ses_a", "team")).toMatchObject({ mode: "team", source: "stored" })
+    await expect(controller.resetMode("ses_a")).rejects.toThrow("cannot be reset")
+    expect(map.get(sessionModeStorageKey("ses_a"))).toEqual({ version: 2, mode: "team" })
+    expect(await controller.state("ses_a")).toMatchObject({ mode: "team", source: "stored" })
+  })
+
+  test("a failing storage write keeps the previous mode and emits nothing", async () => {
+    const store = memoryStorage()
+    const { controller, events } = controllerWith(store, { configuredMode: "light" })
+    const failing: ModeStorage = {
+      get: store.get,
+      set: async () => {
+        throw new Error("storage offline")
+      },
+      remove: store.remove,
+    }
+    const { controller: failingController, events: failingEvents } = controllerWith(failing, {
+      configuredMode: "light",
+    })
+    await expect(failingController.setMode("ses_a", "team")).rejects.toThrow("storage offline")
+    expect(await failingController.state("ses_a")).toMatchObject({ mode: "light", source: "config" })
+    expect(failingEvents).toEqual([])
     expect(events).toEqual([])
-    await controller.dispose()
   })
 
-  test("concurrent switches are serialized and emitted in order", async () => {
+  test("concurrent switches are serialized, invalid modes reject and listener failures are warned", async () => {
     const store = memoryStorage()
-    const rec = recorder({ delayMs: 5 })
-    const directory = path.join(ROOT, "work", "concurrent")
-    const { controller, events } = controllerWith(store, rec, { directory })
-    await controller.start()
-    const first = controller.setMode("team")
-    const second = controller.setMode("full")
-    const third = controller.resetMode()
-    expect(await Promise.all([first, second, third])).toEqual([
-      { mode: "team", source: "stored", configuredMode: "light" },
-      { mode: "full", source: "stored", configuredMode: "light" },
-      { mode: "light", source: "config", configuredMode: "light" },
-    ])
-    expect(rec.applied).toEqual(["light", "team", "full", "light"])
-    expect(rec.disposed).toEqual(["light", "team", "full"])
-    expect(rec.active).toEqual(new Set(["light"]))
-    expect(events.map((event) => `${event.mode}:${event.source}`)).toEqual([
-      "team:stored",
-      "full:stored",
-      "light:config",
-    ])
-    expect(store.map.has(modeStorageKey(directory))).toBe(false)
-    await controller.dispose()
-  })
-
-  test("invalid mode values reject without storage writes; a throwing listener is reported but does not fail the switch", async () => {
-    const store = memoryStorage()
-    const rec = recorder()
+    const map = store.map
+    const releases: (() => void)[] = []
+    const slow: ModeStorage = {
+      get: async (key) => map.get(key),
+      set: async (key, value) => {
+        await new Promise<void>((resolve) => {
+          releases.push(() => {
+            map.set(key, value)
+            resolve()
+          })
+        })
+      },
+      remove: async (key) => {
+        map.delete(key)
+      },
+    }
     const warnings: string[] = []
-    const directory = path.join(ROOT, "work", "listener")
+    const events: ModeState[] = []
     const controller = createModeController({
-      directory,
-      storage: store,
+      storage: slow,
       configuredMode: "light",
-      initialMode: "light",
-      initialSource: "config",
-      apply: rec.apply as (mode: "light" | "team" | "full") => Promise<() => Promise<void> | void>,
       warn: (message) => warnings.push(message),
     })
-    controller.setOnChange(() => {
-      throw new Error("listener broke")
+    controller.setOnChange((state) => {
+      events.push(state)
+      throw new Error("listener exploded")
     })
-    await controller.start()
-    await expect(controller.setMode("turbo")).rejects.toThrow('unknown plugin mode: "turbo"')
-    expect(store.map.has(modeStorageKey(directory))).toBe(false)
-    expect(await controller.setMode("team")).toEqual({ mode: "team", source: "stored", configuredMode: "light" })
-    expect(warnings.some((line) => line.includes("change listener failed") && line.includes("listener broke"))).toBe(
-      true,
-    )
-    await controller.dispose()
+    const first = controller.setMode("ses_a", "team")
+    const second = controller.setMode("ses_a", "full")
+    await sleep(10)
+    expect(releases).toHaveLength(1)
+    releases.shift()?.()
+    await sleep(10)
+    expect(releases).toHaveLength(1)
+    releases.shift()?.()
+    expect((await first).mode).toBe("team")
+    expect((await second).mode).toBe("full")
+    expect(events.map((event) => event.mode)).toEqual(["team", "full"])
+    expect(warnings.some((line) => line.includes("listener failed"))).toBe(true)
+
+    await expect(controller.setMode("ses_a", "turbo")).rejects.toThrow('unknown plugin mode: "turbo"')
+    // Controller is usable after the listener failure; invalid mode changed nothing.
+    expect((await controller.state("ses_a")).mode).toBe("full")
   })
 
-  test("a hung storage write is bounded by timeoutMs", async () => {
-    const rec = recorder()
-    const controller = createModeController({
-      directory: path.join(ROOT, "work", "hang-write"),
-      storage: {
-        get: async () => undefined,
-        set: () => new Promise<never>(() => {}),
-        remove: async () => {},
-      },
-      configuredMode: "light",
-      initialMode: "light",
-      initialSource: "config",
-      apply: rec.apply as (mode: "light" | "team" | "full") => Promise<() => Promise<void> | void>,
-      timeoutMs: 30,
-    })
-    await controller.start()
-    const started = Date.now()
-    await expect(controller.setMode("team")).rejects.toThrow("timed out")
-    expect(Date.now() - started).toBeLessThan(1000)
-    expect(controller.state().mode).toBe("light")
-    await controller.dispose()
-  })
-
-  test("a timed-out storage set that settles late restores the previous persisted choice", async () => {
+  test("a hung storage write is bounded and a late timed-out write is reconciled to the previous choice", async () => {
     const map = new Map<string, unknown>()
-    const directory = path.join(ROOT, "work", "late-set")
-    const key = modeStorageKey(directory)
-    let settle: (() => void) | undefined
-    const storage: ModeStorage = {
-      get: async (storageKey) => map.get(storageKey),
-      set: (storageKey, value) =>
-        new Promise<void>((resolve) => {
-          settle = () => {
-            map.set(storageKey, value)
-            resolve()
-          }
-        }),
-      remove: async (storageKey) => {
-        map.delete(storageKey)
-      },
-    }
-    const rec = recorder()
-    const controller = createModeController({
-      directory,
-      storage,
-      configuredMode: "light",
-      initialMode: "light",
-      initialSource: "config",
-      apply: rec.apply as (mode: "light" | "team" | "full") => Promise<() => Promise<void> | void>,
-      timeoutMs: 20,
-    })
-    await controller.start()
-    await expect(controller.setMode("team")).rejects.toThrow("timed out")
-    expect(controller.state()).toEqual({ mode: "light", source: "config", configuredMode: "light" })
-    expect(map.has(key)).toBe(false)
-    settle?.()
-    await sleep(20)
-    expect(map.has(key)).toBe(false)
-    expect(controller.state()).toEqual({ mode: "light", source: "config", configuredMode: "light" })
-    await controller.dispose()
-  })
-
-  test("a timed-out storage remove that settles late restores the previous persisted choice", async () => {
-    const store = memoryStorage()
-    const directory = path.join(ROOT, "work", "late-remove")
-    const key = modeStorageKey(directory)
-    await store.set?.(key, storedModeRecord("team"))
-    let settle: (() => void) | undefined
-    const delayedRemove: ModeStorage = {
-      get: store.get,
-      set: store.set,
-      remove: (storageKey) =>
-        new Promise<void>((resolve) => {
-          settle = () => {
-            store.map.delete(storageKey)
-            resolve()
-          }
-        }),
-    }
-    const rec = recorder()
-    const controller = createModeController({
-      directory,
-      storage: delayedRemove,
-      configuredMode: "light",
-      initialMode: "team",
-      initialSource: "stored",
-      apply: rec.apply as (mode: "light" | "team" | "full") => Promise<() => Promise<void> | void>,
-      timeoutMs: 20,
-    })
-    await controller.start()
-    await expect(controller.resetMode()).rejects.toThrow("timed out")
-    expect(controller.state()).toEqual({ mode: "team", source: "stored", configuredMode: "light" })
-    expect(store.map.get(key)).toEqual({ version: 1, mode: "team" })
-    settle?.()
-    await sleep(20)
-    expect(store.map.get(key)).toEqual({ version: 1, mode: "team" })
-    expect(controller.state()).toEqual({ mode: "team", source: "stored", configuredMode: "light" })
-    await controller.dispose()
-  })
-
-  test("a late write from a timed-out switch cannot overwrite a later successful choice", async () => {
-    const map = new Map<string, unknown>()
-    const directory = path.join(ROOT, "work", "late-then-next")
-    const key = modeStorageKey(directory)
-    let settleFirst: (() => void) | undefined
+    let release: (() => void) | undefined
     let first = true
-    const storage: ModeStorage = {
-      get: async (storageKey) => map.get(storageKey),
-      set: (storageKey, value) => {
+    const lateStore: ModeStorage = {
+      get: async (key) => map.get(key),
+      set: async (key, value) => {
         if (first) {
           first = false
+          await new Promise<void>((resolve) => {
+            release = () => {
+              map.set(key, value)
+              resolve()
+            }
+          })
+          return
+        }
+        map.set(key, value)
+      },
+      remove: async (key) => {
+        map.delete(key)
+      },
+    }
+    const { controller } = controllerWith(lateStore, { configuredMode: "light", timeoutMs: 25 })
+    const started = Date.now()
+    await expect(controller.setMode("ses_a", "team")).rejects.toThrow("timed out")
+    expect(Date.now() - started).toBeLessThan(1000)
+    expect(await controller.state("ses_a")).toMatchObject({ mode: "light", source: "config" })
+    release?.()
+    await sleep(30)
+    // The late write is reconciled back to the logical previous state (no override).
+    expect(map.has(sessionModeStorageKey("ses_a"))).toBe(false)
+
+    const hanging: ModeStorage = {
+      get: async () => undefined,
+      set: () => new Promise<never>(() => {}),
+      remove: async () => {},
+    }
+    const { controller: hungController } = controllerWith(hanging, { configuredMode: "light", timeoutMs: 20 })
+    const hungStarted = Date.now()
+    await expect(hungController.setMode("ses_b", "team")).rejects.toThrow("timed out")
+    expect(Date.now() - hungStarted).toBeLessThan(1000)
+  })
+
+  test("a timed-out remove reconciles back to the previous stored override", async () => {
+    const map = new Map<string, unknown>([[sessionModeStorageKey("ses_a"), storedModeRecord("full")]])
+    let release: (() => void) | undefined
+    let first = true
+    const store: ModeStorage = {
+      get: async (key) => map.get(key),
+      set: async (key, value) => {
+        map.set(key, value)
+      },
+      remove: async (key) => {
+        if (first) {
+          first = false
+          await new Promise<void>((resolve) => {
+            release = () => {
+              map.delete(key)
+              resolve()
+            }
+          })
+          return
+        }
+        map.delete(key)
+      },
+    }
+    const { controller } = controllerWith(store, { configuredMode: "light", timeoutMs: 25 })
+    expect(await controller.state("ses_a")).toMatchObject({ mode: "full", source: "stored" })
+    await expect(controller.resetMode("ses_a")).rejects.toThrow("timed out")
+    expect(await controller.state("ses_a")).toMatchObject({ mode: "full", source: "stored" })
+    release?.()
+    await sleep(30)
+    expect(map.get(sessionModeStorageKey("ses_a"))).toEqual({ version: 2, mode: "full" })
+  })
+
+  test("I1: a reconcile after a timed-out set never rolls back a newer successful switch", async () => {
+    const map = new Map<string, unknown>()
+    let release: (() => void) | undefined
+    let first = true
+    const lateStore: ModeStorage = {
+      get: async (key) => map.get(key),
+      set: async (key, value) => {
+        if (first) {
+          first = false
+          await new Promise<void>((resolve) => {
+            release = () => {
+              map.set(key, value)
+              resolve()
+            }
+          })
+          return
+        }
+        map.set(key, value)
+      },
+      remove: async (key) => {
+        map.delete(key)
+      },
+    }
+    const { controller, events } = controllerWith(lateStore, { configuredMode: "light", timeoutMs: 25 })
+    await expect(controller.setMode("ses_a", "team")).rejects.toThrow("timed out")
+    const full = await controller.setMode("ses_a", "full")
+    expect(full).toMatchObject({ mode: "full", source: "stored", sessionID: "ses_a", rootID: "ses_a" })
+    expect(map.get(sessionModeStorageKey("ses_a"))).toEqual({ version: 2, mode: "full" })
+    // The late raw write from the timed-out call lands after the newer choice.
+    release?.()
+    await sleep(40)
+    // Reconcile re-asserts the current logical choice, never the stale snapshot.
+    expect(map.get(sessionModeStorageKey("ses_a"))).toEqual({ version: 2, mode: "full" })
+    expect(await controller.state("ses_a")).toMatchObject({ mode: "full", source: "stored", rootID: "ses_a" })
+    expect(events.map((event) => event.mode)).toEqual(["full"])
+    const reloaded = controllerWith(lateStore, { configuredMode: "light" })
+    expect(await reloaded.controller.state("ses_a")).toMatchObject({
+      mode: "full",
+      source: "stored",
+      sessionID: "ses_a",
+      rootID: "ses_a",
+    })
+  })
+
+  test("I1: a timed-out reset never rolls back a newer successful set", async () => {
+    const map = new Map<string, unknown>([[sessionModeStorageKey("ses_a"), storedModeRecord("full")]])
+    let release: (() => void) | undefined
+    let firstRemove = true
+    const store: ModeStorage = {
+      get: async (key) => map.get(key),
+      set: async (key, value) => {
+        map.set(key, value)
+      },
+      remove: async (key) => {
+        if (firstRemove) {
+          firstRemove = false
+          await new Promise<void>((resolve) => {
+            release = () => {
+              map.delete(key)
+              resolve()
+            }
+          })
+          return
+        }
+        map.delete(key)
+      },
+    }
+    const { controller } = controllerWith(store, { configuredMode: "light", timeoutMs: 25 })
+    expect(await controller.state("ses_a")).toMatchObject({ mode: "full", source: "stored" })
+    await expect(controller.resetMode("ses_a")).rejects.toThrow("timed out")
+    const team = await controller.setMode("ses_a", "team")
+    expect(team).toMatchObject({ mode: "team", source: "stored", rootID: "ses_a" })
+    expect(map.get(sessionModeStorageKey("ses_a"))).toEqual({ version: 2, mode: "team" })
+    // The late remove deletes the key; reconcile restores the newer team choice.
+    release?.()
+    await sleep(40)
+    expect(map.get(sessionModeStorageKey("ses_a"))).toEqual({ version: 2, mode: "team" })
+    expect(await controller.state("ses_a")).toMatchObject({ mode: "team", source: "stored" })
+    const reloaded = controllerWith(store, { configuredMode: "light" })
+    expect(await reloaded.controller.state("ses_a")).toMatchObject({
+      mode: "team",
+      source: "stored",
+      sessionID: "ses_a",
+      rootID: "ses_a",
+    })
+  })
+
+  test("I1: reconcile of one root leaves another root's mode untouched", async () => {
+    const map = new Map<string, unknown>()
+    const releases: { a?: () => void } = {}
+    const slow: ModeStorage = {
+      get: async (key) => map.get(key),
+      set: async (key, value) => {
+        if (key === sessionModeStorageKey("ses_a") && releases.a === undefined) {
+          await new Promise<void>((resolve) => {
+            releases.a = () => {
+              map.set(key, value)
+              resolve()
+            }
+          })
+          return
+        }
+        map.set(key, value)
+      },
+      remove: async (key) => {
+        map.delete(key)
+      },
+    }
+    const { controller } = controllerWith(slow, { configuredMode: "light", timeoutMs: 25 })
+    await expect(controller.setMode("ses_a", "team")).rejects.toThrow("timed out")
+    await controller.setMode("ses_b", "full")
+    releases.a?.()
+    await sleep(40)
+    // Root A reconciles back to its previous state (no override); root B keeps its stored choice.
+    expect(map.has(sessionModeStorageKey("ses_a"))).toBe(false)
+    expect(map.get(sessionModeStorageKey("ses_b"))).toEqual({ version: 2, mode: "full" })
+    expect(await controller.state("ses_a")).toMatchObject({ mode: "light", source: "config" })
+    expect(await controller.state("ses_b")).toMatchObject({ mode: "full", source: "stored" })
+  })
+
+  test("I1: a timed-out write that settles after dispose is not reconciled", async () => {
+    const map = new Map<string, unknown>()
+    let release: (() => void) | undefined
+    let writes = 0
+    const slow: ModeStorage = {
+      get: async (key) => map.get(key),
+      set: async (key, value) => {
+        writes += 1
+        await new Promise<void>((resolve) => {
+          release = () => {
+            map.set(key, value)
+            resolve()
+          }
+        })
+      },
+      remove: async (key) => {
+        writes += 1
+        map.delete(key)
+      },
+    }
+    const { controller } = controllerWith(slow, { configuredMode: "light", timeoutMs: 25 })
+    await expect(controller.setMode("ses_a", "team")).rejects.toThrow("timed out")
+    await controller.dispose()
+    release?.()
+    await sleep(40)
+    expect(writes).toBe(1)
+    expect(map.get(sessionModeStorageKey("ses_a"))).toEqual({ version: 2, mode: "team" })
+  })
+
+  test("dispose blocks later switches and queued operations; invalidate drops cached reads", async () => {
+    const store = memoryStorage()
+    const { controller } = controllerWith(store, { configuredMode: "light" })
+    expect(await controller.state("ses_a")).toMatchObject({ mode: "light", source: "config" })
+    await store.set?.(sessionModeStorageKey("ses_a"), storedModeRecord("team"))
+    // Cached no-override result stays until invalidated.
+    expect(await controller.state("ses_a")).toMatchObject({ mode: "light", source: "config" })
+    controller.invalidate("ses_a")
+    expect(await controller.state("ses_a")).toMatchObject({ mode: "team", source: "stored" })
+    await controller.dispose()
+    await controller.dispose()
+    await expect(controller.setMode("ses_a", "full")).rejects.toThrow("disposed")
+    await expect(controller.resetMode("ses_a")).rejects.toThrow("disposed")
+    expect(await controller.effectiveModeFor("ses_a")).toBe("team")
+  })
+
+  test("I3: storage read errors are not cached; a later read restores the stored mode", async () => {
+    const store = memoryStorage()
+    await store.set?.(sessionModeStorageKey("ses_a"), storedModeRecord("full"))
+    let failGet = true
+    const flaky: ModeStorage = {
+      get: async (key) => {
+        if (failGet) throw new Error("storage offline")
+        return store.map.get(key)
+      },
+      set: store.set,
+      remove: store.remove,
+    }
+    const { controller, warnings } = controllerWith(flaky, { configuredMode: "light" })
+    expect(await controller.state("ses_a")).toMatchObject({ mode: "light", source: "config" })
+    expect(warnings.some((line) => line.includes("cannot read the stored mode"))).toBe(true)
+    failGet = false
+    expect(await controller.state("ses_a")).toMatchObject({ mode: "full", source: "stored", rootID: "ses_a" })
+    expect(await controller.effectiveModeFor("ses_a")).toBe("full")
+  })
+
+  test("I3: a session.get error is not cached; retry discovers the parent and writes the root key", async () => {
+    const store = memoryStorage()
+    let fail = true
+    const parents: Record<string, string | undefined> = { ses_child: "ses_root" }
+    const { controller, warnings } = controllerWith(store, {
+      configuredMode: "light",
+      sessionGet: async ({ sessionID }) => {
+        if (fail) throw new Error("session store offline")
+        const parentID = parents[sessionID]
+        return parentID === undefined ? { id: sessionID } : { id: sessionID, parentID }
+      },
+    })
+    expect(await controller.resolveSessionRoot("ses_child")).toBe("ses_child")
+    expect(warnings.length).toBeGreaterThan(0)
+    fail = false
+    expect(await controller.resolveSessionRoot("ses_child")).toBe("ses_root")
+    await controller.setMode("ses_child", "team")
+    expect(store.map.has(sessionModeStorageKey("ses_root"))).toBe(true)
+    expect(store.map.has(sessionModeStorageKey("ses_child"))).toBe(false)
+    expect(await controller.state("ses_child")).toMatchObject({
+      mode: "team",
+      source: "stored",
+      sessionID: "ses_child",
+      rootID: "ses_root",
+    })
+  })
+
+  test("I3: a child is never cached as a root when its root lookup fails", async () => {
+    const store = memoryStorage()
+    let failRoot = true
+    const { controller } = controllerWith(store, {
+      configuredMode: "light",
+      index: { ses_child: "ses_root" },
+      sessionGet: async ({ sessionID }) => {
+        if (sessionID === "ses_root" && failRoot) throw new Error("root lookup timed out")
+        return { id: sessionID }
+      },
+    })
+    expect(await controller.resolveSessionRoot("ses_child")).toBe("ses_root")
+    failRoot = false
+    expect(await controller.resolveSessionRoot("ses_child")).toBe("ses_root")
+    await controller.setMode("ses_child", "full")
+    expect(store.map.has(sessionModeStorageKey("ses_root"))).toBe(true)
+    expect(store.map.has(sessionModeStorageKey("ses_child"))).toBe(false)
+    expect(await controller.state("ses_child")).toMatchObject({ mode: "full", rootID: "ses_root" })
+  })
+
+  test("I3: invalidate drops both the cached root and the root override of a child session", async () => {
+    const store = memoryStorage()
+    const { controller } = controllerWith(store, { configuredMode: "light", index: { ses_child: "ses_root" } })
+    expect(await controller.state("ses_child")).toMatchObject({ mode: "light", rootID: "ses_root" })
+    await store.set?.(sessionModeStorageKey("ses_root"), storedModeRecord("team"))
+    expect(await controller.state("ses_child")).toMatchObject({ mode: "light", source: "config" })
+    controller.invalidate("ses_child")
+    expect(await controller.state("ses_child")).toMatchObject({
+      mode: "team",
+      source: "stored",
+      sessionID: "ses_child",
+      rootID: "ses_root",
+    })
+  })
+
+  test("I4: a parent cycle resolves to one canonical root for every node", async () => {
+    const store = memoryStorage()
+    const { controller } = controllerWith(store, {
+      configuredMode: "light",
+      index: { ses_cycle_a: "ses_cycle_b", ses_cycle_b: "ses_cycle_a", ses_tail: "ses_cycle_a" },
+    })
+    expect(await controller.resolveSessionRoot("ses_cycle_a")).toBe("ses_cycle_a")
+    expect(await controller.resolveSessionRoot("ses_cycle_b")).toBe("ses_cycle_a")
+    expect(await controller.resolveSessionRoot("ses_tail")).toBe("ses_cycle_a")
+    await controller.setMode("ses_cycle_b", "team")
+    expect(store.map.has(sessionModeStorageKey("ses_cycle_a"))).toBe(true)
+    expect(store.map.has(sessionModeStorageKey("ses_cycle_b"))).toBe(false)
+    expect(await controller.state("ses_cycle_b")).toMatchObject({ mode: "team", rootID: "ses_cycle_a" })
+    await controller.setMode("ses_cycle_a", "full")
+    expect(store.map.get(sessionModeStorageKey("ses_cycle_a"))).toEqual({ version: 2, mode: "full" })
+    expect(store.map.has(sessionModeStorageKey("ses_cycle_b"))).toBe(false)
+    expect(await controller.state("ses_cycle_b")).toMatchObject({
+      mode: "full",
+      source: "stored",
+      rootID: "ses_cycle_a",
+    })
+  })
+
+  test("I4: a session.get parent cycle uses the same canonical root", async () => {
+    const store = memoryStorage()
+    const parents: Record<string, string> = { ses_cycle_b: "ses_cycle_a", ses_cycle_a: "ses_cycle_b" }
+    const { controller } = controllerWith(store, {
+      configuredMode: "light",
+      sessionGet: async ({ sessionID }) => ({ id: sessionID, parentID: parents[sessionID] }),
+    })
+    const rootA = await controller.resolveSessionRoot("ses_cycle_a")
+    const rootB = await controller.resolveSessionRoot("ses_cycle_b")
+    expect(rootA).toBe("ses_cycle_a")
+    expect(rootB).toBe(rootA)
+    expect(await controller.resolveSessionRoot("ses_cycle_a")).toBe("ses_cycle_a")
+  })
+
+  test("E4: reconcile after invalidate does not lose the target (timeout set → newer set → invalidate)", async () => {
+    const map = new Map<string, unknown>()
+    let release: (() => void) | undefined
+    let first = true
+    const lateStore: ModeStorage = {
+      get: async (key) => map.get(key),
+      set: async (key, value) => {
+        if (first) {
+          first = false
+          await new Promise<void>((resolve) => {
+            release = () => {
+              map.set(key, value)
+              resolve()
+            }
+          })
+          return
+        }
+        map.set(key, value)
+      },
+      remove: async (key) => {
+        map.delete(key)
+      },
+    }
+    const { controller } = controllerWith(lateStore, { configuredMode: "light", timeoutMs: 25 })
+    await expect(controller.setMode("ses_a", "team")).rejects.toThrow("timed out")
+    await controller.setMode("ses_a", "full")
+    // A session event (session.created with a parent) clears the read caches while the raw write is pending.
+    controller.invalidate()
+    release?.()
+    await sleep(40)
+    expect(map.get(sessionModeStorageKey("ses_a"))).toEqual({ version: 2, mode: "full" })
+    expect(await controller.state("ses_a")).toMatchObject({ mode: "full", source: "stored", rootID: "ses_a" })
+    const reloaded = controllerWith(lateStore, { configuredMode: "light" })
+    expect(await reloaded.controller.state("ses_a")).toMatchObject({ mode: "full", source: "stored" })
+  })
+
+  test("E4: reconcile after invalidate restores the captured previous snapshot when nothing newer happened", async () => {
+    const map = new Map<string, unknown>([[sessionModeStorageKey("ses_a"), storedModeRecord("team")]])
+    let release: (() => void) | undefined
+    let first = true
+    const lateStore: ModeStorage = {
+      get: async (key) => map.get(key),
+      set: async (key, value) => {
+        if (first) {
+          first = false
+          await new Promise<void>((resolve) => {
+            release = () => {
+              map.set(key, value)
+              resolve()
+            }
+          })
+          return
+        }
+        map.set(key, value)
+      },
+      remove: async (key) => {
+        map.delete(key)
+      },
+    }
+    const { controller } = controllerWith(lateStore, { configuredMode: "light", timeoutMs: 25 })
+    expect(await controller.state("ses_a")).toMatchObject({ mode: "team", source: "stored" })
+    await expect(controller.setMode("ses_a", "full")).rejects.toThrow("timed out")
+    controller.invalidate()
+    release?.()
+    await sleep(40)
+    // The late failed write is rolled back to the captured previous override (team).
+    expect(map.get(sessionModeStorageKey("ses_a"))).toEqual({ version: 2, mode: "team" })
+    expect(await controller.state("ses_a")).toMatchObject({ mode: "team", source: "stored" })
+    const reloaded = controllerWith(lateStore, { configuredMode: "light" })
+    expect(await reloaded.controller.state("ses_a")).toMatchObject({ mode: "team", source: "stored" })
+  })
+
+  test("E4: no-override previous snapshot is restored after invalidate (late failed set cannot stick)", async () => {
+    const map = new Map<string, unknown>()
+    let release: (() => void) | undefined
+    let first = true
+    const lateStore: ModeStorage = {
+      get: async (key) => map.get(key),
+      set: async (key, value) => {
+        if (first) {
+          first = false
+          await new Promise<void>((resolve) => {
+            release = () => {
+              map.set(key, value)
+              resolve()
+            }
+          })
+          return
+        }
+        map.set(key, value)
+      },
+      remove: async (key) => {
+        map.delete(key)
+      },
+    }
+    const { controller } = controllerWith(lateStore, { configuredMode: "light", timeoutMs: 25 })
+    await expect(controller.setMode("ses_a", "team")).rejects.toThrow("timed out")
+    controller.invalidate()
+    release?.()
+    await sleep(40)
+    expect(map.has(sessionModeStorageKey("ses_a"))).toBe(false)
+    expect(await controller.state("ses_a")).toMatchObject({ mode: "light", source: "config" })
+    const reloaded = controllerWith(lateStore, { configuredMode: "light" })
+    expect(await reloaded.controller.state("ses_a")).toMatchObject({ mode: "light", source: "config" })
+  })
+
+  test("E4: timeout reset → invalidate → late remove is reconciled back to the previous override", async () => {
+    const map = new Map<string, unknown>([[sessionModeStorageKey("ses_a"), storedModeRecord("full")]])
+    let release: (() => void) | undefined
+    let firstRemove = true
+    const store: ModeStorage = {
+      get: async (key) => map.get(key),
+      set: async (key, value) => {
+        map.set(key, value)
+      },
+      remove: async (key) => {
+        if (firstRemove) {
+          firstRemove = false
+          await new Promise<void>((resolve) => {
+            release = () => {
+              map.delete(key)
+              resolve()
+            }
+          })
+          return
+        }
+        map.delete(key)
+      },
+    }
+    const { controller } = controllerWith(store, { configuredMode: "light", timeoutMs: 25 })
+    expect(await controller.state("ses_a")).toMatchObject({ mode: "full", source: "stored" })
+    await expect(controller.resetMode("ses_a")).rejects.toThrow("timed out")
+    controller.invalidate()
+    release?.()
+    await sleep(40)
+    expect(map.get(sessionModeStorageKey("ses_a"))).toEqual({ version: 2, mode: "full" })
+    expect(await controller.state("ses_a")).toMatchObject({ mode: "full", source: "stored" })
+  })
+
+  test("I12: unknown previous (read error) never removes the existing key when the late raw write lands", async () => {
+    const map = new Map<string, unknown>([[sessionModeStorageKey("ses_a"), storedModeRecord("full")]])
+    let release: (() => void) | undefined
+    let firstSet = true
+    const store: ModeStorage = {
+      get: async () => {
+        throw new Error("storage offline")
+      },
+      set: async (key, value) => {
+        if (firstSet) {
+          firstSet = false
+          await new Promise<void>((resolve) => {
+            release = () => {
+              map.set(key, value)
+              resolve()
+            }
+          })
+          return
+        }
+        map.set(key, value)
+      },
+      remove: async (key) => {
+        map.delete(key)
+      },
+    }
+    const { controller } = controllerWith(store, { configuredMode: "light", timeoutMs: 25 })
+    await expect(controller.setMode("ses_a", "team")).rejects.toThrow("timed out")
+    controller.invalidate()
+    release?.()
+    await sleep(40)
+    // The re-read still fails: storage is left as is (not deleted as "no override").
+    expect(map.has(sessionModeStorageKey("ses_a"))).toBe(true)
+    expect(map.get(sessionModeStorageKey("ses_a"))).toEqual({ version: 2, mode: "team" })
+  })
+
+  test("I12: read error before timeout + rejected raw write re-reads and restores the existing full override", async () => {
+    const key = sessionModeStorageKey("ses_a")
+    const map = new Map<string, unknown>([[key, storedModeRecord("full")]])
+    let failGet = true
+    let release: (() => void) | undefined
+    let firstSet = true
+    const store: ModeStorage = {
+      get: async (targetKey) => {
+        if (failGet) throw new Error("storage offline")
+        return map.get(targetKey)
+      },
+      set: async (targetKey, value) => {
+        if (firstSet) {
+          firstSet = false
+          await new Promise<void>((resolve) => {
+            release = resolve
+          })
+          throw new Error("late write failed")
+        }
+        map.set(targetKey, value)
+      },
+      remove: async (targetKey) => {
+        map.delete(targetKey)
+      },
+    }
+    const { controller } = controllerWith(store, { configuredMode: "light", timeoutMs: 25 })
+    await expect(controller.setMode("ses_a", "team")).rejects.toThrow("timed out")
+    failGet = false
+    release?.()
+    await sleep(40)
+    expect(map.get(key)).toEqual({ version: 2, mode: "full" })
+    expect(await controller.state("ses_a")).toMatchObject({ mode: "full", source: "stored", rootID: "ses_a" })
+    const reloaded = controllerWith(store, { configuredMode: "light" })
+    expect(await reloaded.controller.state("ses_a")).toMatchObject({ mode: "full", source: "stored" })
+  })
+
+  test("I12: invalid stored document before timeout is left untouched by reconcile (unknown previous)", async () => {
+    const key = sessionModeStorageKey("ses_a")
+    const invalidDoc = { version: 9, mode: "full" }
+    const map = new Map<string, unknown>([[key, invalidDoc]])
+    let release: (() => void) | undefined
+    let firstSet = true
+    let removeCalls = 0
+    const store: ModeStorage = {
+      get: async (targetKey) => map.get(targetKey),
+      set: async (_targetKey, _value) => {
+        if (firstSet) {
+          firstSet = false
+          await new Promise<void>((resolve) => {
+            release = resolve
+          })
+          throw new Error("late write failed")
+        }
+      },
+      remove: async (targetKey) => {
+        removeCalls += 1
+        map.delete(targetKey)
+      },
+    }
+    const { controller } = controllerWith(store, { configuredMode: "light", timeoutMs: 25 })
+    await expect(controller.setMode("ses_a", "team")).rejects.toThrow("timed out")
+    release?.()
+    await sleep(40)
+    expect(map.get(key)).toEqual(invalidDoc)
+    expect(removeCalls).toBe(0)
+  })
+
+  test("I12: reset timeout restores a cached full override even when reads fail; unknown-previous reset is a no-op", async () => {
+    const key = sessionModeStorageKey("ses_a")
+    const map = new Map<string, unknown>([[key, storedModeRecord("full")]])
+    let failGet = false
+    let release: (() => void) | undefined
+    let firstRemove = true
+    const store: ModeStorage = {
+      get: async (targetKey) => {
+        if (failGet) throw new Error("storage offline")
+        return map.get(targetKey)
+      },
+      set: async (targetKey, value) => {
+        map.set(targetKey, value)
+      },
+      remove: async (targetKey) => {
+        if (firstRemove) {
+          firstRemove = false
+          await new Promise<void>((resolve) => {
+            release = () => {
+              map.delete(targetKey)
+              resolve()
+            }
+          })
+          return
+        }
+        map.delete(targetKey)
+      },
+    }
+    const { controller } = controllerWith(store, { configuredMode: "light", timeoutMs: 25 })
+    expect(await controller.state("ses_a")).toMatchObject({ mode: "full", source: "stored" })
+    failGet = true
+    await expect(controller.resetMode("ses_a")).rejects.toThrow("timed out")
+    release?.()
+    await sleep(40)
+    expect(map.get(key)).toEqual({ version: 2, mode: "full" })
+
+    // Unknown previous (read fails, nothing cached): reset is a no-op and never removes the key.
+    let removeCalls = 0
+    const unknownStore: ModeStorage = {
+      get: async () => {
+        throw new Error("storage offline")
+      },
+      set: async (targetKey, value) => {
+        map.set(targetKey, value)
+      },
+      remove: async (targetKey) => {
+        removeCalls += 1
+        map.delete(targetKey)
+      },
+    }
+    const { controller: unknownController } = controllerWith(unknownStore, { configuredMode: "light", timeoutMs: 25 })
+    await unknownController.resetMode("ses_a")
+    expect(removeCalls).toBe(0)
+    expect(map.get(key)).toEqual({ version: 2, mode: "full" })
+  })
+
+  test("I11/E6: reconcile syncs the read cache after a window read (timeout set → set full → invalidate → window read)", async () => {
+    const key = sessionModeStorageKey("ses_a")
+    const map = new Map<string, unknown>()
+    let releaseRaw: (() => void) | undefined
+    let releaseReconcile: (() => void) | undefined
+    let setCall = 0
+    const store: ModeStorage = {
+      get: async (targetKey) => map.get(targetKey),
+      set: async (targetKey, value) => {
+        setCall += 1
+        if (setCall === 1) {
+          await new Promise<void>((resolve) => {
+            releaseRaw = () => {
+              map.set(targetKey, value)
+              resolve()
+            }
+          })
+          return
+        }
+        if (setCall === 3) {
+          await new Promise<void>((resolve) => {
+            releaseReconcile = () => {
+              map.set(targetKey, value)
+              resolve()
+            }
+          })
+          return
+        }
+        map.set(targetKey, value)
+      },
+      remove: async (targetKey) => {
+        map.delete(targetKey)
+      },
+    }
+    const { controller } = controllerWith(store, { configuredMode: "light", timeoutMs: 150 })
+    await expect(controller.setMode("ses_a", "team")).rejects.toThrow("timed out")
+    await controller.setMode("ses_a", "full")
+    controller.invalidate()
+    releaseRaw?.()
+    await sleep(30)
+    expect(map.get(key)).toEqual({ version: 2, mode: "team" })
+    // A read in the window between the late raw settle and the reconcile write caches the late-raw value.
+    expect(await controller.state("ses_a")).toMatchObject({ mode: "team", source: "stored" })
+    releaseReconcile?.()
+    await sleep(40)
+    expect(map.get(key)).toEqual({ version: 2, mode: "full" })
+    // After the reconcile the read cache reflects the restored target, not the window read.
+    expect(await controller.state("ses_a")).toMatchObject({ mode: "full", source: "stored", rootID: "ses_a" })
+    const reloaded = controllerWith(store, { configuredMode: "light" })
+    expect(await reloaded.controller.state("ses_a")).toMatchObject({ mode: "full", source: "stored" })
+  })
+
+  test("I11/E6: reconcile to previous/remove syncs the read cache after a window read", async () => {
+    const key = sessionModeStorageKey("ses_a")
+    const map = new Map<string, unknown>()
+    let releaseRaw: (() => void) | undefined
+    let releaseRemove: (() => void) | undefined
+    let firstSet = true
+    let firstRemove = true
+    const store: ModeStorage = {
+      get: async (targetKey) => map.get(targetKey),
+      set: async (targetKey, value) => {
+        if (firstSet) {
+          firstSet = false
+          await new Promise<void>((resolve) => {
+            releaseRaw = () => {
+              map.set(targetKey, value)
+              resolve()
+            }
+          })
+          return
+        }
+        map.set(targetKey, value)
+      },
+      remove: async (targetKey) => {
+        if (firstRemove) {
+          firstRemove = false
+          await new Promise<void>((resolve) => {
+            releaseRemove = () => {
+              map.delete(targetKey)
+              resolve()
+            }
+          })
+          return
+        }
+        map.delete(targetKey)
+      },
+    }
+    const { controller } = controllerWith(store, { configuredMode: "light", timeoutMs: 150 })
+    await expect(controller.setMode("ses_a", "team")).rejects.toThrow("timed out")
+    controller.invalidate()
+    releaseRaw?.()
+    await sleep(30)
+    expect(map.get(key)).toEqual({ version: 2, mode: "team" })
+    // Window read caches team while the reconcile remove is still pending.
+    expect(await controller.state("ses_a")).toMatchObject({ mode: "team", source: "stored" })
+    releaseRemove?.()
+    await sleep(40)
+    expect(map.has(key)).toBe(false)
+    expect(await controller.state("ses_a")).toMatchObject({ mode: "light", source: "config", rootID: "ses_a" })
+    const reloaded = controllerWith(store, { configuredMode: "light" })
+    expect(await reloaded.controller.state("ses_a")).toMatchObject({ mode: "light", source: "config" })
+  })
+
+  test("I11/E6: an in-flight loadOverride started before the reconcile write cannot cache the late-raw value", async () => {
+    const key = sessionModeStorageKey("ses_a")
+    const map = new Map<string, unknown>()
+    let releaseRaw: (() => void) | undefined
+    let releaseReconcile: (() => void) | undefined
+    let releaseRead: (() => void) | undefined
+    let setCall = 0
+    let getCall = 0
+    const store: ModeStorage = {
+      get: async (targetKey) => {
+        getCall += 1
+        if (getCall === 2) {
+          const captured = map.get(targetKey)
+          await new Promise<void>((resolve) => {
+            releaseRead = resolve
+          })
+          return captured
+        }
+        return map.get(targetKey)
+      },
+      set: async (targetKey, value) => {
+        setCall += 1
+        if (setCall === 1) {
+          await new Promise<void>((resolve) => {
+            releaseRaw = () => {
+              map.set(targetKey, value)
+              resolve()
+            }
+          })
+          return
+        }
+        if (setCall === 3) {
+          await new Promise<void>((resolve) => {
+            releaseReconcile = () => {
+              map.set(targetKey, value)
+              resolve()
+            }
+          })
+          return
+        }
+        map.set(targetKey, value)
+      },
+      remove: async (targetKey) => {
+        map.delete(targetKey)
+      },
+    }
+    const { controller } = controllerWith(store, { configuredMode: "light", timeoutMs: 150 })
+    await expect(controller.setMode("ses_a", "team")).rejects.toThrow("timed out")
+    await controller.setMode("ses_a", "full")
+    controller.invalidate()
+    releaseRaw?.()
+    await sleep(30)
+    // The in-flight read observes the late-raw value (team) and waits.
+    const pending = controller.state("ses_a")
+    await sleep(10)
+    releaseReconcile?.()
+    await sleep(30)
+    releaseRead?.()
+    expect((await pending).mode).toBe("team")
+    // The stale answer was not cached: the next read reflects the reconciled full choice.
+    expect(await controller.state("ses_a")).toMatchObject({ mode: "full", source: "stored" })
+    expect(map.get(key)).toEqual({ version: 2, mode: "full" })
+  })
+
+  test("I11/E6: a failed reconcile drops a stale read-cache entry", async () => {
+    const key = sessionModeStorageKey("ses_a")
+    const map = new Map<string, unknown>()
+    let releaseRaw: (() => void) | undefined
+    let releaseReconcile: (() => void) | undefined
+    let setCall = 0
+    const store: ModeStorage = {
+      get: async (targetKey) => map.get(targetKey),
+      set: async (targetKey, value) => {
+        setCall += 1
+        if (setCall === 1) {
+          await new Promise<void>((resolve) => {
+            releaseRaw = () => {
+              map.set(targetKey, value)
+              resolve()
+            }
+          })
+          return
+        }
+        if (setCall === 3) {
+          await new Promise<void>((resolve) => {
+            releaseReconcile = () => resolve()
+          })
+          throw new Error("reconcile write failed")
+        }
+        map.set(targetKey, value)
+      },
+      remove: async (targetKey) => {
+        map.delete(targetKey)
+      },
+    }
+    const { controller, warnings } = controllerWith(store, { configuredMode: "light", timeoutMs: 150 })
+    await expect(controller.setMode("ses_a", "team")).rejects.toThrow("timed out")
+    await controller.setMode("ses_a", "full")
+    controller.invalidate()
+    releaseRaw?.()
+    await sleep(30)
+    // Window read caches the late-raw team while the reconcile write is pending.
+    expect(await controller.state("ses_a")).toMatchObject({ mode: "team", source: "stored" })
+    releaseReconcile?.()
+    await sleep(40)
+    expect(warnings.some((line) => line.includes("cannot restore the stored mode"))).toBe(true)
+    // Storage is repaired externally/read anew; the stale cached team must not hide it.
+    map.set(key, storedModeRecord("full"))
+    expect(await controller.state("ses_a")).toMatchObject({ mode: "full", source: "stored" })
+  })
+
+  test("E7: a timed-out reconcile set write is retried after its late settle (no newer mutation)", async () => {
+    const key = sessionModeStorageKey("ses_a")
+    const map = new Map<string, unknown>([[key, storedModeRecord("full")]])
+    let releaseRaw: (() => void) | undefined
+    let releaseReconcile: (() => void) | undefined
+    let setCall = 0
+    const store: ModeStorage = {
+      get: async (targetKey) => map.get(targetKey),
+      set: async (targetKey, value) => {
+        setCall += 1
+        if (setCall === 1) {
+          await new Promise<void>((resolve) => {
+            releaseRaw = () => {
+              map.set(targetKey, value)
+              resolve()
+            }
+          })
+          return
+        }
+        if (setCall === 2) {
+          await new Promise<void>((resolve) => {
+            releaseReconcile = () => {
+              map.set(targetKey, value)
+              resolve()
+            }
+          })
+          return
+        }
+        map.set(targetKey, value)
+      },
+      remove: async (targetKey) => {
+        map.delete(targetKey)
+      },
+    }
+    const { controller } = controllerWith(store, { configuredMode: "light", timeoutMs: 25 })
+    expect(await controller.state("ses_a")).toMatchObject({ mode: "full", source: "stored" })
+    await expect(controller.setMode("ses_a", "team")).rejects.toThrow("timed out")
+    releaseRaw?.()
+    await sleep(40)
+    expect(map.get(key)).toEqual({ version: 2, mode: "team" })
+    expect(setCall).toBe(2)
+    releaseReconcile?.()
+    await sleep(60)
+    expect(setCall).toBe(3)
+    expect(map.get(key)).toEqual({ version: 2, mode: "full" })
+    expect(await controller.state("ses_a")).toMatchObject({ mode: "full", source: "stored", rootID: "ses_a" })
+    const reloaded = controllerWith(store, { configuredMode: "light" })
+    expect(await reloaded.controller.state("ses_a")).toMatchObject({ mode: "full", source: "stored" })
+  })
+
+  test("E7: a timed-out reconcile remove is retried after its late settle", async () => {
+    const key = sessionModeStorageKey("ses_a")
+    const map = new Map<string, unknown>()
+    let releaseRaw: (() => void) | undefined
+    let releaseRemove: (() => void) | undefined
+    let firstSet = true
+    let removeCalls = 0
+    const store: ModeStorage = {
+      get: async (targetKey) => map.get(targetKey),
+      set: async (targetKey, value) => {
+        if (firstSet) {
+          firstSet = false
+          await new Promise<void>((resolve) => {
+            releaseRaw = () => {
+              map.set(targetKey, value)
+              resolve()
+            }
+          })
+          return
+        }
+        map.set(targetKey, value)
+      },
+      remove: async (targetKey) => {
+        removeCalls += 1
+        if (removeCalls === 1) {
+          await new Promise<void>((resolve) => {
+            releaseRemove = () => {
+              map.delete(targetKey)
+              resolve()
+            }
+          })
+          return
+        }
+        map.delete(targetKey)
+      },
+    }
+    const { controller } = controllerWith(store, { configuredMode: "light", timeoutMs: 25 })
+    await expect(controller.setMode("ses_a", "team")).rejects.toThrow("timed out")
+    releaseRaw?.()
+    await sleep(40)
+    expect(removeCalls).toBe(1)
+    expect(map.has(key)).toBe(true)
+    releaseRemove?.()
+    await sleep(60)
+    expect(removeCalls).toBe(2)
+    expect(map.has(key)).toBe(false)
+    expect(await controller.state("ses_a")).toMatchObject({ mode: "light", source: "config" })
+    const reloaded = controllerWith(store, { configuredMode: "light" })
+    expect(await reloaded.controller.state("ses_a")).toMatchObject({ mode: "light", source: "config" })
+  })
+
+  test("E7: a late settled reconcile remove cannot roll back a newer successful set (S5)", async () => {
+    const key = sessionModeStorageKey("ses_a")
+    const map = new Map<string, unknown>()
+    let releaseRaw: (() => void) | undefined
+    let releaseRemove: (() => void) | undefined
+    let firstSet = true
+    let firstRemove = true
+    const store: ModeStorage = {
+      get: async (targetKey) => map.get(targetKey),
+      set: async (targetKey, value) => {
+        if (firstSet) {
+          firstSet = false
+          await new Promise<void>((resolve) => {
+            releaseRaw = () => {
+              map.set(targetKey, value)
+              resolve()
+            }
+          })
+          return
+        }
+        map.set(targetKey, value)
+      },
+      remove: async (targetKey) => {
+        if (firstRemove) {
+          firstRemove = false
+          await new Promise<void>((resolve) => {
+            releaseRemove = () => {
+              map.delete(targetKey)
+              resolve()
+            }
+          })
+          return
+        }
+        map.delete(targetKey)
+      },
+    }
+    const { controller } = controllerWith(store, { configuredMode: "light", timeoutMs: 25 })
+    await expect(controller.setMode("ses_a", "team")).rejects.toThrow("timed out")
+    releaseRaw?.()
+    await sleep(10)
+    // The reconcile remove is in flight (deferred past the timeout) while a newer set succeeds.
+    const newer = controller.setMode("ses_a", "full")
+    await newer
+    expect(map.get(key)).toEqual({ version: 2, mode: "full" })
+    releaseRemove?.()
+    await sleep(80)
+    expect(map.get(key)).toEqual({ version: 2, mode: "full" })
+    expect(await controller.state("ses_a")).toMatchObject({ mode: "full", source: "stored", rootID: "ses_a" })
+    const reloaded = controllerWith(store, { configuredMode: "light" })
+    expect(await reloaded.controller.state("ses_a")).toMatchObject({ mode: "full", source: "stored" })
+  })
+
+  test("E7: a late settled reconcile set cannot roll back a newer successful switch (S5b)", async () => {
+    const key = sessionModeStorageKey("ses_a")
+    const map = new Map<string, unknown>([[key, storedModeRecord("full")]])
+    let releaseRaw: (() => void) | undefined
+    let releaseReconcile: (() => void) | undefined
+    let setCall = 0
+    const store: ModeStorage = {
+      get: async (targetKey) => map.get(targetKey),
+      set: async (targetKey, value) => {
+        setCall += 1
+        if (setCall === 1) {
+          await new Promise<void>((resolve) => {
+            releaseRaw = () => {
+              map.set(targetKey, value)
+              resolve()
+            }
+          })
+          return
+        }
+        if (setCall === 2) {
+          await new Promise<void>((resolve) => {
+            releaseReconcile = () => {
+              map.set(targetKey, value)
+              resolve()
+            }
+          })
+          return
+        }
+        map.set(targetKey, value)
+      },
+      remove: async (targetKey) => {
+        map.delete(targetKey)
+      },
+    }
+    const { controller } = controllerWith(store, { configuredMode: "light", timeoutMs: 25 })
+    expect(await controller.state("ses_a")).toMatchObject({ mode: "full", source: "stored" })
+    await expect(controller.setMode("ses_a", "team")).rejects.toThrow("timed out")
+    releaseRaw?.()
+    await sleep(10)
+    // The reconcile set(full) is in flight (deferred past the timeout) while a newer set(light) succeeds.
+    const newer = controller.setMode("ses_a", "light")
+    await newer
+    expect(map.get(key)).toEqual({ version: 2, mode: "light" })
+    releaseReconcile?.()
+    await sleep(80)
+    expect(map.get(key)).toEqual({ version: 2, mode: "light" })
+    expect(await controller.state("ses_a")).toMatchObject({ mode: "light", source: "stored", rootID: "ses_a" })
+    const reloaded = controllerWith(store, { configuredMode: "light" })
+    expect(await reloaded.controller.state("ses_a")).toMatchObject({ mode: "light", source: "stored" })
+  })
+
+  test("E7: repeated reconcile timeouts are bounded and converge to the target", async () => {
+    const key = sessionModeStorageKey("ses_a")
+    const map = new Map<string, unknown>([[key, storedModeRecord("full")]])
+    let releaseRaw: (() => void) | undefined
+    let setCall = 0
+    const store: ModeStorage = {
+      get: async (targetKey) => map.get(targetKey),
+      set: async (targetKey, value) => {
+        setCall += 1
+        if (setCall === 1) {
+          await new Promise<void>((resolve) => {
+            releaseRaw = () => {
+              map.set(targetKey, value)
+              resolve()
+            }
+          })
+          return
+        }
+        await sleep(30)
+        map.set(targetKey, value)
+      },
+      remove: async (targetKey) => {
+        map.delete(targetKey)
+      },
+    }
+    const { controller } = controllerWith(store, { configuredMode: "light", timeoutMs: 15 })
+    expect(await controller.state("ses_a")).toMatchObject({ mode: "full", source: "stored" })
+    await expect(controller.setMode("ses_a", "team")).rejects.toThrow("timed out")
+    releaseRaw?.()
+    await sleep(260)
+    // T1 raw write + at most 3 bounded reconcile attempts (initial + 2 retries).
+    expect(setCall).toBe(4)
+    expect(map.get(key)).toEqual({ version: 2, mode: "full" })
+    expect(await controller.state("ses_a")).toMatchObject({ mode: "full", source: "stored" })
+    const reloaded = controllerWith(store, { configuredMode: "light" })
+    expect(await reloaded.controller.state("ses_a")).toMatchObject({ mode: "full", source: "stored" })
+  })
+
+  test("E7: dispose before a late reconcile settle stops the retry (no write after dispose)", async () => {
+    const key = sessionModeStorageKey("ses_a")
+    const map = new Map<string, unknown>([[key, storedModeRecord("full")]])
+    let releaseRaw: (() => void) | undefined
+    let releaseReconcile: (() => void) | undefined
+    let setCall = 0
+    const store: ModeStorage = {
+      get: async (targetKey) => map.get(targetKey),
+      set: async (targetKey, value) => {
+        setCall += 1
+        if (setCall === 1) {
+          await new Promise<void>((resolve) => {
+            releaseRaw = () => {
+              map.set(targetKey, value)
+              resolve()
+            }
+          })
+          return
+        }
+        if (setCall === 2) {
+          await new Promise<void>((resolve) => {
+            releaseReconcile = () => {
+              map.set(targetKey, value)
+              resolve()
+            }
+          })
+          return
+        }
+        map.set(targetKey, value)
+      },
+      remove: async (targetKey) => {
+        map.delete(targetKey)
+      },
+    }
+    const { controller } = controllerWith(store, { configuredMode: "light", timeoutMs: 25 })
+    expect(await controller.state("ses_a")).toMatchObject({ mode: "full", source: "stored" })
+    await expect(controller.setMode("ses_a", "team")).rejects.toThrow("timed out")
+    releaseRaw?.()
+    await sleep(40)
+    await controller.dispose()
+    releaseReconcile?.()
+    await sleep(60)
+    expect(setCall).toBe(2)
+    expect(map.get(key)).toEqual({ version: 2, mode: "full" })
+    expect(await controller.state("ses_a")).toMatchObject({ mode: "full", source: "stored" })
+  })
+
+  test("I13: a synchronous storage.set throw in reconcile warns and drops the stale read cache", async () => {
+    const key = sessionModeStorageKey("ses_a")
+    const map = new Map<string, unknown>([[key, storedModeRecord("full")]])
+    let releaseRaw: (() => void) | undefined
+    let setCall = 0
+    const store: ModeStorage = {
+      get: async (targetKey) => map.get(targetKey),
+      set: (targetKey, value) => {
+        setCall += 1
+        if (setCall === 1) {
           return new Promise<void>((resolve) => {
-            settleFirst = () => {
-              map.set(storageKey, value)
+            releaseRaw = () => {
+              map.set(targetKey, value)
               resolve()
             }
           })
         }
-        map.set(storageKey, value)
+        if (setCall === 2) {
+          throw new Error("sync set failure")
+        }
+        map.set(targetKey, value)
         return Promise.resolve()
       },
-      remove: async (storageKey) => {
-        map.delete(storageKey)
+      remove: async (targetKey) => {
+        map.delete(targetKey)
       },
     }
-    const rec = recorder()
-    const controller = createModeController({
-      directory,
-      storage,
-      configuredMode: "light",
-      initialMode: "light",
-      initialSource: "config",
-      apply: rec.apply as (mode: "light" | "team" | "full") => Promise<() => Promise<void> | void>,
-      timeoutMs: 20,
-    })
-    await controller.start()
-    await expect(controller.setMode("team")).rejects.toThrow("timed out")
-    expect(await controller.setMode("full")).toEqual({ mode: "full", source: "stored", configuredMode: "light" })
-    expect(map.get(key)).toEqual({ version: 1, mode: "full" })
-    settleFirst?.()
-    await sleep(20)
-    expect(map.get(key)).toEqual({ version: 1, mode: "full" })
-    expect(controller.state().mode).toBe("full")
-    await controller.dispose()
-  })
-
-  test("a persistently slow storage reconciles at most once and stops writing storage after dispose", async () => {
-    const directory = path.join(ROOT, "work", "slow-storage")
-    const key = modeStorageKey(directory)
-    const map = new Map<string, unknown>()
-    let operations = 0
-    const delayed = <T>(run: () => T): Promise<T> =>
-      new Promise<T>((resolve) => {
-        operations += 1
-        const delay = operations <= 8 ? 30 : 0
-        setTimeout(() => resolve(run()), delay)
-      })
-    const calls = { get: 0, set: 0, remove: 0 }
-    const storage: ModeStorage = {
-      get: (storageKey) => {
-        calls.get += 1
-        return delayed(() => map.get(storageKey))
-      },
-      set: (storageKey, value) => {
-        calls.set += 1
-        return delayed<void>(() => {
-          map.set(storageKey, value)
-        })
-      },
-      remove: (storageKey) => {
-        calls.remove += 1
-        return delayed<void>(() => {
-          map.delete(storageKey)
-        })
-      },
-    }
-    const rec = recorder()
-    const { controller, warnings } = controllerWith(storage, rec, {
-      directory,
-      timeoutMs: 20,
-      layerTimeoutMs: 100,
-    })
-    await controller.start()
-    try {
-      await expect(controller.setMode("team")).rejects.toThrow("timed out")
-      await sleep(160)
-      expect(controller.state()).toEqual({ mode: "light", source: "config", configuredMode: "light" })
-      expect(rec.applied).toEqual(["light"])
-      expect(calls.set).toBe(1)
-      expect(calls.remove).toBeLessThanOrEqual(1)
-      expect(calls.get).toBe(0)
-      expect(warnings.filter((line) => line.includes("cannot restore the stored mode")).length).toBeLessThanOrEqual(2)
-      const beforeDispose = { ...calls }
-      await controller.dispose()
-      await sleep(80)
-      expect(calls).toEqual(beforeDispose)
-      expect(map.has(key)).toBe(false)
-    } finally {
-      await controller.dispose()
-    }
-  })
-
-  test("a late storage settle after dispose does not schedule a reconcile write", async () => {
-    const directory = path.join(ROOT, "work", "late-after-dispose")
-    const key = modeStorageKey(directory)
-    const map = new Map<string, unknown>()
-    let settle: (() => void) | undefined
-    let removals = 0
-    const storage: ModeStorage = {
-      get: async (storageKey) => map.get(storageKey),
-      set: (storageKey, value) =>
-        new Promise<void>((resolve) => {
-          settle = () => {
-            map.set(storageKey, value)
-            resolve()
-          }
-        }),
-      remove: async (storageKey) => {
-        removals += 1
-        map.delete(storageKey)
-      },
-    }
-    const rec = recorder()
-    const controller = createModeController({
-      directory,
-      storage,
-      configuredMode: "light",
-      initialMode: "light",
-      initialSource: "config",
-      apply: rec.apply as (mode: "light" | "team" | "full") => Promise<() => Promise<void> | void>,
-      timeoutMs: 20,
-    })
-    await controller.start()
-    await expect(controller.setMode("team")).rejects.toThrow("timed out")
-    await controller.dispose()
-    settle?.()
-    await sleep(30)
-    expect(removals).toBe(0)
-    expect(map.get(key)).toEqual({ version: 1, mode: "team" })
-    await controller.dispose()
-    expect(removals).toBe(0)
-  })
-
-  test("setMode fails closed on partial storage without remove before any write, layer or state change", async () => {
-    const directory = path.join(ROOT, "work", "partial-set")
-    const key = modeStorageKey(directory)
-    const map = new Map<string, unknown>()
-    let setCalls = 0
-    const rec = recorder()
-    const { controller, events } = controllerWith(
-      {
-        get: async (storageKey) => map.get(storageKey),
-        set: async (storageKey, value) => {
-          setCalls += 1
-          map.set(storageKey, value)
-        },
-      },
-      rec,
-      { directory },
-    )
-    await controller.start()
-    await expect(controller.setMode("team")).rejects.toThrow(
-      "plugin storage is unavailable; the mode cannot be persisted",
-    )
-    expect(setCalls).toBe(0)
-    expect(map.has(key)).toBe(false)
-    expect(controller.state()).toEqual({ mode: "light", source: "config", configuredMode: "light" })
-    expect(rec.applied).toEqual(["light"])
-    expect(rec.disposed).toEqual([])
-    expect(rec.active).toEqual(new Set(["light"]))
-    expect(events).toEqual([])
-    await controller.dispose()
-  })
-
-  test("resetMode fails closed on partial storage without remove and keeps the stored override", async () => {
-    const directory = path.join(ROOT, "work", "partial-reset")
-    const key = modeStorageKey(directory)
-    const map = new Map<string, unknown>()
-    map.set(key, storedModeRecord("team"))
-    const rec = recorder()
-    const { controller, events } = controllerWith(
-      {
-        get: async (storageKey) => map.get(storageKey),
-        set: async (storageKey, value) => {
-          map.set(storageKey, value)
-        },
-      },
-      rec,
-      { directory, configuredMode: "light", initialMode: "team", initialSource: "stored" },
-    )
-    await controller.start()
-    expect(map.get(key)).toEqual({ version: 1, mode: "team" })
-    events.length = 0
-    const applied = [...rec.applied]
-    const disposed = [...rec.disposed]
-    await expect(controller.resetMode()).rejects.toThrow("cannot be reset")
-    expect(controller.state()).toEqual({ mode: "team", source: "stored", configuredMode: "light" })
-    expect(map.get(key)).toEqual({ version: 1, mode: "team" })
-    expect(rec.applied).toEqual(applied)
-    expect(rec.disposed).toEqual(disposed)
-    expect(rec.active).toEqual(new Set(["team"]))
-    expect(events).toEqual([])
-    await controller.dispose()
-  })
-
-  test("a never-resolving change listener is bounded and does not block setMode/resetMode/dispose", async () => {
-    const store = memoryStorage()
-    const rec = recorder()
-    const directory = path.join(ROOT, "work", "hung-listener")
-    const { controller, warnings } = controllerWith(store, rec, {
-      directory,
-      timeoutMs: 20,
-      layerTimeoutMs: 100,
-    })
-    controller.setOnChange(() => new Promise<never>(() => {}))
-    await controller.start()
-    const started = Date.now()
-    expect((await controller.setMode("team")).mode).toBe("team")
-    expect((await controller.resetMode()).mode).toBe("light")
-    await controller.dispose()
-    expect(Date.now() - started).toBeLessThan(1000)
-    expect(warnings.filter((line) => line.includes("change listener timed out"))).toHaveLength(2)
-    expect(rec.disposed).toContain("team")
-  })
-
-  test("a hung layer apply is bounded, rolls back, and runs its late cleanup when it settles", async () => {
-    const store = memoryStorage()
-    const directory = path.join(ROOT, "work", "hung-apply")
-    const applied: string[] = []
-    const events: string[] = []
-    const warnings: string[] = []
-    let releaseApply: ((cleanup: () => Promise<void>) => void) | undefined
-    const apply = async (mode: string): Promise<(() => Promise<void>) | void> => {
-      applied.push(mode)
-      if (mode === "team") {
-        return await new Promise<() => Promise<void>>((resolve) => {
-          releaseApply = resolve
-        })
-      }
-      return async () => {
-        events.push(`cleanup:${mode}`)
-      }
-    }
-    const controller = createModeController({
-      directory,
-      storage: store,
-      configuredMode: "light",
-      initialMode: "light",
-      initialSource: "config",
-      apply: apply as (mode: "light" | "team" | "full") => Promise<() => Promise<void> | void>,
-      warn: (message) => warnings.push(message),
-      timeoutMs: 50,
-      layerTimeoutMs: 30,
-    })
-    await controller.start()
-    const started = Date.now()
-    await expect(controller.setMode("team")).rejects.toThrow("timed out")
-    expect(Date.now() - started).toBeLessThan(1000)
-    expect(controller.state().mode).toBe("light")
-    expect(applied).toEqual(["light", "team", "light"])
-    expect(warnings.some((line) => line.includes("layer apply timed out"))).toBe(true)
-    releaseApply?.(async () => {
-      events.push("late-cleanup")
-      throw new Error("late cleanup broke")
-    })
-    await sleep(30)
-    expect(events).toContain("late-cleanup")
+    const { controller, warnings } = controllerWith(store, { configuredMode: "light", timeoutMs: 25 })
+    expect(await controller.state("ses_a")).toMatchObject({ mode: "full", source: "stored" })
+    await expect(controller.setMode("ses_a", "team")).rejects.toThrow("timed out")
+    releaseRaw?.()
+    await sleep(40)
     expect(
-      warnings.some((line) => line.includes("late layer cleanup failed") && line.includes("late cleanup broke")),
+      warnings.some((line) => line.includes("cannot restore the stored mode") && line.includes("sync set failure")),
     ).toBe(true)
-    await controller.dispose()
+    // The read cache held "full"; after the failed reconcile it is dropped, so
+    // the next read reflects storage (the late raw write "team").
+    expect(map.get(key)).toEqual({ version: 2, mode: "team" })
+    expect(await controller.state("ses_a")).toMatchObject({ mode: "team", source: "stored" })
+    // Once storage recovers, a fresh switch yields the actual committed state.
+    await controller.setMode("ses_a", "full")
+    expect(map.get(key)).toEqual({ version: 2, mode: "full" })
+    expect(await controller.state("ses_a")).toMatchObject({ mode: "full", source: "stored" })
+    const reloaded = controllerWith(store, { configuredMode: "light" })
+    expect(await reloaded.controller.state("ses_a")).toMatchObject({ mode: "full", source: "stored" })
   })
 
-  test("hung layer cleanups are bounded during a switch and dispose", async () => {
+  test("I13: a synchronous storage.remove throw in reconcile warns and drops the stale read cache", async () => {
+    const key = sessionModeStorageKey("ses_a")
+    const map = new Map<string, unknown>()
+    let releaseRaw: (() => void) | undefined
+    let firstSet = true
+    const store: ModeStorage = {
+      get: async (targetKey) => map.get(targetKey),
+      set: (targetKey, value) => {
+        if (firstSet) {
+          firstSet = false
+          return new Promise<void>((resolve) => {
+            releaseRaw = () => {
+              map.set(targetKey, value)
+              resolve()
+            }
+          })
+        }
+        map.set(targetKey, value)
+        return Promise.resolve()
+      },
+      remove: () => {
+        throw new Error("sync remove failure")
+      },
+    }
+    const { controller, warnings } = controllerWith(store, { configuredMode: "light", timeoutMs: 25 })
+    // Cached confirmed miss ("no override" → light/config) before the mutation.
+    expect(await controller.state("ses_a")).toMatchObject({ mode: "light", source: "config" })
+    await expect(controller.setMode("ses_a", "team")).rejects.toThrow("timed out")
+    releaseRaw?.()
+    await sleep(40)
+    expect(
+      warnings.some((line) => line.includes("cannot restore the stored mode") && line.includes("sync remove failure")),
+    ).toBe(true)
+    expect(map.get(key)).toEqual({ version: 2, mode: "team" })
+    // The stale "no override" cache was dropped: state reflects storage.
+    expect(await controller.state("ses_a")).toMatchObject({ mode: "team", source: "stored" })
+  })
+
+  test("E4: repeated timed-out mutations settle to the captured previous snapshot", async () => {
+    const map = new Map<string, unknown>([[sessionModeStorageKey("ses_a"), storedModeRecord("team")]])
+    let releaseRemove: (() => void) | undefined
+    let releaseSet: (() => void) | undefined
+    let firstRemove = true
+    let firstSet = true
+    const store: ModeStorage = {
+      get: async (key) => map.get(key),
+      set: async (key, value) => {
+        if (firstSet) {
+          firstSet = false
+          await new Promise<void>((resolve) => {
+            releaseSet = () => {
+              map.set(key, value)
+              resolve()
+            }
+          })
+          return
+        }
+        map.set(key, value)
+      },
+      remove: async (key) => {
+        if (firstRemove) {
+          firstRemove = false
+          await new Promise<void>((resolve) => {
+            releaseRemove = () => {
+              map.delete(key)
+              resolve()
+            }
+          })
+          return
+        }
+        map.delete(key)
+      },
+    }
+    const { controller } = controllerWith(store, { configuredMode: "light", timeoutMs: 25 })
+    expect(await controller.state("ses_a")).toMatchObject({ mode: "team", source: "stored" })
+    await expect(controller.resetMode("ses_a")).rejects.toThrow("timed out")
+    await expect(controller.setMode("ses_a", "full")).rejects.toThrow("timed out")
+    controller.invalidate()
+    releaseRemove?.()
+    await sleep(30)
+    releaseSet?.()
+    await sleep(40)
+    expect(map.get(sessionModeStorageKey("ses_a"))).toEqual({ version: 2, mode: "team" })
+    expect(await controller.state("ses_a")).toMatchObject({ mode: "team", source: "stored" })
+  })
+
+  test("E5: an in-flight resolve that settles after invalidate does not cache the child as a root", async () => {
     const store = memoryStorage()
-    const directory = path.join(ROOT, "work", "hung-cleanup")
-    const applied: string[] = []
-    const warnings: string[] = []
-    const apply = async (mode: string): Promise<() => Promise<void>> => {
-      applied.push(mode)
-      return () => new Promise<never>(() => {})
+    const parents = new Map<string, string>()
+    let release: (() => void) | undefined
+    let deferred = true
+    const index = {
+      parentOf: (id: string) => parents.get(id),
+      rootOf: (id: string) => {
+        let current = id
+        const seen = new Set<string>([current])
+        for (let depth = 0; depth < 64; depth += 1) {
+          const parent = parents.get(current)
+          if (parent === undefined || parent === "" || seen.has(parent)) return current
+          seen.add(parent)
+          current = parent
+        }
+        return current
+      },
     }
     const controller = createModeController({
-      directory,
       storage: store,
       configuredMode: "light",
-      initialMode: "light",
-      initialSource: "config",
-      apply: apply as (mode: "light" | "team" | "full") => Promise<() => Promise<void> | void>,
-      warn: (message) => warnings.push(message),
-      timeoutMs: 50,
-      layerTimeoutMs: 25,
+      sessionIndex: index,
+      sessionGet: async ({ sessionID }) => {
+        if (sessionID === "ses_c" && deferred) {
+          deferred = false
+          await new Promise<void>((resolve) => {
+            release = resolve
+          })
+          return { id: sessionID }
+        }
+        return { id: sessionID }
+      },
+      warn: () => {},
+      timeoutMs: 1000,
     })
-    await controller.start()
-    const started = Date.now()
-    expect((await controller.setMode("team")).mode).toBe("team")
-    expect(Date.now() - started).toBeLessThan(1000)
-    await controller.dispose()
-    expect(Date.now() - started).toBeLessThan(2000)
-    expect(applied).toEqual(["light", "team"])
-    expect(warnings.some((line) => line.includes("previous layer cleanup timed out"))).toBe(true)
-    expect(warnings.some((line) => line.includes("layer cleanup timed out"))).toBe(true)
+    const pending = controller.resolveSessionRoot("ses_c")
+    // While session.get(ses_c) is in flight the index learns the parent link and invalidates caches.
+    parents.set("ses_c", "ses_r")
+    controller.invalidate()
+    release?.()
+    expect(await pending).toBe("ses_r")
+    expect(await controller.resolveSessionRoot("ses_c")).toBe("ses_r")
+    await controller.setMode("ses_c", "team")
+    expect(store.map.has(sessionModeStorageKey("ses_r"))).toBe(true)
+    expect(store.map.has(sessionModeStorageKey("ses_c"))).toBe(false)
+    expect(await controller.state("ses_c")).toMatchObject({
+      mode: "team",
+      source: "stored",
+      sessionID: "ses_c",
+      rootID: "ses_r",
+    })
+  })
+
+  test("I10: a deep index-backed parent cycle resolves to the same canonical root as SessionIndex.rootOf", async () => {
+    const entries: Record<string, string> = {}
+    for (let i = 0; i < 40; i += 1) {
+      const current = `s${String(i).padStart(2, "0")}`
+      const next = `s${String((i + 1) % 40).padStart(2, "0")}`
+      entries[current] = next
+    }
+    const store = memoryStorage()
+    const { controller } = controllerWith(store, { configuredMode: "light", index: entries })
+    const indexRoot = fakeIndex(entries).rootOf("s00")
+    expect(indexRoot).toBe("s00")
+    for (const id of ["s00", "s05", "s31", "s39"]) {
+      expect(await controller.resolveSessionRoot(id)).toBe(indexRoot)
+    }
+    await controller.setMode("s05", "team")
+    expect(store.map.has(sessionModeStorageKey("s00"))).toBe(true)
+    expect(store.map.has(sessionModeStorageKey("s05"))).toBe(false)
+    expect(await controller.state("s39")).toMatchObject({ mode: "team", rootID: "s00" })
+  })
+
+  test("I10: the unindexed session.get fallback stays bounded, unconfirmed and uncached beyond MAX_ROOT_DEPTH", async () => {
+    const store = memoryStorage()
+    const parents = new Map<string, string>()
+    for (let i = 0; i < 40; i += 1) {
+      parents.set(`n${String(i).padStart(2, "0")}`, `n${String(i + 1).padStart(2, "0")}`)
+    }
+    const { controller } = controllerWith(store, {
+      configuredMode: "light",
+      sessionGet: async ({ sessionID }) => {
+        const parentID = parents.get(sessionID)
+        return parentID === undefined ? { id: sessionID } : { id: sessionID, parentID }
+      },
+    })
+    const first = await controller.resolveSessionRoot("n00")
+    expect(first).toBe("n31")
+    // Unconfirmed results are not cached: a shorter chain is picked up next.
+    parents.set("n00", "short_root")
+    expect(await controller.resolveSessionRoot("n00")).toBe("short_root")
   })
 })
 
 function modeRpcStub(): ModeController {
-  const state = { mode: "light", source: "config", configuredMode: "light" } as const
+  const stateFor = (sessionID: string): ModeState => ({
+    mode: "light",
+    source: "config",
+    configuredMode: "light",
+    sessionID,
+    rootID: sessionID,
+  })
   return {
-    state: () => state,
-    start: async () => {},
-    setMode: async (mode) => ({ mode: mode as "light" | "team" | "full", source: "stored", configuredMode: "light" }),
-    resetMode: async () => ({ mode: "light", source: "config", configuredMode: "light" }),
+    state: async (sessionID) => stateFor(sessionID),
+    resolve: async () => "light",
+    resolveSessionRoot: async (sessionID) => sessionID,
+    effectiveModeFor: async () => "light",
+    getSessionModeState: async (sessionID) => stateFor(sessionID),
+    setSessionMode: async (sessionID, mode) => ({
+      mode: mode as "light" | "team" | "full",
+      source: "stored",
+      configuredMode: "light",
+      sessionID,
+      rootID: sessionID,
+    }),
+    resetSessionMode: async (sessionID) => stateFor(sessionID),
+    setMode: async (sessionID, mode) => ({
+      mode: mode as "light" | "team" | "full",
+      source: "stored",
+      configuredMode: "light",
+      sessionID,
+      rootID: sessionID,
+    }),
+    resetMode: async (sessionID) => stateFor(sessionID),
+    invalidate: () => {},
     setOnChange: () => {},
     dispose: async () => {},
-  }
+  } as ModeController
 }
 
 describe("mode RPC", () => {
-  test("the contract exposes getMode/getTeam/setMode/resetMode and the changed/teamChanged events", () => {
+  test("the contract exposes session-scoped getMode/getTeam/setMode/resetMode and changed/teamChanged events", () => {
     expect(PluginModeRpc.id).toBe(MODE_RPC_ID)
     expect(MODE_RPC_ID).toBe("orchestrator.uni")
     expect(Object.keys(PluginModeRpc.methods).sort()).toEqual(["getMode", "getTeam", "resetMode", "setMode"])
     expect(Object.keys(PluginModeRpc.events).sort()).toEqual(["changed", "teamChanged"])
+    expect(PluginModeRpc.methods.getMode.input).toMatchObject({
+      type: "object",
+      properties: { sessionID: { type: "string", minLength: 1, maxLength: 512 } },
+      required: ["sessionID"],
+      additionalProperties: false,
+    })
     expect(PluginModeRpc.methods.setMode.input).toMatchObject({
       type: "object",
-      properties: { mode: { enum: ["light", "team", "full"] } },
-      required: ["mode"],
+      properties: {
+        sessionID: { type: "string", minLength: 1, maxLength: 512 },
+        mode: { enum: ["light", "team", "full"] },
+      },
+      required: ["sessionID", "mode"],
+      additionalProperties: false,
+    })
+    expect(PluginModeRpc.methods.resetMode.input).toMatchObject({
+      type: "object",
+      properties: { sessionID: { type: "string", minLength: 1, maxLength: 512 } },
+      required: ["sessionID"],
       additionalProperties: false,
     })
     expect(PluginModeRpc.methods.getTeam.input).toMatchObject({
@@ -876,7 +1945,7 @@ describe("mode RPC", () => {
     })
     expect(PluginModeRpc.events.changed.schema).toMatchObject({
       type: "object",
-      required: ["mode", "source", "configuredMode"],
+      required: ["mode", "source", "configuredMode", "sessionID", "rootID"],
     })
     expect(PluginModeRpc.events.teamChanged.schema).toMatchObject({
       type: "object",
@@ -886,20 +1955,50 @@ describe("mode RPC", () => {
     })
   })
 
-  test("registerModeRpc registers handlers, forwards events and disposes; missing/broken RPC is fail-open", async () => {
+  test("registerModeRpc validates sessionID, forwards handlers/events and disposes; missing/broken RPC is fail-open", async () => {
     const calls: string[] = []
-    const state = { mode: "light", source: "config", configuredMode: "light" } as const
+    const stateFor = (sessionID: string): ModeState => ({
+      mode: "light",
+      source: "config",
+      configuredMode: "light",
+      sessionID,
+      rootID: sessionID,
+    })
     const stub: ModeController = {
-      state: () => state,
-      start: async () => {},
-      setMode: async (mode) => {
-        calls.push(`set:${mode}`)
-        return { mode: mode as "light" | "team" | "full", source: "stored", configuredMode: "light" }
+      ...modeRpcStub(),
+      state: async (sessionID) => stateFor(sessionID),
+      resolveSessionRoot: async (sessionID) => sessionID,
+      effectiveModeFor: async () => "light",
+      getSessionModeState: async (sessionID) => stateFor(sessionID),
+      setSessionMode: async (sessionID, mode) => {
+        calls.push(`set:${sessionID}:${mode}`)
+        return {
+          mode: mode as "light" | "team" | "full",
+          source: "stored",
+          configuredMode: "light",
+          sessionID,
+          rootID: sessionID,
+        }
       },
-      resetMode: async () => {
-        calls.push("reset")
-        return { mode: "light", source: "config", configuredMode: "light" }
+      setMode: async (sessionID, mode) => {
+        calls.push(`set:${sessionID}:${mode}`)
+        return {
+          mode: mode as "light" | "team" | "full",
+          source: "stored",
+          configuredMode: "light",
+          sessionID,
+          rootID: sessionID,
+        }
       },
+      resetSessionMode: async (sessionID) => {
+        calls.push(`reset:${sessionID}`)
+        return stateFor(sessionID)
+      },
+      resetMode: async (sessionID) => {
+        calls.push(`reset:${sessionID}`)
+        return stateFor(sessionID)
+      },
+      invalidate: () => {},
       setOnChange: () => {},
       dispose: async () => {},
     }
@@ -935,12 +2034,26 @@ describe("mode RPC", () => {
       signal: new AbortController().signal,
       error: (type: string, message: string, data?: unknown) => ({ type, message, data }),
     }
-    expect(await registered.handlers?.getMode?.({}, rpcContext)).toEqual(state)
-    expect(await registered.handlers?.setMode?.({ mode: "team" }, rpcContext)).toMatchObject({ mode: "team" })
-    expect(await registered.handlers?.resetMode?.({}, rpcContext)).toEqual(state)
-    expect(calls).toEqual(["set:team", "reset"])
-    const invalid = await registered.handlers?.setMode?.({ mode: "turbo" }, rpcContext)
+    expect(await registered.handlers?.getMode?.({ sessionID: "ses_a" }, rpcContext)).toEqual(stateFor("ses_a"))
+    expect(await registered.handlers?.setMode?.({ sessionID: "ses_a", mode: "team" }, rpcContext)).toMatchObject({
+      mode: "team",
+      sessionID: "ses_a",
+    })
+    expect(await registered.handlers?.resetMode?.({ sessionID: "ses_a" }, rpcContext)).toEqual(stateFor("ses_a"))
+    expect(calls).toEqual(["set:ses_a:team", "reset:ses_a"])
+    const invalid = await registered.handlers?.setMode?.({ sessionID: "ses_a", mode: "turbo" }, rpcContext)
     expect(invalid).toMatchObject({ type: "mode_error", message: "mode must be one of light, team, full" })
+    const missingSession = await registered.handlers?.setMode?.({ mode: "team" }, rpcContext)
+    expect(missingSession).toMatchObject({ type: "mode_error", message: "sessionID must be a non-empty string" })
+    const missingGet = await registered.handlers?.getMode?.({}, rpcContext)
+    expect(missingGet).toMatchObject({ type: "mode_error", message: "sessionID must be a non-empty string" })
+    const blankReset = await registered.handlers?.resetMode?.({ sessionID: "  " }, rpcContext)
+    expect(blankReset).toMatchObject({ type: "mode_error", message: "sessionID must be a non-empty string" })
+    const longSession = await registered.handlers?.getMode?.({ sessionID: "x".repeat(513) }, rpcContext)
+    expect(longSession).toMatchObject({
+      type: "mode_error",
+      message: "sessionID must be at most 512 characters",
+    })
     // No Team board provider: the read-only RPC still answers the empty unavailable board.
     expect(await registered.handlers?.getTeam?.({ sessionID: "ses_board" }, rpcContext)).toEqual(emptyTeamBoard())
     const invalidTeam = await registered.handlers?.getTeam?.({ sessionID: "  " }, rpcContext)
@@ -956,10 +2069,11 @@ describe("mode RPC", () => {
       data: { message: "sessionID must be at most 512 characters" },
     })
     expect(await registered.handlers?.getTeam?.({ sessionID: "x".repeat(512) }, rpcContext)).toEqual(emptyTeamBoard())
-    await handle?.emitChanged(state as never)
+    const changedState = await stub.state("ses_a")
+    await handle?.emitChanged(changedState)
     await handle?.emitTeamChanged("ses_board")
     expect(emitted).toEqual([
-      { name: "changed", data: state },
+      { name: "changed", data: changedState },
       { name: "teamChanged", data: { sessionID: "ses_board" } },
     ])
     await handle?.cleanup()
@@ -996,21 +2110,35 @@ describe("mode RPC", () => {
 
     const failingStub: ModeController = {
       ...stub,
+      state: async () => {
+        throw new Error("storage offline")
+      },
       setMode: async () => {
         throw new Error("storage offline")
       },
       resetMode: async () => {
         throw new Error("storage offline")
       },
+      getSessionModeState: async () => {
+        throw new Error("storage offline")
+      },
+      setSessionMode: async () => {
+        throw new Error("storage offline")
+      },
+      resetSessionMode: async () => {
+        throw new Error("storage offline")
+      },
     }
     const handle2 = await registerModeRpc(ctx, failingStub)
-    const setFail = await registered.handlers?.setMode?.({ mode: "team" }, rpcContext)
+    const getFail = await registered.handlers?.getMode?.({ sessionID: "ses_a" }, rpcContext)
+    expect(getFail).toMatchObject({ type: "mode_error", message: "storage offline" })
+    const setFail = await registered.handlers?.setMode?.({ sessionID: "ses_a", mode: "team" }, rpcContext)
     expect(setFail).toMatchObject({
       type: "mode_error",
       message: "storage offline",
       data: { message: "storage offline" },
     })
-    const resetFail = await registered.handlers?.resetMode?.({}, rpcContext)
+    const resetFail = await registered.handlers?.resetMode?.({ sessionID: "ses_a" }, rpcContext)
     expect(resetFail).toMatchObject({ type: "mode_error", message: "storage offline" })
     await handle2?.cleanup()
 
@@ -1228,6 +2356,24 @@ describe("Team board projection", () => {
       "team service is unavailable: plugin storage is missing",
     )
     expect(calls).toEqual([])
+  })
+
+  test("buildTeamBoard uses the per-session mode predicate: light answers unavailable without touching the ledger", async () => {
+    let snapshots = 0
+    const service = teamServiceStub({
+      boardSnapshot: async () => {
+        snapshots += 1
+        return boardSnapshot({ root: "ses_root", enabled: true })
+      },
+    })
+    expect(await buildTeamBoard(service, "ses_light", undefined, () => "light")).toEqual(emptyTeamBoard())
+    expect(snapshots).toBe(0)
+    expect(await buildTeamBoard(service, "ses_team", undefined, async () => "team" as const)).toMatchObject({
+      available: true,
+      root: "ses_root",
+    })
+    expect(await buildTeamBoard(service, "ses_full", undefined, () => "full")).toMatchObject({ available: true })
+    expect(snapshots).toBe(2)
   })
 
   test("buildTeamBoard rejects empty, whitespace, non-string and over-long sessionIDs but keeps 512 chars valid", async () => {
@@ -1524,6 +2670,7 @@ function guiMock(options: {
   readonly directory: string
   readonly teamBoards?: Record<string, unknown>
   readonly teamEnvelope?: "direct" | "output" | "data" | "dataOutput"
+  readonly noRouted?: boolean
 }) {
   const calls: { id: string; method: string; input: unknown; options: unknown }[] = []
   const toasts: unknown[] = []
@@ -1583,8 +2730,11 @@ function guiMock(options: {
       }
     | undefined
   let settingRefreshes = 0
-  const state: Record<string, { mode: string; source: string; configuredMode: string }> = {
-    [options.directory]: { mode: "light", source: "config", configuredMode: "light" },
+  const state: Record<
+    string,
+    { mode: string; source: string; configuredMode: string; sessionID?: string; rootID?: string }
+  > = {
+    ses_gui: { mode: "light", source: "config", configuredMode: "light" },
   }
   const teamState: Record<string, unknown> = { ...(options.teamBoards ?? {}) }
   let teamEnvelope = options.teamEnvelope ?? "direct"
@@ -1617,11 +2767,14 @@ function guiMock(options: {
           failNextGet = false
           return { ok: false, status: 500, error: "RPC unavailable" }
         }
-        state[targetDirectory] ??= { mode: "light", source: "config", configuredMode: "light" }
+        const sessionID = (input as { readonly sessionID?: string } | undefined)?.sessionID ?? ""
+        if (sessionID === "") return { ok: false, status: 400, error: "sessionID is required" }
+        state[sessionID] ??= { mode: "light", source: "config", configuredMode: "light", sessionID }
         return {
           ok: true,
           status: 200,
-          json: modeEnvelope === "deep" ? deepWrap(state[targetDirectory]) : state[targetDirectory],
+          json:
+            modeEnvelope === "deep" ? deepWrap({ ...state[sessionID], sessionID }) : { ...state[sessionID], sessionID },
         }
       }
       if (method === "setMode") {
@@ -1630,20 +2783,26 @@ function guiMock(options: {
           return { ok: false, status: 500, error: "RPC unavailable" }
         }
         const mode = (input as { mode: string }).mode
-        state[targetDirectory] = {
+        const sessionID = (input as { readonly sessionID?: string }).sessionID ?? ""
+        if (sessionID === "") return { ok: false, status: 400, error: "sessionID is required" }
+        const configuredMode = state[sessionID]?.configuredMode ?? "light"
+        state[sessionID] = {
           mode,
           source: "stored",
-          configuredMode: state[targetDirectory]?.configuredMode ?? "light",
+          configuredMode,
         }
-        return { ok: true, status: 200, json: state[targetDirectory] }
+        return { ok: true, status: 200, json: { ...state[sessionID], sessionID } }
       }
       if (method === "resetMode") {
-        state[targetDirectory] = {
-          mode: state[targetDirectory]?.configuredMode ?? "light",
+        const sessionID = (input as { readonly sessionID?: string } | undefined)?.sessionID ?? ""
+        if (sessionID === "") return { ok: false, status: 400, error: "sessionID is required" }
+        const configuredMode = state[sessionID]?.configuredMode ?? "light"
+        state[sessionID] = {
+          mode: configuredMode,
           source: "config",
-          configuredMode: state[targetDirectory]?.configuredMode ?? "light",
+          configuredMode,
         }
-        return { ok: true, status: 200, json: state[targetDirectory] }
+        return { ok: true, status: 200, json: { ...state[sessionID], sessionID } }
       }
       if (method === "getTeam") {
         if (failNextTeamEmpty) {
@@ -1685,7 +2844,7 @@ function guiMock(options: {
     },
   }
   const Sessions = {
-    Routed: () => ({ id: "ses_gui", directory: options.directory }),
+    Routed: () => (options.noRouted === true ? undefined : { id: "ses_gui", directory: options.directory }),
     RoutedChanged: {
       Connect: (callback: (session: { id: string; directory: string } | undefined) => void) => {
         routedCallbacks.push(callback)
@@ -1987,16 +3146,63 @@ describe("Desktop GUI part", () => {
 
     // A push event updates the cached state without another RPC call.
     const before = mock.calls.length
-    mock.state[directory] = { mode: "full", source: "config", configuredMode: "light" }
+    mock.state["ses_gui"] = { mode: "full", source: "config", configuredMode: "light" }
     mock.events
       .find((entry) => entry.prefix === "rpc.orchestrator.uni.changed")
       ?.callback({
         type: "rpc.orchestrator.uni.changed",
         directory,
-        data: { mode: "full", source: "config", configuredMode: "light" },
+        data: { mode: "full", source: "config", configuredMode: "light", sessionID: "ses_gui" },
       })
     expect(mock.pill?.show({ sessionId: "ses_gui", directory })?.label).toBe("Uni · full")
     expect(mock.calls).toHaveLength(before)
+  })
+
+  test("GUI mode cache is per session in one directory; switching A keeps B and Settings asks for a session", async () => {
+    const directory = path.join(ROOT, "work", "gui-per-session")
+    const mock = guiMock({ dictionary, directory })
+    mock.state["ses_a"] = { mode: "light", source: "config", configuredMode: "light" }
+    mock.state["ses_b"] = { mode: "team", source: "stored", configuredMode: "light" }
+    loadGuiPlugin()(mock.ctx)
+    await mock.flush()
+    mock.pill?.show({ sessionId: "ses_a", directory })
+    mock.pill?.show({ sessionId: "ses_b", directory })
+    await mock.flush()
+    expect(mock.pill?.show({ sessionId: "ses_a", directory })?.label).toBe("Uni · light")
+    expect(mock.pill?.show({ sessionId: "ses_b", directory })?.label).toBe("Uni · team")
+    expect(mock.calls.filter((call) => call.method === "getMode").map((call) => call.input)).toEqual([
+      { sessionID: "ses_gui" },
+      { sessionID: "ses_a" },
+      { sessionID: "ses_b" },
+    ])
+    const rowsA = mock.pill?.show({ sessionId: "ses_a", directory })?.rows as { id: string; run: () => void }[]
+    rowsA.find((row) => row.id === "full")?.run()
+    await mock.flush()
+    expect(mock.calls.at(-1)).toMatchObject({
+      method: "setMode",
+      input: { mode: "full", sessionID: "ses_a" },
+      options: { directory },
+    })
+    expect(mock.pill?.show({ sessionId: "ses_a", directory })?.label).toBe("Uni · full")
+    expect(mock.pill?.show({ sessionId: "ses_b", directory })?.label).toBe("Uni · team")
+
+    // A changed event for B updates only B.
+    mock.events
+      .find((entry) => entry.prefix === "rpc.orchestrator.uni.changed")
+      ?.callback({
+        type: "rpc.orchestrator.uni.changed",
+        directory,
+        data: { mode: "light", source: "config", configuredMode: "light", sessionID: "ses_b" },
+      })
+    expect(mock.pill?.show({ sessionId: "ses_a", directory })?.label).toBe("Uni · full")
+    expect(mock.pill?.show({ sessionId: "ses_b", directory })?.label).toBe("Uni · light")
+
+    const noSession = guiMock({ dictionary, directory, noRouted: true })
+    loadGuiPlugin()(noSession.ctx)
+    await noSession.flush()
+    const rendered = noSession.setting?.render(noSession.view) as GuiNode
+    expect(rendered).toMatchObject({ kind: "text", text: dictionary["settings.noWorkspace"] })
+    expect(noSession.calls.filter((call) => call.method === "getMode")).toHaveLength(0)
   })
 
   test("composer pill renderMenu shows full two-line mode descriptions, markers and closes on click", async () => {
@@ -2480,14 +3686,14 @@ describe("Desktop GUI part", () => {
     expect(mock.calls.filter((call) => call.method === "getTeam").length).toBe(beforeNoDirectory + 1)
 
     mock.setTeamBoard("ses_gui", disabledBoard)
-    mock.state[directory] = { mode: "team", source: "stored", configuredMode: "light" }
+    mock.state["ses_gui"] = { mode: "team", source: "stored", configuredMode: "light" }
     const beforeMode = mock.calls.filter((call) => call.method === "getTeam").length
     mock.events
       .find((entry) => entry.prefix === "rpc.orchestrator.uni.changed")
       ?.callback({
         type: "rpc.orchestrator.uni.changed",
         directory,
-        data: { mode: "team", source: "stored", configuredMode: "light" },
+        data: { mode: "team", source: "stored", configuredMode: "light", sessionID: "ses_gui" },
       })
     await mock.flush()
     expect(mock.calls.filter((call) => call.method === "getTeam").length).toBe(beforeMode + 1)
@@ -3138,14 +4344,14 @@ describe("Desktop GUI part", () => {
     loadGuiPlugin()(mock.ctx)
     await mock.flush()
     expect(mock.calls.filter((call) => call.method === "getMode")).toHaveLength(1)
-    mock.state[directory] = { mode: "team", source: "stored", configuredMode: "light" }
+    mock.state["ses_gui"] = { mode: "team", source: "stored", configuredMode: "light" }
     mock.triggerConnected()
     await mock.flush()
     expect(mock.calls.filter((call) => call.method === "getMode")).toHaveLength(1)
     first.release()
     await mock.flush()
     expect(mock.calls.filter((call) => call.method === "getMode")).toHaveLength(2)
-    mock.state[directory] = { mode: "full", source: "stored", configuredMode: "light" }
+    mock.state["ses_gui"] = { mode: "full", source: "stored", configuredMode: "light" }
     second.release()
     await mock.flush()
     expect(mock.pill?.show({ sessionId: "ses_gui", directory })?.label).toBe("Uni · full")
@@ -3184,7 +4390,7 @@ describe("Desktop GUI part", () => {
     )
   })
 
-  test("events carry the workspace in event.location.directory: only the matching directory is updated", async () => {
+  test("changed events are session-scoped even in one workspace: only the matching sessionID is updated", async () => {
     const dirA = path.join(ROOT, "work", "gui-ws-a")
     const dirB = path.join(ROOT, "work", "gui-ws-b")
     const boardA = {
@@ -3200,7 +4406,8 @@ describe("Desktop GUI part", () => {
       tasks: [{ ...activeBoard.tasks[0], id: "task-b", subject: "Board B" }],
     }
     const mock = guiMock({ dictionary, directory: dirA, teamBoards: { ses_a: boardA, ses_b: boardB } })
-    mock.state[dirB] = { mode: "team", source: "stored", configuredMode: "light" }
+    mock.state["ses_a"] = { mode: "light", source: "config", configuredMode: "light" }
+    mock.state["ses_b"] = { mode: "team", source: "stored", configuredMode: "light" }
     loadGuiPlugin()(mock.ctx)
     await mock.flush()
     mock.pill?.show({ sessionId: "ses_a", directory: dirA })
@@ -3208,14 +4415,20 @@ describe("Desktop GUI part", () => {
     await mock.flush()
     expect(mock.pill?.show({ sessionId: "ses_a", directory: dirA })?.label).toBe("Uni · light")
     expect(mock.pill?.show({ sessionId: "ses_b", directory: dirB })?.label).toBe("Uni · team")
-    mock.state[dirB] = { mode: "full", source: "config", configuredMode: "light" }
-    mock.events
-      .find((entry) => entry.prefix === "rpc.orchestrator.uni.changed")
-      ?.callback({
-        type: "rpc.orchestrator.uni.changed",
-        location: { directory: dirB },
-        data: { mode: "full", source: "config", configuredMode: "light" },
-      })
+    mock.state["ses_b"] = { mode: "full", source: "stored", configuredMode: "light" }
+    const changedCallback = mock.events.find((entry) => entry.prefix === "rpc.orchestrator.uni.changed")?.callback
+    // An event without sessionID is ignored (no global layer fallback).
+    changedCallback?.({
+      type: "rpc.orchestrator.uni.changed",
+      location: { directory: dirB },
+      data: { mode: "full", source: "stored", configuredMode: "light" },
+    })
+    expect(mock.pill?.show({ sessionId: "ses_b", directory: dirB })?.label).toBe("Uni · team")
+    changedCallback?.({
+      type: "rpc.orchestrator.uni.changed",
+      location: { directory: dirB },
+      data: { mode: "full", source: "stored", configuredMode: "light", sessionID: "ses_b" },
+    })
     expect(mock.pill?.show({ sessionId: "ses_a", directory: dirA })?.label).toBe("Uni · light")
     expect(mock.pill?.show({ sessionId: "ses_b", directory: dirB })?.label).toBe("Uni · full")
     mock.panel?.render(mock.view, { sessionId: "ses_a", directory: dirA })
@@ -3239,6 +4452,177 @@ describe("Desktop GUI part", () => {
     expect(textValues(mock.panel?.render(mock.view, { sessionId: "ses_b", directory: dirB }) as GuiNode)).toContain(
       "Board B",
     )
+  })
+
+  test("I2: a changed event invalidates an in-flight getMode so the stale answer cannot overwrite it", async () => {
+    const directory = path.join(ROOT, "work", "gui-event-inflight-get")
+    const mock = guiMock({ dictionary, directory })
+    mock.state["ses_gui"] = {
+      mode: "light",
+      source: "config",
+      configuredMode: "light",
+      sessionID: "ses_gui",
+      rootID: "ses_gui",
+    }
+    const gate = mock.deferNext("getMode")
+    loadGuiPlugin()(mock.ctx)
+    await mock.flush()
+    expect(mock.calls.filter((call) => call.method === "getMode")).toHaveLength(1)
+    mock.events
+      .find((entry) => entry.prefix === "rpc.orchestrator.uni.changed")
+      ?.callback({
+        type: "rpc.orchestrator.uni.changed",
+        directory,
+        data: { mode: "full", source: "stored", configuredMode: "light", sessionID: "ses_gui", rootID: "ses_gui" },
+      })
+    expect(mock.pill?.show({ sessionId: "ses_gui", directory })?.label).toBe("Uni · full")
+    // The stale getMode response (light) arrives after the event and is ignored.
+    gate.release()
+    await mock.flush()
+    expect(mock.pill?.show({ sessionId: "ses_gui", directory })?.label).toBe("Uni · full")
+    // loading was reset, not wedged: a forced reload still applies a newer state.
+    mock.state["ses_gui"] = {
+      mode: "team",
+      source: "stored",
+      configuredMode: "light",
+      sessionID: "ses_gui",
+      rootID: "ses_gui",
+    }
+    mock.triggerConnected()
+    await mock.flush()
+    expect(mock.pill?.show({ sessionId: "ses_gui", directory })?.label).toBe("Uni · team")
+  })
+
+  test("I2: a changed event invalidates an in-flight setMode answer and does not wedge busy", async () => {
+    const directory = path.join(ROOT, "work", "gui-event-inflight-set")
+    const mock = guiMock({ dictionary, directory })
+    mock.state["ses_gui"] = {
+      mode: "light",
+      source: "config",
+      configuredMode: "light",
+      sessionID: "ses_gui",
+      rootID: "ses_gui",
+    }
+    loadGuiPlugin()(mock.ctx)
+    await mock.flush()
+    const rows = mock.pill?.show({ sessionId: "ses_gui", directory })?.rows as { id: string; run: () => void }[]
+    const gate = mock.deferNext("setMode")
+    rows.find((row) => row.id === "team")?.run()
+    await mock.flush()
+    expect(mock.calls.filter((call) => call.method === "setMode")).toHaveLength(1)
+    mock.events
+      .find((entry) => entry.prefix === "rpc.orchestrator.uni.changed")
+      ?.callback({
+        type: "rpc.orchestrator.uni.changed",
+        directory,
+        data: { mode: "full", source: "stored", configuredMode: "light", sessionID: "ses_gui", rootID: "ses_gui" },
+      })
+    expect(mock.pill?.show({ sessionId: "ses_gui", directory })?.label).toBe("Uni · full")
+    gate.release()
+    await mock.flush()
+    // The stale setMode response (team) is ignored; the event state stays.
+    expect(mock.pill?.show({ sessionId: "ses_gui", directory })?.label).toBe("Uni · full")
+    const storedRows = mock.pill?.show({ sessionId: "ses_gui", directory })?.rows as { id: string; run: () => void }[]
+    storedRows.find((row) => row.id === "team")?.run()
+    await mock.flush()
+    expect(mock.calls.filter((call) => call.method === "setMode")).toHaveLength(2)
+  })
+
+  test("E3: a changed event for a child updates cached root and sibling entries with the same rootID", async () => {
+    const directory = path.join(ROOT, "work", "gui-root-cache")
+    const mock = guiMock({ dictionary, directory })
+    mock.state["ses_root"] = {
+      mode: "light",
+      source: "config",
+      configuredMode: "light",
+      sessionID: "ses_root",
+      rootID: "ses_root",
+    }
+    mock.state["ses_child"] = {
+      mode: "light",
+      source: "config",
+      configuredMode: "light",
+      sessionID: "ses_child",
+      rootID: "ses_root",
+    }
+    mock.state["ses_sibling"] = {
+      mode: "light",
+      source: "config",
+      configuredMode: "light",
+      sessionID: "ses_sibling",
+      rootID: "ses_root",
+    }
+    mock.state["ses_other"] = {
+      mode: "light",
+      source: "config",
+      configuredMode: "light",
+      sessionID: "ses_other",
+      rootID: "ses_other",
+    }
+    loadGuiPlugin()(mock.ctx)
+    await mock.flush()
+    for (const id of ["ses_root", "ses_child", "ses_sibling", "ses_other"]) {
+      mock.pill?.show({ sessionId: id, directory })
+    }
+    await mock.flush()
+    for (const id of ["ses_root", "ses_child", "ses_sibling", "ses_other"]) {
+      expect(mock.pill?.show({ sessionId: id, directory })?.label).toBe("Uni · light")
+    }
+    const before = mock.calls.filter((call) => call.method === "getMode").length
+    mock.events
+      .find((entry) => entry.prefix === "rpc.orchestrator.uni.changed")
+      ?.callback({
+        type: "rpc.orchestrator.uni.changed",
+        directory,
+        data: { mode: "team", source: "stored", configuredMode: "light", sessionID: "ses_child", rootID: "ses_root" },
+      })
+    for (const id of ["ses_root", "ses_child", "ses_sibling"]) {
+      expect(mock.pill?.show({ sessionId: id, directory })?.label).toBe("Uni · team")
+    }
+    expect(mock.pill?.show({ sessionId: "ses_other", directory })?.label).toBe("Uni · light")
+    expect(mock.calls.filter((call) => call.method === "getMode")).toHaveLength(before)
+  })
+
+  test("I9: a changed event for a child reloads the loaded Team boards of its root and leaves other roots alone", async () => {
+    const directory = path.join(ROOT, "work", "gui-root-team-boards")
+    const otherBoard = { ...activeBoard, root: "ses_other", tasks: [activeBoard.tasks[0]] }
+    const mock = guiMock({
+      dictionary,
+      directory,
+      teamBoards: { ses_root: activeBoard, ses_other: otherBoard },
+    })
+    loadGuiPlugin()(mock.ctx)
+    await mock.flush()
+    const renderRoot = () => mock.panel?.render(mock.view, { sessionId: "ses_root", directory }) as GuiNode
+    const renderOther = () => mock.panel?.render(mock.view, { sessionId: "ses_other", directory }) as GuiNode
+    renderRoot()
+    await mock.flush()
+    renderOther()
+    await mock.flush()
+    expect(textValues(renderRoot())).toContain("Audit the parser")
+    expect(textValues(renderOther())).toContain("Audit the parser")
+    const teamCalls = (sessionId: string) =>
+      mock.calls.filter(
+        (call) => call.method === "getTeam" && (call.input as { sessionID?: string }).sessionID === sessionId,
+      )
+    expect(teamCalls("ses_root")).toHaveLength(1)
+    expect(teamCalls("ses_other")).toHaveLength(1)
+
+    mock.setTeamBoard("ses_root", inactiveBoard)
+    mock.events
+      .find((entry) => entry.prefix === "rpc.orchestrator.uni.changed")
+      ?.callback({
+        type: "rpc.orchestrator.uni.changed",
+        directory,
+        data: { mode: "light", source: "stored", configuredMode: "light", sessionID: "ses_child", rootID: "ses_root" },
+      })
+    await mock.flush()
+    // The root board is reloaded and now renders the unavailable hint.
+    expect(teamCalls("ses_root")).toHaveLength(2)
+    expect(textValues(renderRoot())).toContain(dictionary["team.unavailable"])
+    // A foreign root is not touched; a never-loaded sibling board gets no RPC either.
+    expect(teamCalls("ses_other")).toHaveLength(1)
+    expect(teamCalls("ses_child")).toHaveLength(0)
   })
 
   test("a refresh failure stays visible over the cached Team board and cached mode state", async () => {
@@ -3433,7 +4817,7 @@ describe("Desktop GUI part", () => {
       await mock.flush()
       expect(mock.pill?.show({ sessionId: "ses_gui", directory })?.label).toBe("Uni · light")
       const initialGets = mock.calls.filter((call) => call.method === "getMode").length
-      mock.state[directory] = { mode: "team", source: "stored", configuredMode: "light" }
+      mock.state["ses_gui"] = { mode: "team", source: "stored", configuredMode: "light" }
       mock.triggerSubmitted()
       await mock.flush()
       expect(waits).toEqual([0.5])
@@ -3446,7 +4830,7 @@ describe("Desktop GUI part", () => {
       expect(mock.pill?.show({ sessionId: "ses_gui", directory })?.label).toBe("Uni · team")
 
       // A reload that fails after the wait shows the RPC error over the cached state.
-      mock.state[directory] = { mode: "full", source: "stored", configuredMode: "light" }
+      mock.state["ses_gui"] = { mode: "full", source: "stored", configuredMode: "light" }
       mock.failNextGet()
       mock.triggerSubmitted()
       await mock.flush()
@@ -3481,7 +4865,7 @@ describe("Desktop GUI part", () => {
       loadGuiPlugin()(mock.ctx)
       await mock.flush()
       const initialGets = mock.calls.filter((call) => call.method === "getMode").length
-      mock.state[directory] = { mode: "full", source: "stored", configuredMode: "light" }
+      mock.state["ses_gui"] = { mode: "full", source: "stored", configuredMode: "light" }
       mock.triggerSubmitted()
       await mock.flush()
       expect(scheduled).toContain(500)

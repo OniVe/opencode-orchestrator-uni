@@ -50,7 +50,7 @@ Open a session in your project and ask for a small slice, for example:
 
 > `Audit src/duration.ts: reproduce the parseDuration("1h30m") bug, fix it, and prove closure.`
 
-Expect minutes to tens of minutes per slice; start small. You can switch profiles at runtime without reinstalling: type `/uni` in a session or use the `Uni · <mode>` pill in OpenCode Desktop (see [Modes](#modes)). The choice is stored per workspace directory; `/uni reset` returns to `options.mode`.
+Expect minutes to tens of minutes per slice; start small. You can switch profiles at runtime without reinstalling: type `/uni` in a session or use the `Uni · <mode>` pill in OpenCode Desktop (see [Modes](#modes)). The mode is per session: switching one session does not affect others, a new root session starts from `options.mode`, and child sessions inherit their root; `/uni reset` returns this session to `options.mode`.
 
 Requirements:
 
@@ -63,13 +63,13 @@ Requirements:
 
 | Mode | What it adds |
 | --- | --- |
-| `light` (default) | The orchestrator kit: `orchestrator`, audit subagents, `fix-runner`, read-only `orch_uni` tools, commands and session hygiene. `light` skips Team tasks and has no Team tools. |
+| `light` (default) | The orchestrator kit: `orchestrator`, audit subagents, `fix-runner`, read-only `orch_uni` tools, commands and session hygiene. `light` skips Team tasks; Team tools are hidden from the model and refuse direct calls. |
 | `team` | Adds the Team core: shared durable task board, peer inbox, leases and ten Team tools. Evidence on completion is optional (`options.team.requireEvidence` defaults to `false`). |
 | `full` | Adds the write guard, the protocol guard and the evidence gate: completing an explicit Team task requires evidence by default (`requireEvidence` defaults to `true`). |
 
-Every mode registers the same kit agents, the `audit-kit` reference, core read-only tools, commands, session hygiene and model/locale/cost-policy options. `options.mode` is the configured default. An explicit `/uni` or Desktop choice is saved per workspace directory and wins; `/uni reset` removes it. Switching profiles rebuilds the mode layer (Team service, guards, tools) for the next request without restarting the server or reinstalling the plugin; an in-flight turn finishes with the previous layer. Team mode itself is a separate per-root switch (`team_mode`), on by default for new roots in `team`/`full`.
+Every location registers one static superset layer: the same kit agents, the `audit-kit` reference, core read-only tools, Team tools, commands, session hygiene, guards and model/locale/cost-policy options. `options.mode` is the default for each new root session. An explicit `/uni` or Desktop choice is stored on the root session (`orchestrator.uni/plugin-mode/v2/session/<rootSessionID>`) and inherited by its children; `/uni reset` removes it and returns the session to `options.mode`. Switching one session never rebuilds the layer or changes another session: tools, Team service, write/protocol guards and the evidence gate resolve the effective mode of the session/root per request, tool call and permission event. Legacy per-workspace `v1` keys are ignored. Team mode itself is a separate per-root switch (`team_mode`), on by default for new roots in `team`/`full`.
 
-In OpenCode Desktop the same mode also appears in Settings › Plugins as a **Plugin mode** row with a segmented `light | team | full` control, a restore-default button and the mode source (`options.mode` or explicit `/uni` choice). The composer pill `Uni · <mode>` opens a popover with a full two-line description of each mode, marks the current one and offers restoring the default mode. Desktop GUI plugins are experimental (OpenCode Desktop 2.6.6); Desktop asks once to enable the plugin and confirm its capability.
+In OpenCode Desktop the same per-session mode also appears in Settings › Plugins as a **Plugin mode** row with a segmented `light | team | full` control, a restore-default button and the mode source (`options.mode` or explicit `/uni` choice); without an open session it shows an "Open a session…" hint. The composer pill `Uni · <mode>` opens a popover with a full two-line description of each mode, marks the current one and offers restoring the default mode; the GUI caches state per session and follows `changed` events by `sessionID`. Desktop GUI plugins are experimental (OpenCode Desktop 2.6.6); Desktop asks once to enable the plugin and confirm its capability.
 
 ## What you get
 
@@ -90,7 +90,7 @@ All agents ship without a model (configure one or inherit the session model). �
 **Tools** live under the `orch_uni` namespace:
 
 - Core, every mode: `tools.orch_uni.validate_report` (SGR schema validation), `context_lint` (deterministic checks for `AGENTS.md`/`SPEC.md`/`CLAUDE.md`), `snapshot` (directory hash), `sessions` (child-session stats), `session_stats` (protocol counters and limits), plus `list_tools` for discovery.
-- Team, in `team`/`full`: `team_mode`, `team_task_create`, `team_task_get`, `team_task_update`, `team_task_list`, `send_message`, `list_agents`, `wait_agent`, `interrupt_agent`, `team_stats`.
+- Team, in `team`/`full` (registered always, hidden and refused in `light`): `team_mode`, `team_task_create`, `team_task_get`, `team_task_update`, `team_task_list`, `send_message`, `list_agents`, `wait_agent`, `interrupt_agent`, `team_stats`.
 
 **Commands** run workflow prompts in the current session rather than writing files themselves (the exception is `/uni`, which switches the server mode directly):
 
@@ -99,7 +99,7 @@ All agents ship without a model (configure one or inherit the session model). �
 | `/agents-md` | Draft or audit `AGENTS.md`: token-efficiency template, `context_lint`, `context-lint`, approval before writing |
 | `/spec` | Draft or audit `SPEC.md`: brief, clarifying questions, EARS/acceptance criteria/traceability, approval before writing |
 | `/handoff` | Close a slice with session and working-tree facts; writes `docs/planning/handoff-<YYYY-MM-DD>.md` and suggests starting the next slice in a new session |
-| `/uni` | Show or switch the runtime mode: `/uni`, `/uni light`, `/uni team`, `/uni full`, `/uni reset` |
+| `/uni` | Show or switch this session's mode: `/uni`, `/uni light`, `/uni team`, `/uni full`, `/uni reset` |
 
 In `full`, the write guard denies `edit` to the orchestrator and only allows artifact paths inside the session directory (`reports/`, `docs/planning/**/*.md`, `audit-*`, root artifacts such as `state.md`, `handoff-*`, `risks-*`). Known source roots (`src`, `lib`, `test`, `agents`, `tools`, …) stay denied.
 
@@ -107,9 +107,9 @@ In `full`, the write guard denies `edit` to the orchestrator and only allows art
 
 Team is the live session tree of a root: the root is the lead and indexed descendants are members. Its state is an append-only ledger per root in plugin storage, with compare-and-set revisions, a dependency DAG, leases, one live writer per root and an idempotent peer inbox. Team tools add no system-prompt text.
 
-**Explicit tasks are the audited work items.** In `team` and `full`, the root tracks every delegated workstream with `team_task_create`, `team_task_update` and `team_task_list` (plus `team_task_get`). In `full`, `complete` requires at least one evidence reference — `snapshot:<sha256>`, `report:<schema>/v1`, `test:<name>` or `diff:<ref>` — by default; `team` keeps evidence optional (`options.team.requireEvidence`). In `light` no Team tasks are required and no Team tools exist: `light` skips Team tasks.
+**Explicit tasks are the audited work items.** In `team` and `full`, the root tracks every delegated workstream with `team_task_create`, `team_task_update` and `team_task_list` (plus `team_task_get`). In `full`, `complete` requires at least one evidence reference — `snapshot:<sha256>`, `report:<schema>/v1`, `test:<name>` or `diff:<ref>` — by default; `team` keeps evidence optional. An explicit `options.team.requireEvidence` wins over both defaults. In `light` no Team tasks are required and no Team tools are visible or executable: `light` skips Team tasks.
 
-**Auto tasks are bookkeeping mirrors.** When Team mode is enabled, host session events create one main task for the root session (subject from its title, status `in_progress`) and one task per delegated child session (subject from the session title or agent, owner = that member; created `in_progress` on start, renamed on rename, marked `completed` on idle/success, tombstoned on delete). They are created from session events, not automatically from `subagent` calls. Auto tasks have `evidenceRequired: false` and bypass the evidence gate; explicit tasks remain the audited items.
+**Auto tasks are bookkeeping mirrors.** When Team mode is enabled in a `team`/`full` root, host session events create one main task for the root session (subject from its title, status `in_progress`) and one task per delegated child session (subject from the session title or agent, owner = that member; created `in_progress` on start, renamed on rename, marked `completed` on idle/success, tombstoned on delete). A `light` root writes no ledger, no auto tasks and no goal mirror, and emits no `teamChanged`. They are created from session events, not automatically from `subagent` calls. Auto tasks have `evidenceRequired: false` and bypass the evidence gate; explicit tasks remain the audited items.
 
 **`/goal` mirroring.** The built-in `/goal` plugin is mirrored from `rpc.opencode.goal.changed` into the main task: `complete` → `completed`, `active` → `in_progress` (reopening a completed task), `paused` leaves status and lease unchanged, an objective edit updates subject and description, and clearing the goal leaves the main task in place. Only live events are observed, so a goal set before the plugin loaded is not read.
 
@@ -157,7 +157,7 @@ npm run verify:kit
 npm run check:locales
 ```
 
-`npm test` runs **1241 tests in 40 files**. `npm run verify:kit` runs locale parity, release truth, tests, the test-count guard, Biome and TypeScript (6/6). `npm run check:locales` checks that RU/EN agents and docs mirror each other. Optional live smokes (`npm run smoke:live`, `smoke:team`, `smoke:mode`, and other scripts in `package.json`) need an authenticated OpenCode CLI; exit code 2 means skipped, not passed.
+`npm test` runs **1286 tests in 40 files**. `npm run verify:kit` runs locale parity, release truth, tests, the test-count guard, Biome and TypeScript (6/6). `npm run check:locales` checks that RU/EN agents and docs mirror each other. Optional live smokes (`npm run smoke:live`, `smoke:team`, `smoke:mode`, and other scripts in `package.json`) need an authenticated OpenCode CLI; exit code 2 means skipped, not passed.
 
 Contributions are welcome: read [CONTRIBUTING.md](https://github.com/OniVe/opencode-orchestrator-uni/blob/main/CONTRIBUTING.md), fork, branch, use [Conventional Commits](https://www.conventionalcommits.org/) and open a PR. `ru` is the reference locale and `en` must mirror it: run `npm run check:locales` after agent/docs edits and `npm test` after README edits (heading and fence parity are checked). The project has one maintainer; review time is not guaranteed.
 

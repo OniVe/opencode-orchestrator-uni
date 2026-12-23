@@ -30,10 +30,12 @@ import {
   emptyState,
   eventSubscriber,
   loopSignature,
+  modeIsFull,
   type ProtocolGuard,
   type ProtocolGuardRuntime,
   type ProtocolSnapshot,
   type RootState,
+  rootOfSession,
   SEEN_TERMINAL_EVENTS,
   type SessionEventLike,
   type SessionRecord,
@@ -43,7 +45,7 @@ import {
   TerminalDedupe,
   unavailableGuard,
 } from "./state"
-import { attributeSourceWrites } from "./writes"
+import { createWriteRecorder } from "./writes"
 
 /**
  * Register the protocol guard. Never throws: a host without the event stream or
@@ -102,6 +104,8 @@ export async function createProtocolGuard(
   let disposed = false
   let registration: { dispose: () => Promise<void> | void } | undefined
 
+  const isFullMode = (sessionID: string): Promise<boolean> => modeIsFull(runtime, sessionID)
+
   const stateFor = (rootID: string): RootState => {
     let state = roots.get(rootID)
     if (state === undefined) {
@@ -128,20 +132,7 @@ export async function createProtocolGuard(
   }
 
   /** Every known parent link above `sessionID`; the topmost id is the root. */
-  const rootOf = (sessionID: string): string => {
-    let current = sessionID
-    const seen = new Set<string>()
-    while (!seen.has(current)) {
-      seen.add(current)
-      const parentID = sessions.get(current)?.parentID
-      if (parentID === undefined || parentID === "") return current
-      // A parent that is not a known session (deleted, or not seen yet) ends the
-      // chain at the current session: the orphan is its own root.
-      if (!sessions.has(parentID)) return current
-      current = parentID
-    }
-    return current
-  }
+  const rootOf = (sessionID: string): string => rootOfSession(sessions, sessionID)
 
   /** Add `delta` to one root's incremental write total, dropping zeros. */
   const addRootWrites = (rootID: string, delta: number): void => {
@@ -513,6 +504,7 @@ export async function createProtocolGuard(
     // P1 is the orchestrator's metric only: build/general/plan roots must not
     // emit warnings or journal/metadata snapshots.
     if (normalizeAgent(record?.agent) !== "orchestrator") return
+    if (!(await isFullMode(sessionID))) return
     if (!terminalDedupe.remember(event)) return
     // The session may have been moved (the host resolves a relative artifact
     // path against the current directory): refresh once per terminal, bounded
@@ -536,6 +528,7 @@ export async function createProtocolGuard(
     // not steal it from the root.
     const rootID = rootOf(sessionID)
     if (rootID !== sessionID) return
+    if (!(await isFullMode(rootID))) return
     const state = roots.get(rootID)
     if (state === undefined) return
     try {
@@ -611,22 +604,15 @@ export async function createProtocolGuard(
   // Last barrier: no path may surface as an unhandled rejection.
   void streamTask.catch(() => {})
 
-  const recordWrite: ProtocolGuard["recordWrite"] = (event) => {
-    try {
-      if (event.action !== "edit" || event.effect === "deny") return
-      const sessionID = event.sessionID
-      if (typeof sessionID !== "string" || sessionID === "") return
-      attributeSourceWrites(event, sessionID, directoryOf(sessionID), {
-        writes,
-        invalidateArtifacts,
-        addRootWrites,
-        rootOf,
-        boundWrites,
-      })
-    } catch {
-      // Fail-open: observation must never affect the guarded edit.
-    }
-  }
+  const recordWrite: ProtocolGuard["recordWrite"] = createWriteRecorder({
+    ...(runtime.modeOf === undefined ? {} : { modeOf: runtime.modeOf }),
+    directoryOf,
+    writes,
+    invalidateArtifacts,
+    addRootWrites,
+    rootOf,
+    boundWrites,
+  })
 
   return {
     available: true,
@@ -634,6 +620,7 @@ export async function createProtocolGuard(
     recordWrite,
     snapshot: async (sessionID: string): Promise<ProtocolSnapshot | undefined> => {
       if (disposed) return undefined
+      if (!(await isFullMode(sessionID))) return undefined
       const rootID = rootOf(sessionID)
       const state = roots.get(rootID)
       if (state !== undefined) return snapshotOf(state)

@@ -1187,14 +1187,18 @@ describe("session index", () => {
     harness.dispose()
   })
 
-  test("tree API terminates on a parent cycle", async () => {
+  test("tree API terminates on a parent cycle at its canonical (lexicographically smallest) root", async () => {
     const harness = await createHarness({ index: {} })
     await harness.index.record("ses_x", "ses_y")
     await harness.index.record("ses_y", "ses_x")
-    // The cycle has no true root: both endpoints are acceptable, but the walk
-    // must stop and the descendant list must not contain the starting node.
-    expect(["ses_x", "ses_y"]).toContain(harness.index.rootOf("ses_x"))
-    expect(harness.index.descendantsOf("ses_x")).toEqual(["ses_y"])
+    await harness.index.record("ses_tail", "ses_x")
+    // Every node of the cycle (and chains leading into it) resolves to one
+    // canonical representative; the descendant list must not contain the start.
+    expect(harness.index.rootOf("ses_x")).toBe("ses_x")
+    expect(harness.index.rootOf("ses_y")).toBe("ses_x")
+    expect(harness.index.rootOf("ses_tail")).toBe("ses_x")
+    expect(harness.index.parentOf("ses_tail")).toBe("ses_x")
+    expect(harness.index.descendantsOf("ses_x")).toEqual(["ses_y", "ses_tail"])
     harness.dispose()
   })
 

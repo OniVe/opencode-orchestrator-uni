@@ -10,6 +10,7 @@
  * Nothing here mutates the ledger; the RPC output shape is pinned by
  * `TEAM_BOARD_JSON_SCHEMA`.
  */
+import type { PluginMode } from "../plugin-mode"
 import type { TeamService } from "./service"
 import type { TeamTaskStatus } from "./types"
 
@@ -211,10 +212,20 @@ export async function buildTeamBoard(
   service: TeamService | undefined,
   sessionID: string,
   signal?: AbortSignal,
+  modeOf?: (sessionID: string) => PluginMode | Promise<PluginMode>,
 ): Promise<TeamBoard> {
   const invalid = teamSessionIDError(sessionID)
   if (invalid !== undefined) throw new Error(invalid)
   if (service === undefined) return emptyTeamBoard()
+  if (modeOf !== undefined) {
+    let mode: PluginMode | undefined
+    try {
+      mode = await modeOf(sessionID)
+    } catch {
+      mode = undefined
+    }
+    if (mode === "light") return emptyTeamBoard()
+  }
   if (!service.available) throw new Error("team service is unavailable: plugin storage is missing")
   const snapshot = await service.boardSnapshot(sessionID, 100, signal)
   const tasks: TeamBoardTask[] = snapshot.tasks.map((task) => ({

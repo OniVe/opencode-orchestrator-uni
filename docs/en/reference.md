@@ -14,9 +14,10 @@ order; a setup that fails after a registration rolls the earlier ones back, so a
 half-registered plugin leaves no listeners or callbacks behind. Guard cleanup
 aborts its event stream and waits (bounded) for an in-flight handler, and the
 journal flush is bounded too: unload cannot hang on a dead storage. Setup
-announces the initial mode event, registers the agent/reference and command
-transforms, and cleanup disposes the commands, the mode RPC and the
-agent/reference transforms with bounded waits too: a hung host call warns and
+registers one static superset layer per location (per-request tool visibility,
+protocol/write guards, Team service, session budget and core+Team tools), the
+agent/reference and command transforms, and cleanup disposes them in reverse
+order with bounded waits too: a hung host call warns and
 setup continues fail-open (the timed-out registration is absent, and a late
 settle is disposed bounded) instead of hanging setup or unload; a transform
 error that is not a timeout still fails setup and rolls back earlier
@@ -50,18 +51,19 @@ shared task board and peer inbox); `"full"` adds the write guard, the protocol
 guard and the evidence gate on task completion. Values are trimmed and
 case-insensitive; an invalid value warns and falls back to `"light"`.
 
-| Registration                                              | `"light"` (default)                         | `"team"`                            | `"full"` (opt-in) |
-| --------------------------------------------------------- | ------------------------------------------- | ----------------------------------- | ----------------- |
-| Kit agents (`agents/<locale>/*.md`)                       | yes                                         | yes                                 | yes               |
-| `audit-kit` reference                                     | yes                                         | yes                                 | yes               |
-| Read-only `orch_uni` tools                                | yes                                         | yes                                 | yes               |
-| Team tools (ten, `orch_uni` namespace)                    | no                                          | yes (Team mode on for new roots)    | yes (Team mode on for new roots) |
-| `/agents-md`, `/spec`, `/handoff`, `/uni`                 | yes                                         | yes                                 | yes               |
-| Session hygiene (`sessionGuard`, handoff compaction, `toolOutputGuard`, `costGuard`, `auditBudget`, `sessionJournal`) | yes | yes               | yes               |
-| `model` / `agents` / `costPolicy` option overrides        | yes                                         | yes                                 | yes               |
-| Write guard (`permission.hook("evaluate")`)               | no                                          | no                                  | yes               |
-| Protocol guard (loop metric, artifact gate, events)       | no (`session_stats.protocol` null)          | no (`session_stats.protocol` null)  | yes               |
-| Evidence gate on task completion                          | —                                           | `options.team.requireEvidence` (default false) | `options.team.requireEvidence` (default true) |
+| Surface (one static superset layer per location)          | `"light"` session (default)                 | `"team"` session                    | `"full"` session (opt-in) |
+| --------------------------------------------------------- | ------------------------------------------- | ----------------------------------- | ------------------------- |
+| Kit agents (`agents/<locale>/*.md`)                       | yes                                         | yes                                 | yes                       |
+| `audit-kit` reference                                     | yes                                         | yes                                 | yes                       |
+| Read-only `orch_uni` tools                                | yes                                         | yes                                 | yes                       |
+| Team tools registered (ten, `orch_uni` namespace)         | yes (static superset)                       | yes                                 | yes                       |
+| Team tools visible/executable in the session              | no: hidden from `session.context`, execute refuses `TEAM_MODE_UNAVAILABLE` | yes (Team mode on for new roots) | yes (Team mode on for new roots) |
+| `/agents-md`, `/spec`, `/handoff`, `/uni`                 | yes                                         | yes                                 | yes                       |
+| Session hygiene (`sessionGuard`, handoff compaction, `toolOutputGuard`, `costGuard`, `auditBudget`, `sessionJournal`) | yes | yes               | yes                       |
+| `model` / `agents` / `costPolicy` option overrides        | yes                                         | yes                                 | yes                       |
+| Write guard registered (`permission.hook("evaluate")`)    | yes (no-op for non-full sessions)           | yes (no-op)                         | yes (deny rules apply)    |
+| Protocol guard registered (events/context/snapshot)       | yes (gated off: `session_stats.protocol` null) | yes (gated off: null)            | yes (active)              |
+| Evidence gate on task completion                          | —                                           | explicit `options.team.requireEvidence` wins; default false | explicit `options.team.requireEvidence` wins; default true |
 
 Default (`"light"`) configuration:
 
@@ -84,64 +86,160 @@ explicitly (omitting `mode` stays `"light"`):
 }
 ```
 
-In `"light"` and `"team"` modes `tools.orch_uni.session_stats` reports
-`protocol: null`; `limits.costPolicy` is present in every mode because the kit
-agents are active everywhere.
+In `"light"` and `"team"` sessions `tools.orch_uni.session_stats` reports
+`protocol: null`; `limits.costPolicy` is present everywhere because the kit
+agents are active in every session.
 
-In `"team"` and `"full"` modes Team mode is enabled by default for new roots
+In `"team"` and `"full"` sessions Team mode is enabled by default for new roots
 without a saved selection; the lead can disable or re-enable it per root with
 `tools.orch_uni.team_mode({ enabled })` (set `options.team.defaultEnabled: false`
 to restore per-root opt-in), and while disabled every other Team tool answers
-`TEAM_DISABLED`.
+`TEAM_DISABLED`. In `"light"` the Team service stays registered but is inert:
+Team tools refuse with `TEAM_MODE_UNAVAILABLE`, `getTeam` answers
+`available: false`, and auto tasks, leases, goal mirror and `teamChanged` are
+suppressed (no ledger writes).
 
-`options.mode` is the configured default. The active mode can be switched at
-runtime without reinstalling the plugin or restarting the server:
+`options.mode` is the default for every new root session. The effective mode
+is per session: an explicit override is stored on the root session and inherited
+by its children/subagents, so switching one session never changes another:
 
-- `/uni` shows the current mode; `/uni light`, `/uni team` and `/uni full` persist
-  an explicit choice for the current workspace directory and replace the mode
-  layer, while `/uni reset` removes the choice and returns to `options.mode`. A
+- `/uni` shows the effective mode of this session; `/uni light`, `/uni team` and
+  `/uni full` persist the override on the session's root (`/uni reset` removes
+  it and returns this session to `options.mode`). Child sessions inherit the
+  root's mode; a set/reset issued from a child writes/clears the root key. A
   failed switch keeps the previous mode and stored choice; `setMode` fails
-  closed before writing, changing the layer or state when host storage lacks
-  `set` or `remove`, and resetting an existing override fails closed the same
-  way when storage lacks `remove`; `resetMode` with no override is a no-op. The
-  `/uni` notice is a synthetic inbox item with `resume: false`, so it does not
-  wake the model.
-- The server plugin exposes the same controller through the `orchestrator.uni`
-  RPC (`getMode`, `setMode`, `resetMode`, `getTeam`) and emits
-  `rpc.orchestrator.uni.changed` after each effective change and
+  closed before writing or changing state when host storage lacks `set`, and
+  resetting an existing override fails closed when storage lacks `remove`;
+  `resetMode` with no override is a no-op. The `/uni` notice is a synthetic
+  inbox item with `resume: false`, so it does not wake the model.
+- The server plugin exposes the same store through the `orchestrator.uni` RPC
+  (`getMode`, `setMode`, `resetMode`, `getTeam`). `getMode`/`setMode`/`resetMode`
+  require a non-empty `sessionID` input (missing/invalid answers `mode_error`)
+  and return `{ mode, source, configuredMode, sessionID, rootID }`, where
+  `rootID` is the session that owns the stored override (equal to `sessionID`
+  for a root). A valid non-empty `sessionID` the host does not know is treated
+  as its own root (no error; `rootID === sessionID`). It emits
+  `rpc.orchestrator.uni.changed` with the same state (including `sessionID` and
+  `rootID`) after each effective session change (there is no global initial
+  event) and
   `rpc.orchestrator.uni.teamChanged` after successful mutating Team tool calls
   (task create/update, send_message, wait_agent and a `team_mode` write;
   read-only tools and failed calls emit nothing) and whenever a Team member's
   live activity or queue order changes (subagent start, restart or stop). The
   Desktop GUI part (`./gui-experimental` → `gui/plugin.toml`, capability
-  `server-rpc`) adds a `Uni · <mode>` composer pill, a "Plugin mode" row in
-  Settings › Plugins and a read-only Team tasks panel; it reads the RPC per
-  workspace directory and follows both events. The pill menu shows each mode's
-  full description on a second line (wide two-line rows via `renderMenu`, with
-  the host `rows` fallback). GUI `Server.RpcAsync` calls are
-  bounded (10 s locally and a 10 s request `timeout`, in seconds), so a hung
-  mode/Team RPC resets `loading`/`busy`, shows the unavailable error and keeps
-  later reloads and clicks working.
+  `server-rpc`) caches mode state per `sessionID`, adds a `Uni · <mode>`
+  composer pill, a "Plugin mode" row in Settings › Plugins (with an "Open a
+  session…" hint without a routed session) and a read-only Team tasks panel;
+  `changed` events update the matching session and its Team board, and also
+  every cached session sharing the event's `rootID` (a switch from a child
+  updates its root and siblings without extra RPC calls); an event invalidates
+  in-flight `getMode`/`setMode` responses for the updated entries (their stale
+  answers are ignored; `busy` resets when the active call settles). Already
+  loaded Team boards of that root (the root and its siblings) are reloaded too
+  (a child switch to `light` turns them unavailable); boards of other roots
+  and never-loaded sessions are left alone. The
+  pill menu shows each mode's full description on a second line (wide two-line
+  rows via `renderMenu`, with the host `rows` fallback). GUI `Server.RpcAsync`
+  calls are bounded (10 s locally and a 10 s request `timeout`, in seconds), so
+  a hung mode/Team RPC resets `loading`/`busy`, shows the unavailable error and
+  keeps later reloads and clicks working.
 - A storage write/remove that exceeds its timeout is reconciled once after the
-  late host call settles; the reconcile is one-shot (a persistently slow
-  storage cannot loop) and stops writing once the controller is disposed.
-- Precedence: stored `/uni`/RPC choice (per normalized location directory, under
-  `orchestrator.uni/plugin-mode/v1/<encoded directory>`) → `options.mode` →
-  `"light"`. Switching any mode disposes and recreates the mode layer (Team
-  service, write and protocol guards, session budget with its cost policy and
-  the tools); the reference, the kit agents, the event journal and the session
-  index stay live. The in-flight turn finishes with the old registrations and
-  the next request uses the new mode. Team mode per root
-  (`tools.orch_uni.team_mode`) remains a separate per-root selection, enabled
-  by default for new roots.
-- Prompt-cache surface: between requests in one mode the prompt-cache surface
-  is invariant — tool definitions, registration order, descriptions and input
-  schemas, kit-agent prompts, permissions, descriptions and configured models,
-  and the `audit-kit` reference are registered once and never mutated by a
-  request. The same-mode `/uni` or RPC `setMode` does not rebuild the mode
-  layer; a real mode switch replaces only the mode layer (Team service, guards,
-  tools) while the kit agents, reference and models survive identical. Dynamic
-  runtime notes are appended as one merged metadata-marked
+  late host call settles (a persistently slow storage cannot loop: a reconcile
+  write that itself exceeds its timeout keeps its raw promise and waits for it
+  to settle, then runs a follow-up reconcile, bounded to at most 3 attempts
+  total) and stops writing once the store is disposed. The
+  reconcile works from a logical override map separate from the read caches
+  (`invalidate()` clears `roots`/`overrides`/`loading` but not the logical
+  state nor the snapshot captured by a timed-out mutation): with no newer
+  mutation it restores the captured previous override (including "no key"),
+  and with a newer mutation (the root generation is bumped on every set/reset
+  input) it re-asserts the current logical value (the newer successful
+  switch), so a late settlement of a timed-out mutation can neither roll back
+  a newer switch nor resurrect a failed write while the previous value is
+  known. A reconcile write that itself times out is never dropped: after its
+  raw promise settles, a bounded follow-up reconcile (at most 3 attempts in
+  total; the read cache is dropped between attempts and on give-up) recomputes
+  the target from the latest generation/logical state and re-asserts it
+  (idempotent when nothing newer happened), so a late reconcile settle cannot
+  leave storage stale after a newer successful switch within the retry budget
+  (initial attempt + 2 follow-ups, max 3 total). On exhaustion the store logs a
+  warning and drops the read cache, stops writing, and the final raw reconcile
+  write is no longer tracked: a still-later settle after a newer successful
+  switch can then leave storage stale (accepted bound; no writes after
+  give-up). Retries are skipped once `dispose()` ran. A previous read that
+  errored or returned an
+  invalid document is an *unknown previous*, never a confirmed "no key": such
+  a reconcile re-reads storage bounded — found → re-asserts that mode, a
+  confirmed miss → removes the key, and still error/invalid → leaves storage
+  untouched and drops the read cache (so an unreadable existing override is
+  never deleted as "absent"; `resetMode` with an unknown previous is a no-op
+  and never removes the key; a confirmed miss still removes the key as
+  before). If the failed mutation's late raw write did succeed, the fallback
+  re-read sees it as `found` and re-asserts it (with an unknown previous that
+  late write sticks); with a known previous the captured previous override is
+  restored instead. With an unknown previous and a persistently failing read,
+  storage is left untouched — the late raw write may remain and the existing
+  key/document is never deleted or overwritten blindly (pinned by tests).
+  After a successful reconcile write the read cache is synced to the
+  written target and the cache epoch is bumped, so an in-flight load started
+  before the reconcile write cannot cache the stale late-raw value afterwards;
+  a failed reconcile drops the root's read cache instead of keeping a stale
+  entry. `ModeState` has no sequence/epoch field: `changed` events are
+  authoritative for their session/root and the store reconciles by per-root
+  generation internally. An already issued `storage.set` cannot be
+  cancelled: after `dispose()` the reconcile never writes (in-memory state
+  stays the previous choice), but a late raw write from the timed-out call may
+  still land in host storage and become visible after a reload (accepted
+  semantics, pinned by a test).
+- Precedence: stored override of the session's root under
+  `orchestrator.uni/plugin-mode/v2/session/<encoded rootSessionID>`
+  (`{ version: 2, mode }`) → `options.mode` → `"light"`. Legacy per-location
+  `orchestrator.uni/plugin-mode/v1/<encoded directory>` keys are ignored (new
+  sessions start from `options.mode`). The location layer is one static
+  superset registered once and never replaced: agents, reference, tools, Team
+  service, write/protocol guards and session budget all stay live; every
+  request, tool, permission hook and event resolves the effective mode of its
+  session/root. The in-flight turn finishes with the tools it already had and
+  the session's next request applies the new mode. Team mode per root
+  (`tools.orch_uni.team_mode`) remains a separate lead-only selection on top of
+  the session mode.
+- Root resolution and caching: the parent chain comes from the session index
+  plus a bounded `session.get` fallback. Only confirmed facts are cached: a
+  root is cached only after a complete chain confirmed no parent (a
+  `session.get` error/timeout never caches the node as a root and is retried on
+  the next lookup), and a stored override is cached only for `found`/`miss`
+  reads (a storage read error, timeout or invalid document is not cached and
+  the next lookup retries, so a transient outage cannot pin `options.mode` for
+  the rest of the process). A parent cycle has one canonical representative —
+  the lexicographically smallest `sessionID` among the cycle nodes — so every
+  node of the cycle (and chains leading into it) resolves to the same root and
+  the same storage key; `SessionIndex.rootOf` follows the same rule.
+  Index-backed chains are jumped through `SessionIndex.rootOf`, so a deep
+  index cycle resolves canonically regardless of depth; the `session.get`
+  fallback stays bounded (32 levels) — a deeper unindexed chain answers the
+  best-known ancestor, is marked unconfirmed and is not cached. A resolve that
+  is in flight while `invalidate()` runs discards its stale answer and retries
+  against the fresh index (up to 3 attempts; after that the last answer is
+  returned without caching) instead of caching a child as its own root.
+  `session.created` with a parent link (which can re-root existing sessions)
+  clears cached roots/overrides, `session.deleted` invalidates that session,
+  and `invalidate(sessionID)` drops both the cached root and the override of
+  the session/root.
+- Prompt-cache surface: the registered surface (tool definitions, registration
+  order, descriptions and input schemas, kit-agent prompts, permissions,
+  descriptions and configured models, and the `audit-kit` reference) is
+  identical across sessions and across mode switches and never mutated by a
+  request. The per-session visible tool subset is derived at request time in the
+  `session.context` hook before the session-budget estimate: `light` sessions
+  lose Team tool keys from `input.tools`, while `team`/`full` keep the full
+  superset. The matcher hides only exact Team tool names or names under this
+  plugin's own namespace (`orch_uni.`, `orch_uni_`, `tools.orch_uni.`,
+  `tools.orch_uni_`); a foreign tool that merely shares a Team tool's suffix
+  (for example `vendor.send_message` or `foo_wait_agent`) is kept. Changing a
+  session's mode therefore changes its visible tool
+  definitions on its next request (expected prefix change within that session);
+  other sessions keep their own prefixes. Dynamic runtime notes are appended as
+  one merged metadata-marked
   (`{ "orchestrator.uni": "context-note" }`) transient tail `role:"system"`
   message, not part of the cached prefix; when a note is appended, the last
   persisted message before the notes is cloned with an ephemeral `CacheHint`
@@ -1488,7 +1586,14 @@ never block a claim and are not a lock or a sandbox. When the task or the policy
 (`options.team.requireEvidence`, default `true` in `"full"`, `false` in
 `"team"`) requires evidence, `complete` needs at least one reference matching
 `snapshot:<sha256>`, `report:<schema>/v1`, `test:<name>` or `diff:<ref>`;
-otherwise it answers `TEAM_EVIDENCE_REQUIRED`.
+otherwise it answers `TEAM_EVIDENCE_REQUIRED`. The evidence gate is resolved
+dynamically per root mode (`full` → true, `team` → false) unless an explicit
+boolean `options.team.requireEvidence` wins; an invalid value warns
+`options.team.requireEvidence: expected a boolean, got …, ignored; using the
+mode default (full=true, team=false)` (not "using false") and is ignored, so
+the warning always matches the actual gate. `TeamService.config.requireEvidence`
+is only the static/team-mode fallback; runtime `limits.requireEvidence` comes
+from the per-root `requireEvidenceFor` policy.
 
 **Team task protocol (team/full).** In `team` and `full` modes the root
 orchestrator explicitly tracks every delegated workstream as a Team task: it
@@ -1594,7 +1699,9 @@ reached; explicit tasks remain the audited work items.
   restores per-root opt-in), `maxTasks`, `leaseMs`,
   `maxMessageBytes`, `maxPendingMessagesPerMember`, `maxMessagesKept`,
   `waitDefaultMs`, `waitMaxMs`, `requireEvidence`, `writerTtlMs`, `maxLogEvents`.
-  Invalid values warn with the option path and fall back to the default.
+  Invalid values warn with the option path and fall back to the default; an
+  invalid `requireEvidence` under the dynamic policy is reported as ignored
+  with the mode default (`full=true, team=false`).
 
 ### Team limits
 

@@ -49,9 +49,15 @@ export async function registerAuditTools(
   await index.ensureLoaded()
   const subscription = new AbortController()
   let indexTask: Promise<void> | undefined
-  const indexed = startSessionIndexSubscription(context, index, subscription.signal, (task) => {
-    indexTask = task
-  })
+  const indexed = startSessionIndexSubscription(
+    context,
+    index,
+    subscription.signal,
+    (task) => {
+      indexTask = task
+    },
+    options.onSessionEvent,
+  )
 
   const readSchemas = createReadSchemas({ schemasDirectory })
   const validateReport = createValidateReport({ directory, readSchemas, options })
