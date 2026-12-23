@@ -1,12 +1,10 @@
-# State — 2026-12-23 (per-session mode audit; COMPLETE: ready + meta gate=pass)
+# State — 2026-12-23 (session-mode SHIPPED: PR #26 merged, release 0.21.0)
 
-- Repo: `E:/projects/ai/opencode-orchestrator-uni`, branch **`fix/session-mode-1`** (from main `3dccd288cc138312a919f69b2c0ad1fe9a599e87`), HEAD **`532d4f87fb670692e1ba3dd4507b96dec7f26123`** (tree `81f952a66fe16fcf64e17029307afde50149a576`), not pushed. Code/docs/tests == HEAD; working tree only root artifacts.
-- Read next: `docs/planning/handoff-2026-12-23.md`; summary `reports/summary-session-mode-2026-12-23.md`; risks `reports/risks-session-mode-2026-12-23.md`; brief `reports/case-session-mode-2026-12-23.md`; PR draft `reports/pr-session-mode-2026-12-23.md` (if created).
-- Task (owner): mode (light|team|full) per session; new root session defaults to `options.mode`; switching in one session must not affect others.
-- Commits: `850feee` → `4ee41e9` → `672e755`+`fd39e0f` → `4cd3080` → `176494e` → `532d4f8`. Tests **1286/40 = 1284 pass, 2 skip, 0 fail**; verify:kit 6/6; locale 17/17; typecheck; node check; live smoke 2.6.7 OK.
-- Audit rounds 1–6: both roles **ready** on `532d4f8`; MAJOR=0; all 20 findings closed (3 MAJOR, 10 MINOR, 7 NIT).
-- **Meta (Phase 6)**: first run gate=fail only report hygiene (M1 counter, N1 stale headers) → fixed summary/state/handoff → resume meta (`ses_d5f30db3effedy2XWS69ttQ09R`) → **verdict pass / gate=pass**, closing_list=[], issues=[]; reports pass.
-- **AUDIT COMPLETE.** SHIP requires: (1) explicit owner acceptance of owner-level coverage gaps in `reports/risks-session-mode-2026-12-23.md` #1–8; (2) owner confirmation for PR/merge/publish. Branch not pushed; audit artifacts uncommitted.
-- Sessions: empiric `ses_d5f7effb6ffeWUexX69CuxkDkD`; invariant `ses_d5f7effb6ffdII48zaU5ZMwGV5`; fix-runner `ses_d5f749f60ffet5V00xAjPWy7TJ`; fresh empiric `ses_d5f4bc380ffeCvvcE7Run3Jn7Z`; meta `ses_d5f30db3effedy2XWS69ttQ09R`.
-- Working tree: modified `state.md`, `docs/planning/handoff-2026-12-22.md`; untracked `docs/planning/handoff-2026-12-23.md`, `reports/{case,research,risks,summary,context-3dccd288cc13-850feee4cf86}*` (+ PR draft if created).
-- Prior: plugin switched to npm `opencode-orchestrator-uni` 0.20.0; PR #25 merged; `accept-2026-12-22` meta pass.
+- Repo: `E:/projects/ai/opencode-orchestrator-uni`, on **`main`**; HEAD `f61b3e5` (`chore(release): 0.21.0 [skip ci]`), merge `cc0be28` (PR #26 from `fix/session-mode-1`, merge commit; feature commits rewritten to conventional: `850feee` feat + `f218861`, `c4a3a43`, `7457360`, `1b5fc29`, `970e1bf`, `8f4a144` fix(session-mode) + `260fd7e` docs(planning)).
+- Task (owner): per-session plugin mode (light|team|full); new root session defaults to `options.mode`; switching in one session doesn't affect others. Implemented; audited (6 rounds + meta gate=pass on Xn `532d4f8`), owner accepted owner-level coverage gaps (#1–8) and authorized commit/push/PR/merge/publish.
+- PR: https://github.com/OniVe/opencode-orchestrator-uni/pull/26 (CI: check, commitlint, windows, macos — all pass; merged).
+- Release: **v0.21.0** GitHub release published; `semantic-release` published `opencode-orchestrator-uni@0.21.0` to npm dist-tag `@latest` (registry propagation may lag a few minutes; `npm view` may still show 0.20.0 briefly).
+- Artifacts committed on main (in `260fd7e`): `reports/summary-session-mode-2026-12-23.md`, `reports/risks-session-mode-2026-12-23.md` (owner acceptance #1–8 recorded), `reports/case-session-mode-2026-12-23.md`, `reports/research-session-mode-2026-12-23.md`, `reports/context-3dccd288cc13-850feee4cf86.md`, `reports/pr-session-mode-2026-12-23.md`, `docs/planning/handoff-2026-12-23.md`, `docs/planning/handoff-2026-12-22.md`, `state.md`.
+- Tests at code Xn `532d4f8`: 1286/40 = 1284 pass, 2 skip, 0 fail; verify:kit 6/6; check:locales 17/17; typecheck; node --check; live smoke OpenCode 2.6.7 OK. After release commit only CHANGELOG/package versions changed.
+- Next: restart OpenCode/Rune so the npm plugin updates to 0.21.0; CHANGELOG not edited manually. Prior: plugin in `~/.config/opencode/opencode.jsonc` → `opencode-orchestrator-uni` (was 0.20.0); PR #25 merged; accept-2026-12-22 meta pass.
+- Full context: `docs/planning/handoff-2026-12-23.md`.
