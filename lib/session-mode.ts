@@ -73,9 +73,11 @@ export function createSessionModeService(options: SessionModeServiceOptions): Se
   /** rootID → stored override; `null` caches a confirmed "no override". */
   const overrides = new Map<string, PluginMode | null>()
   /**
-   * rootID → last confirmed/committed logical override, independent of the
-   * read caches above: `invalidate()` clears `roots`/`overrides`/`loading` but
-   * must not make a pending reconcile forget the state to restore/assert.
+   * rootID → last override committed by a successful set/reset of this
+   * process, independent of the read caches above: `invalidate()` clears
+   * `roots`/`overrides`/`loading` but must not make a pending reconcile forget
+   * the state to restore/assert. Reads never write here, so a late raw write
+   * re-read by another consumer cannot poison the target of a reconcile.
    */
   const logical = new Map<string, PluginMode | null>()
   const loading = new Map<string, Promise<PluginMode | null>>()
@@ -226,12 +228,10 @@ export function createSessionModeService(options: SessionModeServiceOptions): Se
       const fresh = cacheEpoch === epoch && (generations.get(rootID) ?? 0) === generation
       if (result.status === "found") {
         if (fresh) overrides.set(rootID, result.mode)
-        if (fresh) logical.set(rootID, result.mode)
         return result.mode
       }
       if (result.status === "miss") {
         if (fresh) overrides.set(rootID, null)
-        if (fresh) logical.set(rootID, null)
         return null
       }
       // `invalid` and `error` are not confirmed overrides: stay fail-open for

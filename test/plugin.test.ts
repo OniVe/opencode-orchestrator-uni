@@ -2404,12 +2404,21 @@ describe("runtime mode switching (/uni, RPC, persistence, Desktop bridge)", () =
       sessionID: "ses_e4",
       rootID: "ses_e4",
     })
+    // Keep the mode read cache empty across the invalidation (the child event
+    // makes another subscription read ses_e4's mode; a read failure is not cached).
+    const originalGet = ctxStorage.get.bind(ctxStorage)
+    let failModeReads = true
+    ctxStorage.get = async (key) => {
+      if (failModeReads && key === sessionModeStorageKey("ses_e4")) throw new Error("storage read pending")
+      return originalGet(key)
+    }
     // T3: session.created with a parent invalidates all mode read caches.
     harness.pushEvent({ type: "session.created", data: { sessionID: "ses_e4_child", parentID: "ses_e4" } })
     await sleep(60)
     // T4: the late raw write from T1 lands and writes "team".
     releaseRaw?.()
     await sleep(150)
+    failModeReads = false
     expect(storage.get(sessionModeStorageKey("ses_e4"))).toEqual({ version: 2, mode: "full" })
     expect(await callRpc(harness, "getMode", { sessionID: "ses_e4" })).toMatchObject({
       mode: "full",
