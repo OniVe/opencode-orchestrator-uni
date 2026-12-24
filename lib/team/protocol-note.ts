@@ -11,26 +11,33 @@
 export type TeamProtocolMode = "light" | "team" | "full"
 
 const EN_NOTE =
-  "Team protocol (team/full). Lead (root): team_task_create, pass the task_id in the child's subagent task, " +
-  "ask the child to claim, do the work, complete and send_message to the lead; then list_agents and wait_agent. " +
-  "Member (child): team_task_list/team_task_get, team_task_update claim, do the work, complete, " +
-  "send_message to the lead, wait_agent. In full, complete needs evidence: report:<schema>/v1, test:<name>, " +
-  "diff:<ref> or snapshot:<sha256>. If Team tools answer TEAM_DISABLED, Team mode is off; the lead can enable it " +
-  "with team_mode({enabled:true}). Tasks and mode changes do not wake wait_agent; messages arrive via send_message " +
-  "— read them with wait_agent. Member names come from list_agents. Finish rule: the lead does not reply to a " +
-  "report with an acknowledgement; a member concludes after send_message to the lead and does not answer " +
-  "acknowledgements; exchange substantive updates only."
+  "Team protocol (team/full). Lead (root): team_task_create, pass task_id to child's subagent task; " +
+  "list_agents/wait_agent. API: mutations allow owner or lead; protocol: executor-owner completes, lead never " +
+  "completes a member-claimed task (review only; reassign/release if needed). Member: team_task_list/team_task_get, " +
+  "team_task_update claim, work, complete (full evidence: report:<schema>/v1, test:<name>, diff:<ref>, " +
+  "snapshot:<sha256>), ONE send_message (result) to lead, wait_agent; no acknowledgement replies. One final report " +
+  "per task: no ack/status/cycle-closed/repeats/delivery summaries; user reply only the result, never Team " +
+  "internals (task/msg ids, rev, FENCED/STALE, delivery, duplicates). send_message idempotent by request_id: on " +
+  "error/TEAM_FENCED/timeout or delivered:false/state failed retry the SAME request_id and text (failed " +
+  "re-delivers; deduplicated:true; accepted/read no resend; never resend the report with a new request_id). " +
+  "TEAM_TASK_STALE_REVISION: re-read team_task_get; if completed, don't repeat complete/resend. TEAM_DISABLED: " +
+  "Team off; team_mode({enabled:true}). Task/mode changes do not wake wait_agent; messages via send_message; read " +
+  "wait_agent; names: list_agents."
 
 const RU_NOTE =
-  "Протокол Team (team/full). Lead (root): team_task_create, передай task_id в задании ребёнку (subagent), " +
-  "попроси ребёнка claim → выполнить → complete и send_message лиду; затем list_agents и wait_agent. " +
-  "Участник (ребёнок): team_task_list/team_task_get, team_task_update claim, выполнить, complete, " +
-  "send_message лиду, wait_agent. В full для complete нужно evidence: report:<schema>/v1, test:<name>, " +
-  "diff:<ref> или snapshot:<sha256>. Если Team-инструменты отвечают TEAM_DISABLED, командный режим выключен; " +
-  "лид может включить его через team_mode({enabled:true}). Задачи и смена режима не будят wait_agent; " +
-  "сообщения доставляются через send_message — читай их wait_agent. Имена участников — в list_agents. " +
-  "Правило завершения: лид не подтверждает отчёт ответным сообщением (без ack); участник после send_message " +
-  "лиду завершает работу и на подтверждения не отвечает; обмен только по делу."
+  "Протокол Team (team/full). Lead (root): team_task_create, передай task_id ребёнку (subagent); " +
+  "list_agents/wait_agent. API: мутации разрешены владельцу или лиду; правило протокола: complete — " +
+  "исполнитель-владелец, лид не завершает задачу участника (только обзор; reassign/release при необходимости). " +
+  "Участник: team_task_list/team_task_get, team_task_update claim, выполнить, complete (full evidence: " +
+  "report:<schema>/v1, test:<name>, diff:<ref>, snapshot:<sha256>), ОДИН send_message (результат) лиду, " +
+  "wait_agent; без подтверждений. Один финальный отчёт на задачу: без ack/статусов/«цикл закрыт»/повторов/сводок " +
+  "доставки; в ответе пользователю — только результат, без служебки (task/msg-id, rev, FENCED/STALE, доставка, " +
+  "дубли). send_message идемпотентен по request_id: при ошибке/TEAM_FENCED/таймауте или " +
+  "delivered:false/state failed повторяй тот же request_id и текст (failed доставляется повторно; deduplicated:true; " +
+  "accepted/read без повтора; никогда не пересылай отчёт с новым request_id). TEAM_TASK_STALE_REVISION: перечитай " +
+  "team_task_get; если completed — не повторяй complete/отчёт не пересылай. TEAM_DISABLED: Team выключен; " +
+  "team_mode({enabled:true}). Изменения задач/режима не будят wait_agent; сообщения через send_message; читай " +
+  "wait_agent; имена — list_agents."
 
 /**
  * Short coordination protocol note for `team`/`full` sessions; `undefined` in

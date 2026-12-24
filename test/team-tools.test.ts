@@ -109,6 +109,19 @@ describe("team tools", () => {
     ])
     const create = tools.find((tool) => tool.name === "team_task_create")!
     expect(create.input.required).toEqual(["subject", "description"])
+    expect(update.description).toContain("Mutations allow owner or lead")
+    expect(update.description).toContain("lead never completes a member-claimed task")
+    expect(update.description).not.toContain("owner only")
+    expect(update.description).toContain("TEAM_TASK_STALE_REVISION")
+    expect(update.description).toContain("re-read team_task_get")
+    expect(update.description).toContain("do not repeat complete or resend")
+    const send = tools.find((tool) => tool.name === "send_message")!
+    expect(send.description).toContain("retry the SAME request_id and text")
+    expect(send.description).toContain("failed/queued retry delivers at most once in-process")
+    expect(send.description).toContain("serialized")
+    expect(send.description).toContain("abort after queue/delivery finalizes")
+    expect(send.description).toMatch(/codes \([^)]*TEAM_FENCED\|/)
+    expect(send.description).toContain("never resend the same report with a new request_id")
   })
 
   test("successful answers are compact JSON with ok:true and the operation payload", async () => {
