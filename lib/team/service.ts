@@ -981,9 +981,12 @@ export async function createTeamService(ctx: Plugin.Context, options: TeamServic
             retryState = tx.state
             return existing
           }
-          const next = retryDelivery.ok
-            ? transitionMessage(current, "accepted", tx.now)
-            : transitionMessage(current, "failed", tx.now, retryDelivery.error)
+          const next =
+            current.state === "read" || current.state === "accepted"
+              ? current
+              : retryDelivery.ok
+                ? transitionMessage(current, "accepted", tx.now)
+                : transitionMessage(current, "failed", tx.now, retryDelivery.error)
           if (next !== current) tx.append({ kind: "message", message: next })
           retryState =
             next !== current
@@ -992,8 +995,9 @@ export async function createTeamService(ctx: Plugin.Context, options: TeamServic
           return next
         })
         if (retryState !== undefined) await publishTelemetry(rootId, retryState)
-        if (retryDelivery.ok) deliveredMessageIds.delete(deliveredKey(rootId, existing.id))
-        return { message: final, deduplicated: true, delivered: retryDelivery.ok }
+        const delivered = retryDelivery.ok || final.state === "read" || final.state === "accepted"
+        if (delivered) deliveredMessageIds.delete(deliveredKey(rootId, existing.id))
+        return { message: final, deduplicated: true, delivered }
       }
       const snapshot = planned.snapshot as TeamMessageSnapshot
       // An abort before the queue commit rejects inside ledger.transact above
@@ -1011,17 +1015,21 @@ export async function createTeamService(ctx: Plugin.Context, options: TeamServic
           finalState = tx.state
           return snapshot
         }
-        const next = delivery.ok
-          ? transitionMessage(current, "accepted", tx.now)
-          : transitionMessage(current, "failed", tx.now, delivery.error)
+        const next =
+          current.state === "read" || current.state === "accepted"
+            ? current
+            : delivery.ok
+              ? transitionMessage(current, "accepted", tx.now)
+              : transitionMessage(current, "failed", tx.now, delivery.error)
         if (next !== current) tx.append({ kind: "message", message: next })
         finalState =
           next !== current ? applyEvent(tx.state, { kind: "message", message: next }, config.maxMessagesKept) : tx.state
         return next
       })
       if (finalState !== undefined) await publishTelemetry(rootId, finalState)
-      if (delivery.ok) deliveredMessageIds.delete(deliveredKey(rootId, snapshot.id))
-      return { message: final, deduplicated: false, delivered: delivery.ok }
+      const delivered = delivery.ok || final.state === "read" || final.state === "accepted"
+      if (delivered) deliveredMessageIds.delete(deliveredKey(rootId, snapshot.id))
+      return { message: final, deduplicated: false, delivered }
     }
     const requestId = typeof record.request_id === "string" ? record.request_id : undefined
     if (requestId === undefined) return await attempt()

@@ -1643,9 +1643,14 @@ activity/order changes and on mode changes; it never mutates the ledger.
   finalization (`failed`/`queued` → `accepted`) and never delivers again. An
   abort after the queue commit or after delivery started still delivers and
   finalizes the message (`accepted`/`failed`), never leaving an orphan `queued`
-  or a delivered `failed`. The at-most-once guarantee is in-process only: after
-  a restart the memory is empty, so a message left `failed`/`queued` may be
-  delivered again on retry. Send one final report per task (no
+  or a delivered `failed`. `read` is terminal: when `wait_agent` reads a
+  message while its delivery is still in flight (or if that delivery later
+  fails), the late finalization keeps `read` without bumping its revision and
+  `wait_agent` never returns the message again. The at-most-once guarantee is
+  in-process best-effort: after a restart the memory is empty, and the
+  delivery memory is bounded (FIFO cap of 2048 delivered ids), so after
+  eviction or restart a message left `failed`/`queued` may be delivered again
+  on retry. Send one final report per task (no
   ack/status/cycle-closed chatter); on error, `TEAM_FENCED` or timeout retry
   the SAME `request_id` and text; never resend the same report with a new
   `request_id`. `send_message` answers typed codes `TEAM_DISABLED|TEAM_FENCED|

@@ -829,9 +829,11 @@ export function planMessage(
 }
 
 /**
- * Next snapshot of one message after a state transition. A repeated `failed`
- * transition with a new error still bumps the revision so the retry outcome is
- * recorded; a successful transition clears a stale delivery error.
+ * Next snapshot of one message after a state transition. `read` is terminal: a
+ * late delivery finalization never moves it to `accepted`/`failed`/`queued` and
+ * never bumps its revision. A repeated `failed` transition with a new error
+ * still bumps the revision so the retry outcome is recorded; a successful
+ * transition clears a stale delivery error.
  */
 export function transitionMessage(
   current: TeamMessageSnapshot,
@@ -839,6 +841,7 @@ export function transitionMessage(
   now: number,
   error?: string,
 ): TeamMessageSnapshot {
+  if (current.state === "read") return current
   if (current.state === state && (error === undefined || error === current.error)) return current
   const next: { -readonly [K in keyof TeamMessageSnapshot]: TeamMessageSnapshot[K] } = {
     ...current,

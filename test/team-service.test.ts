@@ -5,6 +5,7 @@
  */
 import { describe, expect, test } from "bun:test"
 import type { Plugin } from "@opencode/plugin"
+import { transitionMessage } from "../lib/team/board"
 import type { TeamConfig } from "../lib/team/options"
 import { createTeamService, type TeamService } from "../lib/team/service"
 import { TEAM_LEDGER_KEY_PREFIX, TEAM_METADATA_KEY, TeamError, type TeamTaskView } from "../lib/team/types"
@@ -1481,6 +1482,100 @@ describe("team service: inbox, wait and interrupt", () => {
     })
     expect(deliveries).toBe(1)
     expect(h.synthetic).toHaveLength(1)
+  })
+
+  test("I6: wait_agent may read a queued message while delivery is pending; late finalization keeps read", async () => {
+    const h = await host({ sessions: TREE, index: INDEX, config: { defaultEnabled: true } })
+    const original = h.ctx.session.synthetic
+    let release!: () => void
+    const gate = new Promise<void>((resolve) => {
+      release = resolve
+    })
+    let deliveryStarted = false
+    let deliveries = 0
+    h.ctx.session.synthetic = async (input: unknown) => {
+      deliveries += 1
+      deliveryStarted = true
+      await gate
+      return original(input)
+    }
+    const sending = h.service.sendMessage("ses_root", {
+      to: "empiric-es_a",
+      text: "hello",
+      request_id: "req-read-race",
+    })
+    while (!deliveryStarted) await new Promise((resolve) => setTimeout(resolve, 1))
+    const waited = await h.service.waitAgent("ses_a", { timeout_ms: 100 })
+    expect(waited.timedOut).toBe(false)
+    expect(waited.messages).toHaveLength(1)
+    expect(waited.messages[0]).toMatchObject({ id: "msg-1", state: "read", revision: 2 })
+    release()
+    const sent = await sending
+    expect(sent).toMatchObject({
+      deduplicated: false,
+      delivered: true,
+      message: { id: "msg-1", state: "read", revision: 2 },
+    })
+    expect(deliveries).toBe(1)
+    expect(h.synthetic).toHaveLength(1)
+    // No second event/bump and the message is not returned again.
+    expect(await h.service.waitAgent("ses_a", { timeout_ms: 0 })).toEqual({ timedOut: true, messages: [] })
+    expect(await h.service.teamStats("ses_root", {})).toMatchObject({ telemetry: { wakes: 1, duplicateWakes: 0 } })
+  })
+
+  test("I6: a failed delivery after wait_agent read the queued message keeps read and its revision", async () => {
+    const h = await host({ sessions: TREE, index: INDEX, config: { defaultEnabled: true }, failSynthetic: true })
+    const original = h.ctx.session.synthetic
+    let release!: () => void
+    const gate = new Promise<void>((resolve) => {
+      release = resolve
+    })
+    let deliveryStarted = false
+    h.ctx.session.synthetic = async (input: unknown) => {
+      deliveryStarted = true
+      await gate
+      return original(input)
+    }
+    const sending = h.service.sendMessage("ses_root", {
+      to: "empiric-es_a",
+      text: "hello",
+      request_id: "req-read-fail",
+    })
+    while (!deliveryStarted) await new Promise((resolve) => setTimeout(resolve, 1))
+    const waited = await h.service.waitAgent("ses_a", { timeout_ms: 100 })
+    expect(waited.messages[0]).toMatchObject({ id: "msg-1", state: "read", revision: 2 })
+    release()
+    const sent = await sending
+    expect(sent).toMatchObject({
+      deduplicated: false,
+      delivered: true,
+      message: { id: "msg-1", state: "read", revision: 2 },
+    })
+    expect(sent.message.error).toBeUndefined()
+    expect(h.synthetic).toHaveLength(0)
+    expect(await h.service.waitAgent("ses_a", { timeout_ms: 0 })).toEqual({ timedOut: true, messages: [] })
+  })
+
+  test("I6: transitionMessage keeps read terminal for every target without bumping revision", () => {
+    const read = {
+      id: "msg-1",
+      revision: 3,
+      fromId: "ses_root",
+      fromName: "lead",
+      toId: "ses_a",
+      toName: "empiric-es_a",
+      text: "t",
+      state: "read",
+      createdAt: 1,
+      updatedAt: 5,
+    } as const
+    for (const state of ["queued", "accepted", "failed", "read"] as const) {
+      const next = transitionMessage(read, state, 99, state === "failed" ? "boom" : undefined)
+      expect(next).toBe(read)
+      expect(next.revision).toBe(3)
+      expect(next.updatedAt).toBe(5)
+      expect(next.error).toBeUndefined()
+    }
   })
 
   test("wait_agent returns the caller's unread inbox and marks it read; task changes do not end the wait", async () => {
