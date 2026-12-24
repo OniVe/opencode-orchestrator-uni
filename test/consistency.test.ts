@@ -419,7 +419,9 @@ describe("team task protocol", () => {
         referenceLabel: "Team task protocol (team/full)",
         referenceLight: /In `light` no Team tasks are\s+required and no Team tools are available/,
         referenceExplicit: /not automatic task creation from\s+`subagent` calls/,
+        referenceNoise: /One final report per task/,
         readmeLight: /`light` skips Team tasks/,
+        readmeNoise: /executor-owner only/,
       },
       ru: {
         orchestratorScope: /`team`\/`full`/,
@@ -428,7 +430,9 @@ describe("team task protocol", () => {
         referenceLabel: "Протокол командных задач (team/full)",
         referenceLight: /В `light` командные\s+задачи не требуются, а командных инструментов нет/,
         referenceExplicit: /не автоматическое создание задач из вызовов\s+`subagent`/,
+        referenceNoise: /Один финальный отчёт на задачу/,
         readmeLight: /в `light` Team-задачи пропускаются/,
+        readmeNoise: /только исполнитель-владелец/,
       },
     } as const
     const tools = ["team_task_create", "team_task_update", "team_task_list"] as const
@@ -453,12 +457,14 @@ describe("team task protocol", () => {
       expect(reference, `${locale}/reference.md denies auto-creation from subagent calls`).toMatch(
         expected.referenceExplicit,
       )
+      expect(reference, `${locale}/reference.md pins the anti-noise protocol`).toMatch(expected.referenceNoise)
 
       const readme = await readFile(path.join(KIT_ROOT, locale === "en" ? "README.md" : "README.ru.md"), "utf8")
       for (const tool of tools) {
         expect(readme, `${locale} README mentions ${tool}`).toContain(tool)
       }
       expect(readme, `${locale} README skips Team tasks in light`).toMatch(expected.readmeLight)
+      expect(readme, `${locale} README pins the anti-noise protocol`).toMatch(expected.readmeNoise)
     }
   })
 })

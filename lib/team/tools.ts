@@ -274,12 +274,13 @@ export function teamToolDefinitions(service: TeamService): TeamToolDefinition[] 
       name: "team_task_update",
       description:
         'Canonical call: tools.orch_uni.team_task_update({ task_id: "task-1", expected_revision: 1, action: "claim" }). ' +
-        "CAS transition. Actions: claim (pending/ready or expired lease), release, renew, complete (owner/lead; evidence " +
-        "when task or policy demands it), reopen, edit, set_dependencies, reassign (lead only; omit owner to unassign), " +
-        "delete (owner/lead; tombstone). Stale expected_revision answers " +
-        "TEAM_TASK_STALE_REVISION with currentRevision; re-read via team_task_get. Task changes do not wake: send_message " +
-        "is the explicit wake. Returns {ok, task} or typed TEAM_* codes (notably TEAM_TASK_STALE_REVISION, " +
-        "TEAM_TASK_BLOCKED, TEAM_TASK_INVALID_STATE, TEAM_EVIDENCE_REQUIRED, TEAM_FORBIDDEN, TEAM_DISABLED).",
+        "CAS. Actions: claim (pending/ready or expired lease), release, renew, complete (owner only: " +
+        "lead completes only its own task, not a member-claimed one; evidence when required), " +
+        "reopen, edit, set_dependencies, reassign (lead only; omit owner to unassign), delete (owner/lead; tombstone). " +
+        "Stale expected_revision answers TEAM_TASK_STALE_REVISION with currentRevision: re-read team_task_get; if " +
+        "already completed, do not repeat complete or resend. Task changes do not wake; send_message wakes. " +
+        "Returns {ok, task} or typed TEAM_* codes (notably TEAM_TASK_STALE_REVISION, TEAM_TASK_BLOCKED, " +
+        "TEAM_EVIDENCE_REQUIRED, TEAM_FORBIDDEN, TEAM_DISABLED).",
       input: TEAM_TASK_UPDATE_INPUT,
       execute: (input, context) =>
         run(async () => ({ task: await service.updateTask(context.sessionID, input, context.signal) })),
@@ -288,10 +289,12 @@ export function teamToolDefinitions(service: TeamService): TeamToolDefinition[] 
       name: "send_message",
       description:
         'Canonical call: tools.orch_uni.send_message({ to: "<member name>", text: "..." }). ' +
-        "Send one message to another Team member (to: name from list_agents, 'lead' or session id). Queued in the durable " +
-        "ledger then delivered (steer); delivery failure marks it failed, never lost. request_id is idempotent: same " +
-        "id+text returns the existing message (deduplicated:true); different text is TEAM_REQUEST_CONFLICT. Returns " +
-        "{ok, message, deduplicated, delivered} or typed codes (TEAM_DISABLED|" +
+        "Send to a Team member (name from list_agents, 'lead' or session id). Queued durably, delivered (steer); " +
+        "failure marks it failed, never lost. request_id idempotent: same id+text returns the message " +
+        "(deduplicated:true); different text is TEAM_REQUEST_CONFLICT. Send one final report per task (no ack); on " +
+        "error/TEAM_FENCED/timeout retry the SAME request_id and text: if the first write landed it returns " +
+        "deduplicated:true; never resend the same report with a new request_id. " +
+        "Returns {ok, message, deduplicated, delivered} or codes (TEAM_DISABLED|" +
         "TEAM_INVALID_ARGUMENT|TEAM_NOT_FOUND|TEAM_REQUEST_CONFLICT|TEAM_MESSAGE_LIMIT|TEAM_UNAVAILABLE|TEAM_TIMEOUT|" +
         "TEAM_UNCONFIRMED).",
       input: SEND_MESSAGE_INPUT,

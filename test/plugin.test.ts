@@ -3053,6 +3053,29 @@ describe("runtime mode switching (/uni, RPC, persistence, Desktop bridge)", () =
         expect(note).toContain("team_mode")
         expect(note).toMatch(locale === "ru" ? /не будят wait_agent/ : /do not wake wait_agent/)
         expect(note).toMatch(locale === "ru" ? /без ack/ : /acknowledgement/)
+        expect(note).toMatch(locale === "ru" ? /только исполнитель-владелец/ : /Only the executor-owner completes/)
+        expect(note).toMatch(locale === "ru" ? /ОДИН send_message/ : /ONE send_message/)
+        expect(note).toMatch(locale === "ru" ? /без ack, статусов, «цикл закрыт»/ : /no ack, status, cycle-closed/)
+        expect(note).toMatch(
+          locale === "ru"
+            ? /в ответе пользователю — только результат работы, без служебки/
+            : /user reply only the work result, never Team internals/,
+        )
+        expect(note).toContain("request_id")
+        expect(note).toContain("TEAM_FENCED")
+        expect(note).toContain("TEAM_TASK_STALE_REVISION")
+        expect(note).toContain("deduplicated:true")
+        expect(note).toMatch(locale === "ru" ? /тот же request_id и текст/ : /the SAME request_id and text/)
+        expect(note).toMatch(
+          locale === "ru"
+            ? /никогда не пересылай тот же отчёт с новым request_id/
+            : /never resend the same report with a new request_id/,
+        )
+        expect(note).toMatch(
+          locale === "ru"
+            ? /TEAM_TASK_STALE_REVISION перечитай team_task_get; если completed — не повторяй complete/
+            : /TEAM_TASK_STALE_REVISION re-read team_task_get; if completed, don't repeat complete/,
+        )
         expect(note).toContain("send_message")
         expect(note).not.toMatch(/ses_[A-Za-z0-9]|task-\d|msg-\d|auto-/)
         const words = (note ?? "").split(/\s+/).filter(Boolean).length
