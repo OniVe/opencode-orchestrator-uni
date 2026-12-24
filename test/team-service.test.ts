@@ -783,6 +783,18 @@ describe("team service: task board", () => {
     expect((await service.getTask("ses_root", "task-2")).status).toBe("deleted")
   })
 
+  test("M1 mechanics: lead may complete a member-claimed task (ownerOrLead); the protocol rule is documentation only", async () => {
+    const { service } = await host({ sessions: TREE, index: INDEX, config: { defaultEnabled: true } })
+    await service.createTask("ses_root", { subject: "member work", description: "d" })
+    await service.updateTask("ses_a", { task_id: "task-1", expected_revision: 1, action: "claim" })
+    const completed = await service.updateTask("ses_root", {
+      task_id: "task-1",
+      expected_revision: 2,
+      action: "complete",
+    })
+    expect(completed).toMatchObject({ status: "completed", ownerId: "ses_a", revision: 3 })
+  })
+
   test("claim requires readiness; lead-only reassign resolves the member; evidence gate applies in full policy", async () => {
     const { service } = await host({
       sessions: TREE,
@@ -1029,6 +1041,103 @@ describe("team service: inbox, wait and interrupt", () => {
       message: { state: "failed", error: "delivery down" },
     })
     expect((await failing.service.listTasks("ses_root", {})).total).toBe(0)
+  })
+
+  test("M4: retrying the same request_id after a failed delivery re-delivers the message once and moves failed -> accepted", async () => {
+    const opts = { sessions: TREE, index: INDEX, config: { defaultEnabled: true }, failSynthetic: true }
+    const h = await host(opts)
+    const original = h.ctx.session.synthetic
+    let attempts = 0
+    h.ctx.session.synthetic = async (input: unknown) => {
+      attempts += 1
+      return original(input)
+    }
+    const first = await h.service.sendMessage("ses_root", {
+      to: "empiric-es_a",
+      text: "report ready",
+      request_id: "req-retry",
+    })
+    expect(first).toMatchObject({
+      deduplicated: false,
+      delivered: false,
+      message: { id: "msg-1", state: "failed", error: "delivery down" },
+    })
+    expect(attempts).toBe(1)
+    expect(h.synthetic).toHaveLength(0)
+    // Delivery is back: the same request_id+text retries delivery of the same message (no duplicate message/wake).
+    opts.failSynthetic = false
+    const retried = await h.service.sendMessage("ses_root", {
+      to: "empiric-es_a",
+      text: "report ready",
+      request_id: "req-retry",
+    })
+    expect(retried).toMatchObject({
+      deduplicated: true,
+      delivered: true,
+      message: { id: "msg-1", state: "accepted" },
+    })
+    expect(retried.message.error).toBeUndefined()
+    expect(attempts).toBe(2)
+    expect(h.synthetic).toHaveLength(1)
+    // accepted/read: deduplicated without a new delivery attempt.
+    const repeated = await h.service.sendMessage("ses_root", {
+      to: "empiric-es_a",
+      text: "report ready",
+      request_id: "req-retry",
+    })
+    expect(repeated).toMatchObject({
+      deduplicated: true,
+      delivered: true,
+      message: { id: "msg-1", state: "accepted" },
+    })
+    expect(attempts).toBe(2)
+    expect(h.synthetic).toHaveLength(1)
+    const inbox = await h.service.waitAgent("ses_a", { timeout_ms: 0 })
+    expect(inbox.messages.map((message) => message.id)).toEqual(["msg-1"])
+    const read = await h.service.sendMessage("ses_root", {
+      to: "empiric-es_a",
+      text: "report ready",
+      request_id: "req-retry",
+    })
+    expect(read).toMatchObject({ deduplicated: true, delivered: true, message: { id: "msg-1", state: "read" } })
+    expect(attempts).toBe(2)
+    // One message only, one wake: telemetry has one wake and no duplicate.
+    expect(await h.service.teamStats("ses_root", {})).toMatchObject({ telemetry: { wakes: 1, duplicateWakes: 0 } })
+  })
+
+  test("M4: a retry that fails again keeps failed with the updated error; different text on the same request_id stays TEAM_REQUEST_CONFLICT", async () => {
+    const h = await host({ sessions: TREE, index: INDEX, config: { defaultEnabled: true } })
+    let attempts = 0
+    h.ctx.session.synthetic = async () => {
+      attempts += 1
+      throw new Error(`delivery down ${attempts}`)
+    }
+    const first = await h.service.sendMessage("ses_root", {
+      to: "empiric-es_a",
+      text: "report",
+      request_id: "req-fail",
+    })
+    expect(first).toMatchObject({
+      deduplicated: false,
+      delivered: false,
+      message: { id: "msg-1", state: "failed", error: "delivery down 1" },
+    })
+    const second = await h.service.sendMessage("ses_root", {
+      to: "empiric-es_a",
+      text: "report",
+      request_id: "req-fail",
+    })
+    expect(second).toMatchObject({
+      deduplicated: true,
+      delivered: false,
+      message: { id: "msg-1", state: "failed", error: "delivery down 2" },
+    })
+    expect(attempts).toBe(2)
+    expect(h.synthetic).toHaveLength(0)
+    const conflict = await errorOf(
+      h.service.sendMessage("ses_root", { to: "empiric-es_a", text: "other", request_id: "req-fail" }),
+    )
+    expect(conflict?.code).toBe("TEAM_REQUEST_CONFLICT")
   })
 
   test("wait_agent returns the caller's unread inbox and marks it read; task changes do not end the wait", async () => {

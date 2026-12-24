@@ -915,8 +915,39 @@ export async function createTeamService(ctx: Plugin.Context, options: TeamServic
       signal,
     )
     if ("existing" in planned && planned.existing !== undefined) {
-      const delivered = planned.existing.state === "accepted" || planned.existing.state === "read"
-      return { message: planned.existing, deduplicated: true, delivered }
+      const existing = planned.existing
+      if (existing.state === "failed") {
+        // A failed delivery never reached the recipient: retrying the same
+        // request_id and text re-runs delivery for the same message instead of
+        // deduplicating it forever. Success moves failed -> accepted; another
+        // failure keeps failed with the updated error.
+        const retryDelivery = await deliverMessage(recipient.sessionID, existing.text, caller.name, existing.id)
+        let retryState: TeamState | undefined
+        const final = await ledger.transact(
+          rootId,
+          (tx) => {
+            const current = tx.state.messages.find((message) => message.id === existing.id)
+            if (current === undefined) {
+              retryState = tx.state
+              return existing
+            }
+            const next = retryDelivery.ok
+              ? transitionMessage(current, "accepted", tx.now)
+              : transitionMessage(current, "failed", tx.now, retryDelivery.error)
+            if (next !== current) tx.append({ kind: "message", message: next })
+            retryState =
+              next !== current
+                ? applyEvent(tx.state, { kind: "message", message: next }, config.maxMessagesKept)
+                : tx.state
+            return next
+          },
+          signal,
+        )
+        if (retryState !== undefined) await publishTelemetry(rootId, retryState)
+        return { message: final, deduplicated: true, delivered: retryDelivery.ok }
+      }
+      const delivered = existing.state === "accepted" || existing.state === "read"
+      return { message: existing, deduplicated: true, delivered }
     }
     const snapshot = planned.snapshot as TeamMessageSnapshot
     const delivery = await deliverMessage(recipient.sessionID, snapshot.text, caller.name, snapshot.id)

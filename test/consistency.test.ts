@@ -421,7 +421,7 @@ describe("team task protocol", () => {
         referenceExplicit: /not automatic task creation from\s+`subagent` calls/,
         referenceNoise: /One final report per task/,
         readmeLight: /`light` skips Team tasks/,
-        readmeNoise: /executor-owner only/,
+        readmeNoise: /lead never completes a member-claimed task/,
       },
       ru: {
         orchestratorScope: /`team`\/`full`/,
@@ -432,7 +432,7 @@ describe("team task protocol", () => {
         referenceExplicit: /не автоматическое создание задач из вызовов\s+`subagent`/,
         referenceNoise: /Один финальный отчёт на задачу/,
         readmeLight: /в `light` Team-задачи пропускаются/,
-        readmeNoise: /только исполнитель-владелец/,
+        readmeNoise: /лид никогда не завершает задачу, заклеймленную участником/,
       },
     } as const
     const tools = ["team_task_create", "team_task_update", "team_task_list"] as const
@@ -458,6 +458,12 @@ describe("team task protocol", () => {
         expected.referenceExplicit,
       )
       expect(reference, `${locale}/reference.md pins the anti-noise protocol`).toMatch(expected.referenceNoise)
+      expect(reference, `${locale}/reference.md splits mutation mechanics from the protocol rule`).toContain(
+        "ownerOrLead",
+      )
+      expect(reference, `${locale}/reference.md does not claim complete is owner-only`).not.toMatch(
+        locale === "en" ? /executor-owner only/ : /только исполнитель-владелец/,
+      )
 
       const readme = await readFile(path.join(KIT_ROOT, locale === "en" ? "README.md" : "README.ru.md"), "utf8")
       for (const tool of tools) {
@@ -465,6 +471,7 @@ describe("team task protocol", () => {
       }
       expect(readme, `${locale} README skips Team tasks in light`).toMatch(expected.readmeLight)
       expect(readme, `${locale} README pins the anti-noise protocol`).toMatch(expected.readmeNoise)
+      expect(readme, `${locale} README splits mutation mechanics from the protocol rule`).toContain("ownerOrLead")
     }
   })
 })
@@ -472,7 +479,7 @@ describe("team task protocol", () => {
 // R6-5/R7-7: both READMEs state the same shipped test count and the same file
 // count, and the English count equals the pinned constant, so a round that adds
 // tests cannot leave both locales stale at the same old number.
-const SHIPPED_TEST_COUNT = 1304
+const SHIPPED_TEST_COUNT = 1307
 describe("README test count", () => {
   test("both READMEs agree on the shipped test count and 40 files", async () => {
     const guards = [

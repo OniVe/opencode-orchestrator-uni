@@ -92,7 +92,7 @@ test("tool descriptions and input schemas fit the static-prefix budget", async (
     expect(
       descriptionTokens + schemaTokens,
       `static tool prefix: ${descriptionTokens} description + ${schemaTokens} schema tokens`,
-    ).toBeLessThanOrEqual(4800)
+    ).toBeLessThanOrEqual(4750)
   } finally {
     harness.dispose()
   }
