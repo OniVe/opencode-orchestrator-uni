@@ -880,6 +880,26 @@ export async function createTeamService(ctx: Plugin.Context, options: TeamServic
     }
   }
 
+  /**
+   * In-process promise chain per `${rootId}:${requestId}`: concurrent calls
+   * with one request_id run sequentially, so a failed message is re-delivered
+   * at most once and the next caller sees the finalized state. Different keys
+   * do not block each other; a settled key is removed (errors do not stick).
+   */
+  const sendChains = new Map<string, Promise<void>>()
+  const withSendChain = <T>(key: string, operation: () => Promise<T>): Promise<T> => {
+    const previous = sendChains.get(key) ?? Promise.resolve()
+    const run = previous.then(operation)
+    const settled = run.then(
+      () => undefined,
+      () => undefined,
+    )
+    sendChains.set(key, settled)
+    return run.finally(() => {
+      if (sendChains.get(key) === settled) sendChains.delete(key)
+    })
+  }
+
   const sendMessage = async (sessionID: string, args: unknown, signal?: AbortSignal): Promise<TeamSendReport> => {
     const record = inputRecord(args)
     if (typeof record.to !== "string" || record.to.trim() === "")
@@ -892,69 +912,70 @@ export async function createTeamService(ctx: Plugin.Context, options: TeamServic
       throw new TeamError("TEAM_NOT_FOUND", `team member "${toQuery}" was not found`, { to: toQuery })
     }
     if (recipient.sessionID === caller.id) throw invalid("cannot send a message to yourself")
-    const planned = await ledger.transact(
-      rootId,
-      (tx) => {
-        requireEnabled(tx.state)
-        const plan = planMessage(
-          tx.state,
-          {
-            from: caller,
-            to: { id: recipient.sessionID, name: recipient.name },
-            text: record.text,
-            requestId: record.request_id,
-          },
-          tx.now,
-          limits,
-        )
-        if (plan.existing !== undefined) return { existing: plan.existing }
-        const snapshot = plan.snapshot as TeamMessageSnapshot
-        tx.append({ kind: "message", message: snapshot })
-        return { snapshot }
-      },
-      signal,
-    )
-    if ("existing" in planned && planned.existing !== undefined) {
-      const existing = planned.existing
-      if (existing.state === "failed") {
+    const attempt = async (): Promise<TeamSendReport> => {
+      const planned = await ledger.transact(
+        rootId,
+        (tx) => {
+          requireEnabled(tx.state)
+          const plan = planMessage(
+            tx.state,
+            {
+              from: caller,
+              to: { id: recipient.sessionID, name: recipient.name },
+              text: record.text,
+              requestId: record.request_id,
+            },
+            tx.now,
+            limits,
+          )
+          if (plan.existing !== undefined) return { existing: plan.existing }
+          const snapshot = plan.snapshot as TeamMessageSnapshot
+          tx.append({ kind: "message", message: snapshot })
+          return { snapshot }
+        },
+        signal,
+      )
+      if ("existing" in planned && planned.existing !== undefined) {
+        const existing = planned.existing
+        if (existing.state !== "failed") {
+          const delivered = existing.state === "accepted" || existing.state === "read"
+          return { message: existing, deduplicated: true, delivered }
+        }
         // A failed delivery never reached the recipient: retrying the same
         // request_id and text re-runs delivery for the same message instead of
         // deduplicating it forever. Success moves failed -> accepted; another
         // failure keeps failed with the updated error.
+        if (signal?.aborted === true) throw new TeamError("TEAM_ABORTED", "send_message aborted")
         const retryDelivery = await deliverMessage(recipient.sessionID, existing.text, caller.name, existing.id)
         let retryState: TeamState | undefined
-        const final = await ledger.transact(
-          rootId,
-          (tx) => {
-            const current = tx.state.messages.find((message) => message.id === existing.id)
-            if (current === undefined) {
-              retryState = tx.state
-              return existing
-            }
-            const next = retryDelivery.ok
-              ? transitionMessage(current, "accepted", tx.now)
-              : transitionMessage(current, "failed", tx.now, retryDelivery.error)
-            if (next !== current) tx.append({ kind: "message", message: next })
-            retryState =
-              next !== current
-                ? applyEvent(tx.state, { kind: "message", message: next }, config.maxMessagesKept)
-                : tx.state
-            return next
-          },
-          signal,
-        )
+        // Finalize without the caller signal: once delivery started, an abort
+        // must never leave a delivered message failed.
+        const final = await ledger.transact(rootId, (tx) => {
+          const current = tx.state.messages.find((message) => message.id === existing.id)
+          if (current === undefined) {
+            retryState = tx.state
+            return existing
+          }
+          const next = retryDelivery.ok
+            ? transitionMessage(current, "accepted", tx.now)
+            : transitionMessage(current, "failed", tx.now, retryDelivery.error)
+          if (next !== current) tx.append({ kind: "message", message: next })
+          retryState =
+            next !== current
+              ? applyEvent(tx.state, { kind: "message", message: next }, config.maxMessagesKept)
+              : tx.state
+          return next
+        })
         if (retryState !== undefined) await publishTelemetry(rootId, retryState)
         return { message: final, deduplicated: true, delivered: retryDelivery.ok }
       }
-      const delivered = existing.state === "accepted" || existing.state === "read"
-      return { message: existing, deduplicated: true, delivered }
-    }
-    const snapshot = planned.snapshot as TeamMessageSnapshot
-    const delivery = await deliverMessage(recipient.sessionID, snapshot.text, caller.name, snapshot.id)
-    let finalState: TeamState | undefined
-    const final = await ledger.transact(
-      rootId,
-      (tx) => {
+      const snapshot = planned.snapshot as TeamMessageSnapshot
+      if (signal?.aborted === true) throw new TeamError("TEAM_ABORTED", "send_message aborted")
+      const delivery = await deliverMessage(recipient.sessionID, snapshot.text, caller.name, snapshot.id)
+      let finalState: TeamState | undefined
+      // Finalize without the caller signal: once delivery started, an abort
+      // must never leave a delivered message queued.
+      const final = await ledger.transact(rootId, (tx) => {
         const current = tx.state.messages.find((message) => message.id === snapshot.id)
         if (current === undefined) {
           finalState = tx.state
@@ -967,11 +988,13 @@ export async function createTeamService(ctx: Plugin.Context, options: TeamServic
         finalState =
           next !== current ? applyEvent(tx.state, { kind: "message", message: next }, config.maxMessagesKept) : tx.state
         return next
-      },
-      signal,
-    )
-    if (finalState !== undefined) await publishTelemetry(rootId, finalState)
-    return { message: final, deduplicated: false, delivered: delivery.ok }
+      })
+      if (finalState !== undefined) await publishTelemetry(rootId, finalState)
+      return { message: final, deduplicated: false, delivered: delivery.ok }
+    }
+    const requestId = typeof record.request_id === "string" ? record.request_id : undefined
+    if (requestId === undefined) return await attempt()
+    return await withSendChain(`${rootId}:${requestId}`, attempt)
   }
 
   const listAgents = async (sessionID: string, _signal?: AbortSignal): Promise<TeamAgentsReport> => {

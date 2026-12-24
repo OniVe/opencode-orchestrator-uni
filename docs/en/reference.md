@@ -1635,8 +1635,12 @@ activity/order changes and on mode changes; it never mutates the ledger.
   (`delivered: false` on the first attempt), retrying the SAME `request_id`
   and text re-runs delivery for that message — success moves `failed →
   accepted` (`delivered: true`), another failure keeps `failed` with the
-  updated error (`delivered: false`). Send one final report per task (no
-  ack/status/cycle-closed chatter); on error, `TEAM_FENCED` or timeout retry
+  updated error (`delivered: false`). Retries of one `request_id` are serialized
+  in process, so concurrent or repeated retries deliver the message at most
+  once; an abort that arrives after delivery started still finalizes its state
+  (`accepted`/`failed`) and never leaves a delivered message `failed`. Send one
+  final report per task (no ack/status/cycle-closed chatter); on error,
+  `TEAM_FENCED` or timeout retry
   the SAME `request_id` and text; never resend the same report with a new
   `request_id`. `send_message` answers typed codes `TEAM_DISABLED|TEAM_FENCED|
   TEAM_INVALID_ARGUMENT|TEAM_NOT_FOUND|TEAM_REQUEST_CONFLICT|TEAM_MESSAGE_LIMIT|

@@ -276,8 +276,8 @@ export function teamToolDefinitions(service: TeamService): TeamToolDefinition[] 
         "CAS. Actions: claim (pending/ready or expired lease), release, renew, complete (evidence when required), " +
         "reopen, edit, set_dependencies, reassign (lead only), delete. Mutations allow owner or lead; protocol: " +
         "executor-owner completes, lead never completes a member-claimed task. Stale expected_revision answers " +
-        "TEAM_TASK_STALE_REVISION with currentRevision: re-read team_task_get; if completed, do not repeat complete " +
-        "or resend. Task changes do not wake; send_message wakes. Returns {ok, task} or TEAM_* codes " +
+        "TEAM_TASK_STALE_REVISION: re-read team_task_get; if completed, do not repeat complete or resend. Task " +
+        "changes do not wake; send_message wakes. Returns {ok, task} or TEAM_* codes " +
         "(TEAM_TASK_STALE_REVISION, TEAM_TASK_BLOCKED, TEAM_EVIDENCE_REQUIRED, TEAM_FORBIDDEN, TEAM_DISABLED).",
       input: TEAM_TASK_UPDATE_INPUT,
       execute: (input, context) =>
@@ -287,13 +287,14 @@ export function teamToolDefinitions(service: TeamService): TeamToolDefinition[] 
       name: "send_message",
       description:
         'Canonical call: tools.orch_uni.send_message({ to: "<member name>", text: "..." }). ' +
-        "Send to a Team member (list_agents name, 'lead' or session id); queued durably, delivered (steer), failure " +
-        "marks failed, never lost. request_id idempotent: same id+text returns the message (deduplicated:true; " +
-        "accepted/read no resend; failed re-delivers); different text is TEAM_REQUEST_CONFLICT. One final report per " +
-        "task (no ack); on error/TEAM_FENCED/timeout or delivered:false with failed retry the SAME request_id and " +
-        "text; never resend the same report with a new request_id. Returns {ok, message, deduplicated, delivered} " +
-        "or codes (TEAM_DISABLED|TEAM_FENCED|TEAM_INVALID_ARGUMENT|TEAM_NOT_FOUND|TEAM_REQUEST_CONFLICT|" +
-        "TEAM_MESSAGE_LIMIT|TEAM_UNAVAILABLE|TEAM_TIMEOUT|TEAM_UNCONFIRMED).",
+        "Send to a member (list_agents name, 'lead' or session id); durable, delivered (steer), failure marks " +
+        "failed, never lost. request_id idempotent: same id+text returns the message (deduplicated:true; " +
+        "accepted/read no resend; failed re-delivers; concurrent retries deliver once (serialized); abort after " +
+        "delivery start still finalizes); different text is TEAM_REQUEST_CONFLICT. One final report per task (no " +
+        "ack); on error/TEAM_FENCED/timeout or delivered:false/failed retry the SAME request_id and text; never " +
+        "resend the same report with a new request_id. Returns {ok, message, deduplicated, delivered} or codes " +
+        "(TEAM_DISABLED|TEAM_FENCED|TEAM_INVALID_ARGUMENT|TEAM_NOT_FOUND|TEAM_REQUEST_CONFLICT|TEAM_MESSAGE_LIMIT|" +
+        "TEAM_UNAVAILABLE|TEAM_TIMEOUT|TEAM_UNCONFIRMED).",
       input: SEND_MESSAGE_INPUT,
       execute: (input, context) =>
         run(async () => {
@@ -350,7 +351,7 @@ export function teamToolDefinitions(service: TeamService): TeamToolDefinition[] 
       name: "team_stats",
       description:
         "Canonical call: tools.orch_uni.team_stats({}). " +
-        "Read-only coordination telemetry of the caller root from the ledger: task counts by status and " +
+        "Read-only coordination telemetry of the caller root: task counts by status and " +
         "{claimCollisions, staleLeaseReclaims, wakes, duplicateWakes, duplicateWakeRate}: live-lease rejections, " +
         "expired-lease claims, delivered messages, repeated unread sender/recipient/text. Works with Team off. " +
         "Returns {ok, root, enabled, tasks, telemetry} or codes " +
