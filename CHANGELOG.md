@@ -1,3 +1,14 @@
+## [0.22.2](https://github.com/OniVe/opencode-orchestrator-uni/compare/v0.22.1...v0.22.2) (2026-12-24)
+
+
+### Bug Fixes
+
+* **team:** align complete contract and retry failed message delivery ([b7341f3](https://github.com/OniVe/opencode-orchestrator-uni/commit/b7341f364ab02a2f2899fbefa4da23e76f31fa69))
+* **team:** keep read terminal when delivery finalizes ([f491173](https://github.com/OniVe/opencode-orchestrator-uni/commit/f491173e37742144033e5352c23832d2343b32e5))
+* **team:** persist delivery across finalize failures and post-commit abort ([6f48f17](https://github.com/OniVe/opencode-orchestrator-uni/commit/6f48f17551ae76d1e5643471b3a15856e9d7971d))
+* **team:** reduce protocol noise and duplicate reports ([5243042](https://github.com/OniVe/opencode-orchestrator-uni/commit/5243042f8ff4ee4b00a9e6d16633cdcb20bf6b25))
+* **team:** serialize message retries and persist delivery on abort ([18d618a](https://github.com/OniVe/opencode-orchestrator-uni/commit/18d618aea711ef649f09abf9e0c67c1ac482b899))
+
 ## [0.22.1](https://github.com/OniVe/opencode-orchestrator-uni/compare/v0.22.0...v0.22.1) (2026-12-23)
 
 
