@@ -900,6 +900,27 @@ export async function createTeamService(ctx: Plugin.Context, options: TeamServic
     })
   }
 
+  /**
+   * In-process delivery memory: `${rootId}:${messageId}` is remembered once
+   * `deliverMessage` succeeded and cleared after a successful finalization.
+   * A retry after a finalization failure (`TEAM_UNCONFIRMED`, `TEAM_FENCED`,
+   * storage error) only re-runs the ledger transition and never delivers the
+   * same message again. Boundary: across a process restart the memory is
+   * empty, so a message left `failed`/`queued` may be delivered again.
+   */
+  const deliveredMessageIds = new Set<string>()
+  const DELIVERED_MEMORY_MAX = 2048
+  const deliveredKey = (rootId: string, messageId: string): string => `${rootId}:${messageId}`
+  const rememberDelivery = (rootId: string, messageId: string): void => {
+    const key = deliveredKey(rootId, messageId)
+    if (deliveredMessageIds.has(key)) return
+    if (deliveredMessageIds.size >= DELIVERED_MEMORY_MAX) {
+      const oldest = deliveredMessageIds.values().next().value
+      if (oldest !== undefined) deliveredMessageIds.delete(oldest)
+    }
+    deliveredMessageIds.add(key)
+  }
+
   const sendMessage = async (sessionID: string, args: unknown, signal?: AbortSignal): Promise<TeamSendReport> => {
     const record = inputRecord(args)
     if (typeof record.to !== "string" || record.to.trim() === "")
@@ -937,19 +958,23 @@ export async function createTeamService(ctx: Plugin.Context, options: TeamServic
       )
       if ("existing" in planned && planned.existing !== undefined) {
         const existing = planned.existing
-        if (existing.state !== "failed") {
+        if (existing.state !== "failed" && existing.state !== "queued") {
           const delivered = existing.state === "accepted" || existing.state === "read"
           return { message: existing, deduplicated: true, delivered }
         }
-        // A failed delivery never reached the recipient: retrying the same
-        // request_id and text re-runs delivery for the same message instead of
-        // deduplicating it forever. Success moves failed -> accepted; another
-        // failure keeps failed with the updated error.
+        // failed: never reached the recipient; queued: an orphan left by a
+        // crash or a failed finalization. A retry re-runs delivery at most
+        // once in-process; a message already delivered in this process only
+        // re-runs finalization (a finalization failure must not double-deliver).
         if (signal?.aborted === true) throw new TeamError("TEAM_ABORTED", "send_message aborted")
-        const retryDelivery = await deliverMessage(recipient.sessionID, existing.text, caller.name, existing.id)
+        const alreadyDelivered = deliveredMessageIds.has(deliveredKey(rootId, existing.id))
+        const retryDelivery = alreadyDelivered
+          ? ({ ok: true } as const)
+          : await deliverMessage(recipient.sessionID, existing.text, caller.name, existing.id)
+        if (retryDelivery.ok) rememberDelivery(rootId, existing.id)
         let retryState: TeamState | undefined
         // Finalize without the caller signal: once delivery started, an abort
-        // must never leave a delivered message failed.
+        // must never leave a delivered message failed/queued.
         const final = await ledger.transact(rootId, (tx) => {
           const current = tx.state.messages.find((message) => message.id === existing.id)
           if (current === undefined) {
@@ -967,11 +992,16 @@ export async function createTeamService(ctx: Plugin.Context, options: TeamServic
           return next
         })
         if (retryState !== undefined) await publishTelemetry(rootId, retryState)
+        if (retryDelivery.ok) deliveredMessageIds.delete(deliveredKey(rootId, existing.id))
         return { message: final, deduplicated: true, delivered: retryDelivery.ok }
       }
       const snapshot = planned.snapshot as TeamMessageSnapshot
-      if (signal?.aborted === true) throw new TeamError("TEAM_ABORTED", "send_message aborted")
+      // An abort before the queue commit rejects inside ledger.transact above
+      // (nothing written). After a successful queue commit this call owns the
+      // message: it delivers and finalizes even if the caller aborts meanwhile,
+      // so no orphan queued message is left behind.
       const delivery = await deliverMessage(recipient.sessionID, snapshot.text, caller.name, snapshot.id)
+      if (delivery.ok) rememberDelivery(rootId, snapshot.id)
       let finalState: TeamState | undefined
       // Finalize without the caller signal: once delivery started, an abort
       // must never leave a delivered message queued.
@@ -990,6 +1020,7 @@ export async function createTeamService(ctx: Plugin.Context, options: TeamServic
         return next
       })
       if (finalState !== undefined) await publishTelemetry(rootId, finalState)
+      if (delivery.ok) deliveredMessageIds.delete(deliveredKey(rootId, snapshot.id))
       return { message: final, deduplicated: false, delivered: delivery.ok }
     }
     const requestId = typeof record.request_id === "string" ? record.request_id : undefined
@@ -1631,6 +1662,8 @@ export async function createTeamService(ctx: Plugin.Context, options: TeamServic
     }
     activeSessions.clear()
     lastStartedCreated.clear()
+    sendChains.clear()
+    deliveredMessageIds.clear()
     lastActivityStamp = undefined
   }
 

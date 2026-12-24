@@ -1324,6 +1324,165 @@ describe("team service: inbox, wait and interrupt", () => {
     expect(h.synthetic).toHaveLength(2)
   })
 
+  test("I3: finalization failure after a successful delivery does not re-deliver on retry", async () => {
+    const opts = { sessions: TREE, index: INDEX, config: { defaultEnabled: true }, failSynthetic: true }
+    const h = await host(opts)
+    const failed = await h.service.sendMessage("ses_root", {
+      to: "empiric-es_a",
+      text: "report",
+      request_id: "req-finalize",
+    })
+    expect(failed).toMatchObject({ delivered: false, message: { id: "msg-1", state: "failed" } })
+    opts.failSynthetic = false
+    const original = h.ctx.session.synthetic
+    let deliveries = 0
+    h.ctx.session.synthetic = async (input: unknown) => {
+      deliveries += 1
+      const result = await original(input)
+      h.setFailWrite(true)
+      return result
+    }
+    const broken = await errorOf(
+      h.service.sendMessage("ses_root", { to: "empiric-es_a", text: "report", request_id: "req-finalize" }),
+    )
+    expect(broken?.code).toBe("TEAM_UNCONFIRMED")
+    expect(deliveries).toBe(1)
+    expect(h.synthetic).toHaveLength(1)
+    // Finalization storage is back: the retry must not deliver again, only finalize accepted.
+    h.setFailWrite(false)
+    const healed = await h.service.sendMessage("ses_root", {
+      to: "empiric-es_a",
+      text: "report",
+      request_id: "req-finalize",
+    })
+    expect(healed).toMatchObject({
+      deduplicated: true,
+      delivered: true,
+      message: { id: "msg-1", state: "accepted" },
+    })
+    expect(deliveries).toBe(1)
+    expect(h.synthetic).toHaveLength(1)
+    expect(await h.service.teamStats("ses_root", {})).toMatchObject({ telemetry: { wakes: 1, duplicateWakes: 0 } })
+  })
+
+  test("I3: two concurrent retries after a finalization failure deliver once and converge to accepted", async () => {
+    const opts = { sessions: TREE, index: INDEX, config: { defaultEnabled: true }, failSynthetic: true }
+    const h = await host(opts)
+    await h.service.sendMessage("ses_root", {
+      to: "empiric-es_a",
+      text: "report",
+      request_id: "req-finalize-race",
+    })
+    opts.failSynthetic = false
+    const original = h.ctx.session.synthetic
+    let deliveries = 0
+    let failOnce = true
+    h.ctx.session.synthetic = async (input: unknown) => {
+      deliveries += 1
+      const result = await original(input)
+      if (failOnce) {
+        failOnce = false
+        h.setFailWrite(true)
+      }
+      return result
+    }
+    const broken = await errorOf(
+      h.service.sendMessage("ses_root", { to: "empiric-es_a", text: "report", request_id: "req-finalize-race" }),
+    )
+    expect(broken?.code).toBe("TEAM_UNCONFIRMED")
+    expect(deliveries).toBe(1)
+    h.setFailWrite(false)
+    const [left, right] = await Promise.all([
+      h.service.sendMessage("ses_root", { to: "empiric-es_a", text: "report", request_id: "req-finalize-race" }),
+      h.service.sendMessage("ses_root", { to: "empiric-es_a", text: "report", request_id: "req-finalize-race" }),
+    ])
+    for (const result of [left, right]) {
+      expect(result).toMatchObject({
+        deduplicated: true,
+        delivered: true,
+        message: { id: "msg-1", state: "accepted" },
+      })
+    }
+    expect(deliveries).toBe(1)
+    expect(h.synthetic).toHaveLength(1)
+  })
+
+  test("I4: abort arriving after the queue commit still delivers once (no orphan queued)", async () => {
+    const controller = new AbortController()
+    const h = await host({
+      sessions: TREE,
+      index: INDEX,
+      config: { defaultEnabled: true },
+      storageSetHook: (_key, value) => {
+        if (JSON.stringify(value).includes('"state":"queued"')) controller.abort()
+      },
+    })
+    const original = h.ctx.session.synthetic
+    let deliveries = 0
+    h.ctx.session.synthetic = async (input: unknown) => {
+      deliveries += 1
+      return original(input)
+    }
+    const sent = await h.service.sendMessage(
+      "ses_root",
+      { to: "empiric-es_a", text: "report", request_id: "req-queued-abort" },
+      controller.signal,
+    )
+    expect(controller.signal.aborted).toBe(true)
+    expect(sent).toMatchObject({ deduplicated: false, delivered: true, message: { id: "msg-1", state: "accepted" } })
+    expect(deliveries).toBe(1)
+    expect(h.synthetic).toHaveLength(1)
+    const inbox = await h.service.waitAgent("ses_a", { timeout_ms: 0 })
+    expect(inbox.messages.map((message) => message.id)).toEqual(["msg-1"])
+    const again = await h.service.sendMessage("ses_root", {
+      to: "empiric-es_a",
+      text: "report",
+      request_id: "req-queued-abort",
+    })
+    expect(again).toMatchObject({ deduplicated: true, delivered: true, message: { id: "msg-1", state: "read" } })
+    expect(deliveries).toBe(1)
+  })
+
+  test("I4: an orphan queued message found on retry is delivered once and finalized", async () => {
+    const h = await host({ sessions: TREE, index: INDEX, config: { defaultEnabled: true } })
+    const original = h.ctx.session.synthetic
+    let deliveries = 0
+    h.ctx.session.synthetic = async (input: unknown) => {
+      deliveries += 1
+      return original(input)
+    }
+    const orphan = {
+      id: "msg-1",
+      revision: 1,
+      fromId: "ses_root",
+      fromName: "lead",
+      toId: "ses_a",
+      toName: "empiric-es_a",
+      text: "orphan report",
+      requestId: "req-orphan",
+      state: "queued",
+      createdAt: 1,
+      updatedAt: 1,
+    } as const
+    const ledger = h.service.ledger
+    expect(ledger).toBeDefined()
+    await ledger!.transact("ses_root", (tx) => {
+      tx.append({ kind: "message", message: orphan })
+    })
+    const sent = await h.service.sendMessage("ses_root", {
+      to: "empiric-es_a",
+      text: "orphan report",
+      request_id: "req-orphan",
+    })
+    expect(sent).toMatchObject({
+      deduplicated: true,
+      delivered: true,
+      message: { id: "msg-1", state: "accepted" },
+    })
+    expect(deliveries).toBe(1)
+    expect(h.synthetic).toHaveLength(1)
+  })
+
   test("wait_agent returns the caller's unread inbox and marks it read; task changes do not end the wait", async () => {
     const { service } = await host({ sessions: TREE, index: INDEX, config: { defaultEnabled: true } })
     await service.sendMessage("ses_root", { to: "empiric-es_a", text: "first" })

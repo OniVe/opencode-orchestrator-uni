@@ -117,7 +117,9 @@ describe("team tools", () => {
     expect(update.description).toContain("do not repeat complete or resend")
     const send = tools.find((tool) => tool.name === "send_message")!
     expect(send.description).toContain("retry the SAME request_id and text")
-    expect(send.description).toContain("failed re-delivers")
+    expect(send.description).toContain("failed/queued retry delivers at most once in-process")
+    expect(send.description).toContain("serialized")
+    expect(send.description).toContain("abort after queue/delivery finalizes")
     expect(send.description).toMatch(/codes \([^)]*TEAM_FENCED\|/)
     expect(send.description).toContain("never resend the same report with a new request_id")
   })

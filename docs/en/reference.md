@@ -1637,10 +1637,16 @@ activity/order changes and on mode changes; it never mutates the ledger.
   accepted` (`delivered: true`), another failure keeps `failed` with the
   updated error (`delivered: false`). Retries of one `request_id` are serialized
   in process, so concurrent or repeated retries deliver the message at most
-  once; an abort that arrives after delivery started still finalizes its state
-  (`accepted`/`failed`) and never leaves a delivered message `failed`. Send one
-  final report per task (no ack/status/cycle-closed chatter); on error,
-  `TEAM_FENCED` or timeout retry
+  once; a `queued` message found on retry is delivered like `failed`. A
+  successful delivery is remembered in process: if finalization then fails
+  (`TEAM_UNCONFIRMED`, `TEAM_FENCED`, storage error), the retry only re-runs
+  finalization (`failed`/`queued` → `accepted`) and never delivers again. An
+  abort after the queue commit or after delivery started still delivers and
+  finalizes the message (`accepted`/`failed`), never leaving an orphan `queued`
+  or a delivered `failed`. The at-most-once guarantee is in-process only: after
+  a restart the memory is empty, so a message left `failed`/`queued` may be
+  delivered again on retry. Send one final report per task (no
+  ack/status/cycle-closed chatter); on error, `TEAM_FENCED` or timeout retry
   the SAME `request_id` and text; never resend the same report with a new
   `request_id`. `send_message` answers typed codes `TEAM_DISABLED|TEAM_FENCED|
   TEAM_INVALID_ARGUMENT|TEAM_NOT_FOUND|TEAM_REQUEST_CONFLICT|TEAM_MESSAGE_LIMIT|
