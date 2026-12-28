@@ -921,7 +921,6 @@ module.exports = plugin.defineWindow((ctx) => {
         in_progress: "accent",
         pending: "status-warning",
         completed: "status-success",
-        deleted: "surface-4",
       }
       const statusTone = { in_progress: "accent", pending: "warning", completed: "success" }
       return view.Memo("uni-team", `${sessionId}:${changed.Version()}`, () => {
@@ -997,7 +996,9 @@ module.exports = plugin.defineWindow((ctx) => {
           return `${pad2(date.getDate())}.${pad2(date.getMonth() + 1)}.${date.getFullYear()} ${pad2(date.getHours())}:${pad2(date.getMinutes())}`
         }
         const metric = (value) => (typeof value === "number" && Number.isFinite(value) ? value : 0)
-        const statusPriority = { in_progress: 0, pending: 1, completed: 2, deleted: 3 }
+        // getTeam returns non-deleted tasks only; deleted tombstones appear in
+        // counts, the progress-bar segment and the legend, never as task rows.
+        const statusPriority = { in_progress: 0, pending: 1, completed: 2 }
         const tasks = Array.isArray(board.tasks)
           ? board.tasks.filter((task) => task && typeof task === "object" && Object.hasOwn(statusPriority, task.status))
           : []
@@ -1233,9 +1234,7 @@ module.exports = plugin.defineWindow((ctx) => {
                 onPress: view.Handler(() => clearTaskSelection(selectionKey)),
               }),
               ui.spacer(),
-              ...(task.status === "deleted"
-                ? [ui.text(t("team.status.deleted"), { size: 11, color: "text-weaker" })]
-                : [ui.pill({ text: t(`team.status.${task.status}`), tone: statusTone[task.status], px: 6, py: 2 })]),
+              ui.pill({ text: t(`team.status.${task.status}`), tone: statusTone[task.status], px: 6, py: 2 }),
               ui.text(String(task.id ?? ""), { mono: true, size: 11, color: "text-weak" }),
             ]),
             ui.text(t("team.task.title", { id: task.id }), { weight: "semibold", size: 13 }),
@@ -1292,18 +1291,14 @@ module.exports = plugin.defineWindow((ctx) => {
                   color: "text-weak",
                 }),
               ]
-              if (task.status === "deleted") {
-                rowChildren.push(ui.text(t("team.status.deleted"), { size: 11, color: "text-weaker", maxLines: 1 }))
-              } else {
-                rowChildren.push(
-                  ui.pill({
-                    text: t(`team.status.${task.status}`),
-                    tone: statusTone[task.status],
-                    px: 6,
-                    py: 2,
-                  }),
-                )
-              }
+              rowChildren.push(
+                ui.pill({
+                  text: t(`team.status.${task.status}`),
+                  tone: statusTone[task.status],
+                  px: 6,
+                  py: 2,
+                }),
+              )
               taskChildren.push(
                 ui.row(
                   {

@@ -80,7 +80,7 @@ test("tool descriptions and input schemas fit the static-prefix budget", async (
     for (const tool of teamToolDefinitions({} as TeamService)) {
       entries.push({ name: tool.name, description: tool.description, input: tool.input })
     }
-    expect(entries).toHaveLength(17)
+    expect(entries).toHaveLength(16)
     let descriptionTokens = 0
     let schemaTokens = 0
     for (const entry of entries) {

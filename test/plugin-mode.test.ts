@@ -2659,7 +2659,6 @@ function teamServiceStub(overrides: Partial<TeamService> = {}): TeamService {
     updateTask: notStubbed as TeamService["updateTask"],
     sendMessage: notStubbed as TeamService["sendMessage"],
     listAgents: notStubbed as TeamService["listAgents"],
-    waitAgent: notStubbed as TeamService["waitAgent"],
     interruptAgent: notStubbed as TeamService["interruptAgent"],
     teamStats: notStubbed as TeamService["teamStats"],
     boardSnapshot: notStubbed as TeamService["boardSnapshot"],
@@ -4492,28 +4491,29 @@ describe("Desktop GUI part", () => {
     const taskRows = collectNodes(tasksCard, "row").filter(
       (row) => typeof row.props?.key === "string" && row.props.key.startsWith("task-"),
     )
-    expect(taskRows.map((row) => row.props?.key)).toEqual(["task-1", "task-2", "task-3", "task-4"])
-    expect(taskRows.map((row) => row.props?.fill)).toEqual(["accent-subtle", "surface-2", "surface-2", "surface-2"])
+    expect(taskRows.map((row) => row.props?.key)).toEqual(["task-1", "task-2", "task-3"])
+    expect(taskRows.map((row) => row.props?.fill)).toEqual(["accent-subtle", "surface-2", "surface-2"])
     expect(taskRows.map((row) => row.children?.[0]?.props?.fill)).toEqual([
       "accent",
       "status-warning",
       "status-success",
-      "surface-4",
     ])
     expect(taskRows.map((row) => collectNodes(row, "pill").map((pill) => pill.props))).toEqual([
       [{ text: "in progress", tone: "accent", px: 6, py: 2 }],
       [{ text: "pending", tone: "warning", px: 6, py: 2 }],
       [{ text: "completed", tone: "success", px: 6, py: 2 }],
-      [],
     ])
-    const deletedLabel = collectNodes(taskRows[3] as GuiNode, "text").find((node) => node.text === "deleted")
-    expect(deletedLabel?.props).toMatchObject({ size: 11, color: "text-weaker", maxLines: 1 })
+    // R10: deleted tombstones never render as task rows; they stay in counts/legend only.
+    expect(collectNodes(tasksCard, "row").some((row) => row.props?.key === "task-4")).toBe(false)
+    expect(textValues(tasksCard)).not.toContain("Gone task")
     expect(taskRows[0]?.props).toMatchObject({
       role: "button",
       label: "Active task",
       help: "Reproduce the defect and fix it\nOwner: lead\nrev 2\nwrite scopes: lib/parser\nlease expired; evidence required\nblocked by task-0\nevidence: test:parser",
     })
-    expect(taskRows[3]?.props?.help).toBe("Cover the new RPC\nOwner: lead\nrev 1\nready")
+    expect(taskRows[2]?.props?.help).toBe(
+      "Reproduce the defect and fix it\nOwner: empiric\nrev 2\nwrite scopes: lib/parser\nlease expired; evidence required\nblocked by task-0\nevidence: test:parser",
+    )
     expect(collectNodes(rendered, "pill").find((pill) => pill.props?.text === "In progress 1")?.props).toEqual({
       text: "In progress 1",
       tone: "accent",
@@ -5236,7 +5236,6 @@ describe("Desktop GUI part", () => {
       "task-1",
       "task-7",
       "task-10",
-      "task-4",
     ]
     mock.setTeamBoard("ses_gui", { ...workingBoard, tasks: manyTasks, total: 12 })
     const refreshManyTasks = collectNodes(collapsedMembers, "button").find((button) => button.props?.text === "Refresh")
@@ -5255,7 +5254,8 @@ describe("Desktop GUI part", () => {
     expect(taskRowsOf(manyTasksCard as GuiNode).map((row) => row.props?.key)).toEqual(sortedTaskIds.slice(0, 10))
     expect(textValues(manyTasksCard as GuiNode)).toContain("Tasks: 12")
     const taskShowMore = findNode(manyTasksCard as GuiNode, "button")
-    expect(taskShowMore?.props).toMatchObject({ text: "Show 2 more", variant: "ghost", size: "small" })
+    // R10: task-4 is a deleted tombstone and never renders as a row (11 rows, total stays 12).
+    expect(taskShowMore?.props).toMatchObject({ text: "Show 1 more", variant: "ghost", size: "small" })
     const getTeamBeforeTaskToggles = mock.calls.filter((call) => call.method === "getTeam").length
     const showTasks = taskShowMore?.props?.onPress
     expect(typeof showTasks).toBe("function")
@@ -5274,7 +5274,7 @@ describe("Desktop GUI part", () => {
     const collapsedTasksRendered = mock.panel?.render(mock.view, { sessionId: "ses_gui", directory }) as GuiNode
     const collapsedTasksCard = tasksCardOf(collapsedTasksRendered) as GuiNode
     expect(taskRowsOf(collapsedTasksCard).map((row) => row.props?.key)).toEqual(sortedTaskIds.slice(0, 10))
-    expect(findNode(collapsedTasksCard, "button")?.props).toMatchObject({ text: "Show 2 more" })
+    expect(findNode(collapsedTasksCard, "button")?.props).toMatchObject({ text: "Show 1 more" })
     expect(mock.calls.filter((call) => call.method === "getTeam")).toHaveLength(getTeamBeforeTaskToggles)
   })
 

@@ -162,8 +162,34 @@ export interface TeamMessageSnapshot {
   readonly requestId?: string
   readonly state: TeamMessageState
   readonly error?: string
+  /**
+   * Set when a delivery attempt timed out: the host call may have delivered
+   * the message, so an at-most-once retry must not resend it.
+   */
+  readonly maybeDelivered?: boolean
   readonly createdAt: number
   readonly updatedAt: number
+}
+
+/**
+ * Compact persistent tombstone of one `request_id` send. It never stores the
+ * message text — only its SHA-256 — so the bounded registry (2048 records)
+ * stays small regardless of message length.
+ */
+export interface TeamRequestRecord {
+  readonly requestId: string
+  readonly fromId: string
+  readonly toId: string
+  readonly messageId: string
+  readonly textHash: string
+  readonly state: TeamMessageState
+  readonly revision: number
+  readonly fromName: string
+  readonly toName: string
+  readonly createdAt: number
+  readonly updatedAt: number
+  readonly error?: string
+  readonly maybeDelivered?: boolean
 }
 
 export type TeamEvent =
@@ -204,6 +230,13 @@ export interface TeamState {
   readonly nextMessageNumber: number
   readonly tasks: readonly TeamTaskSnapshot[]
   readonly messages: readonly TeamMessageSnapshot[]
+  /**
+   * Persistent bounded request_id registry, keyed by (fromId, toId, requestId)
+   * and independent of message retention (`maxMessagesKept`). Holds the last
+   * compact tombstone (text hash, never the text) of every request_id send
+   * (FIFO cap 2048) so idempotency survives message eviction and checkpoint/restart.
+   */
+  readonly requests: readonly TeamRequestRecord[]
   readonly counters: TeamCounters
 }
 

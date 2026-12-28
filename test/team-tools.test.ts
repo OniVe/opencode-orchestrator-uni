@@ -49,7 +49,6 @@ function stubService(overrides: Partial<TeamService> = {}): TeamService {
       delivered: true,
     }),
     listAgents: async () => ({ teamRoot: "ses_root", members: [] }),
-    waitAgent: async () => ({ timedOut: true, messages: [] }),
     interruptAgent: async () => ({ sessionID: "ses_a", name: "empiric" }),
     teamStats: async () => ({
       root: "ses_root",
@@ -82,10 +81,13 @@ async function call(service: TeamService, name: string, input: unknown = {}) {
 }
 
 describe("team tools", () => {
-  test("ten tools are defined in the orch_uni namespace, each naming its canonical call and an object input", () => {
+  test("nine tools are defined in the orch_uni namespace, each naming its canonical call and an object input", () => {
     const tools = teamToolDefinitions(stubService())
     expect(tools.map((tool) => tool.name)).toEqual([...TEAM_TOOL_NAMES])
-    expect(tools).toHaveLength(10)
+    expect(tools).toHaveLength(9)
+    expect(tools.find((tool) => tool.name === "wait_agent")).toBeUndefined()
+    expect(TEAM_TOOL_NAMES as readonly string[]).not.toContain("wait_agent")
+    expect("waitAgent" in stubService()).toBe(false)
     for (const tool of tools) {
       expect(tool.description, tool.name).toContain(`Canonical call: tools.orch_uni.${tool.name}({`)
       expect(tool.description.length, tool.name).toBeGreaterThan(120)
@@ -111,17 +113,34 @@ describe("team tools", () => {
     expect(create.input.required).toEqual(["subject", "description"])
     expect(update.description).toContain("Mutations allow owner or lead")
     expect(update.description).toContain("lead never completes a member-claimed task")
+    expect(update.description).toContain("complete only the owner")
+    expect(update.description).toContain("TEAM_FORBIDDEN")
+    expect(update.description).toContain("nor reassigns it to itself while its lease is live")
+    expect(update.description).toContain("send_message pushes to the recipient")
     expect(update.description).not.toContain("owner only")
     expect(update.description).toContain("TEAM_TASK_STALE_REVISION")
     expect(update.description).toContain("re-read team_task_get")
     expect(update.description).toContain("do not repeat complete or resend")
     const send = tools.find((tool) => tool.name === "send_message")!
-    expect(send.description).toContain("retry the SAME request_id and text")
-    expect(send.description).toContain("failed/queued retry delivers at most once in-process")
+    expect(send.description).toContain("retry SAME request_id+text")
+    expect(send.description).toContain("failed/queued retry once in-process")
     expect(send.description).toContain("serialized")
-    expect(send.description).toContain("abort after queue/delivery finalizes")
+    expect(send.description).toContain("abort after start finalizes")
     expect(send.description).toMatch(/codes \([^)]*TEAM_FENCED\|/)
-    expect(send.description).toContain("never resend the same report with a new request_id")
+    expect(send.description).toContain("never new request_id")
+    expect(send.description).toContain("(sender,recipient,id)")
+    expect(send.description).toContain("2048-key registry")
+    expect(send.description).toContain("maybeDelivered")
+    expect(send.description).toContain("evicted:true")
+    expect(send.description).toContain("accepted=delivered final")
+    // R12: text schema carries maxLength 65536.
+    const sendSchema = send.input as {
+      properties?: { text?: { maxLength?: number }; request_id?: { description?: string } }
+    }
+    expect(sendSchema.properties?.text?.maxLength).toBe(65536)
+    expect(sendSchema.properties?.request_id?.description).toContain("(sender, recipient, id)")
+    const stats = tools.find((tool) => tool.name === "team_stats")!
+    expect(stats.description).toContain("duplicateWakes")
   })
 
   test("successful answers are compact JSON with ok:true and the operation payload", async () => {
@@ -149,7 +168,6 @@ describe("team tools", () => {
       message: { id: "msg-1", state: "accepted" },
     })
     expect(await call(service, "list_agents", {})).toEqual({ ok: true, teamRoot: "ses_root", members: [] })
-    expect(await call(service, "wait_agent", {})).toEqual({ ok: true, timedOut: true, messages: [] })
     expect(await call(service, "interrupt_agent", { agent: "empiric" })).toEqual({
       ok: true,
       sessionID: "ses_a",

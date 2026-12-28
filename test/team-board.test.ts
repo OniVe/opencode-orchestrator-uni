@@ -8,10 +8,12 @@ import {
   applyTaskAction,
   createTaskSnapshot,
   DEFAULT_TEAM_LIMITS,
+  decodeLogDocument,
   deriveTeamTelemetry,
   emptyState,
-  inboxFor,
+  MAX_REQUEST_REGISTRY,
   normalizeWriteScopes,
+  pendingMessageCount,
   planMessage,
   projectTaskView,
   rebuildState,
@@ -437,9 +439,15 @@ describe("team board: inbox", () => {
       codeOf(() => planMessage(after, { from: lead, to: target, text: "x", requestId: "bad id!" }, 12, limits)),
     ).toBe("TEAM_INVALID_ARGUMENT")
     const tiny: TeamLimits = { ...limits, maxPendingMessagesPerMember: 1 }
-    expect(
-      codeOf(() => planMessage(after, { from: leader(), to: target, text: "second", requestId: undefined }, 12, tiny)),
-    ).toBe("TEAM_MESSAGE_LIMIT")
+    let limitError: TeamError | undefined
+    try {
+      planMessage(after, { from: leader(), to: target, text: "second", requestId: undefined }, 12, tiny)
+    } catch (error) {
+      limitError = error instanceof TeamError ? error : undefined
+    }
+    expect(limitError?.code).toBe("TEAM_MESSAGE_LIMIT")
+    expect(limitError?.message).toContain("already holds 1 queued messages (limit 1)")
+    expect(limitError?.message).not.toContain("unread")
     expect(
       codeOf(() =>
         planMessage(state, { from: lead, to: target, text: "hello", requestId: undefined }, 12, {
@@ -450,22 +458,26 @@ describe("team board: inbox", () => {
     ).toBe("TEAM_INVALID_ARGUMENT")
   })
 
-  test("transitions bump the revision, inbox holds only queued/accepted for the target, read clears it", () => {
+  test("transitions bump the revision; pendingMessageCount counts only in-flight queued; read is legacy terminal", () => {
     const state = emptyState("ses_root")
     const planned = planMessage(state, { from: lead, to: target, text: "hello", requestId: undefined }, 10, limits)
     const current = planned.snapshot!
     let next = applyEvent(state, { kind: "message", message: current })
-    expect(inboxFor(next, "ses_a")).toHaveLength(1)
-    expect(inboxFor(next, "ses_b")).toHaveLength(0)
+    expect(pendingMessageCount(next, "ses_a")).toBe(1)
+    expect(pendingMessageCount(next, "ses_b")).toBe(0)
     const accepted = transitionMessage(current, "accepted", 20)
     expect(accepted.revision).toBe(2)
     next = applyEvent(next, { kind: "message", message: accepted })
-    expect(inboxFor(next, "ses_a")[0]?.state).toBe("accepted")
+    // accepted is delivered/final and no longer occupies a pending slot
+    expect(pendingMessageCount(next, "ses_a")).toBe(0)
+    expect(next.messages[0]?.state).toBe("accepted")
     const failed = transitionMessage(accepted, "failed", 30, "boom")
     next = applyEvent(next, { kind: "message", message: failed })
-    expect(inboxFor(next, "ses_a")).toHaveLength(0)
+    expect(pendingMessageCount(next, "ses_a")).toBe(0)
     const read = transitionMessage(failed, "read", 40)
     expect(read.state).toBe("read")
+    // legacy read is terminal: a later transition returns the same snapshot
+    expect(transitionMessage(read, "accepted", 50)).toBe(read)
   })
 })
 
@@ -522,6 +534,36 @@ describe("team board: log replay", () => {
     const decoded = rebuildState("r", { seq: 0, state: legacy as unknown as TeamState }, [])
     expect(decoded.counters).toEqual({ claimCollisions: 0, staleLeaseReclaims: 0 })
   })
+
+  test("legacy read state decodes and replays terminal (new deliveries never create read)", () => {
+    const queued = {
+      id: "msg-1",
+      revision: 1,
+      fromId: "ses_root",
+      fromName: "lead",
+      toId: "ses_a",
+      toName: "empiric",
+      text: "legacy",
+      state: "queued" as const,
+      createdAt: 1,
+      updatedAt: 1,
+    }
+    const read = transitionMessage(queued, "read", 2)
+    const doc = {
+      v: 1,
+      rootId: "ses_root",
+      seq: 1,
+      writerId: null,
+      writerSeenAt: 0,
+      epoch: 0,
+      events: [{ seq: 1, at: 2, event: { kind: "message" as const, message: read } }],
+    }
+    const decoded = decodeLogDocument(doc, "ses_root")
+    expect(decoded?.events[0]?.event).toMatchObject({ kind: "message", message: { id: "msg-1", state: "read" } })
+    const replayed = rebuildState("ses_root", undefined, decoded?.events ?? [], 500)
+    expect(replayed.messages[0]).toMatchObject({ id: "msg-1", state: "read" })
+    expect(transitionMessage(replayed.messages[0]!, "accepted", 9)).toBe(replayed.messages[0])
+  })
 })
 
 describe("team board: coordination telemetry", () => {
@@ -543,7 +585,7 @@ describe("team board: coordination telemetry", () => {
     // m1 "ping" delivered, then read before anything else.
     const first = send("ping", 10)
     read(first, 15)
-    // m2 "ping" delivered after m1 was read: not a duplicate.
+    // R9: m2 "ping" delivered after m1 was read is still observable as a repeat.
     const second = send("ping", 20)
     // m3 "ping" delivered while m2 is still unread: duplicate wake.
     send("ping", 25)
@@ -555,14 +597,13 @@ describe("team board: coordination telemetry", () => {
       claimCollisions: 0,
       staleLeaseReclaims: 0,
       wakes: 6,
-      duplicateWakes: 1,
-      duplicateWakeRate: 1 / 6,
+      duplicateWakes: 2,
+      duplicateWakeRate: 2 / 6,
     })
-    // Reading the pending copies late does not erase the fact: m3's earlier copy
-    // (m2) is read at t=40, after m3 was delivered at t=25 — still a duplicate.
+    // Reading the pending copies late does not erase the fact.
     read(second, 40)
     state = applyEvent(state, { kind: "message", message: transitionMessage(other, "read", 41) })
-    expect(deriveTeamTelemetry(state)).toMatchObject({ wakes: 6, duplicateWakes: 1 })
+    expect(deriveTeamTelemetry(state)).toMatchObject({ wakes: 6, duplicateWakes: 2 })
 
     // A retried send with request_id never creates a second message (dedup), so it is not a duplicate wake.
     const before = state.messages.length
@@ -576,7 +617,7 @@ describe("team board: coordination telemetry", () => {
     )
     expect(duplicateRetry.existing?.id).toBe(withRequest.id)
     expect(state.messages.length).toBe(before + 1)
-    expect(deriveTeamTelemetry(state)).toMatchObject({ wakes: 7, duplicateWakes: 1 })
+    expect(deriveTeamTelemetry(state)).toMatchObject({ wakes: 7, duplicateWakes: 2 })
 
     // Failed deliveries and queued (not yet delivered) messages are not wakes.
     const queued = planMessage(state, { from: lead, to: target, text: "queued", requestId: undefined }, 60, limits)
@@ -586,7 +627,233 @@ describe("team board: coordination telemetry", () => {
       .snapshot as TeamMessageSnapshot
     state = applyEvent(state, { kind: "message", message: failed })
     state = applyEvent(state, { kind: "message", message: transitionMessage(failed, "failed", 62, "boom") })
-    expect(deriveTeamTelemetry(state)).toMatchObject({ wakes: 7, duplicateWakes: 1 })
+    expect(deriveTeamTelemetry(state)).toMatchObject({ wakes: 7, duplicateWakes: 2 })
+  })
+})
+
+describe("team board: audit fixes R1/R4/R9/R12", () => {
+  const target = { id: "ses_a", name: "empiric" }
+
+  test("R1/R14: request_id registry survives message eviction; key is (sender, recipient, id); conflict on other text", () => {
+    let state = emptyState("ses_root")
+    const first = planMessage(state, { from: lead, to: target, text: "report", requestId: "req-keep" }, 10, limits)
+      .snapshot as TeamMessageSnapshot
+    state = applyEvent(state, { kind: "message", message: first }, 2)
+    state = applyEvent(state, { kind: "message", message: transitionMessage(first, "accepted", 11) }, 2)
+    const accepted = state.messages.find((message) => message.id === first.id) as TeamMessageSnapshot
+    state = applyEvent(state, { kind: "message", message: transitionMessage(accepted, "read", 12) }, 2)
+    expect(state.messages.some((message) => message.id === "msg-1")).toBe(true)
+    // Push terminal messages beyond maxMessagesKept=2 until msg-1 is evicted from messages.
+    for (let index = 0; index < 3; index += 1) {
+      const filler = planMessage(
+        state,
+        { from: lead, to: target, text: `filler ${index}`, requestId: undefined },
+        20 + index,
+        limits,
+      ).snapshot as TeamMessageSnapshot
+      state = applyEvent(state, { kind: "message", message: filler }, 2)
+      state = applyEvent(state, { kind: "message", message: transitionMessage(filler, "accepted", 30 + index) }, 2)
+      const delivered = state.messages.find((message) => message.id === filler.id) as TeamMessageSnapshot
+      state = applyEvent(state, { kind: "message", message: transitionMessage(delivered, "read", 40 + index) }, 2)
+    }
+    expect(state.messages.some((message) => message.id === "msg-1")).toBe(false)
+    const repeat = planMessage(state, { from: lead, to: target, text: "report", requestId: "req-keep" }, 50, limits)
+    expect(repeat.existing).toMatchObject({ id: "msg-1", state: "read", requestId: "req-keep" })
+    expect(repeat.retained).toBe(false)
+    expect(repeat.snapshot).toBeUndefined()
+    expect(
+      codeOf(() => planMessage(state, { from: lead, to: target, text: "changed", requestId: "req-keep" }, 51, limits)),
+    ).toBe("TEAM_REQUEST_CONFLICT")
+    // R14: another recipient or sender is a different scope for the same request_id.
+    const otherRecipient = planMessage(
+      state,
+      { from: lead, to: { id: "ses_b", name: "invariant" }, text: "report", requestId: "req-keep" },
+      52,
+      limits,
+    )
+    expect(otherRecipient.snapshot?.requestId).toBe("req-keep")
+    const otherSender = planMessage(
+      state,
+      { from: worker, to: target, text: "report", requestId: "req-keep" },
+      53,
+      limits,
+    )
+    expect(otherSender.snapshot?.requestId).toBe("req-keep")
+  })
+
+  test("R1: request registry is FIFO-bounded at MAX_REQUEST_REGISTRY (2048) independently of message retention", () => {
+    let state = emptyState("ses_root")
+    const wide: TeamLimits = { ...limits, maxPendingMessagesPerMember: MAX_REQUEST_REGISTRY + 10 }
+    for (let index = 0; index <= MAX_REQUEST_REGISTRY; index += 1) {
+      const message = planMessage(
+        state,
+        { from: lead, to: target, text: `m-${index}`, requestId: `req-${index}` },
+        100 + index,
+        wide,
+      ).snapshot as TeamMessageSnapshot
+      state = applyEvent(state, { kind: "message", message }, MAX_REQUEST_REGISTRY + 10)
+    }
+    expect(state.requests).toHaveLength(MAX_REQUEST_REGISTRY)
+    expect(state.requests.find((entry) => entry.requestId === "req-0")).toBeUndefined()
+    expect(state.requests[0]).toMatchObject({ requestId: "req-1", messageId: "msg-2" })
+    expect(state.requests.at(-1)?.requestId).toBe(`req-${MAX_REQUEST_REGISTRY}`)
+    // S2: compact tombstones stay far below 1 MB for 2048 records.
+    expect(JSON.stringify(state.requests).length).toBeLessThan(1_000_000)
+    // Beyond the registry cap the evicted key behaves like a new one; inside it dedups.
+    const inside = planMessage(state, { from: lead, to: target, text: "m-1", requestId: "req-1" }, 5000, wide)
+    expect(inside.existing?.id).toBe("msg-2")
+  })
+
+  test("R4: retention evicts the oldest terminal (accepted/read/failed) first; live queued is never dropped", () => {
+    let state = emptyState("ses_root")
+    for (let index = 0; index < 2; index += 1) {
+      const message = planMessage(
+        state,
+        { from: lead, to: target, text: `m${index}`, requestId: undefined },
+        10 + index,
+        limits,
+      ).snapshot as TeamMessageSnapshot
+      state = applyEvent(state, { kind: "message", message }, 2)
+      state = applyEvent(state, { kind: "message", message: transitionMessage(message, "accepted", 20) }, 2)
+    }
+    expect(state.messages.map((message) => message.id)).toEqual(["msg-1", "msg-2"])
+    // A new queued message pushes over maxMessagesKept=2: the oldest terminal
+    // accepted snapshot is evicted, the live queued one stays.
+    const queued = planMessage(state, { from: lead, to: target, text: "queued", requestId: undefined }, 30, limits)
+      .snapshot as TeamMessageSnapshot
+    state = applyEvent(state, { kind: "message", message: queued }, 2)
+    expect(state.messages.map((message) => [message.id, message.state])).toEqual([
+      ["msg-2", "accepted"],
+      ["msg-3", "queued"],
+    ])
+    // Live queued snapshots are never dropped silently even when they exceed the cap.
+    let queuedOnly = emptyState("ses_root")
+    for (let index = 0; index < 2; index += 1) {
+      const message = planMessage(
+        queuedOnly,
+        { from: lead, to: target, text: `q${index}`, requestId: undefined },
+        40 + index,
+        limits,
+      ).snapshot as TeamMessageSnapshot
+      queuedOnly = applyEvent(queuedOnly, { kind: "message", message }, 1)
+    }
+    expect(queuedOnly.messages.map((message) => message.id)).toEqual(["msg-1", "msg-2"])
+    expect(pendingMessageCount(queuedOnly, "ses_a")).toBe(2)
+  })
+
+  test("R12: oversized raw text is rejected before trim/UTF-8 encode while the exact byte boundary still passes", () => {
+    const state = emptyState("ses_root")
+    const oversizedWhitespace = `${" ".repeat(limits.maxMessageBytes)}x`
+    expect(
+      codeOf(() =>
+        planMessage(state, { from: lead, to: target, text: oversizedWhitespace, requestId: undefined }, 10, limits),
+      ),
+    ).toBe("TEAM_INVALID_ARGUMENT")
+    expect(
+      codeOf(() =>
+        planMessage(
+          state,
+          { from: lead, to: target, text: "x".repeat(limits.maxMessageBytes + 1), requestId: undefined },
+          10,
+          limits,
+        ),
+      ),
+    ).toBe("TEAM_INVALID_ARGUMENT")
+    expect(
+      planMessage(
+        state,
+        { from: lead, to: target, text: "x".repeat(limits.maxMessageBytes), requestId: undefined },
+        10,
+        limits,
+      ).snapshot?.id,
+    ).toBe("msg-1")
+    expect(
+      codeOf(() =>
+        planMessage(state, { from: lead, to: target, text: "я".repeat(32769), requestId: undefined }, 10, limits),
+      ),
+    ).toBe("TEAM_INVALID_ARGUMENT")
+    expect(
+      planMessage(state, { from: lead, to: target, text: "я".repeat(32768), requestId: undefined }, 10, limits).snapshot
+        ?.id,
+    ).toBe("msg-1")
+  })
+
+  test("S2: registry records are compact tombstones without text; equal-length conflict; legacy snapshots migrate", () => {
+    const longText = "a".repeat(65_536)
+    const state = emptyState("ses_root")
+    const planned = planMessage(state, { from: lead, to: target, text: longText, requestId: "req-long" }, 10, limits)
+      .snapshot as TeamMessageSnapshot
+    const after = applyEvent(state, { kind: "message", message: planned }, 10)
+    const record = after.requests[0]
+    expect(record).toMatchObject({
+      requestId: "req-long",
+      fromId: "ses_root",
+      toId: "ses_a",
+      messageId: "msg-1",
+      state: "queued",
+    })
+    expect(record?.textHash).toMatch(/^[0-9a-f]{64}$/)
+    const registryJson = JSON.stringify(after.requests)
+    expect(registryJson).not.toContain("a".repeat(100))
+    expect(registryJson.length).toBeLessThan(1000)
+    // Equal-length different text still conflicts (hash compare).
+    expect(
+      codeOf(() =>
+        planMessage(after, { from: lead, to: target, text: "b".repeat(65_536), requestId: "req-long" }, 11, limits),
+      ),
+    ).toBe("TEAM_REQUEST_CONFLICT")
+    expect(
+      planMessage(after, { from: lead, to: target, text: longText, requestId: "req-long" }, 12, limits).existing?.id,
+    ).toBe("msg-1")
+    // Legacy v1 checkpoint that stored full snapshots in `requests` still decodes.
+    const legacyDoc = {
+      v: 1,
+      rootId: "ses_root",
+      seq: 2,
+      writerId: null,
+      writerSeenAt: 0,
+      epoch: 0,
+      checkpoint: { seq: 2, state: { ...after, requests: [planned] } },
+      events: [],
+    }
+    const decoded = decodeLogDocument(legacyDoc, "ses_root")
+    expect(decoded?.checkpoint?.state.requests[0]).toMatchObject({
+      requestId: "req-long",
+      messageId: "msg-1",
+      textHash: expect.stringMatching(/^[0-9a-f]{64}$/),
+    })
+    expect(JSON.stringify(decoded?.checkpoint?.state.requests)).not.toContain("a".repeat(100))
+  })
+
+  test("S4: linear rebuildState matches sequential applyEvent over a long log with registry and eviction", () => {
+    const events: TeamLogEvent[] = []
+    let seq = 0
+    const add = (event: TeamLogEvent["event"]) => events.push({ seq: ++seq, at: seq, event })
+    add({ kind: "mode", enabled: true })
+    for (let index = 0; index < 600; index += 1) {
+      const message: TeamMessageSnapshot = {
+        id: `msg-${index + 1}`,
+        revision: 1,
+        fromId: lead.id,
+        fromName: lead.name,
+        toId: target.id,
+        toName: target.name,
+        text: `text-${index}`,
+        requestId: `req-${index}`,
+        state: "queued",
+        createdAt: index + 1,
+        updatedAt: index + 1,
+      }
+      add({ kind: "message", message })
+      add({ kind: "message", message: transitionMessage(message, "read", index + 2) })
+    }
+    const replayed = rebuildState("ses_root", undefined, events, 500)
+    let sequential = emptyState("ses_root")
+    for (const entry of events) sequential = applyEvent(sequential, entry.event, 500)
+    expect(replayed).toEqual(sequential)
+    expect(replayed.requests).toHaveLength(600)
+    expect(replayed.messages.length).toBeLessThanOrEqual(500)
+    expect(replayed.messages.at(-1)?.id).toBe("msg-600")
   })
 })
 

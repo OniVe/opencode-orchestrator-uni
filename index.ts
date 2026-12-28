@@ -781,7 +781,7 @@ async function createInstance(ctx: Plugin.Context): Promise<Plugin.Cleanup> {
   let activeTeamService: TeamService | undefined
 
   /** Team tools whose successful call mutates the ledger and changes the board. */
-  const MUTATING_TEAM_TOOLS = new Set(["team_task_create", "team_task_update", "send_message", "wait_agent"])
+  const MUTATING_TEAM_TOOLS = new Set(["team_task_create", "team_task_update", "send_message"])
 
   /** `true` when this Team tool call changes the ledger (reads and failure ignored). */
   function mutatesTeamBoard(name: string, input: unknown): boolean {
@@ -813,7 +813,7 @@ async function createInstance(ctx: Plugin.Context): Promise<Plugin.Cleanup> {
    * Wrap the Team tools so a `light` session gets a typed refusal even on a
    * direct call, and every successful mutating call announces a board change
    * to the Desktop Team panel (`teamChanged`): task create/update,
-   * send_message, wait_agent and an explicit team_mode write. Read-only tools
+   * send_message and an explicit team_mode write. Read-only tools
    * and failed calls emit nothing. Results, descriptions and input schemas stay
    * unchanged; a failing or hung event emit is bounded, logged and never breaks
    * the tool.

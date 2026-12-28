@@ -52,7 +52,7 @@ const PROMPT = [
   '   description "Check that greeting.txt contains exactly TEAM-LIVE-OK.", blocked_by [the id from step 2]. Remember the id returned by this create.',
   "7. Claim the second created task (task_id from step 6, expected_revision 1), read greeting.txt to verify it, then complete it",
   '   (expected_revision 2, action "complete", evidence ["test:greeting-content"]).',
-  '8. Call tools.orch_uni.list_agents({}) and tools.orch_uni.wait_agent({ "timeout_ms": 300 }).',
+  "8. Call tools.orch_uni.list_agents({}) and tools.orch_uni.team_stats({}).",
   "9. When all steps succeeded, reply with exactly: TEAM-SMOKE-OK",
 ].join("\n")
 

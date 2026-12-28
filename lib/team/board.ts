@@ -7,6 +7,7 @@
  * contract (compare-and-set revisions, dependency DAG, leases, evidence gate,
  * advisory write scopes, request-id idempotency) is testable without a host.
  */
+import { createHash } from "node:crypto"
 import {
   TEAM_LEDGER_VERSION,
   TEAM_METRIC_NAMES,
@@ -22,6 +23,7 @@ import {
   type TeamMessageSnapshot,
   type TeamMessageState,
   type TeamMetricName,
+  type TeamRequestRecord,
   type TeamState,
   type TeamTaskAction,
   type TeamTaskSnapshot,
@@ -36,6 +38,9 @@ export const MAX_SCOPE_ITEMS = 64
 export const MAX_SCOPE_LEN = 256
 export const MAX_EVIDENCE_ITEMS = 32
 export const MAX_EVIDENCE_REF = 200
+
+/** FIFO cap of the persistent request_id registry (independent of message retention). */
+export const MAX_REQUEST_REGISTRY = 2048
 
 /** `request_id` shape for idempotent sends (same alphabet as ensemble's). */
 export const REQUEST_ID_PATTERN = /^[a-zA-Z0-9._:-]{1,128}$/
@@ -71,11 +76,101 @@ export function emptyState(rootId: string): TeamState {
     nextMessageNumber: 1,
     tasks: [],
     messages: [],
+    requests: [],
     counters: { claimCollisions: 0, staleLeaseReclaims: 0 },
   }
 }
 
 const EMPTY_COUNTERS: TeamCounters = { claimCollisions: 0, staleLeaseReclaims: 0 }
+
+function requestKey(fromId: string, toId: string, requestId: string): string {
+  return `${fromId}\u0000${toId}\u0000${requestId}`
+}
+
+function textHashOf(text: string): string {
+  return createHash("sha256").update(text, "utf8").digest("hex")
+}
+
+/** Compact tombstone of one request_id message (reuses the previous hash for the same message id). */
+function nextRequestRecord(previous: TeamRequestRecord | undefined, message: TeamMessageSnapshot): TeamRequestRecord {
+  const requestId = message.requestId as string
+  const textHash =
+    previous !== undefined && previous.messageId === message.id ? previous.textHash : textHashOf(message.text)
+  return {
+    requestId,
+    fromId: message.fromId,
+    toId: message.toId,
+    messageId: message.id,
+    textHash,
+    state: message.state,
+    revision: message.revision,
+    fromName: message.fromName,
+    toName: message.toName,
+    createdAt: message.createdAt,
+    updatedAt: message.updatedAt,
+    ...(message.error === undefined ? {} : { error: message.error }),
+    ...(message.maybeDelivered === true ? { maybeDelivered: true } : {}),
+  }
+}
+
+/** Insert/update one request record in a mutable FIFO map (O(1) amortized). */
+function upsertRequestRecordInto(map: Map<string, TeamRequestRecord>, message: TeamMessageSnapshot): void {
+  const requestId = message.requestId
+  if (requestId === undefined) return
+  const key = requestKey(message.fromId, message.toId, requestId)
+  const previous = map.get(key)
+  if (previous === undefined && map.size >= MAX_REQUEST_REGISTRY) {
+    const oldest = map.keys().next().value
+    if (oldest !== undefined) map.delete(oldest)
+  }
+  map.set(key, nextRequestRecord(previous, message))
+}
+
+/** Pure registry upsert for one event (keeps FIFO order; updates in place). */
+function upsertRequestRecords(
+  requests: readonly TeamRequestRecord[] | undefined,
+  message: TeamMessageSnapshot,
+): readonly TeamRequestRecord[] {
+  const requestId = message.requestId
+  if (requestId === undefined) return requests ?? []
+  const current = requests ?? []
+  const index = current.findIndex(
+    (candidate) =>
+      candidate.requestId === requestId && candidate.fromId === message.fromId && candidate.toId === message.toId,
+  )
+  const previous = index === -1 ? undefined : current[index]
+  const record = nextRequestRecord(previous, message)
+  if (index === -1) {
+    const next = [...current, record]
+    return next.length > MAX_REQUEST_REGISTRY ? next.slice(next.length - MAX_REQUEST_REGISTRY) : next
+  }
+  return current.map((candidate, at) => (at === index ? record : candidate))
+}
+
+/** Recover the registry from retained messages of a legacy state/checkpoint. */
+function deriveRequestRegistry(messages: readonly TeamMessageSnapshot[]): TeamRequestRecord[] {
+  const map = new Map<string, TeamRequestRecord>()
+  for (const message of messages) upsertRequestRecordInto(map, message)
+  return [...map.values()]
+}
+
+function tombstoneFromRequest(record: TeamRequestRecord): TeamMessageSnapshot {
+  return {
+    id: record.messageId,
+    revision: record.revision,
+    fromId: record.fromId,
+    fromName: record.fromName,
+    toId: record.toId,
+    toName: record.toName,
+    text: "",
+    requestId: record.requestId,
+    state: record.state,
+    ...(record.error === undefined ? {} : { error: record.error }),
+    ...(record.maybeDelivered === true ? { maybeDelivered: true } : {}),
+    createdAt: record.createdAt,
+    updatedAt: record.updatedAt,
+  }
+}
 
 /** Apply one ledger event; returns a new state, never mutates the input. */
 export function applyEvent(
@@ -112,24 +207,27 @@ export function applyEvent(
       ? [...state.messages, message]
       : state.messages.map((candidate) => (candidate.id === message.id ? message : candidate))
   if (messages.length > maxMessagesKept) {
-    // Drop the oldest terminal (read/failed) messages first; never drop a live
-    // queued/accepted one while a terminal one is available to go.
-    const overflow = messages.length - maxMessagesKept
-    let dropped = 0
+    // Drop the oldest terminal (accepted/read/failed) messages first; never drop
+    // a live queued one silently, so the array may temporarily exceed the cap
+    // while in-flight messages exist. The request_id registry below keeps
+    // idempotency independent of this retention window.
+    let overflow = messages.length - maxMessagesKept
     messages = messages.filter((candidate) => {
-      if (dropped >= overflow) return true
-      if (candidate.state === "read" || candidate.state === "failed") {
-        dropped += 1
+      if (
+        overflow > 0 &&
+        (candidate.state === "accepted" || candidate.state === "read" || candidate.state === "failed")
+      ) {
+        overflow -= 1
         return false
       }
       return true
     })
-    if (messages.length > maxMessagesKept) messages = messages.slice(messages.length - maxMessagesKept)
   }
+  const requests = upsertRequestRecords(state.requests, message)
   const number = messageNumber(message.id)
   const nextMessageNumber =
     number !== undefined && number + 1 > state.nextMessageNumber ? number + 1 : state.nextMessageNumber
-  return { ...state, messages, nextMessageNumber }
+  return { ...state, messages, requests, nextMessageNumber }
 }
 
 /** Rebuild projected state: checkpoint first, then the event suffix. */
@@ -144,8 +242,149 @@ export function rebuildState(
   if (state.counters === undefined) state = { ...state, counters: { ...EMPTY_COUNTERS } }
   // Checkpoints written before bookkeeping ids/counter existed start at 1.
   if (!isFiniteNumber(state.nextAutoNumber) || state.nextAutoNumber < 1) state = { ...state, nextAutoNumber: 1 }
-  for (const entry of events) state = applyEvent(state, entry.event, maxMessagesKept)
-  return state
+  // Checkpoints written before the request registry existed recover keys from
+  // the retained message snapshots.
+  if (state.requests === undefined) state = { ...state, requests: deriveRequestRegistry(state.messages) }
+  if (events.length === 0) return state
+  // Linear replay: mutable maps for tasks/messages/request registry, so each
+  // event is O(1) amortized (no per-event array copy/scan of the registry).
+  let enabled = state.enabled
+  let nextTaskNumber = state.nextTaskNumber
+  let nextAutoNumber = isFiniteNumber(state.nextAutoNumber) && state.nextAutoNumber >= 1 ? state.nextAutoNumber : 1
+  let nextMessageNumber = state.nextMessageNumber
+  const counters = { ...state.counters }
+  const tasks = [...state.tasks]
+  const taskIndex = new Map<string, number>()
+  for (let index = 0; index < tasks.length; index += 1) taskIndex.set(tasks[index]!.id, index)
+  const messageMap = new Map<string, TeamMessageSnapshot>()
+  for (const message of state.messages) messageMap.set(message.id, message)
+  const messageSeq = new Map<string, number>()
+  const seqToId: string[] = []
+  let nextSeq = 0
+  for (const id of messageMap.keys()) {
+    messageSeq.set(id, nextSeq)
+    seqToId[nextSeq] = id
+    nextSeq += 1
+  }
+  // Min-heap of terminal message insertion sequences: O(log n) eviction of the
+  // oldest terminal (accepted/read/failed) snapshot (array order == insertion order).
+  const terminalHeap: number[] = []
+  const pushTerminal = (seq: number): void => {
+    terminalHeap.push(seq)
+    let at = terminalHeap.length - 1
+    while (at > 0) {
+      const parent = (at - 1) >> 1
+      if ((terminalHeap[parent] as number) <= (terminalHeap[at] as number)) break
+      const tmp = terminalHeap[parent] as number
+      terminalHeap[parent] = terminalHeap[at] as number
+      terminalHeap[at] = tmp
+      at = parent
+    }
+  }
+  const popTerminal = (): number | undefined => {
+    if (terminalHeap.length === 0) return undefined
+    const min = terminalHeap[0] as number
+    const last = terminalHeap.pop() as number
+    if (terminalHeap.length > 0) {
+      terminalHeap[0] = last
+      let at = 0
+      while (true) {
+        const left = at * 2 + 1
+        const right = left + 1
+        let smallest = at
+        if (left < terminalHeap.length && (terminalHeap[left] as number) < (terminalHeap[smallest] as number)) {
+          smallest = left
+        }
+        if (right < terminalHeap.length && (terminalHeap[right] as number) < (terminalHeap[smallest] as number)) {
+          smallest = right
+        }
+        if (smallest === at) break
+        const tmp = terminalHeap[at] as number
+        terminalHeap[at] = terminalHeap[smallest] as number
+        terminalHeap[smallest] = tmp
+        at = smallest
+      }
+    }
+    return min
+  }
+  for (const message of messageMap.values()) {
+    if (message.state === "accepted" || message.state === "read" || message.state === "failed") {
+      pushTerminal(messageSeq.get(message.id) as number)
+    }
+  }
+  const requestMap = new Map<string, TeamRequestRecord>()
+  for (const record of state.requests ?? []) {
+    requestMap.set(requestKey(record.fromId, record.toId, record.requestId), record)
+  }
+  for (const entry of events) {
+    const event = entry.event
+    if (event.kind === "mode") {
+      enabled = event.enabled
+      continue
+    }
+    if (event.kind === "metric") {
+      if (event.name === "claim_collision") counters.claimCollisions += 1
+      else counters.staleLeaseReclaims += 1
+      continue
+    }
+    if (event.kind === "task") {
+      const task = event.task
+      const taskAt = taskIndex.get(task.id)
+      if (taskAt === undefined) {
+        taskIndex.set(task.id, tasks.length)
+        tasks.push(task)
+      } else {
+        tasks[taskAt] = task
+      }
+      const number = taskNumber(task.id)
+      if (number !== undefined && number + 1 > nextTaskNumber) nextTaskNumber = number + 1
+      const autoNumber = autoTaskNumber(task.id)
+      if (autoNumber !== undefined && autoNumber + 1 > nextAutoNumber) nextAutoNumber = autoNumber + 1
+      continue
+    }
+    const message = event.message
+    const previous = messageMap.get(message.id)
+    const terminal = message.state === "accepted" || message.state === "read" || message.state === "failed"
+    if (previous === undefined) {
+      const seq = nextSeq
+      messageSeq.set(message.id, seq)
+      seqToId[seq] = message.id
+      nextSeq += 1
+      messageMap.set(message.id, message)
+      if (terminal) pushTerminal(seq)
+    } else {
+      messageMap.set(message.id, message)
+      if (terminal && previous.state !== "accepted" && previous.state !== "read" && previous.state !== "failed") {
+        pushTerminal(messageSeq.get(message.id) as number)
+      }
+    }
+    while (messageMap.size > maxMessagesKept) {
+      const seq = popTerminal()
+      if (seq === undefined) break
+      const id = seqToId[seq]
+      const candidate = messageMap.get(id)
+      if (
+        candidate !== undefined &&
+        (candidate.state === "accepted" || candidate.state === "read" || candidate.state === "failed")
+      ) {
+        messageMap.delete(id)
+      }
+    }
+    upsertRequestRecordInto(requestMap, message)
+    const number = messageNumber(message.id)
+    if (number !== undefined && number + 1 > nextMessageNumber) nextMessageNumber = number + 1
+  }
+  return {
+    rootId,
+    enabled,
+    nextTaskNumber,
+    nextAutoNumber,
+    nextMessageNumber,
+    tasks,
+    messages: [...messageMap.values()],
+    requests: [...requestMap.values()],
+    counters,
+  }
 }
 
 function taskNumber(id: string): number | undefined {
@@ -393,18 +632,14 @@ export function projectTaskView(state: TeamState, task: TeamTaskSnapshot, now: n
   }
 }
 
-/** Unread (queued|accepted) messages addressed to `sessionID`, oldest first. */
-export function inboxFor(state: TeamState, sessionID: string, limit = 50): TeamMessageSnapshot[] {
-  return state.messages
-    .filter((message) => message.toId === sessionID && (message.state === "queued" || message.state === "accepted"))
-    .slice(0, limit)
-}
-
-/** Count of unread (queued|accepted) messages for one recipient. */
+/**
+ * Count of in-flight (`queued`) messages for one recipient. A delivered
+ * `accepted` message is final and does not hold a pending slot.
+ */
 export function pendingMessageCount(state: TeamState, toId: string): number {
   let count = 0
   for (const message of state.messages) {
-    if (message.toId === toId && (message.state === "queued" || message.state === "accepted")) count += 1
+    if (message.toId === toId && message.state === "queued") count += 1
   }
   return count
 }
@@ -419,8 +654,9 @@ export interface TeamTelemetry {
   readonly wakes: number
   /**
    * Delivered messages that repeated the same sender → recipient text while an
-   * earlier copy was still unread (a duplicate nudge that slipped past
-   * `request_id` deduplication).
+   * earlier copy had already been delivered, read or unread (a repeat that
+   * slipped past `request_id` deduplication; a repeat after a read is still
+   * observable).
    */
   readonly duplicateWakes: number
   /** `duplicateWakes / wakes`, or `null` when no wake was recorded. */
@@ -431,9 +667,8 @@ export interface TeamTelemetry {
  * Pure telemetry derivation from one projected Team state (the durable
  * ledger). Counters live in `state.counters`; wakes and duplicate wakes are
  * derived from the retained message snapshots: a delivered message is a
- * duplicate wake when an earlier delivered message with the same sender,
- * recipient and text was still unread at the moment of delivery (its state is
- * not `read`, or its read timestamp `updatedAt` is later than this delivery).
+ * duplicate wake when any earlier delivered message has the same sender,
+ * recipient and text, regardless of whether the earlier copy was read.
  */
 export function deriveTeamTelemetry(state: TeamState): TeamTelemetry {
   const delivered = state.messages
@@ -447,10 +682,7 @@ export function deriveTeamTelemetry(state: TeamState): TeamTelemetry {
       .slice(0, index)
       .some(
         (previous) =>
-          previous.fromId === current.fromId &&
-          previous.toId === current.toId &&
-          previous.text === current.text &&
-          (previous.state !== "read" || previous.updatedAt > current.createdAt),
+          previous.fromId === current.fromId && previous.toId === current.toId && previous.text === current.text,
       )
     if (duplicate) duplicateWakes += 1
   }
@@ -639,8 +871,20 @@ export function applyTaskAction(
           status: current.status,
         })
       }
-      if (!ownerOrLead)
-        throw new TeamError("TEAM_FORBIDDEN", `only the owner or the lead may complete task "${taskId}"`, { taskId })
+      // The lead never completes a member-claimed task: an in-progress task
+      // owned by another session may only be completed by that owner (review
+      // with get/list; reassign or release instead). Lead own/unowned tasks stay
+      // completable.
+      if (current.ownerId !== caller.id && !(caller.isLead && current.ownerId === undefined)) {
+        const memberClaimed = current.ownerId !== undefined && caller.isLead
+        throw new TeamError(
+          "TEAM_FORBIDDEN",
+          memberClaimed
+            ? `the lead never completes a task claimed by ${current.ownerName ?? current.ownerId}; task "${taskId}" is completed by its owner (reassign or release it instead)`
+            : `only the owner may complete task "${taskId}"`,
+          { taskId, ...(current.ownerId === undefined ? {} : { ownerId: current.ownerId }) },
+        )
+      }
       const added = normalizeEvidence(input.evidence)
       const merged: string[] = []
       for (const ref of [...current.evidence, ...added]) if (!merged.includes(ref)) merged.push(ref)
@@ -733,6 +977,26 @@ export function applyTaskAction(
       if (target === null) {
         return next({ status: "pending", ownerId: undefined, ownerName: undefined, leaseUntil: undefined })
       }
+      // S5: the lead cannot bypass the owner-only `complete` rule by
+      // reassigning a member-claimed task to itself while the owner's lease is
+      // still live (after lease expiry, or after an explicit release to the
+      // pool, the lead may take it over).
+      if (
+        target.id === caller.id &&
+        current.ownerId !== undefined &&
+        current.ownerId !== caller.id &&
+        !isLeaseExpired(current, now)
+      ) {
+        throw new TeamError(
+          "TEAM_FORBIDDEN",
+          `the lead cannot reassign a task claimed by ${current.ownerName ?? current.ownerId} to itself while its lease is live; wait for the lease to expire or release it to the pool`,
+          {
+            taskId,
+            ownerId: current.ownerId,
+            ...(current.leaseUntil === undefined ? {} : { leaseUntil: current.leaseUntil }),
+          },
+        )
+      }
       return next({
         status: "in_progress",
         ownerId: target.id,
@@ -769,6 +1033,8 @@ export interface PlanMessageInput {
 export interface PlannedMessage {
   /** Existing message when `request_id` repeats an identical send. */
   readonly existing?: TeamMessageSnapshot
+  /** `true` when the existing message snapshot is still retained in `state.messages`. */
+  readonly retained?: boolean
   /** New queued snapshot to append when `existing` is absent. */
   readonly snapshot?: TeamMessageSnapshot
 }
@@ -780,6 +1046,13 @@ export function planMessage(
   now: number,
   limits: TeamLimits,
 ): PlannedMessage {
+  if (typeof input.text !== "string") throw invalid('"text" must be a string')
+  // Reject oversized raw input before trim/encode: in UTF-8 one UTF-16 code
+  // unit is at least one byte, so a raw string longer than the byte limit can
+  // never pass; this keeps hostile huge arguments O(1).
+  if (input.text.length > limits.maxMessageBytes) {
+    throw invalid(`"text" exceeds the ${limits.maxMessageBytes}-byte message limit (got ${input.text.length} chars)`)
+  }
   const text = requiredText(input.text, "text", Number.MAX_SAFE_INTEGER)
   const bytes = new TextEncoder().encode(text).length
   if (bytes > limits.maxMessageBytes) {
@@ -791,24 +1064,33 @@ export function planMessage(
       throw invalid('"request_id" must match [a-zA-Z0-9._:-]{1,128}')
     }
     requestId = input.requestId
-    const prior = state.messages.find(
-      (message) => message.requestId === requestId && message.fromId === input.from.id && message.toId === input.to.id,
-    )
-    if (prior !== undefined) {
-      if (prior.text !== text) {
+    const textHash = textHashOf(text)
+    const matchesRecord = (record: TeamRequestRecord): boolean =>
+      record.requestId === requestId && record.fromId === input.from.id && record.toId === input.to.id
+    const matchesMessage = (message: TeamMessageSnapshot): boolean =>
+      message.requestId === requestId && message.fromId === input.from.id && message.toId === input.to.id
+    const priorRecord = (state.requests ?? []).find(matchesRecord)
+    const priorMessage = state.messages.find(matchesMessage)
+    if (priorRecord !== undefined || priorMessage !== undefined) {
+      const sameText =
+        priorRecord !== undefined
+          ? priorRecord.textHash === textHash
+          : (priorMessage as TeamMessageSnapshot).text === text
+      if (!sameText) {
         throw new TeamError("TEAM_REQUEST_CONFLICT", `request_id "${requestId}" was already used with different text`, {
           requestId,
-          messageId: prior.id,
+          messageId: priorRecord?.messageId ?? priorMessage?.id,
         })
       }
-      return { existing: prior }
+      const existing = priorMessage ?? (priorRecord === undefined ? undefined : tombstoneFromRequest(priorRecord))
+      if (existing !== undefined) return { existing, retained: priorMessage !== undefined }
     }
   }
   const pending = pendingMessageCount(state, input.to.id)
   if (pending >= limits.maxPendingMessagesPerMember) {
     throw new TeamError(
       "TEAM_MESSAGE_LIMIT",
-      `inbox of ${input.to.name} already holds ${pending} unread messages (limit ${limits.maxPendingMessagesPerMember})`,
+      `inbox of ${input.to.name} already holds ${pending} queued messages (limit ${limits.maxPendingMessagesPerMember})`,
       { to: input.to.id, pending, limit: limits.maxPendingMessagesPerMember },
     )
   }
@@ -840,9 +1122,16 @@ export function transitionMessage(
   state: TeamMessageState,
   now: number,
   error?: string,
+  maybeDelivered = false,
 ): TeamMessageSnapshot {
   if (current.state === "read") return current
-  if (current.state === state && (error === undefined || error === current.error)) return current
+  const wantsFlag = state === "failed" && maybeDelivered
+  if (
+    current.state === state &&
+    (error === undefined || error === current.error) &&
+    Boolean(current.maybeDelivered) === wantsFlag
+  )
+    return current
   const next: { -readonly [K in keyof TeamMessageSnapshot]: TeamMessageSnapshot[K] } = {
     ...current,
     revision: current.revision + 1,
@@ -850,7 +1139,9 @@ export function transitionMessage(
     updatedAt: now,
   }
   delete next.error
+  delete next.maybeDelivered
   if (error !== undefined) next.error = error
+  if (wantsFlag) next.maybeDelivered = true
   return next
 }
 
@@ -928,6 +1219,7 @@ function decodeMessage(value: unknown): TeamMessageSnapshot | undefined {
   if (!isFiniteNumber(record.createdAt) || !isFiniteNumber(record.updatedAt)) return undefined
   if (record.requestId !== undefined && typeof record.requestId !== "string") return undefined
   if (record.error !== undefined && typeof record.error !== "string") return undefined
+  if (record.maybeDelivered !== undefined && typeof record.maybeDelivered !== "boolean") return undefined
   return {
     id: record.id,
     revision: record.revision,
@@ -939,8 +1231,50 @@ function decodeMessage(value: unknown): TeamMessageSnapshot | undefined {
     ...(record.requestId === undefined ? {} : { requestId: record.requestId }),
     state: record.state as TeamMessageState,
     ...(record.error === undefined ? {} : { error: record.error }),
+    ...(record.maybeDelivered === undefined ? {} : { maybeDelivered: record.maybeDelivered }),
     createdAt: record.createdAt,
     updatedAt: record.updatedAt,
+  }
+}
+
+/**
+ * Decode one registry record. Compact tombstones are the current shape; legacy
+ * v1 checkpoints that stored full message snapshots in `requests` migrate to a
+ * compact tombstone (hash computed once from their text).
+ */
+function decodeRequestRecord(value: unknown): TeamRequestRecord | undefined {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) return undefined
+  const record = value as Record<string, unknown>
+  if (record.messageId === undefined && typeof record.id === "string" && typeof record.text === "string") {
+    const legacy = decodeMessage(value)
+    if (legacy === undefined || legacy.requestId === undefined) return undefined
+    return nextRequestRecord(undefined, legacy)
+  }
+  if (typeof record.requestId !== "string" || record.requestId === "") return undefined
+  if (typeof record.fromId !== "string" || typeof record.toId !== "string") return undefined
+  if (typeof record.messageId !== "string" || messageNumber(record.messageId) === undefined) return undefined
+  if (typeof record.textHash !== "string" || !/^[0-9a-f]{64}$/.test(record.textHash)) return undefined
+  if (typeof record.state !== "string" || !["queued", "accepted", "failed", "read"].includes(record.state))
+    return undefined
+  if (!isFiniteNumber(record.revision) || record.revision < 1) return undefined
+  if (typeof record.fromName !== "string" || typeof record.toName !== "string") return undefined
+  if (!isFiniteNumber(record.createdAt) || !isFiniteNumber(record.updatedAt)) return undefined
+  if (record.error !== undefined && typeof record.error !== "string") return undefined
+  if (record.maybeDelivered !== undefined && typeof record.maybeDelivered !== "boolean") return undefined
+  return {
+    requestId: record.requestId,
+    fromId: record.fromId,
+    toId: record.toId,
+    messageId: record.messageId,
+    textHash: record.textHash,
+    state: record.state as TeamMessageState,
+    revision: record.revision,
+    fromName: record.fromName,
+    toName: record.toName,
+    createdAt: record.createdAt,
+    updatedAt: record.updatedAt,
+    ...(record.error === undefined ? {} : { error: record.error }),
+    ...(record.maybeDelivered === undefined ? {} : { maybeDelivered: record.maybeDelivered }),
   }
 }
 
@@ -976,6 +1310,17 @@ function decodeState(value: unknown, rootId: string): TeamState | undefined {
     if (!isFiniteNumber(raw.staleLeaseReclaims) || raw.staleLeaseReclaims < 0) return undefined
     counters = { claimCollisions: raw.claimCollisions, staleLeaseReclaims: raw.staleLeaseReclaims }
   }
+  let requests: TeamRequestRecord[] = deriveRequestRegistry(messages)
+  if (record.requests !== undefined) {
+    if (!Array.isArray(record.requests)) return undefined
+    requests = []
+    for (const raw of record.requests) {
+      const request = decodeRequestRecord(raw)
+      if (request === undefined) return undefined
+      requests.push(request)
+    }
+    if (requests.length > MAX_REQUEST_REGISTRY) requests = requests.slice(requests.length - MAX_REQUEST_REGISTRY)
+  }
   return {
     rootId,
     enabled: record.enabled as boolean | undefined,
@@ -984,6 +1329,7 @@ function decodeState(value: unknown, rootId: string): TeamState | undefined {
     nextMessageNumber: record.nextMessageNumber,
     tasks,
     messages,
+    requests,
     counters,
   }
 }
