@@ -1,3 +1,15 @@
+## [0.23.1](https://github.com/OniVe/opencode-orchestrator-uni/compare/v0.23.0...v0.23.1) (2026-12-28)
+
+
+### Bug Fixes
+
+* **cache:** bound Team note scope checks, fail-open malformed parentID, cover tests (F1-F5) ([5f0e533](https://github.com/OniVe/opencode-orchestrator-uni/commit/5f0e53393ecb88359207f5a57bfb5d820f4b8233))
+
+
+### Performance Improvements
+
+* **cache:** cache Team protocol note in system prefix; scope note and drop reply trailer ([9b9ab8c](https://github.com/OniVe/opencode-orchestrator-uni/commit/9b9ab8c91e09c8801e75a50b29d0d672bd0240d2))
+
 # [0.23.0](https://github.com/OniVe/opencode-orchestrator-uni/compare/v0.22.2...v0.23.0) (2026-12-28)
 
 
