@@ -182,6 +182,12 @@ export interface TeamService {
   readonly available: boolean
   readonly config: TeamConfig
   readonly ledger?: TeamLedger
+  /**
+   * Effective Team enabled state for the session's root (`rootOf` +
+   * `ledger.read` + `isEnabled`). Storage errors propagate so callers can fail
+   * open; the unavailable service answers `false`.
+   */
+  isEnabledFor(sessionID: string): Promise<boolean>
   mode(sessionID: string, args: unknown, signal?: AbortSignal): Promise<TeamModeReport>
   createTask(sessionID: string, args: unknown, signal?: AbortSignal): Promise<TeamTaskView>
   getTask(sessionID: string, taskId: unknown, signal?: AbortSignal): Promise<TeamTaskView>
@@ -382,6 +388,7 @@ export async function createTeamService(ctx: Plugin.Context, options: TeamServic
     return {
       available: false,
       config,
+      isEnabledFor: async () => false,
       mode: async () => unavailable(),
       createTask: async () => unavailable(),
       getTask: async () => unavailable(),
@@ -581,6 +588,11 @@ export async function createTeamService(ctx: Plugin.Context, options: TeamServic
   }
 
   const isEnabled = (state: TeamState): boolean => state.enabled ?? config.defaultEnabled
+  const isEnabledFor = async (sessionID: string): Promise<boolean> => {
+    const rootId = await rootOf(sessionID)
+    const state = await ledger.read(rootId)
+    return isEnabled(state)
+  }
   const requireEnabled = (state: TeamState): void => {
     if (!isEnabled(state)) {
       throw new TeamError(
@@ -810,7 +822,11 @@ export async function createTeamService(ctx: Plugin.Context, options: TeamServic
     }
   }
 
-  /** Send the message text to one session via the host session API. */
+  /**
+   * Send the message text to one session via the host session API. The body is
+   * `[Team message <id> from <name>]` plus the sender's text, with no reply
+   * trailer (the protocol forbids acknowledgement replies).
+   */
   const deliverMessage = async (
     toId: string,
     text: string,
@@ -819,7 +835,7 @@ export async function createTeamService(ctx: Plugin.Context, options: TeamServic
   ): Promise<{ ok: true } | { ok: false; error: string; uncertain?: boolean }> => {
     const api = (ctx as { session?: Record<string, unknown> }).session
     if (api === undefined) return { ok: false, error: "host session API is unavailable" }
-    const body = `[Team message ${messageID} from ${fromName}]\n${text}\n\nReply with send_message({ to: "${fromName === "lead" ? "lead" : fromName}", ... }).`
+    const body = `[Team message ${messageID} from ${fromName}]\n${text}`
     const deliveryMs = options.deliveryTimeoutMs ?? Math.max(timeoutMs, 5000)
     try {
       if (typeof api.synthetic === "function") {
@@ -1691,6 +1707,7 @@ export async function createTeamService(ctx: Plugin.Context, options: TeamServic
     available: true,
     config,
     ledger,
+    isEnabledFor,
     mode,
     createTask,
     getTask,

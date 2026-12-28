@@ -12,6 +12,13 @@
  * request (for example the session-budget and protocol-guard hooks) merges its
  * text parts into that marked message instead of pushing another one.
  *
+ * The one static note — the Team coordination protocol (locale/mode only, no
+ * session or task ids) — is the exception: in `team`/`full` it is appended as
+ * the last `system` text part via `appendSystemNote`, so it joins the cached
+ * tools+system prefix (the host auto cache policy covers the last `system`
+ * part) and is paid once per session instead of on every request. A host
+ * without a mutable `system` array falls back to the transient tail.
+ *
  * Before appending, the last persisted message (skipping trailing marked
  * transient notes) is cloned with an ephemeral `CacheHint` on its last text
  * part (or its last content part when it has no text). Inline-hint providers
@@ -117,4 +124,32 @@ export function appendContextNotes(input: unknown, notes: readonly string[]): vo
     return
   }
   throw new TypeError("context hook input has neither messages nor system array")
+}
+
+/**
+ * Append one static note as a text part at the end of the host `system` array
+ * (the cached system-prompt prefix), returning `true`. Idempotent: when the
+ * last `system` part is already `{ type: "text", text: note }`, nothing is
+ * pushed and `true` is returned. Falls back to
+ * `appendContextNotes(input, [note])` (transient tail message) and returns
+ * `false` when `system` is not an array or is immutable (`push` throws, for
+ * example a frozen array). Exceptions from the fallback (null input, no
+ * `messages`/`system` arrays) propagate to the caller. Dynamic runtime notes
+ * never use this helper, so `appendContextNotes` semantics stay unchanged.
+ */
+export function appendSystemNote(input: unknown, note: string): boolean {
+  const payload = input as { system?: unknown } | null | undefined
+  if (payload !== null && payload !== undefined && Array.isArray(payload.system)) {
+    const system = payload.system as { type?: unknown; text?: unknown }[]
+    try {
+      const last = system[system.length - 1]
+      if (last !== null && typeof last === "object" && last.type === "text" && last.text === note) return true
+      ;(payload.system as { type: "text"; text: string }[]).push({ type: "text", text: note })
+      return true
+    } catch {
+      // Frozen/immutable system array: fall through to the transient tail.
+    }
+  }
+  appendContextNotes(payload, [note])
+  return false
 }

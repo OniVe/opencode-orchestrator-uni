@@ -27,6 +27,7 @@ function stubService(overrides: Partial<TeamService> = {}): TeamService {
   return {
     available: true,
     config: DEFAULT_TEAM_CONFIG,
+    isEnabledFor: async () => true,
     mode: async () => ({ root: "ses_root", enabled: true, selection: true, defaultEnabled: false }),
     createTask: async () => taskView,
     getTask: async () => taskView,

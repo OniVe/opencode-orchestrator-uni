@@ -73,7 +73,7 @@ import type { Agent, Model, Plugin, Reference } from "@opencode/plugin"
 import matter from "gray-matter"
 import { boundedWait, DEFAULT_BOUNDED_WAIT_MS, isTimeoutError } from "./lib/bounded"
 import { registerKitCommands } from "./lib/commands"
-import { appendContextNotes } from "./lib/context-notes"
+import { appendSystemNote } from "./lib/context-notes"
 import { EventJournal, readSessionJournalOptions } from "./lib/event-journal"
 import { DEFAULT_LOCALE, type Locale, SUPPORTED_LOCALES } from "./lib/locale"
 import { createModeController } from "./lib/mode-controller"
@@ -81,6 +81,7 @@ import { type ModeRpcHandle, registerModeRpc } from "./lib/mode-rpc"
 import { type ModeStorage, type PluginMode, readModeOptions } from "./lib/plugin-mode"
 import { warnUnknownPluginOptions } from "./lib/plugin-options"
 import { createProtocolGuard, type ProtocolGuardConfig, readProtocolGuardOptions } from "./lib/protocol-guard"
+import { normalizeAgent } from "./lib/protocol-guard/options"
 import { createSessionBudget, readSessionBudgetOptions, type SessionBudgetConfig, safeJson } from "./lib/session-budget"
 import { explicitTeamRequireEvidence, readTeamOptions } from "./lib/team/options"
 import { teamProtocolNote } from "./lib/team/protocol-note"
@@ -647,6 +648,72 @@ async function createInstance(ctx: Plugin.Context): Promise<Plugin.Cleanup> {
     }
   }
 
+  /** Bound for the Team-note root-agent lookup (`sessionIndex` + bounded `session.get` walk). */
+  const NOTE_ROOT_WALK_LIMIT = 16
+  /** Bounded, fail-open `session.get` for the Team-note scope check (`timeoutMs` bounds one step). */
+  const noteSessionInfo = async (
+    sessionID: string,
+    timeoutMs: number = DEFAULT_BOUNDED_WAIT_MS,
+  ): Promise<Record<string, unknown> | undefined> => {
+    if (sessionGet === undefined) return undefined
+    try {
+      const info = await boundedWait(Promise.resolve(sessionGet({ sessionID })), timeoutMs, "Team note session.get")
+      return typeof info === "object" && info !== null ? (info as Record<string, unknown>) : undefined
+    } catch {
+      return undefined
+    }
+  }
+  /**
+   * Parent link of one `session.get` result: `null`/`undefined`/`""` mean "no
+   * parent", a present non-string value is malformed host data and fails open.
+   */
+  const noteParentID = (
+    info: Record<string, unknown>,
+  ): { readonly kind: "none" } | { readonly kind: "malformed" } | { readonly kind: "parent"; readonly id: string } => {
+    const value = info.parentID
+    if (value === undefined || value === null || value === "") return { kind: "none" }
+    if (typeof value !== "string") return { kind: "malformed" }
+    return { kind: "parent", id: value }
+  }
+  /**
+   * `false` only when the session's root agent is confirmed and normalizes to
+   * a non-orchestrator agent (`build`/`plan` chats get no Team note; children
+   * inherit their root's answer). Unknown/missing agent, a failed/timeout
+   * `session.get`, malformed `parentID` data, a missing API or an unresolved
+   * root fails open to `true`. The whole walk shares one bounded wait deadline.
+   */
+  const rootAgentAllowsTeamNote = async (sessionID: string): Promise<boolean> => {
+    try {
+      if (sessionGet === undefined) return true
+      const deadline = Date.now() + DEFAULT_BOUNDED_WAIT_MS
+      let current = sessionIndex.rootOf(sessionID)
+      const seen = new Set<string>()
+      let info: Record<string, unknown> | undefined
+      for (let depth = 0; depth < NOTE_ROOT_WALK_LIMIT; depth += 1) {
+        if (seen.has(current)) return true
+        seen.add(current)
+        const remaining = deadline - Date.now()
+        if (remaining <= 0) return true
+        info = await noteSessionInfo(current, remaining)
+        if (info === undefined) return true
+        const parent = noteParentID(info)
+        if (parent.kind === "malformed") return true
+        if (parent.kind === "none") break
+        const next = sessionIndex.rootOf(parent.id)
+        if (next === current || seen.has(next)) return true
+        current = next
+      }
+      if (info === undefined) return true
+      if (noteParentID(info).kind !== "none") return true
+      if (typeof info.agent !== "string" || info.agent === "") return true
+      const agent = normalizeAgent(info.agent)
+      if (agent === undefined) return true
+      return agent === "orchestrator"
+    } catch {
+      return true
+    }
+  }
+
   /**
    * The reference and the kit agents are mode-independent and registered once;
    * switching `light`/`team`/`full` keeps the same orchestrator and subagents
@@ -862,6 +929,23 @@ async function createInstance(ctx: Plugin.Context): Promise<Plugin.Cleanup> {
     let visibilityHook: { dispose: () => Promise<void> | void } | undefined
     let cleaned = false
 
+    /**
+     * Team stays enabled unless the service is explicitly unavailable
+     * (`available === false` -> no Team tools -> no note) or the root ledger
+     * says disabled. A missing/failing/timed-out service or read fails open to
+     * `true` so the note is still delivered.
+     */
+    const teamNoteEnabled = async (sessionID: string): Promise<boolean> => {
+      const service = teamService
+      if (service === undefined) return true
+      if (!service.available) return false
+      try {
+        return await boundedWait(service.isEnabledFor(sessionID), DEFAULT_BOUNDED_WAIT_MS, "Team note enabled check")
+      } catch {
+        return true
+      }
+    }
+
     const cleanup = async (): Promise<void> => {
       if (cleaned) return
       cleaned = true
@@ -907,8 +991,16 @@ async function createInstance(ctx: Plugin.Context): Promise<Plugin.Cleanup> {
               const mode = await modeOf(payload.sessionID)
               hideTeamToolsForMode(payload.tools, mode)
               if (mode !== "light") {
+                // Cached system part on the normal path (fail-open transient
+                // tail on legacy/frozen hosts); skipped when Team is disabled
+                // or the root agent is a confirmed non-orchestrator agent.
+                const [enabled, rootAllows] = await Promise.all([
+                  teamNoteEnabled(payload.sessionID),
+                  rootAgentAllowsTeamNote(payload.sessionID),
+                ])
+                if (!enabled || !rootAllows) return
                 const note = teamProtocolNote(locale, mode)
-                if (note !== undefined) appendContextNotes(payload, [note])
+                if (note !== undefined) appendSystemNote(payload, note)
               }
             } catch {
               // Fail-open: a visibility failure must not break the request.

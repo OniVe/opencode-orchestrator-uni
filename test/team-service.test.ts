@@ -1041,6 +1041,7 @@ describe("team service: inbox, wait and interrupt", () => {
     expect(String(wake.text ?? "")).toContain("please check the diff")
     expect(String((synthetic[0] as { text: string }).text)).toContain("[Team message msg-1 from lead]")
     expect(String((synthetic[0] as { text: string }).text)).toContain("please check the diff")
+    expect(String((synthetic[0] as { text: string }).text)).not.toContain("Reply with send_message")
 
     const repeat = await service.sendMessage("ses_root", {
       to: "empiric-es_a",
@@ -1874,6 +1875,7 @@ describe("team service: board snapshot", () => {
   test("a service without storage answers TEAM_UNAVAILABLE from boardSnapshot and buildTeamBoard throws", async () => {
     const h = await host({ sessions: TREE, index: INDEX, noStorage: true })
     expect(h.service.available).toBe(false)
+    expect(await h.service.isEnabledFor("ses_root")).toBe(false)
     const error = await errorOf(h.service.boardSnapshot("ses_root", 100))
     expect(error?.code).toBe("TEAM_UNAVAILABLE")
     await expect(buildTeamBoard(h.service, "ses_root")).rejects.toThrow(

@@ -1,10 +1,13 @@
 /**
- * team/protocol-note — the dynamic Team coordination protocol note.
+ * team/protocol-note — the static Team coordination protocol note.
  *
- * Delivered as a transient context-note tail message on every `session.context`
- * request of a `team` or `full` session (root and children), so the static
- * system prompt and the provider prefix cache stay unchanged. The text is
- * static per locale/mode (no session ids or task ids) for the same reason.
+ * In `team`/`full` the `session.context` hook appends it as the last text part
+ * of the host `system` array (cached tools+system prefix, paid once per
+ * session); a host without a mutable `system` array falls back to a transient
+ * context-note tail message. It is skipped in `light`, when Team is disabled
+ * for the session's root, and when the root agent is a confirmed non-orchestrator agent
+ * (fail-open otherwise). The text is static per locale/mode: no session ids
+ * or task ids, so it never changes the cached prefix within a session.
  * Leaf module: no imports, so the dependency graph stays acyclic.
  */
 

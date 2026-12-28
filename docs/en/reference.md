@@ -272,19 +272,26 @@ by its children/subagents, so switching one session never changes another:
   (for example `vendor.send_message` or `foo_interrupt_agent`) is kept. Changing a
   session's mode therefore changes its visible tool
   definitions on its next request (expected prefix change within that session);
-  other sessions keep their own prefixes. Dynamic runtime notes are appended as
-  one merged metadata-marked
-  (`{ "orchestrator.uni": "context-note" }`) transient tail `role:"system"`
-  message, not part of the cached prefix; when a note is appended, the last
-  persisted message before the notes is cloned with an ephemeral `CacheHint`
-  on its last text part (or last content part) so inline-hint providers anchor
-  one of the four host auto-cache breakpoints (`tools` + first/last `system` +
-  tail) on the persisted conversation prefix instead of the transient note (a
-  message that already has a cache hint is left unchanged). In `team`/`full`
-  sessions (root and children) the same `session.context` hook also appends
-  the Team protocol note (`lib/team/protocol-note.ts`) through this transient
-  tail message: static per locale/mode, no session or task ids, never added in
-  `light`; the registered surface and the static system prompt stay unchanged.
+  other sessions keep their own prefixes. Dynamic runtime notes
+  (session-budget/protocol-guard/costGuard) are appended as one merged
+  metadata-marked (`{ "orchestrator.uni": "context-note" }`) transient tail
+  `role:"system"` message on `messages`, not part of the cached prefix; when a
+  note is appended, the last persisted message before the notes is cloned with
+  an ephemeral `CacheHint` on its last text part (or last content part) so
+  inline-hint providers anchor one of the four host auto-cache breakpoints
+  (`tools` + first/last `system` + tail) on the persisted conversation prefix
+  instead of the transient note (a message that already has a cache hint is
+  left unchanged). In `team`/`full` sessions (root and children) the same
+  `session.context` hook appends the Team protocol note
+  (`lib/team/protocol-note.ts`) as the last text part of the request `system`
+  array, so it joins the cached tools+system prefix and is paid once per
+  session instead of on every request; the note is static per locale/mode, no
+  session or task ids, and is skipped in `light`, when Team is disabled for
+  the session's root, or when the session's root agent is a confirmed
+  non-orchestrator agent (unknown/failing lookups fail open and keep the
+  note). A host without an array `system` or with a frozen `system` array
+  falls back to the transient tail note. The registered surface stays
+  unchanged.
 
 ## Write Guard
 
@@ -1531,17 +1538,23 @@ member (`tools.orch_uni.list_agents`). Team mode is a per-root selection saved
 in the ledger (`tools.orch_uni.team_mode`, lead only), enabled by default for
 new roots in these modes (`options.team.defaultEnabled: false` restores
 opt-in); descendants follow the live root; while disabled every other Team tool
-answers `TEAM_DISABLED`. The core adds no static system-prompt text, so the
-prefix cache stays stable; dynamic facts arrive in tool results and peer
-messages, plus a short Team protocol note appended to every request of a
-`team`/`full` session (root and children) as a transient tail `role:"system"`
-context-note message (not the static prompt, not part of the cached prefix; no
-note in `light`). Team tools plus that protocol are the coordination mechanism:
+answers `TEAM_DISABLED`. The core adds no text to the kit's static agent
+prompts, so the prefix cache stays stable; dynamic facts arrive in tool results
+and peer messages, plus a short Team protocol note appended as the last
+`system` text part of a `team`/`full` request (root and children) so it joins
+the cached tools+system prefix and is paid once per session instead of on every
+request. The note is static per locale/mode (no ids); it is skipped in `light`,
+when Team is disabled for the root, or when the session's root agent is a
+confirmed non-orchestrator agent (unknown/failing lookups fail open); a host
+without a mutable `system` array gets the transient tail note instead. Team
+tools plus that protocol are the coordination mechanism:
 there is no automatic teammate spawning or task assignment — the root decides
 whom to spawn and message; `send_message` pushes into the recipient's session
 (steer; whether an idle recipient resumes is host-defined), so no
 waiting/polling tool is needed; task and mode changes send no messages; member
-names come from `list_agents`. Live
+names come from `list_agents`. Delivered peer messages carry a
+`[Team message <id> from <name>]` header and the sender's text, with no
+reply-instruction trailer. Live
 checks in the repository: `tools/live-team-smoke.ts`,
 `tools/live-team-peer-smoke.ts`, `tools/live-team-full-smoke.ts` and the
 natural-prompt `tools/live-team-natural-smoke.ts` (`smoke:team:natural`); they
@@ -1769,9 +1782,11 @@ returns `deduplicated: true`; when `delivered: false` and `message.state` is
 `deduplicated: true`, `delivered: false`, `evicted: true` without a new message;
 accepted/read returns `deduplicated:
 true` without resending); never resend the same report with a new `request_id`.
-Member names come from `list_agents`. The protocol is also delivered
-dynamically as the transient tail system note in `session.context` for root
-and child sessions (and stated compactly in the orchestrator prompt). The lead
+Member names come from `list_agents`. The protocol is also delivered as a
+system-part note in `session.context` for root and child sessions (cached
+prefix; transient tail fallback on legacy hosts; skipped in `light`, when Team
+is disabled, or for non-orchestrator roots) and is stated compactly in the
+orchestrator prompt. The lead
 reviews the board with `tools.orch_uni.team_task_list`/
 `tools.orch_uni.team_task_get` and keeps statuses current as ownership or state
 changes. In `light` no Team tasks are required and no Team tools are available.

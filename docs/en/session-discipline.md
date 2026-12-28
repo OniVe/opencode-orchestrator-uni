@@ -177,7 +177,11 @@ set of bans:
   breakpoints (`tools` + first/last `system` + tail) on the conversation prefix
   instead of the transient note; a message that already has a cache hint is
   left unchanged. Only a legacy host without `messages` falls back to a
-  `system` part (no metadata, no cache hint). The reminder is injected once at
+  `system` part (no metadata, no cache hint). The one static Team protocol note
+  in `team`/`full` is appended as the last `system` text part instead (cached
+  tools+system prefix; skipped in `light`, when Team is disabled, or for
+  non-orchestrator roots; transient tail fallback on hosts without a mutable
+  `system` array; see Reference). The reminder is injected once at
   a level transition, not on every request; within a level the text is stable.
 - compaction events — the `session.compaction` hook is registered on every host:
   it counts attempts (`compactionAttempts`) and sends a tentative note to the
