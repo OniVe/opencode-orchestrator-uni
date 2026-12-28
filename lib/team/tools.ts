@@ -230,8 +230,8 @@ export function teamToolDefinitions(service: TeamService): TeamToolDefinition[] 
       name: "team_task_create",
       description:
         'Canonical call: tools.orch_uni.team_task_create({ subject: "...", description: "..." }). ' +
-        "Create an unowned pending task; any member may create. Optional blocked_by, write_scopes " +
-        "(advisory prefixes, never a lock), evidence_required. Returns {ok, task} (task-<n>, revision 1, ready, " +
+        "Create unowned pending task; any member may create. Optional blocked_by, write_scopes " +
+        "(advisory, never a lock), evidence_required. Returns {ok, task} (task-<n>, rev 1, ready, " +
         "writeScopeWarnings) or TEAM_DISABLED|TEAM_INVALID_ARGUMENT|TEAM_TASK_NOT_FOUND|TEAM_TASK_LIMIT|" +
         "TEAM_TASK_DEPENDENCY_CYCLE|TEAM_UNAVAILABLE|TEAM_TIMEOUT|TEAM_UNCONFIRMED.",
       input: TEAM_TASK_CREATE_INPUT,
@@ -242,7 +242,7 @@ export function teamToolDefinitions(service: TeamService): TeamToolDefinition[] 
       name: "team_task_list",
       description:
         "Canonical call: tools.orch_uni.team_task_list({}). " +
-        "List the board in creation order with readiness, owner, revision, blockers, writeScopeWarnings. " +
+        "List board by creation with readiness, owner, revision, blockers, writeScopeWarnings. " +
         "Filters: status, owner|unowned, ready; cursor, limit (1..100, default 50); deleted tombstones only with " +
         "status:'deleted'. Read-only. Returns {ok, tasks, total, nextCursor?} or " +
         "TEAM_DISABLED|TEAM_INVALID_ARGUMENT|TEAM_NOT_FOUND|TEAM_UNAVAILABLE|TEAM_TIMEOUT|TEAM_ABORTED.",
@@ -314,7 +314,7 @@ export function teamToolDefinitions(service: TeamService): TeamToolDefinition[] 
       name: "list_agents",
       description:
         "Canonical call: tools.orch_uni.list_agents({}). " +
-        "List the caller's Team members from the live session tree: lead (root) plus indexed descendants, each " +
+        "List the caller's Team members: lead (root) plus indexed descendants, each " +
         "{name, sessionID, role, agent?, parentID?, title?, current}. Names work in send_message, " +
         "team_task_list(owner), interrupt_agent; session ids too. Read-only; works without Team mode. " +
         "Returns {ok, teamRoot, members}.",
@@ -329,8 +329,9 @@ export function teamToolDefinitions(service: TeamService): TeamToolDefinition[] 
       name: "wait_agent",
       description:
         "Canonical call: tools.orch_uni.wait_agent({ timeout_ms: 10000 }). " +
-        "Wait timeout_ms (default 10000, capped by options.team.waitMaxMs) for the caller's unread accepted inbox: " +
-        "returns accepted messages, marks read; queued in-flight not returned (orphan healed by sender retry); " +
+        "Wait timeout_ms (default 10000, cap options.team.waitMaxMs) for unread accepted inbox: " +
+        "returns/marks accepted messages read; queued in-flight not returned (orphan healed by sender retry while " +
+        "failed snapshot retained; after eviction: deduplicated:true, delivered:false, evicted:true, no delivery); " +
         "only inbox ends wait; task/mode changes never wake it. " +
         "Returns {ok, timedOut, messages} or " +
         "TEAM_DISABLED|TEAM_INVALID_ARGUMENT|TEAM_UNAVAILABLE|TEAM_TIMEOUT|TEAM_ABORTED.",

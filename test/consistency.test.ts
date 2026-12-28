@@ -491,6 +491,7 @@ describe("team reference contract sync", () => {
     ["bounded writer fence wait", /fenceWaitMs/],
     ["TEAM_FORBIDDEN gate", /TEAM_FORBIDDEN/],
     ["deleted not in board tasks", /counts\.deleted/],
+    ["evicted failed retry result", /`deduplicated: true`, `delivered: false`, `evicted: true`/],
   ]
   const LOCALE_REQUIRED: Readonly<Record<string, ReadonlyArray<readonly [string, RegExp]>>> = {
     en: [
@@ -500,6 +501,7 @@ describe("team reference contract sync", () => {
       ["process-scoped writer token", /process-scoped writer token/],
       ["wait_agent accepted inbox", /`accepted` inbox/],
       ["lead cannot reassign-to-self", /cannot `reassign` a member-claimed task to itself/],
+      ["orphan retry retention caveat", /failed snapshot is retained/],
     ],
     ru: [
       ["owner-only complete", /только для владельца/],
@@ -508,6 +510,7 @@ describe("team reference contract sync", () => {
       ["process-scoped writer token", /процессный токен писателя/],
       ["wait_agent accepted inbox", /`accepted`-inbox/],
       ["lead cannot reassign-to-self", /не может `reassign` заклеймленную участником задачу на себя/],
+      ["orphan retry retention caveat", /failed-снапшот удерживается/],
     ],
   }
   const STALE: Readonly<Record<string, ReadonlyArray<readonly [string, RegExp]>>> = {
@@ -515,12 +518,17 @@ describe("team reference contract sync", () => {
       ["deleted task rows", /rows sorted stably by status \(`in_progress`, `pending`, `completed`, `deleted`\)/],
       ["delivered only for read", /delivered` only for `read`/],
       ["protocol-only complete", /protocol: executor-owner completes/],
+      ["unqualified orphan heal", /still healed by (such a retry|the sender's retry)/],
+      ["unqualified retry heal", /retry heals an orphan\)/],
+      ["unconditional redeliver", /still re-delivers it\./],
     ],
     ru: [
       ["protocol-only complete", /Правило протокола: `complete` выполняет владелец/],
       ["old unread inbox wording", /непрочитанный inbox/],
       ["mechanics allows lead complete", /механика разрешает владельцу или лиду, протокол запрещает/],
       ["old 2048 id horizon wording", /FIFO-окно 2048 id/],
+      ["unqualified orphan heal", /по-прежнему лечится|лечится повтором отправителя\)/],
+      ["unconditional redeliver", /по-прежнему доставляет его заново/],
     ],
   }
 
@@ -549,6 +557,13 @@ describe("team reference contract sync", () => {
       expect(readme, `${locale} README evicted`).toContain("evicted: true")
       expect(readme, `${locale} README ownerOrLead`).toContain("ownerOrLead")
       expect(readme, `${locale} README TEAM_FORBIDDEN`).toContain("TEAM_FORBIDDEN")
+      expect(readme, `${locale} README failed evicted retry`).toMatch(/`delivered: false`, `evicted: true`/)
+      expect(readme, `${locale} README orphan retry caveat`).toMatch(
+        locale === "en" ? /while its failed snapshot is retained/ : /пока failed-снапшот удерживается/,
+      )
+      expect(readme, `${locale} README no unqualified heal`).not.toMatch(
+        locale === "en" ? /still healed by (such a retry|the sender's retry)/ : /по-прежнему лечится/,
+      )
     }
   })
 })

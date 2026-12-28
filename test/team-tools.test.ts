@@ -138,6 +138,8 @@ describe("team tools", () => {
     const wait = tools.find((tool) => tool.name === "wait_agent")!
     expect(wait.description).toContain("accepted messages")
     expect(wait.description).toContain("queued in-flight not returned")
+    expect(wait.description).toContain("orphan healed by sender retry while failed snapshot retained")
+    expect(wait.description).toContain("delivered:false, evicted:true")
     const stats = tools.find((tool) => tool.name === "team_stats")!
     expect(stats.description).toContain("(read or unread)")
   })

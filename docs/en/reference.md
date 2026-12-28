@@ -1646,7 +1646,10 @@ activity/order changes and on mode changes; it never mutates the ledger.
   the updated error (`delivered: false`). A `queued` message found on retry is
   delivered like `failed`; an orphan queued message older than 30 s without
   finalization is auto-failed on the next send/wait transaction (freeing its
-  inbox slot) and is still healed by such a retry. If the recorded snapshot
+  inbox slot) and a sender retry with the same `request_id` re-delivers it while
+  its failed snapshot is retained; after retention eviction the same retry
+  answers `deduplicated: true`, `delivered: false`, `evicted: true` without
+  delivery. If the recorded snapshot
   was evicted from retention, the registry still answers without a new message
   or delivery (`deduplicated: true`, `evicted: true`; the returned message is
   a tombstone with an empty `text`; `delivered` mirrors the recorded state —
@@ -1682,7 +1685,10 @@ activity/order changes and on mode changes; it never mutates the ledger.
   `maxLength: 65536` and oversized raw input is rejected before trimming and
   UTF-8 encoding. `wait_agent` returns and marks read only the caller's unread
   `accepted` inbox (an in-flight `queued` message is not returned; the sender's
-  retry heals an orphan), so one content is not returned twice; concurrent
+  retry heals an orphan only while its failed snapshot is retained — after
+  retention eviction the same retry answers `deduplicated: true`,
+  `delivered: false`, `evicted: true` without delivery), so one content is not
+  returned twice; concurrent
   waiters never both receive one message; task and mode changes never end a
   wait; `timeout_ms` above `options.team.waitMaxMs` is clamped to that cap (not
   an error); a non-integer or negative value answers `TEAM_INVALID_ARGUMENT`.
@@ -1761,7 +1767,8 @@ this answer across message eviction and restarts: if the first write landed it
 returns `deduplicated: true`; when `delivered: false` and `message.state` is
 `failed` and the snapshot is retained, the retry re-delivers it; a
 `maybeDelivered` timeout result is never re-sent; an evicted snapshot answers
-`evicted: true` without a new message; accepted/read returns `deduplicated:
+`deduplicated: true`, `delivered: false`, `evicted: true` without a new message;
+accepted/read returns `deduplicated:
 true` without resending); never resend the same report with a new `request_id`.
 Member names come from `list_agents`. The protocol is also delivered
 dynamically as the transient tail system note in `session.context` for root
@@ -1876,7 +1883,9 @@ session id), but never create a ledger and never resurrect an expired lease.
   and is independent of the retention window. An orphan `queued` message older
   than 30 s without finalization is auto-failed on the next send/wait
   transaction (`error` explains; its inbox slot is freed), and a sender retry
-  with the same `request_id` still re-delivers it. Noise discipline
+  with the same `request_id` re-delivers it while its failed snapshot is
+  retained, and after retention eviction answers `deduplicated: true`,
+  `delivered: false`, `evicted: true` without delivery. Noise discipline
   (protocol): one final report per task, no acknowledgement/status/cycle-closed
   chatter, and no Team internals in the user reply; a repeat with a new
   `request_id` is still delivered and counted in `duplicateWakes`; retries
