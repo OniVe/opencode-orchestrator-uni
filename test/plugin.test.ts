@@ -1266,7 +1266,10 @@ describe("opencode-orchestrator-uni", () => {
     // context hook for its loop/artifact warning, plus the per-request tool
     // visibility hook registered before the session guard's context hook.
     expect([...sessionHooks.keys()].sort()).toEqual(["compaction", "context"])
-    expect(sessionHooks.get("context")).toHaveLength(3)
+    // Three distinct context hooks stay registered: tool visibility, protocol guard and session budget.
+    const contextHooks = sessionHooks.get("context") ?? []
+    expect(contextHooks.map((hook) => typeof hook)).toEqual(["function", "function", "function"])
+    expect(new Set(contextHooks).size).toBe(3)
     expect([...toolHooks.keys()]).toEqual(["execute.after"])
     // session index + compaction events + protocol guard + team service (team/full modes)
     expect(subscriptionSignals).toHaveLength(4)
@@ -2203,6 +2206,30 @@ describe("runtime mode switching (/uni, RPC, persistence, Desktop bridge)", () =
     }
     // Nine 20k-char Team descriptions would be >50k estimated tokens; after filtering the estimate stays small.
     expect(body.counters?.promptTokensLast).toBeLessThan(10_000)
+  })
+
+  test("the tool-visibility hook is the first context hook and hides Team tools for light on its own", async () => {
+    const harness = await runSetup({ mode: "light", locale: "en" })
+    const hooks = harness.sessionHooks.get("context") ?? []
+    expect(hooks).toHaveLength(3)
+    const makeTools = () =>
+      Object.fromEntries(
+        [...CORE_TOOL_IDS, ...TEAM_TOOL_IDS].map((id) => [id, { description: "d", input: { type: "object" } }]),
+      )
+    const payload = {
+      sessionID: "ses_first_hook",
+      system: [] as unknown[],
+      messages: [] as unknown[],
+      tools: makeTools(),
+    }
+    await (hooks[0] as (input: unknown) => Promise<void> | void)(payload)
+    // Only the first hook has run, yet Team tools are already hidden for the
+    // light session and no note was added: the first hook is tool visibility.
+    expect(Object.keys(payload.tools).sort()).toEqual([...CORE_TOOL_IDS].sort())
+    expect(payload.system).toEqual([])
+    expect(payload.messages).toEqual([])
+    for (const hook of hooks.slice(1)) await (hook as (input: unknown) => Promise<void> | void)(payload)
+    expect(Object.keys(payload.tools).sort()).toEqual([...CORE_TOOL_IDS].sort())
   })
 
   test("/uni with no argument reports this session's status; invalid arguments reject and change nothing", async () => {
@@ -3262,6 +3289,234 @@ describe("runtime mode switching (/uni, RPC, persistence, Desktop bridge)", () =
       expect(payload.system).toEqual([{ type: "text", text: noteText }])
       expect(JSON.stringify(payload.messages)).not.toContain("Team protocol")
     }
+  })
+
+  test("F2/F3: Team note scope walks unindexed parents, fails open on malformed parentID and legacy agent ids", async () => {
+    const shared = new Map<string, unknown>()
+    shared.set(SESSION_INDEX_KEY, { version: 2, children: {}, evicted: 0 })
+    const chain = Array.from({ length: 20 }, (_, index) => `ses_deep_${index}`)
+    const infos: Record<string, unknown> = {
+      // Child without an index entry: session.get(parentID) walk reaches an orchestrator root -> note.
+      ses_walk_orch_child: { agent: "general", parentID: "ses_walk_orch_parent" },
+      ses_walk_orch_parent: { agent: "general", parentID: "ses_walk_orch_root" },
+      ses_walk_orch_root: { agent: "orchestrator" },
+      // Same walk reaching a build root -> skip.
+      ses_walk_build_child: { agent: "general", parentID: "ses_walk_build_root" },
+      ses_walk_build_root: { agent: "build" },
+      // parentID cycle -> fail-open note (even though one node is build).
+      ses_walk_cycle_a: { agent: "general", parentID: "ses_walk_cycle_b" },
+      ses_walk_cycle_b: { agent: "build", parentID: "ses_walk_cycle_a" },
+      // Malformed non-string parentID -> fail-open note.
+      ses_bad_parent: { agent: "general", parentID: 42 },
+      // null/empty parentID keep "no parent": the own agent decides.
+      ses_null_parent_build: { agent: "build", parentID: null },
+      ses_empty_parent_orch: { agent: "orchestrator", parentID: "" },
+      // normalizeAgent legacy ids.
+      ses_legacy_orch_audit: { agent: "audit-orchestrator" },
+      ses_legacy_orch_d: { agent: "orchestrator-d" },
+      ses_legacy_invariant: { agent: "audit-invariant" },
+    }
+    chain.forEach((id, index) => {
+      infos[id] = index === chain.length - 1 ? { agent: "build" } : { agent: "general", parentID: chain[index + 1] }
+    })
+    const harness = createHarness(
+      { mode: "full", locale: "en" },
+      {},
+      uniqueHarnessDirectory(),
+      shared,
+      async ({ sessionID }) => infos[sessionID] ?? { location: { directory: "unknown" } },
+    )
+    await trackSetup(harness.ctx)
+    const makeTools = () =>
+      Object.fromEntries(
+        [...CORE_TOOL_IDS, ...TEAM_TOOL_IDS].map((id) => [id, { description: "d", input: { type: "object" } }]),
+      )
+    const run = async (sessionID: string) => {
+      const payload = {
+        sessionID,
+        system: [] as unknown[],
+        messages: [{ role: "user", content: [{ type: "text", text: "hi" }] }] as unknown[],
+        tools: makeTools(),
+      }
+      for (const hook of harness.sessionHooks.get("context") ?? []) {
+        await (hook as (input: unknown) => Promise<void> | void)(payload)
+      }
+      return payload
+    }
+    const noteText = teamProtocolNote("en", "full") ?? ""
+    const delivered = [
+      "ses_walk_orch_child",
+      "ses_walk_cycle_a",
+      "ses_bad_parent",
+      "ses_empty_parent_orch",
+      "ses_legacy_orch_audit",
+      "ses_legacy_orch_d",
+      chain[0]!, // chain longer than NOTE_ROOT_WALK_LIMIT (16) -> fail-open even though the far root is build
+    ]
+    for (const sessionID of delivered) {
+      const payload = await run(sessionID)
+      expect(payload.system, sessionID).toEqual([{ type: "text", text: noteText }])
+      expect(JSON.stringify(payload.messages), sessionID).not.toContain("Team protocol")
+    }
+    for (const sessionID of ["ses_walk_build_child", "ses_null_parent_build", "ses_legacy_invariant"]) {
+      const payload = await run(sessionID)
+      expect(payload.system, sessionID).toEqual([])
+      expect(JSON.stringify(payload.messages), sessionID).not.toContain("Team protocol")
+    }
+  })
+
+  test("F1: hung session.get runs the Team note scope checks in parallel within one bounded wait", async () => {
+    const shared = new Map<string, unknown>()
+    shared.set(SESSION_INDEX_KEY, { version: 2, children: {}, evicted: 0 })
+    let hang = false
+    const callTimes: number[] = []
+    const harness = createHarness(
+      { mode: "full", locale: "en" },
+      {},
+      uniqueHarnessDirectory(),
+      shared,
+      async ({ sessionID }) => {
+        if (hang) {
+          callTimes.push(Date.now())
+          return await new Promise<never>(() => {})
+        }
+        return { agent: "orchestrator", sessionID }
+      },
+    )
+    await trackSetup(harness.ctx)
+    const makeTools = () =>
+      Object.fromEntries(
+        [...CORE_TOOL_IDS, ...TEAM_TOOL_IDS].map((id) => [id, { description: "d", input: { type: "object" } }]),
+      )
+    const run = async (sessionID: string) => {
+      const payload = {
+        sessionID,
+        system: [] as unknown[],
+        messages: [{ role: "user", content: [{ type: "text", text: "hi" }] }] as unknown[],
+        tools: makeTools(),
+      }
+      for (const hook of harness.sessionHooks.get("context") ?? []) {
+        await (hook as (input: unknown) => Promise<void> | void)(payload)
+      }
+      return payload
+    }
+    const noteText = teamProtocolNote("en", "full") ?? ""
+    // Warm the session-mode cache while session.get is healthy so only the note scope checks wait.
+    expect((await run("ses_hang_note")).system).toEqual([{ type: "text", text: noteText }])
+    hang = true
+    callTimes.length = 0
+    const started = Date.now()
+    const payload = await run("ses_hang_note")
+    const elapsed = Date.now() - started
+    expect(payload.system).toEqual([{ type: "text", text: noteText }])
+    // Both scope checks started waiting on session.get together (not ~1s apart).
+    expect(callTimes.length).toBeGreaterThanOrEqual(2)
+    expect(callTimes[1]! - callTimes[0]!).toBeLessThan(500)
+    expect(elapsed).toBeLessThan(2200)
+  })
+
+  test("F1: the Team note root walk has one overall deadline and fails open on a slow chain", async () => {
+    const shared = new Map<string, unknown>()
+    shared.set(SESSION_INDEX_KEY, { version: 2, children: {}, evicted: 0 })
+    const chain = Array.from({ length: 20 }, (_, index) => `ses_slow_walk_${index}`)
+    const infos: Record<string, unknown> = {}
+    chain.forEach((id, index) => {
+      infos[id] = index === chain.length - 1 ? { agent: "build" } : { agent: "general", parentID: chain[index + 1] }
+    })
+    let slow = false
+    const harness = createHarness(
+      { mode: "full", locale: "en" },
+      {},
+      uniqueHarnessDirectory(),
+      shared,
+      async ({ sessionID }) => {
+        if (slow) await sleep(150)
+        return infos[sessionID] ?? { location: { directory: "unknown" } }
+      },
+    )
+    await trackSetup(harness.ctx)
+    const makeTools = () =>
+      Object.fromEntries(
+        [...CORE_TOOL_IDS, ...TEAM_TOOL_IDS].map((id) => [id, { description: "d", input: { type: "object" } }]),
+      )
+    const run = async (sessionID: string) => {
+      const payload = {
+        sessionID,
+        system: [] as unknown[],
+        messages: [{ role: "user", content: [{ type: "text", text: "hi" }] }] as unknown[],
+        tools: makeTools(),
+      }
+      for (const hook of harness.sessionHooks.get("context") ?? []) {
+        await (hook as (input: unknown) => Promise<void> | void)(payload)
+      }
+      return payload
+    }
+    const noteText = teamProtocolNote("en", "full") ?? ""
+    // Warm the session-mode cache while session.get is fast so the timing
+    // measures only the Team note scope walk.
+    expect((await run(chain[0]!)).system).toEqual([{ type: "text", text: noteText }])
+    slow = true
+    const started = Date.now()
+    const payload = await run(chain[0]!)
+    const elapsed = Date.now() - started
+    expect(payload.system).toEqual([{ type: "text", text: noteText }])
+    // Without the single overall deadline the 16-step walk alone would take
+    // 16×150ms = 2.4s (plus the sequential Team check); with it the scope check
+    // stops at the ~1s budget and fails open while the far root is `build`.
+    expect(elapsed).toBeLessThan(2200)
+  })
+
+  test("F3: Team note fails open without session.get, on isEnabledFor rejection and on a hung ledger read", async () => {
+    const makeTools = () =>
+      Object.fromEntries(
+        [...CORE_TOOL_IDS, ...TEAM_TOOL_IDS].map((id) => [id, { description: "d", input: { type: "object" } }]),
+      )
+    const run = async (harness: ReturnType<typeof createHarness>, sessionID: string) => {
+      const payload = {
+        sessionID,
+        system: [] as unknown[],
+        messages: [{ role: "user", content: [{ type: "text", text: "hi" }] }] as unknown[],
+        tools: makeTools(),
+      }
+      for (const hook of harness.sessionHooks.get("context") ?? []) {
+        await (hook as (input: unknown) => Promise<void> | void)(payload)
+      }
+      return payload
+    }
+    const noteText = teamProtocolNote("en", "full") ?? ""
+
+    // No ctx.session.get API at all -> fail-open note.
+    const noGet = createHarness({ mode: "full", locale: "en" })
+    delete (noGet.ctx as unknown as { session: { get?: unknown } }).session.get
+    await trackSetup(noGet.ctx)
+    expect((await run(noGet, "ses_no_session_get")).system).toEqual([{ type: "text", text: noteText }])
+
+    // TeamService.isEnabledFor rejects (ledger read throws) -> fail-open note.
+    const rejecting = createHarness({ mode: "full", locale: "en" })
+    await trackSetup(rejecting.ctx)
+    const rejectingStorage = (rejecting.ctx as unknown as { storage: { get: (key: string) => Promise<unknown> } })
+      .storage
+    const rejectingGet = rejectingStorage.get.bind(rejectingStorage)
+    rejectingStorage.get = async (key: string) => {
+      if (key.startsWith(TEAM_LEDGER_KEY_PREFIX)) throw new Error("ledger offline")
+      return await rejectingGet(key)
+    }
+    expect((await run(rejecting, "ses_ledger_reject")).system).toEqual([{ type: "text", text: noteText }])
+
+    // A hung ledger read is bounded ~1s and still delivers the note.
+    const hanging = createHarness({ mode: "full", locale: "en" })
+    await trackSetup(hanging.ctx)
+    const hangingStorage = (hanging.ctx as unknown as { storage: { get: (key: string) => Promise<unknown> } }).storage
+    const hangingGet = hangingStorage.get.bind(hangingStorage)
+    hangingStorage.get = async (key: string) => {
+      if (key.startsWith(TEAM_LEDGER_KEY_PREFIX)) return await new Promise<never>(() => {})
+      return await hangingGet(key)
+    }
+    const started = Date.now()
+    const hung = await run(hanging, "ses_ledger_hang")
+    const elapsed = Date.now() - started
+    expect(hung.system).toEqual([{ type: "text", text: noteText }])
+    expect(elapsed).toBeLessThan(2500)
   })
 
   test("session.context falls back to a transient tail note when system is absent/non-array/frozen and stays fail-open", async () => {

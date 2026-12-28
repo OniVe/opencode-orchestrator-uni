@@ -650,46 +650,61 @@ async function createInstance(ctx: Plugin.Context): Promise<Plugin.Cleanup> {
 
   /** Bound for the Team-note root-agent lookup (`sessionIndex` + bounded `session.get` walk). */
   const NOTE_ROOT_WALK_LIMIT = 16
-  /** Bounded, fail-open `session.get` for the Team-note scope check. */
-  const noteSessionInfo = async (sessionID: string): Promise<Record<string, unknown> | undefined> => {
+  /** Bounded, fail-open `session.get` for the Team-note scope check (`timeoutMs` bounds one step). */
+  const noteSessionInfo = async (
+    sessionID: string,
+    timeoutMs: number = DEFAULT_BOUNDED_WAIT_MS,
+  ): Promise<Record<string, unknown> | undefined> => {
     if (sessionGet === undefined) return undefined
     try {
-      const info = await boundedWait(
-        Promise.resolve(sessionGet({ sessionID })),
-        DEFAULT_BOUNDED_WAIT_MS,
-        "Team note session.get",
-      )
+      const info = await boundedWait(Promise.resolve(sessionGet({ sessionID })), timeoutMs, "Team note session.get")
       return typeof info === "object" && info !== null ? (info as Record<string, unknown>) : undefined
     } catch {
       return undefined
     }
   }
   /**
+   * Parent link of one `session.get` result: `null`/`undefined`/`""` mean "no
+   * parent", a present non-string value is malformed host data and fails open.
+   */
+  const noteParentID = (
+    info: Record<string, unknown>,
+  ): { readonly kind: "none" } | { readonly kind: "malformed" } | { readonly kind: "parent"; readonly id: string } => {
+    const value = info.parentID
+    if (value === undefined || value === null || value === "") return { kind: "none" }
+    if (typeof value !== "string") return { kind: "malformed" }
+    return { kind: "parent", id: value }
+  }
+  /**
    * `false` only when the session's root agent is confirmed and normalizes to
    * a non-orchestrator agent (`build`/`plan` chats get no Team note; children
    * inherit their root's answer). Unknown/missing agent, a failed/timeout
-   * `session.get`, a missing API or an unresolved root fails open to `true`.
+   * `session.get`, malformed `parentID` data, a missing API or an unresolved
+   * root fails open to `true`. The whole walk shares one bounded wait deadline.
    */
   const rootAgentAllowsTeamNote = async (sessionID: string): Promise<boolean> => {
     try {
       if (sessionGet === undefined) return true
+      const deadline = Date.now() + DEFAULT_BOUNDED_WAIT_MS
       let current = sessionIndex.rootOf(sessionID)
       const seen = new Set<string>()
       let info: Record<string, unknown> | undefined
       for (let depth = 0; depth < NOTE_ROOT_WALK_LIMIT; depth += 1) {
         if (seen.has(current)) return true
         seen.add(current)
-        info = await noteSessionInfo(current)
+        const remaining = deadline - Date.now()
+        if (remaining <= 0) return true
+        info = await noteSessionInfo(current, remaining)
         if (info === undefined) return true
-        const parent = typeof info.parentID === "string" && info.parentID !== "" ? info.parentID : undefined
-        if (parent === undefined) break
-        const next = sessionIndex.rootOf(parent)
+        const parent = noteParentID(info)
+        if (parent.kind === "malformed") return true
+        if (parent.kind === "none") break
+        const next = sessionIndex.rootOf(parent.id)
         if (next === current || seen.has(next)) return true
         current = next
       }
       if (info === undefined) return true
-      const parent = typeof info.parentID === "string" && info.parentID !== "" ? info.parentID : undefined
-      if (parent !== undefined) return true
+      if (noteParentID(info).kind !== "none") return true
       if (typeof info.agent !== "string" || info.agent === "") return true
       const agent = normalizeAgent(info.agent)
       if (agent === undefined) return true
@@ -979,8 +994,11 @@ async function createInstance(ctx: Plugin.Context): Promise<Plugin.Cleanup> {
                 // Cached system part on the normal path (fail-open transient
                 // tail on legacy/frozen hosts); skipped when Team is disabled
                 // or the root agent is a confirmed non-orchestrator agent.
-                if (!(await teamNoteEnabled(payload.sessionID))) return
-                if (!(await rootAgentAllowsTeamNote(payload.sessionID))) return
+                const [enabled, rootAllows] = await Promise.all([
+                  teamNoteEnabled(payload.sessionID),
+                  rootAgentAllowsTeamNote(payload.sessionID),
+                ])
+                if (!enabled || !rootAllows) return
                 const note = teamProtocolNote(locale, mode)
                 if (note !== undefined) appendSystemNote(payload, note)
               }

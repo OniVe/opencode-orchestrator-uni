@@ -128,7 +128,9 @@ export function appendContextNotes(input: unknown, notes: readonly string[]): vo
 
 /**
  * Append one static note as a text part at the end of the host `system` array
- * (the cached system-prompt prefix), returning `true`. Falls back to
+ * (the cached system-prompt prefix), returning `true`. Idempotent: when the
+ * last `system` part is already `{ type: "text", text: note }`, nothing is
+ * pushed and `true` is returned. Falls back to
  * `appendContextNotes(input, [note])` (transient tail message) and returns
  * `false` when `system` is not an array or is immutable (`push` throws, for
  * example a frozen array). Exceptions from the fallback (null input, no
@@ -138,7 +140,10 @@ export function appendContextNotes(input: unknown, notes: readonly string[]): vo
 export function appendSystemNote(input: unknown, note: string): boolean {
   const payload = input as { system?: unknown } | null | undefined
   if (payload !== null && payload !== undefined && Array.isArray(payload.system)) {
+    const system = payload.system as { type?: unknown; text?: unknown }[]
     try {
+      const last = system[system.length - 1]
+      if (last !== null && typeof last === "object" && last.type === "text" && last.text === note) return true
       ;(payload.system as { type: "text"; text: string }[]).push({ type: "text", text: note })
       return true
     } catch {

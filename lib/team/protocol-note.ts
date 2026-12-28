@@ -5,7 +5,7 @@
  * of the host `system` array (cached tools+system prefix, paid once per
  * session); a host without a mutable `system` array falls back to a transient
  * context-note tail message. It is skipped in `light`, when Team is disabled
- * for the session's root, and when the root agent is a confirmed non-kit agent
+ * for the session's root, and when the root agent is a confirmed non-orchestrator agent
  * (fail-open otherwise). The text is static per locale/mode: no session ids
  * or task ids, so it never changes the cached prefix within a session.
  * Leaf module: no imports, so the dependency graph stays acyclic.

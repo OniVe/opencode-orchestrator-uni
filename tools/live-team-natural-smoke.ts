@@ -6,9 +6,10 @@
  * Boots the real `opencode` CLI (v2) in a throwaway project with the plugin in
  * `"mode": "team"`. The prompt only says to use the team, create a file,
  * delegate the work to a teammate, have the teammate complete it and report
- * back, then confirm. The dynamic Team protocol note in `session.context`
- * (root and child) is what tells the lead and the child which Team tools to
- * call. After the run the smoke checks the workspace file, the CLI marker, the
+ * back, then confirm. The static Team protocol note in `session.context`
+ * (last `system` part; transient-tail fallback on legacy hosts; root and child)
+ * is what tells the lead and the child which Team tools to call. After the run
+ * the smoke checks the workspace file, the CLI marker, the
  * durable Team ledger and the session tree: an explicit (non-bookkeeping) task
  * `task-1` is completed by a non-lead child member; at least one peer message
  * from a member to the lead was delivered (`accepted` or `read`).

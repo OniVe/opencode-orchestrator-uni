@@ -2554,6 +2554,34 @@ describe("appendSystemNote", () => {
     expect(() => appendSystemNote(null, "note")).toThrow(TypeError)
     expect(() => appendSystemNote({ system: Object.freeze([]) }, "note")).toThrow(TypeError)
   })
+
+  test("is idempotent: the same note already last in system is not pushed twice", () => {
+    const system = [{ type: "text", text: "base" }]
+    const payload = { system, messages: [] as unknown[] }
+    expect(appendSystemNote(payload, "team note")).toBe(true)
+    expect(appendSystemNote(payload, "team note")).toBe(true)
+    expect(system).toEqual([
+      { type: "text", text: "base" },
+      { type: "text", text: "team note" },
+    ])
+    // A different note, or a non-text part with the same text, still appends.
+    expect(appendSystemNote(payload, "other note")).toBe(true)
+    expect(system).toEqual([
+      { type: "text", text: "base" },
+      { type: "text", text: "team note" },
+      { type: "text", text: "other note" },
+    ])
+    const odd = { system: [{ type: "image", text: "team note" }] as unknown[] }
+    expect(appendSystemNote(odd, "team note")).toBe(true)
+    expect(odd.system).toHaveLength(2)
+    // Frozen system with the note already last is a no-op success.
+    const frozen = { system: Object.freeze([{ type: "text", text: "team note" }]) }
+    expect(appendSystemNote(frozen, "team note")).toBe(true)
+    // Frozen system without the note still falls back to the transient tail.
+    const messages: unknown[] = []
+    expect(appendSystemNote({ system: Object.freeze([]), messages }, "team note")).toBe(false)
+    expect(messages).toHaveLength(1)
+  })
 })
 
 describe("hooks", () => {
