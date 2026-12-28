@@ -1,3 +1,26 @@
+# [0.23.0](https://github.com/OniVe/opencode-orchestrator-uni/compare/v0.22.2...v0.23.0) (2026-12-28)
+
+
+* feat(team)!: drop wait_agent — push-only delivery ([3a429ea](https://github.com/OniVe/opencode-orchestrator-uni/commit/3a429ea238865d73740bef2b56412aa7cbb848da))
+
+
+### Bug Fixes
+
+* **team:** close re-audit round 2 findings S1-S6 ([33375ad](https://github.com/OniVe/opencode-orchestrator-uni/commit/33375ad63c6934de88b9beb1f7181f2eb254d141))
+* **team:** close recent-changes audit findings R1-R14 ([0b63739](https://github.com/OniVe/opencode-orchestrator-uni/commit/0b637394cc1c7e61b463407ab5c48fc523bc2d60))
+* **team:** document orphan retry eviction caveat (NIT-1) ([e5a095a](https://github.com/OniVe/opencode-orchestrator-uni/commit/e5a095af2723dd7a50340d66f4ac780d87b46adc))
+* **team:** sync tool counters and queued-limit message (NW1, NW2) ([590d0ad](https://github.com/OniVe/opencode-orchestrator-uni/commit/590d0ad944320874ca24e420ee93b5a8f938e81e))
+
+
+### BREAKING CHANGES
+
+* wait_agent tool and options.team.waitDefaultMs/waitMaxMs
+are removed; send_message push delivery finalizes accepted (delivered).
+read is legacy (decode/terminal guard only); pending cap counts queued
+only; retention evicts accepted/read/failed oldest terminal first and
+keeps live queued; orphan sweep runs on the next send transaction;
+docs/README/agents/smokes/tests updated to push-only.
+
 ## [0.22.2](https://github.com/OniVe/opencode-orchestrator-uni/compare/v0.22.1...v0.22.2) (2026-12-24)
 
 
