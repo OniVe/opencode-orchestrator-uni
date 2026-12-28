@@ -20,7 +20,7 @@ export interface TeamConfig {
   readonly leaseMs: number
   /** Maximum size of one message in UTF-8 bytes (default 65536). */
   readonly maxMessageBytes: number
-  /** Maximum unread (queued+accepted) messages per recipient (default 64). */
+  /** Maximum in-flight (`queued`) messages per recipient (default 64). */
   readonly maxPendingMessagesPerMember: number
   /** Maximum message snapshots kept in the ledger state (default 500). */
   readonly maxMessagesKept: number

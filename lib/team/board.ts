@@ -1090,7 +1090,7 @@ export function planMessage(
   if (pending >= limits.maxPendingMessagesPerMember) {
     throw new TeamError(
       "TEAM_MESSAGE_LIMIT",
-      `inbox of ${input.to.name} already holds ${pending} unread messages (limit ${limits.maxPendingMessagesPerMember})`,
+      `inbox of ${input.to.name} already holds ${pending} queued messages (limit ${limits.maxPendingMessagesPerMember})`,
       { to: input.to.id, pending, limit: limits.maxPendingMessagesPerMember },
     )
   }

@@ -507,6 +507,7 @@ describe("team reference contract sync", () => {
       ["queued-only pending cap", /in-flight \(`queued`\) messages are\s+capped/],
       ["lead cannot reassign-to-self", /cannot `reassign` a member-claimed task to itself/],
       ["orphan retry retention caveat", /failed snapshot is retained/],
+      ["nine team tools counter", /Team tools registered \(nine, `orch_uni` namespace\)/],
     ],
     ru: [
       ["owner-only complete", /только для владельца/],
@@ -517,6 +518,7 @@ describe("team reference contract sync", () => {
       ["queued-only pending cap", /In-flight \(`queued`\) сообщения\s+получателя ограничены/],
       ["lead cannot reassign-to-self", /не может `reassign` заклеймленную участником задачу на себя/],
       ["orphan retry retention caveat", /failed-снапшот удерживается/],
+      ["nine team tools counter", /Командные инструменты зарегистрированы \(девять, `orch_uni`\)/],
     ],
   }
   const STALE: Readonly<Record<string, ReadonlyArray<readonly [string, RegExp]>>> = {
@@ -585,6 +587,9 @@ describe("team reference contract sync", () => {
         /wait_agent|waitAgent|waitDefaultMs|waitMaxMs/,
       )
       expect(readme, `${locale} README legacy read`).toContain("legacy")
+      expect(readme, `${locale} README tool counter`).toMatch(
+        locale === "en" ? /nine Team tools/ : /девять командных инструментов/,
+      )
     }
   })
 })

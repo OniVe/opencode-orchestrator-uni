@@ -439,9 +439,15 @@ describe("team board: inbox", () => {
       codeOf(() => planMessage(after, { from: lead, to: target, text: "x", requestId: "bad id!" }, 12, limits)),
     ).toBe("TEAM_INVALID_ARGUMENT")
     const tiny: TeamLimits = { ...limits, maxPendingMessagesPerMember: 1 }
-    expect(
-      codeOf(() => planMessage(after, { from: leader(), to: target, text: "second", requestId: undefined }, 12, tiny)),
-    ).toBe("TEAM_MESSAGE_LIMIT")
+    let limitError: TeamError | undefined
+    try {
+      planMessage(after, { from: leader(), to: target, text: "second", requestId: undefined }, 12, tiny)
+    } catch (error) {
+      limitError = error instanceof TeamError ? error : undefined
+    }
+    expect(limitError?.code).toBe("TEAM_MESSAGE_LIMIT")
+    expect(limitError?.message).toContain("already holds 1 queued messages (limit 1)")
+    expect(limitError?.message).not.toContain("unread")
     expect(
       codeOf(() =>
         planMessage(state, { from: lead, to: target, text: "hello", requestId: undefined }, 12, {

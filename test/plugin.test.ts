@@ -1769,7 +1769,7 @@ describe("team mode: the Team core inside the plugin", () => {
     expect(warnings.some((line) => line.includes('expected "full"|"team"|"light"'))).toBe(true)
   })
 
-  test("team mode registers the ten team tools on the static superset layer, keeps the orchestrator kit and uses per-session guards", async () => {
+  test("team mode registers the nine team tools on the static superset layer, keeps the orchestrator kit and uses per-session guards", async () => {
     const { tools, agents, registrations, warnings } = await runSetup({ mode: "team" })
     expect(warnings).toEqual([])
     expect(agents.size).toBe(9)
@@ -1859,7 +1859,7 @@ describe("team mode: the Team core inside the plugin", () => {
     ).toMatchObject({ ok: true, task: { id: "task-1", status: "pending" } })
   })
 
-  test("full mode = team + audit kit: seventeen tools, nine agents, the write guard, and evidence gated on by default", async () => {
+  test("full mode = team + audit kit: sixteen tools, nine agents, the write guard, and evidence gated on by default", async () => {
     const { tools, agents, registrations, warnings } = await runSetup({ mode: "full", locale: "en" })
     expect(warnings).toEqual([])
     expect(agents.size).toBe(9)
@@ -2200,7 +2200,7 @@ describe("runtime mode switching (/uni, RPC, persistence, Desktop bridge)", () =
     const body = JSON.parse(String(response?.content)) as {
       readonly counters?: { readonly promptTokensLast?: number }
     }
-    // Ten 20k-char Team descriptions would be >50k estimated tokens; after filtering the estimate stays small.
+    // Nine 20k-char Team descriptions would be >50k estimated tokens; after filtering the estimate stays small.
     expect(body.counters?.promptTokensLast).toBeLessThan(10_000)
   })
 

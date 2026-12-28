@@ -56,7 +56,7 @@ case-insensitive; an invalid value warns and falls back to `"light"`.
 | Kit agents (`agents/<locale>/*.md`)                       | yes                                         | yes                                 | yes                       |
 | `audit-kit` reference                                     | yes                                         | yes                                 | yes                       |
 | Read-only `orch_uni` tools                                | yes                                         | yes                                 | yes                       |
-| Team tools registered (ten, `orch_uni` namespace)         | yes (static superset)                       | yes                                 | yes                       |
+| Team tools registered (nine, `orch_uni` namespace)        | yes (static superset)                       | yes                                 | yes                       |
 | Team tools visible/executable in the session              | no: hidden from direct tools in `session.context`, execute refuses `TEAM_MODE_UNAVAILABLE`; code-mode hosts may keep them in the `search` catalog | yes (Team mode on for new roots) | yes (Team mode on for new roots) |
 | `/agents-md`, `/spec`, `/handoff`, `/uni`                 | yes                                         | yes                                 | yes                       |
 | Session hygiene (`sessionGuard`, handoff compaction, `toolOutputGuard`, `costGuard`, `auditBudget`, `sessionJournal`) | yes | yes               | yes                       |
