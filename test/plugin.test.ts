@@ -23,7 +23,7 @@ import plugin, {
   readModeOptions,
 } from "../index"
 import { type CommandModeController, registerKitCommands } from "../lib/commands"
-import { CONTEXT_NOTE_METADATA_KEY, CONTEXT_NOTE_METADATA_VALUE } from "../lib/context-notes"
+import { appendContextNotes, CONTEXT_NOTE_METADATA_KEY, CONTEXT_NOTE_METADATA_VALUE } from "../lib/context-notes"
 import { EventJournal, JOURNAL_KEY_PREFIX } from "../lib/event-journal"
 import { type ModeState, type PluginMode, sessionModeStorageKey } from "../lib/plugin-mode"
 import { teamProtocolNote } from "../lib/team/protocol-note"
@@ -148,6 +148,7 @@ function createHarness(
   } = {},
   directory: string = uniqueHarnessDirectory(),
   sharedStorage?: Map<string, unknown>,
+  sessionGet: (input: { sessionID: string }) => Promise<unknown> = async () => ({ location: { directory } }),
 ) {
   const agents = new Map<string, AgentDraft>()
   const references = new Map<string, unknown>()
@@ -355,7 +356,7 @@ function createHarness(
       },
     },
     session: {
-      get: async () => ({ location: { directory } }),
+      get: async (input?: unknown) => sessionGet((input ?? {}) as { sessionID: string }),
       prompt: async (input: unknown) => {
         if (faults.failingPrompt === true) throw new Error("prompt failed")
         prompts.push(input)
@@ -2845,6 +2846,13 @@ describe("runtime mode switching (/uni, RPC, persistence, Desktop bridge)", () =
       ok: false,
       code: "TEAM_UNAVAILABLE",
     })
+    // No Team service/tools -> no Team protocol note (available === false).
+    const payload = { sessionID: "ses_board", system: [] as unknown[], messages: [] as unknown[], tools: {} }
+    for (const hook of harness.sessionHooks.get("context") ?? []) {
+      await (hook as (input: unknown) => Promise<void> | void)(payload)
+    }
+    expect(payload.system).toEqual([])
+    expect(JSON.stringify(payload.messages)).not.toContain("Team protocol")
   })
 
   test("protocol guard observes, classifies and reports only full-mode roots", async () => {
@@ -3094,7 +3102,7 @@ describe("runtime mode switching (/uni, RPC, persistence, Desktop bridge)", () =
     expect(teamProtocolNote("de", "team")).toBe(teamProtocolNote("en", "team"))
   })
 
-  test("session.context appends the transient Team protocol note to root and child team/full sessions, never in light", async () => {
+  test("session.context appends the Team protocol note as the last system part for root and child team/full sessions, never in light", async () => {
     const shared = new Map<string, unknown>()
     shared.set(SESSION_INDEX_KEY, { version: 2, children: { ses_child_note: "ses_root_note" }, evicted: 0 })
     const harness = createHarness({ mode: "light", locale: "ru" }, {}, uniqueHarnessDirectory(), shared)
@@ -3120,22 +3128,170 @@ describe("runtime mode switching (/uni, RPC, persistence, Desktop bridge)", () =
     expect(expectedNote).toBeDefined()
     const noteText = expectedNote ?? ""
     const light = await run("ses_light_note")
+    expect(light.system).toEqual([])
     expect(light.messages).toHaveLength(1)
     expect(JSON.stringify(light.messages)).not.toContain("Протокол Team")
     expect(Object.keys(light.tools).sort()).toEqual([...CORE_TOOL_IDS].sort())
     for (const sessionID of ["ses_root_note", "ses_child_note"]) {
       const payload = await run(sessionID)
-      const note = payload.messages.at(-1) as {
+      expect(payload.system).toEqual([{ type: "text", text: noteText }])
+      expect(payload.messages).toHaveLength(1)
+      expect(JSON.stringify(payload.messages)).not.toContain("Протокол Team")
+      expect(Object.keys(payload.tools).sort()).toEqual(Object.keys(makeTools()).sort())
+      // Dynamic runtime notes still merge into one marked transient tail while
+      // the Team note stays in the cached system prefix.
+      appendContextNotes(payload, ["budget note"])
+      appendContextNotes(payload, ["guard note"])
+      expect(payload.system).toEqual([{ type: "text", text: noteText }])
+      const tail = payload.messages.at(-1) as {
         readonly role?: string
         readonly metadata?: Record<string, unknown>
         readonly content?: { readonly type?: string; readonly text?: string }[]
       }
-      expect(note.role).toBe("system")
-      expect(note.metadata?.[CONTEXT_NOTE_METADATA_KEY]).toBe(CONTEXT_NOTE_METADATA_VALUE)
-      const text = (note.content ?? []).map((part) => part.text ?? "").join("\n")
-      expect(text).toContain(noteText)
-      expect(Object.keys(payload.tools).sort()).toEqual(Object.keys(makeTools()).sort())
+      expect(payload.messages).toHaveLength(2)
+      expect(tail.role).toBe("system")
+      expect(tail.metadata?.[CONTEXT_NOTE_METADATA_KEY]).toBe(CONTEXT_NOTE_METADATA_VALUE)
+      expect((tail.content ?? []).map((part) => part.text)).toEqual(["budget note", "guard note"])
     }
+  })
+
+  test("session.context skips the Team note when Team is disabled for the root (root and child) and resumes after re-enable", async () => {
+    const shared = new Map<string, unknown>()
+    shared.set(SESSION_INDEX_KEY, { version: 2, children: { ses_child_off: "ses_root_off" }, evicted: 0 })
+    const harness = createHarness({ mode: "light", locale: "en" }, {}, uniqueHarnessDirectory(), shared)
+    await trackSetup(harness.ctx)
+    await executeUni(harness, "/uni full", "ses_root_off")
+    const makeTools = () =>
+      Object.fromEntries(
+        [...CORE_TOOL_IDS, ...TEAM_TOOL_IDS].map((id) => [id, { description: "d", input: { type: "object" } }]),
+      )
+    const run = async (sessionID: string) => {
+      const payload = {
+        sessionID,
+        system: [] as unknown[],
+        messages: [{ role: "user", content: [{ type: "text", text: "hi" }] }] as unknown[],
+        tools: makeTools(),
+      }
+      for (const hook of harness.sessionHooks.get("context") ?? []) {
+        await (hook as (input: unknown) => Promise<void> | void)(payload)
+      }
+      return payload
+    }
+    const noteText = teamProtocolNote("en", "full") ?? ""
+    expect((await run("ses_root_off")).system).toEqual([{ type: "text", text: noteText }])
+    expect(await invokeTeamTool(harness, "team_mode", { enabled: false }, "ses_root_off")).toMatchObject({
+      ok: true,
+      enabled: false,
+    })
+    for (const sessionID of ["ses_root_off", "ses_child_off"]) {
+      const disabled = await run(sessionID)
+      expect(disabled.system).toEqual([])
+      expect(JSON.stringify(disabled.messages)).not.toContain("Team protocol")
+      expect(Object.keys(disabled.tools).sort()).toEqual(Object.keys(makeTools()).sort())
+    }
+    expect(await invokeTeamTool(harness, "team_mode", { enabled: true }, "ses_root_off")).toMatchObject({
+      ok: true,
+      enabled: true,
+    })
+    expect((await run("ses_root_off")).system).toEqual([{ type: "text", text: noteText }])
+    expect((await run("ses_child_off")).system).toEqual([{ type: "text", text: noteText }])
+  })
+
+  test("session.context scopes the Team note to orchestrator roots; unknown/failing root agent fails open", async () => {
+    const shared = new Map<string, unknown>()
+    shared.set(SESSION_INDEX_KEY, {
+      version: 2,
+      children: {
+        ses_child_build: "ses_root_build",
+        ses_child_plan: "ses_root_plan",
+        ses_child_orch: "ses_root_orch",
+        ses_child_unknown: "ses_root_unknown",
+      },
+      evicted: 0,
+    })
+    const infos: Record<string, unknown> = {
+      ses_root_build: { agent: "build" },
+      ses_root_plan: { agent: "plan" },
+      ses_root_orch: { agent: "orchestrator" },
+      ses_child_orch: { agent: "general", parentID: "ses_root_orch" },
+      ses_root_unknown: {},
+      ses_child_unknown: {},
+    }
+    const harness = createHarness(
+      { mode: "full", locale: "en" },
+      {},
+      uniqueHarnessDirectory(),
+      shared,
+      async ({ sessionID }) => {
+        if (sessionID === "ses_root_fail") throw new Error("session.get offline")
+        return infos[sessionID] ?? { location: { directory: "unknown" } }
+      },
+    )
+    await trackSetup(harness.ctx)
+    const makeTools = () =>
+      Object.fromEntries(
+        [...CORE_TOOL_IDS, ...TEAM_TOOL_IDS].map((id) => [id, { description: "d", input: { type: "object" } }]),
+      )
+    const run = async (sessionID: string) => {
+      const payload = {
+        sessionID,
+        system: [] as unknown[],
+        messages: [{ role: "user", content: [{ type: "text", text: "hi" }] }] as unknown[],
+        tools: makeTools(),
+      }
+      for (const hook of harness.sessionHooks.get("context") ?? []) {
+        await (hook as (input: unknown) => Promise<void> | void)(payload)
+      }
+      return payload
+    }
+    const noteText = teamProtocolNote("en", "full") ?? ""
+    for (const sessionID of ["ses_root_build", "ses_child_build", "ses_root_plan", "ses_child_plan"]) {
+      const skipped = await run(sessionID)
+      expect(skipped.system).toEqual([])
+      expect(JSON.stringify(skipped.messages)).not.toContain("Team protocol")
+      expect(Object.keys(skipped.tools).sort()).toEqual(Object.keys(makeTools()).sort())
+    }
+    for (const sessionID of [
+      "ses_root_orch",
+      "ses_child_orch",
+      "ses_root_unknown",
+      "ses_child_unknown",
+      "ses_root_fail",
+    ]) {
+      const payload = await run(sessionID)
+      expect(payload.system).toEqual([{ type: "text", text: noteText }])
+      expect(JSON.stringify(payload.messages)).not.toContain("Team protocol")
+    }
+  })
+
+  test("session.context falls back to a transient tail note when system is absent/non-array/frozen and stays fail-open", async () => {
+    const harness = await runSetup({ mode: "full", locale: "en" })
+    const hooks = harness.sessionHooks.get("context") ?? []
+    const runHooks = async (payload: unknown) => {
+      for (const hook of hooks) await (hook as (input: unknown) => Promise<void> | void)(payload)
+    }
+    const noteText = teamProtocolNote("en", "full") ?? ""
+    const tailOf = (messages: unknown[]) =>
+      messages.at(-1) as {
+        readonly role?: string
+        readonly metadata?: Record<string, unknown>
+        readonly content?: { readonly type?: string; readonly text?: string }[]
+      }
+    for (const [sessionID, system] of [
+      ["ses_legacy_host", undefined],
+      ["ses_legacy_odd", "raw system"],
+      ["ses_frozen_system", Object.freeze([])],
+    ] as const) {
+      const messages: unknown[] = [{ role: "user", content: [{ type: "text", text: "hi" }] }]
+      await runHooks({ sessionID, ...(system === undefined ? {} : { system }), messages, tools: {} })
+      const tail = tailOf(messages)
+      expect(messages).toHaveLength(2)
+      expect(tail.role).toBe("system")
+      expect(tail.metadata?.[CONTEXT_NOTE_METADATA_KEY]).toBe(CONTEXT_NOTE_METADATA_VALUE)
+      expect((tail.content ?? []).map((part) => part.text)).toEqual([noteText])
+    }
+    const frozen = { sessionID: "ses_frozen_both", system: Object.freeze([]), messages: Object.freeze([]), tools: {} }
+    await expect(runHooks(frozen)).resolves.toBeUndefined()
   })
 
   test("F5: child of a team/full root sees Team tools and gets the evidence gate; child of a light root is hidden and refused", async () => {
@@ -3162,11 +3318,13 @@ describe("runtime mode switching (/uni, RPC, persistence, Desktop bridge)", () =
     }
     const kidFull = await run("ses_kid_full")
     expect(Object.keys(kidFull.tools).sort()).toEqual(Object.keys(makeTools()).sort())
-    expect(JSON.stringify(kidFull.messages)).toContain("Team protocol (team/full)")
+    expect(JSON.stringify(kidFull.system)).toContain("Team protocol (team/full)")
+    expect(JSON.stringify(kidFull.messages)).not.toContain("Team protocol")
     const kidTeam = await run("ses_kid_team")
     expect(Object.keys(kidTeam.tools).sort()).toEqual(Object.keys(makeTools()).sort())
     const kidLight = await run("ses_kid_light")
     expect(Object.keys(kidLight.tools).sort()).toEqual([...CORE_TOOL_IDS].sort())
+    expect(JSON.stringify(kidLight.system)).not.toContain("Team protocol")
     expect(JSON.stringify(kidLight.messages)).not.toContain("Team protocol")
 
     // Child member in full: claim by the child; complete without evidence is refused, with evidence passes.

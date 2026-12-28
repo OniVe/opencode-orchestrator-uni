@@ -37,7 +37,7 @@ import {
   summarizeCacheSteps,
   summarizeSteadyTurns,
 } from "../lib/cache-metrics"
-import { appendContextNotes } from "../lib/context-notes"
+import { appendContextNotes, appendSystemNote } from "../lib/context-notes"
 import { EventJournal } from "../lib/event-journal"
 import {
   AUDIT_HOST_AGENTS,
@@ -2521,6 +2521,38 @@ describe("appendContextNotes", () => {
     const frozenTailMessages = Object.freeze([frozenTail]) as unknown as unknown[]
     expect(() => appendContextNotes({ messages: frozenTailMessages }, ["blocked"])).toThrow(TypeError)
     expect(frozenTailMessages).toEqual([frozenTail])
+  })
+})
+
+describe("appendSystemNote", () => {
+  test("appends a static note as the last system text part, leaving messages untouched", () => {
+    const system = [{ type: "text", text: "base" }]
+    const messages = [{ role: "user", content: [{ type: "text", text: "hi" }] }]
+    const snapshot = structuredClone(messages)
+    expect(appendSystemNote({ system, messages }, "team note")).toBe(true)
+    expect(system).toEqual([
+      { type: "text", text: "base" },
+      { type: "text", text: "team note" },
+    ])
+    expect(messages).toEqual(snapshot)
+  })
+
+  test("falls back to the transient tail when system is missing/non-array/frozen; validates input", () => {
+    for (const system of [undefined, "raw", Object.freeze([])]) {
+      const messages: unknown[] = [{ role: "user", content: [{ type: "text", text: "hi" }] }]
+      expect(appendSystemNote({ system, messages }, "note")).toBe(false)
+      expect(messages).toHaveLength(2)
+      const tail = messages.at(-1) as {
+        readonly role?: string
+        readonly metadata?: Record<string, unknown>
+        readonly content?: { readonly text?: string }[]
+      }
+      expect(tail.role).toBe("system")
+      expect(tail.metadata?.["orchestrator.uni"]).toBe("context-note")
+      expect((tail.content ?? []).map((part) => part.text)).toEqual(["note"])
+    }
+    expect(() => appendSystemNote(null, "note")).toThrow(TypeError)
+    expect(() => appendSystemNote({ system: Object.freeze([]) }, "note")).toThrow(TypeError)
   })
 })
 

@@ -2652,6 +2652,7 @@ function teamServiceStub(overrides: Partial<TeamService> = {}): TeamService {
   return {
     available: true,
     config: {} as TeamService["config"],
+    isEnabledFor: async () => true,
     mode: notStubbed as TeamService["mode"],
     createTask: notStubbed as TeamService["createTask"],
     getTask: notStubbed as TeamService["getTask"],
