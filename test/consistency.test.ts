@@ -476,10 +476,87 @@ describe("team task protocol", () => {
   })
 })
 
+// S1: the reference is the shipped Team contract; check:locales only compares
+// markdown shape, so pin the key contract terms in both locales and reject
+// stale 0.22.2 wording that contradicts code (R1-R14 / S1-S6).
+describe("team reference contract sync", () => {
+  const REQUIRED: ReadonlyArray<readonly [string, RegExp]> = [
+    ["request registry field", /`requests`/],
+    ["request registry cap 2048", /2048/],
+    ["idempotency key scope", /\(fromId, toId, request_id\)/],
+    ["request conflict code", /TEAM_REQUEST_CONFLICT/],
+    ["evicted tombstone flag", /evicted: true/],
+    ["timeout maybeDelivered flag", /maybeDelivered/],
+    ["compact textHash registry", /textHash/],
+    ["bounded writer fence wait", /fenceWaitMs/],
+    ["TEAM_FORBIDDEN gate", /TEAM_FORBIDDEN/],
+    ["deleted not in board tasks", /counts\.deleted/],
+  ]
+  const LOCALE_REQUIRED: Readonly<Record<string, ReadonlyArray<readonly [string, RegExp]>>> = {
+    en: [
+      ["owner-only complete", /owner-only/],
+      ["non-deleted board rows", /non-deleted/],
+      ["orphan queued auto-fail", /orphan `queued`|orphan queued/i],
+      ["process-scoped writer token", /process-scoped writer token/],
+      ["wait_agent accepted inbox", /`accepted` inbox/],
+      ["lead cannot reassign-to-self", /cannot `reassign` a member-claimed task to itself/],
+    ],
+    ru: [
+      ["owner-only complete", /только для владельца/],
+      ["non-deleted board rows", /неудалённые/],
+      ["orphan queued auto-fail", /Orphan\s+`queued`|orphan `queued`/],
+      ["process-scoped writer token", /процессный токен писателя/],
+      ["wait_agent accepted inbox", /`accepted`-inbox/],
+      ["lead cannot reassign-to-self", /не может `reassign` заклеймленную участником задачу на себя/],
+    ],
+  }
+  const STALE: Readonly<Record<string, ReadonlyArray<readonly [string, RegExp]>>> = {
+    en: [
+      ["deleted task rows", /rows sorted stably by status \(`in_progress`, `pending`, `completed`, `deleted`\)/],
+      ["delivered only for read", /delivered` only for `read`/],
+      ["protocol-only complete", /protocol: executor-owner completes/],
+    ],
+    ru: [
+      ["protocol-only complete", /Правило протокола: `complete` выполняет владелец/],
+      ["old unread inbox wording", /непрочитанный inbox/],
+      ["mechanics allows lead complete", /механика разрешает владельцу или лиду, протокол запрещает/],
+      ["old 2048 id horizon wording", /FIFO-окно 2048 id/],
+    ],
+  }
+
+  test("both locales' reference pins the team contract and rejects stale 0.22.2 wording", async () => {
+    for (const locale of SUPPORTED_LOCALES) {
+      const reference = await readFile(path.join(DOCS_DIRECTORY, locale, "reference.md"), "utf8")
+      for (const [label, pattern] of REQUIRED) {
+        expect(reference, `${locale}/reference.md: ${label}`).toMatch(pattern)
+      }
+      for (const [label, pattern] of LOCALE_REQUIRED[locale] ?? []) {
+        expect(reference, `${locale}/reference.md: ${label}`).toMatch(pattern)
+      }
+      for (const [label, pattern] of STALE[locale] ?? []) {
+        expect(reference, `${locale}/reference.md stale: ${label}`).not.toMatch(pattern)
+      }
+    }
+  })
+
+  test("both READMEs pin the request registry scope/horizon and the reassign/owner rules", async () => {
+    for (const locale of SUPPORTED_LOCALES) {
+      const readme = await readFile(path.join(KIT_ROOT, locale === "en" ? "README.md" : "README.ru.md"), "utf8")
+      expect(readme, `${locale} README key scope`).toContain("(sender, recipient, request_id)")
+      expect(readme, `${locale} README registry cap`).toContain("2048")
+      expect(readme, `${locale} README maxMessagesKept`).toContain("maxMessagesKept")
+      expect(readme, `${locale} README maybeDelivered`).toContain("maybeDelivered")
+      expect(readme, `${locale} README evicted`).toContain("evicted: true")
+      expect(readme, `${locale} README ownerOrLead`).toContain("ownerOrLead")
+      expect(readme, `${locale} README TEAM_FORBIDDEN`).toContain("TEAM_FORBIDDEN")
+    }
+  })
+})
+
 // R6-5/R7-7: both READMEs state the same shipped test count and the same file
 // count, and the English count equals the pinned constant, so a round that adds
 // tests cannot leave both locales stale at the same old number.
-const SHIPPED_TEST_COUNT = 1335
+const SHIPPED_TEST_COUNT = 1342
 describe("README test count", () => {
   test("both READMEs agree on the shipped test count and 40 files", async () => {
     const guards = [

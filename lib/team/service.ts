@@ -95,6 +95,7 @@ const MAX_MEMBERS = 128
 const MAX_ACTIVE_SESSIONS = 512
 const MAX_TREE_DEPTH = 32
 const WAIT_POLL_MS = 150
+const DEFAULT_ORPHAN_QUEUED_TTL_MS = 30_000
 
 function clampText(value: string, max: number): string {
   return value.length <= max ? value : value.slice(0, max)
@@ -174,6 +175,8 @@ export interface TeamServiceOptions {
   readonly evidenceCheck?: (caller: TeamCaller, evidence: readonly string[]) => string | undefined
   /** `wait_agent` poll interval, ms (test seam). */
   readonly pollMs?: number
+  /** Queued messages older than this without finalization are auto-failed as orphans, ms (test seam; default 30000). */
+  readonly orphanQueuedTtlMs?: number
   /** Called once when a session's active working membership toggles. */
   readonly onActivityChange?: (sessionID: string) => void
   /** Disable the event subscription (tests drive `handleEvent` directly). */
@@ -333,6 +336,7 @@ export async function createTeamService(ctx: Plugin.Context, options: TeamServic
   const now = options.now ?? Date.now
   const timeoutMs = options.timeoutMs ?? 1000
   const pollMs = options.pollMs ?? WAIT_POLL_MS
+  const orphanQueuedTtlMs = options.orphanQueuedTtlMs ?? DEFAULT_ORPHAN_QUEUED_TTL_MS
   /**
    * Live member activity (sessionID -> { active, lastActiveAt }), bounded so a
    * missed terminal event cannot grow memory forever. Activity changes only
@@ -939,6 +943,33 @@ export async function createTeamService(ctx: Plugin.Context, options: TeamServic
   const rememberUncertain = (rootId: string, messageId: string): void =>
     rememberBounded(uncertainMessageIds, deliveredKey(rootId, messageId))
 
+  /**
+   * Auto-fail stale `queued` messages (an orphan left by a crash between the
+   * queue commit and finalization): deterministic cleanup on the next send or
+   * wait transaction, freeing the per-recipient pending slot for new sends.
+   * A sender retry with the same `request_id` still heals the failed message.
+   */
+  const sweepOrphanQueued = (state: TeamState, at: number): { events: TeamEvent[]; state: TeamState } => {
+    if (orphanQueuedTtlMs <= 0) return { events: [], state }
+    let nextState = state
+    const events: TeamEvent[] = []
+    for (const message of state.messages) {
+      if (message.state !== "queued" || at - message.updatedAt < orphanQueuedTtlMs) continue
+      const next = transitionMessage(
+        message,
+        "failed",
+        at,
+        `orphan queued delivery was not finalized within ${orphanQueuedTtlMs} ms; auto-failed (retry the same request_id)`,
+        false,
+      )
+      if (next !== message) {
+        events.push({ kind: "message", message: next })
+        nextState = applyEvent(nextState, { kind: "message", message: next }, config.maxMessagesKept)
+      }
+    }
+    return { events, state: nextState }
+  }
+
   const sendMessage = async (sessionID: string, args: unknown, signal?: AbortSignal): Promise<TeamSendReport> => {
     const record = inputRecord(args)
     if (typeof record.to !== "string" || record.to.trim() === "")
@@ -956,8 +987,10 @@ export async function createTeamService(ctx: Plugin.Context, options: TeamServic
         rootId,
         (tx) => {
           requireEnabled(tx.state)
+          const swept = sweepOrphanQueued(tx.state, tx.now)
+          for (const event of swept.events) tx.append(event)
           const plan = planMessage(
-            tx.state,
+            swept.state,
             {
               from: caller,
               to: { id: recipient.sessionID, name: recipient.name },
@@ -1110,6 +1143,25 @@ export async function createTeamService(ctx: Plugin.Context, options: TeamServic
       if (signal?.aborted === true) throw new TeamError("TEAM_ABORTED", "wait_agent aborted")
       const state = await ledger.read(rootId, signal)
       requireEnabled(state)
+      const atNow = now()
+      if (
+        orphanQueuedTtlMs > 0 &&
+        state.messages.some((message) => message.state === "queued" && atNow - message.updatedAt >= orphanQueuedTtlMs)
+      ) {
+        let sweptState: TeamState | undefined
+        await ledger.transact(
+          rootId,
+          (tx) => {
+            const swept = sweepOrphanQueued(tx.state, tx.now)
+            if (swept.events.length === 0) return
+            for (const event of swept.events) tx.append(event)
+            sweptState = swept.state
+          },
+          signal,
+        )
+        if (sweptState !== undefined) await publishTelemetry(rootId, sweptState)
+        continue
+      }
       const unread = inboxFor(state, sessionID, 50)
       if (unread.length > 0) {
         let readState: TeamState | undefined

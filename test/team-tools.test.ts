@@ -113,6 +113,7 @@ describe("team tools", () => {
     expect(update.description).toContain("lead never completes a member-claimed task")
     expect(update.description).toContain("complete only the owner")
     expect(update.description).toContain("TEAM_FORBIDDEN")
+    expect(update.description).toContain("nor reassigns it to itself while its lease is live")
     expect(update.description).not.toContain("owner only")
     expect(update.description).toContain("TEAM_TASK_STALE_REVISION")
     expect(update.description).toContain("re-read team_task_get")

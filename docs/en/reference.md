@@ -1584,10 +1584,13 @@ with a green dot, non-zero values use danger/warning/info pastel fills and a
 matching dot, and the Wakes tile adds `duplicate rate N%` when
 `duplicateWakeRate` is a number. The `surface-1` tasks card shows `Tasks: N`
 with an `In progress N` accent pill when tasks are in progress, a divider, and
-rows sorted stably by status (`in_progress`, `pending`, `completed`, `deleted`)
+rows sorted stably by status (`in_progress`, `pending`, `completed`)
 with a status dot, id, subject (semibold for `in_progress`), owner or
 `unassigned`, and a status pill (`in_progress` accent, `pending` warning,
-`completed` success; `deleted` muted text); the row tooltip carries the
+`completed` success). Deleted tombstones never appear as task rows: `getTeam`
+returns non-deleted tasks only (`tasks` and `total` exclude deleted while
+`counts.deleted` still counts them), and deleted appears only in the
+progress-bar segment and legend; the row tooltip carries the
 description, owner, revision, write scopes, flags (`ready`, `lease expired`,
 `evidence required`), blockers and evidence. The hover tooltip stays on list
 rows. Clicking a task row opens the task card in place of the list: it shows a
@@ -1630,7 +1633,8 @@ activity/order changes and on mode changes; it never mutates the ledger.
   `tools.orch_uni.wait_agent`, `tools.orch_uni.interrupt_agent` — the peer inbox
   and tree control. `send_message` is idempotent by `request_id` scoped to
   `(fromId, toId, request_id)`: the key lives in a persistent bounded registry
-  in the ledger state (`requests`, FIFO cap 2048), independent of message
+  in the ledger state (`requests`, FIFO cap 2048 of compact tombstones with a
+  SHA-256 `textHash` instead of the message text), independent of message
   retention (`maxMessagesKept`), so it survives message eviction and
   checkpoint/restart. Same key and text returns the recorded message
   (`deduplicated: true`); different text answers `TEAM_REQUEST_CONFLICT`. When
@@ -1640,10 +1644,13 @@ activity/order changes and on mode changes; it never mutates the ledger.
   `request_id` and text re-runs delivery for that message — success moves
   `failed → accepted` (`delivered: true`), another failure keeps `failed` with
   the updated error (`delivered: false`). A `queued` message found on retry is
-  delivered like `failed`; an orphan queued message is healed only by such a
-  retry. If the recorded snapshot was evicted from retention, the registry
-  still answers without a new message or delivery (`deduplicated: true`,
-  `evicted: true`; `delivered` only for `read`). A delivery timeout (default
+  delivered like `failed`; an orphan queued message older than 30 s without
+  finalization is auto-failed on the next send/wait transaction (freeing its
+  inbox slot) and is still healed by such a retry. If the recorded snapshot
+  was evicted from retention, the registry still answers without a new message
+  or delivery (`deduplicated: true`, `evicted: true`; the returned message is
+  a tombstone with an empty `text`; `delivered` mirrors the recorded state —
+  `true` for `accepted`/`read`, `false` for `failed`/`queued`). A delivery timeout (default
   5 s) marks the message `failed` with `maybeDelivered: true` (delivery status
   uncertain); retries of that `request_id` never resend it (at-most-once) and
   only report the recorded failed state (`delivered: false`). Retries of one
@@ -1698,7 +1705,11 @@ ready `pending` task or reclaim an `in_progress` task whose lease expired (CAS,
   `complete` on a task claimed by another member with `TEAM_FORBIDDEN` (the
   task and its revision stay unchanged); the owner completes its task and the
   lead completes its own or unowned tasks; the lead reviews with
-  `team_task_get`/`list_agents` (if needed, `reassign` or `release`). A blocked claim answers `TEAM_TASK_BLOCKED` with the unfinished
+  `team_task_get`/`list_agents` (if needed, `reassign` or `release`). The lead
+  also cannot `reassign` a member-claimed task to itself while the owner's
+  lease is live (`TEAM_FORBIDDEN`); after the lease expires (a dead owner's
+  lease expires by TTL) or after an explicit `release` to the pool it may
+  reassign the task to itself and complete its own task. A blocked claim answers `TEAM_TASK_BLOCKED` with the unfinished
 blockers; a cycle answers `TEAM_TASK_DEPENDENCY_CYCLE`; `maxTasks`
 exhaustion answers `TEAM_TASK_LIMIT` (deleted tombstones do not count).
 Overlapping `writeScopes` only produce advisory `writeScopeWarnings` — they
@@ -1740,7 +1751,9 @@ only the work result and never Team internals
 (task/message ids, revisions, `TEAM_FENCED`, `TEAM_TASK_STALE_REVISION`,
 delivery, duplicates, cycle closed). Task mechanics enforce the rule: `complete`
 is owner-only, and the lead never completes a member-claimed task
-(`TEAM_FORBIDDEN`); the lead completes its own or unowned tasks. On `TEAM_TASK_STALE_REVISION` re-read
+(`TEAM_FORBIDDEN`); the lead completes its own or unowned tasks, and cannot
+`reassign` a member-claimed task to itself while the owner's lease is live
+(`TEAM_FORBIDDEN`; after lease expiry or an explicit release it may). On `TEAM_TASK_STALE_REVISION` re-read
 `team_task_get`; if the task is already `completed`, do not repeat `complete`
 or resend the report. `send_message` retries reuse the SAME `request_id` and
 text (the persistent request registry keyed by `(sender, recipient, id)` keeps
@@ -1810,14 +1823,15 @@ session id), but never create a ledger and never resurrect an expired lease.
   compaction `checkpoint` and the event suffix (`mode`, `task`, `message`
   snapshots). State is a projection rebuilt from the checkpoint and the suffix
   on every read, so a reload loses nothing; the projection includes the bounded
-  `requests` registry (2048 request_id snapshots, independent of message
+  `requests` registry (2048 compact request_id tombstones with `textHash`,
+  independent of message
   retention).
 - One writer per root per OS process: a process-scoped writer token
   (`globalThis`, shared by every plugin instance in one process) lets root
   heartbeat/auto-task writes and child mutations on the same root proceed
   without fencing each other. A foreign OS process (different token) seen
   within `writerTtlMs` rejects mutations with `TEAM_FENCED` after a bounded
-  wait (default 500 ms) for its claim window: the transaction re-reads and
+  wait (`fenceWaitMs`, default 500 ms) for its claim window: the transaction re-reads and
   retries its plan when the window frees, and answers `TEAM_FENCED` while the
   claim stays live; once the claim is stale the next writer takes over and
   bumps `epoch`. A write that is not confirmed persisted answers
@@ -1857,8 +1871,12 @@ session id), but never create a ledger and never resurrect an expired lease.
   Retention evicts the oldest terminal (`read`/`failed`) snapshots first and
   never drops a live `queued`/`accepted` snapshot silently, so the stored array
   may temporarily exceed `maxMessagesKept` while live messages exist. The
-  request_id registry (`requests`, FIFO cap 2048) lives in this state beside the
-  messages and is independent of the retention window. Noise discipline
+  request_id registry (`requests`, FIFO cap 2048 of compact tombstones with a
+  SHA-256 `textHash`, no message text) lives in this state beside the messages
+  and is independent of the retention window. An orphan `queued` message older
+  than 30 s without finalization is auto-failed on the next send/wait
+  transaction (`error` explains; its inbox slot is freed), and a sender retry
+  with the same `request_id` still re-delivers it. Noise discipline
   (protocol): one final report per task, no acknowledgement/status/cycle-closed
   chatter, and no Team internals in the user reply; a repeat with a new
   `request_id` is still delivered and counted in `duplicateWakes`; retries
@@ -1892,7 +1910,7 @@ session id), but never create a ledger and never resurrect an expired lease.
 ### Team limits
 
 - One live writer per root: a second plugin instance is fenced until its
-  `writerTtlMs` claim window expires, with a bounded wait (default 500 ms)
+  `writerTtlMs` claim window expires, with a bounded wait (`fenceWaitMs`, default 500 ms)
   inside a transaction before `TEAM_FENCED`; instances in one OS process share
   the writer token and never fence each other. There is no cross-process lock
   beyond that fencing token; post-write verification catches a detected

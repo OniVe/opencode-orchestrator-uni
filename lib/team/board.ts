@@ -7,6 +7,7 @@
  * contract (compare-and-set revisions, dependency DAG, leases, evidence gate,
  * advisory write scopes, request-id idempotency) is testable without a host.
  */
+import { createHash } from "node:crypto"
 import {
   TEAM_LEDGER_VERSION,
   TEAM_METRIC_NAMES,
@@ -22,6 +23,7 @@ import {
   type TeamMessageSnapshot,
   type TeamMessageState,
   type TeamMetricName,
+  type TeamRequestRecord,
   type TeamState,
   type TeamTaskAction,
   type TeamTaskSnapshot,
@@ -81,31 +83,93 @@ export function emptyState(rootId: string): TeamState {
 
 const EMPTY_COUNTERS: TeamCounters = { claimCollisions: 0, staleLeaseReclaims: 0 }
 
-/** Upsert one request_id message into the bounded persistent registry (FIFO cap). */
-function upsertRequestRegistry(
-  requests: readonly TeamMessageSnapshot[] | undefined,
-  message: TeamMessageSnapshot,
-): readonly TeamMessageSnapshot[] {
-  const current = requests ?? []
+function requestKey(fromId: string, toId: string, requestId: string): string {
+  return `${fromId}\u0000${toId}\u0000${requestId}`
+}
+
+function textHashOf(text: string): string {
+  return createHash("sha256").update(text, "utf8").digest("hex")
+}
+
+/** Compact tombstone of one request_id message (reuses the previous hash for the same message id). */
+function nextRequestRecord(previous: TeamRequestRecord | undefined, message: TeamMessageSnapshot): TeamRequestRecord {
+  const requestId = message.requestId as string
+  const textHash =
+    previous !== undefined && previous.messageId === message.id ? previous.textHash : textHashOf(message.text)
+  return {
+    requestId,
+    fromId: message.fromId,
+    toId: message.toId,
+    messageId: message.id,
+    textHash,
+    state: message.state,
+    revision: message.revision,
+    fromName: message.fromName,
+    toName: message.toName,
+    createdAt: message.createdAt,
+    updatedAt: message.updatedAt,
+    ...(message.error === undefined ? {} : { error: message.error }),
+    ...(message.maybeDelivered === true ? { maybeDelivered: true } : {}),
+  }
+}
+
+/** Insert/update one request record in a mutable FIFO map (O(1) amortized). */
+function upsertRequestRecordInto(map: Map<string, TeamRequestRecord>, message: TeamMessageSnapshot): void {
   const requestId = message.requestId
-  if (requestId === undefined) return current
+  if (requestId === undefined) return
+  const key = requestKey(message.fromId, message.toId, requestId)
+  const previous = map.get(key)
+  if (previous === undefined && map.size >= MAX_REQUEST_REGISTRY) {
+    const oldest = map.keys().next().value
+    if (oldest !== undefined) map.delete(oldest)
+  }
+  map.set(key, nextRequestRecord(previous, message))
+}
+
+/** Pure registry upsert for one event (keeps FIFO order; updates in place). */
+function upsertRequestRecords(
+  requests: readonly TeamRequestRecord[] | undefined,
+  message: TeamMessageSnapshot,
+): readonly TeamRequestRecord[] {
+  const requestId = message.requestId
+  if (requestId === undefined) return requests ?? []
+  const current = requests ?? []
   const index = current.findIndex(
     (candidate) =>
       candidate.requestId === requestId && candidate.fromId === message.fromId && candidate.toId === message.toId,
   )
-  let next: TeamMessageSnapshot[] =
-    index === -1 ? [...current, message] : current.map((candidate, at) => (at === index ? message : candidate))
-  if (next.length > MAX_REQUEST_REGISTRY) next = next.slice(next.length - MAX_REQUEST_REGISTRY)
-  return next
+  const previous = index === -1 ? undefined : current[index]
+  const record = nextRequestRecord(previous, message)
+  if (index === -1) {
+    const next = [...current, record]
+    return next.length > MAX_REQUEST_REGISTRY ? next.slice(next.length - MAX_REQUEST_REGISTRY) : next
+  }
+  return current.map((candidate, at) => (at === index ? record : candidate))
 }
 
 /** Recover the registry from retained messages of a legacy state/checkpoint. */
-function deriveRequestRegistry(messages: readonly TeamMessageSnapshot[]): TeamMessageSnapshot[] {
-  let requests: readonly TeamMessageSnapshot[] = []
-  for (const message of messages) {
-    if (message.requestId !== undefined) requests = upsertRequestRegistry(requests, message)
+function deriveRequestRegistry(messages: readonly TeamMessageSnapshot[]): TeamRequestRecord[] {
+  const map = new Map<string, TeamRequestRecord>()
+  for (const message of messages) upsertRequestRecordInto(map, message)
+  return [...map.values()]
+}
+
+function tombstoneFromRequest(record: TeamRequestRecord): TeamMessageSnapshot {
+  return {
+    id: record.messageId,
+    revision: record.revision,
+    fromId: record.fromId,
+    fromName: record.fromName,
+    toId: record.toId,
+    toName: record.toName,
+    text: "",
+    requestId: record.requestId,
+    state: record.state,
+    ...(record.error === undefined ? {} : { error: record.error }),
+    ...(record.maybeDelivered === true ? { maybeDelivered: true } : {}),
+    createdAt: record.createdAt,
+    updatedAt: record.updatedAt,
   }
-  return requests as TeamMessageSnapshot[]
 }
 
 /** Apply one ledger event; returns a new state, never mutates the input. */
@@ -156,7 +220,7 @@ export function applyEvent(
       return true
     })
   }
-  const requests = upsertRequestRegistry(state.requests, message)
+  const requests = upsertRequestRecords(state.requests, message)
   const number = messageNumber(message.id)
   const nextMessageNumber =
     number !== undefined && number + 1 > state.nextMessageNumber ? number + 1 : state.nextMessageNumber
@@ -178,8 +242,143 @@ export function rebuildState(
   // Checkpoints written before the request registry existed recover keys from
   // the retained message snapshots.
   if (state.requests === undefined) state = { ...state, requests: deriveRequestRegistry(state.messages) }
-  for (const entry of events) state = applyEvent(state, entry.event, maxMessagesKept)
-  return state
+  if (events.length === 0) return state
+  // Linear replay: mutable maps for tasks/messages/request registry, so each
+  // event is O(1) amortized (no per-event array copy/scan of the registry).
+  let enabled = state.enabled
+  let nextTaskNumber = state.nextTaskNumber
+  let nextAutoNumber = isFiniteNumber(state.nextAutoNumber) && state.nextAutoNumber >= 1 ? state.nextAutoNumber : 1
+  let nextMessageNumber = state.nextMessageNumber
+  const counters = { ...state.counters }
+  const tasks = [...state.tasks]
+  const taskIndex = new Map<string, number>()
+  for (let index = 0; index < tasks.length; index += 1) taskIndex.set(tasks[index]!.id, index)
+  const messageMap = new Map<string, TeamMessageSnapshot>()
+  for (const message of state.messages) messageMap.set(message.id, message)
+  const messageSeq = new Map<string, number>()
+  const seqToId: string[] = []
+  let nextSeq = 0
+  for (const id of messageMap.keys()) {
+    messageSeq.set(id, nextSeq)
+    seqToId[nextSeq] = id
+    nextSeq += 1
+  }
+  // Min-heap of terminal message insertion sequences: O(log n) eviction of the
+  // oldest read/failed snapshot (array order == insertion order).
+  const terminalHeap: number[] = []
+  const pushTerminal = (seq: number): void => {
+    terminalHeap.push(seq)
+    let at = terminalHeap.length - 1
+    while (at > 0) {
+      const parent = (at - 1) >> 1
+      if ((terminalHeap[parent] as number) <= (terminalHeap[at] as number)) break
+      const tmp = terminalHeap[parent] as number
+      terminalHeap[parent] = terminalHeap[at] as number
+      terminalHeap[at] = tmp
+      at = parent
+    }
+  }
+  const popTerminal = (): number | undefined => {
+    if (terminalHeap.length === 0) return undefined
+    const min = terminalHeap[0] as number
+    const last = terminalHeap.pop() as number
+    if (terminalHeap.length > 0) {
+      terminalHeap[0] = last
+      let at = 0
+      while (true) {
+        const left = at * 2 + 1
+        const right = left + 1
+        let smallest = at
+        if (left < terminalHeap.length && (terminalHeap[left] as number) < (terminalHeap[smallest] as number)) {
+          smallest = left
+        }
+        if (right < terminalHeap.length && (terminalHeap[right] as number) < (terminalHeap[smallest] as number)) {
+          smallest = right
+        }
+        if (smallest === at) break
+        const tmp = terminalHeap[at] as number
+        terminalHeap[at] = terminalHeap[smallest] as number
+        terminalHeap[smallest] = tmp
+        at = smallest
+      }
+    }
+    return min
+  }
+  for (const message of messageMap.values()) {
+    if (message.state === "read" || message.state === "failed") {
+      pushTerminal(messageSeq.get(message.id) as number)
+    }
+  }
+  const requestMap = new Map<string, TeamRequestRecord>()
+  for (const record of state.requests ?? []) {
+    requestMap.set(requestKey(record.fromId, record.toId, record.requestId), record)
+  }
+  for (const entry of events) {
+    const event = entry.event
+    if (event.kind === "mode") {
+      enabled = event.enabled
+      continue
+    }
+    if (event.kind === "metric") {
+      if (event.name === "claim_collision") counters.claimCollisions += 1
+      else counters.staleLeaseReclaims += 1
+      continue
+    }
+    if (event.kind === "task") {
+      const task = event.task
+      const taskAt = taskIndex.get(task.id)
+      if (taskAt === undefined) {
+        taskIndex.set(task.id, tasks.length)
+        tasks.push(task)
+      } else {
+        tasks[taskAt] = task
+      }
+      const number = taskNumber(task.id)
+      if (number !== undefined && number + 1 > nextTaskNumber) nextTaskNumber = number + 1
+      const autoNumber = autoTaskNumber(task.id)
+      if (autoNumber !== undefined && autoNumber + 1 > nextAutoNumber) nextAutoNumber = autoNumber + 1
+      continue
+    }
+    const message = event.message
+    const previous = messageMap.get(message.id)
+    const terminal = message.state === "read" || message.state === "failed"
+    if (previous === undefined) {
+      const seq = nextSeq
+      messageSeq.set(message.id, seq)
+      seqToId[seq] = message.id
+      nextSeq += 1
+      messageMap.set(message.id, message)
+      if (terminal) pushTerminal(seq)
+    } else {
+      messageMap.set(message.id, message)
+      if (terminal && previous.state !== "read" && previous.state !== "failed") {
+        pushTerminal(messageSeq.get(message.id) as number)
+      }
+    }
+    while (messageMap.size > maxMessagesKept) {
+      const seq = popTerminal()
+      if (seq === undefined) break
+      const id = seqToId[seq]
+      const candidate = messageMap.get(id)
+      if (candidate !== undefined && (candidate.state === "read" || candidate.state === "failed")) {
+        messageMap.delete(id)
+      }
+    }
+    upsertRequestRecordInto(requestMap, message)
+    const number = messageNumber(message.id)
+    if (number !== undefined && number + 1 > nextMessageNumber) nextMessageNumber = number + 1
+  }
+  return {
+    rootId,
+    enabled,
+    nextTaskNumber,
+    nextAutoNumber,
+    nextMessageNumber,
+    tasks,
+    messages: [...messageMap.values()],
+    requests: [...requestMap.values()],
+    counters,
+  }
 }
 
 function taskNumber(id: string): number | undefined {
@@ -779,6 +978,26 @@ export function applyTaskAction(
       if (target === null) {
         return next({ status: "pending", ownerId: undefined, ownerName: undefined, leaseUntil: undefined })
       }
+      // S5: the lead cannot bypass the owner-only `complete` rule by
+      // reassigning a member-claimed task to itself while the owner's lease is
+      // still live (after lease expiry, or after an explicit release to the
+      // pool, the lead may take it over).
+      if (
+        target.id === caller.id &&
+        current.ownerId !== undefined &&
+        current.ownerId !== caller.id &&
+        !isLeaseExpired(current, now)
+      ) {
+        throw new TeamError(
+          "TEAM_FORBIDDEN",
+          `the lead cannot reassign a task claimed by ${current.ownerName ?? current.ownerId} to itself while its lease is live; wait for the lease to expire or release it to the pool`,
+          {
+            taskId,
+            ownerId: current.ownerId,
+            ...(current.leaseUntil === undefined ? {} : { leaseUntil: current.leaseUntil }),
+          },
+        )
+      }
       return next({
         status: "in_progress",
         ownerId: target.id,
@@ -846,17 +1065,26 @@ export function planMessage(
       throw invalid('"request_id" must match [a-zA-Z0-9._:-]{1,128}')
     }
     requestId = input.requestId
-    const matches = (message: TeamMessageSnapshot): boolean =>
+    const textHash = textHashOf(text)
+    const matchesRecord = (record: TeamRequestRecord): boolean =>
+      record.requestId === requestId && record.fromId === input.from.id && record.toId === input.to.id
+    const matchesMessage = (message: TeamMessageSnapshot): boolean =>
       message.requestId === requestId && message.fromId === input.from.id && message.toId === input.to.id
-    const prior = (state.requests ?? []).find(matches) ?? state.messages.find(matches)
-    if (prior !== undefined) {
-      if (prior.text !== text) {
+    const priorRecord = (state.requests ?? []).find(matchesRecord)
+    const priorMessage = state.messages.find(matchesMessage)
+    if (priorRecord !== undefined || priorMessage !== undefined) {
+      const sameText =
+        priorRecord !== undefined
+          ? priorRecord.textHash === textHash
+          : (priorMessage as TeamMessageSnapshot).text === text
+      if (!sameText) {
         throw new TeamError("TEAM_REQUEST_CONFLICT", `request_id "${requestId}" was already used with different text`, {
           requestId,
-          messageId: prior.id,
+          messageId: priorRecord?.messageId ?? priorMessage?.id,
         })
       }
-      return { existing: prior, retained: state.messages.some((message) => message.id === prior.id) }
+      const existing = priorMessage ?? (priorRecord === undefined ? undefined : tombstoneFromRequest(priorRecord))
+      if (existing !== undefined) return { existing, retained: priorMessage !== undefined }
     }
   }
   const pending = pendingMessageCount(state, input.to.id)
@@ -1010,6 +1238,47 @@ function decodeMessage(value: unknown): TeamMessageSnapshot | undefined {
   }
 }
 
+/**
+ * Decode one registry record. Compact tombstones are the current shape; legacy
+ * v1 checkpoints that stored full message snapshots in `requests` migrate to a
+ * compact tombstone (hash computed once from their text).
+ */
+function decodeRequestRecord(value: unknown): TeamRequestRecord | undefined {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) return undefined
+  const record = value as Record<string, unknown>
+  if (record.messageId === undefined && typeof record.id === "string" && typeof record.text === "string") {
+    const legacy = decodeMessage(value)
+    if (legacy === undefined || legacy.requestId === undefined) return undefined
+    return nextRequestRecord(undefined, legacy)
+  }
+  if (typeof record.requestId !== "string" || record.requestId === "") return undefined
+  if (typeof record.fromId !== "string" || typeof record.toId !== "string") return undefined
+  if (typeof record.messageId !== "string" || messageNumber(record.messageId) === undefined) return undefined
+  if (typeof record.textHash !== "string" || !/^[0-9a-f]{64}$/.test(record.textHash)) return undefined
+  if (typeof record.state !== "string" || !["queued", "accepted", "failed", "read"].includes(record.state))
+    return undefined
+  if (!isFiniteNumber(record.revision) || record.revision < 1) return undefined
+  if (typeof record.fromName !== "string" || typeof record.toName !== "string") return undefined
+  if (!isFiniteNumber(record.createdAt) || !isFiniteNumber(record.updatedAt)) return undefined
+  if (record.error !== undefined && typeof record.error !== "string") return undefined
+  if (record.maybeDelivered !== undefined && typeof record.maybeDelivered !== "boolean") return undefined
+  return {
+    requestId: record.requestId,
+    fromId: record.fromId,
+    toId: record.toId,
+    messageId: record.messageId,
+    textHash: record.textHash,
+    state: record.state as TeamMessageState,
+    revision: record.revision,
+    fromName: record.fromName,
+    toName: record.toName,
+    createdAt: record.createdAt,
+    updatedAt: record.updatedAt,
+    ...(record.error === undefined ? {} : { error: record.error }),
+    ...(record.maybeDelivered === undefined ? {} : { maybeDelivered: record.maybeDelivered }),
+  }
+}
+
 function decodeState(value: unknown, rootId: string): TeamState | undefined {
   if (typeof value !== "object" || value === null || Array.isArray(value)) return undefined
   const record = value as Record<string, unknown>
@@ -1042,13 +1311,13 @@ function decodeState(value: unknown, rootId: string): TeamState | undefined {
     if (!isFiniteNumber(raw.staleLeaseReclaims) || raw.staleLeaseReclaims < 0) return undefined
     counters = { claimCollisions: raw.claimCollisions, staleLeaseReclaims: raw.staleLeaseReclaims }
   }
-  let requests: TeamMessageSnapshot[] = deriveRequestRegistry(messages)
+  let requests: TeamRequestRecord[] = deriveRequestRegistry(messages)
   if (record.requests !== undefined) {
     if (!Array.isArray(record.requests)) return undefined
     requests = []
     for (const raw of record.requests) {
-      const request = decodeMessage(raw)
-      if (request === undefined || request.requestId === undefined) return undefined
+      const request = decodeRequestRecord(raw)
+      if (request === undefined) return undefined
       requests.push(request)
     }
     if (requests.length > MAX_REQUEST_REGISTRY) requests = requests.slice(requests.length - MAX_REQUEST_REGISTRY)

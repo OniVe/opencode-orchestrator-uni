@@ -29,6 +29,7 @@ interface HostOptions {
   readonly writerId?: string
   readonly fenceWaitMs?: number
   readonly deliveryTimeoutMs?: number
+  readonly orphanQueuedTtlMs?: number
   readonly now?: () => number
   readonly timeoutMs?: number
   readonly failSynthetic?: boolean
@@ -109,6 +110,7 @@ async function host(options: HostOptions = {}) {
     ...(options.writerId === undefined ? {} : { writerId: options.writerId }),
     ...(options.fenceWaitMs === undefined ? {} : { fenceWaitMs: options.fenceWaitMs }),
     ...(options.deliveryTimeoutMs === undefined ? {} : { deliveryTimeoutMs: options.deliveryTimeoutMs }),
+    ...(options.orphanQueuedTtlMs === undefined ? {} : { orphanQueuedTtlMs: options.orphanQueuedTtlMs }),
     ...(options.now === undefined ? {} : { now: options.now }),
     ...(options.timeoutMs === undefined ? {} : { timeoutMs: options.timeoutMs }),
     ...(options.modeOf === undefined ? {} : { modeOf: options.modeOf }),
@@ -3348,5 +3350,223 @@ describe("team service: audit fixes R1-R14", () => {
     })
     expect(deliveries).toBe(1)
     expect((await h.service.ledger!.read("ses_root")).messages.some((message) => message.id === "msg-1")).toBe(false)
+  })
+})
+
+describe("team service: audit round 2 fixes S2/S3/S5", () => {
+  test("S2: evicted request_id retry returns a compact tombstone (empty text) and conflict still works", async () => {
+    let clock = 1_000
+    const storage = new Map<string, unknown>()
+    const longText = "x".repeat(4096)
+    const h = await host({
+      storage,
+      sessions: TREE,
+      index: INDEX,
+      now: () => clock,
+      writerId: "writer-s2",
+      config: { defaultEnabled: true, maxMessagesKept: 2, maxLogEvents: 4 },
+    })
+    const sent = await h.service.sendMessage("ses_root", {
+      to: "empiric-es_a",
+      text: longText,
+      request_id: "req-s2",
+    })
+    expect(sent).toMatchObject({ deduplicated: false, delivered: true, message: { id: "msg-1", state: "accepted" } })
+    await h.service.waitAgent("ses_a", { timeout_ms: 0 })
+    for (let index = 0; index < 3; index += 1) {
+      clock += 1
+      await h.service.sendMessage("ses_root", { to: "empiric-es_a", text: `filler ${index}` })
+      await h.service.waitAgent("ses_a", { timeout_ms: 0 })
+    }
+    const doc = storage.get(`${TEAM_LEDGER_KEY_PREFIX}ses_root`) as {
+      checkpoint?: { state: { requests?: unknown[] } }
+    }
+    expect(doc.checkpoint).toBeDefined()
+    expect(JSON.stringify(doc.checkpoint?.state.requests ?? [])).not.toContain("xxxxxxxx")
+    expect(JSON.stringify(doc.checkpoint?.state.requests ?? []).length).toBeLessThan(5_000)
+    const retry = await h.service.sendMessage("ses_root", {
+      to: "empiric-es_a",
+      text: longText,
+      request_id: "req-s2",
+    })
+    expect(retry).toMatchObject({
+      deduplicated: true,
+      delivered: true,
+      evicted: true,
+      message: { id: "msg-1", state: "read", text: "" },
+    })
+    const sameLengthConflict = await errorOf(
+      h.service.sendMessage("ses_root", {
+        to: "empiric-es_a",
+        text: "y".repeat(4096),
+        request_id: "req-s2",
+      }),
+    )
+    expect(sameLengthConflict?.code).toBe("TEAM_REQUEST_CONFLICT")
+    clock += 30_001
+    const restarted = await host({
+      storage,
+      sessions: TREE,
+      index: INDEX,
+      now: () => clock,
+      writerId: "writer-s2",
+      config: { defaultEnabled: true, maxMessagesKept: 2, maxLogEvents: 4 },
+    })
+    const restartedRetry = await restarted.service.sendMessage("ses_root", {
+      to: "empiric-es_a",
+      text: longText,
+      request_id: "req-s2",
+    })
+    expect(restartedRetry).toMatchObject({
+      deduplicated: true,
+      delivered: true,
+      evicted: true,
+      message: { id: "msg-1", state: "read" },
+    })
+  })
+
+  test("S3: an orphan queued message auto-fails after the TTL, frees the inbox slot, and sender retry still heals", async () => {
+    let clock = 1_000
+    const h = await host({
+      sessions: TREE,
+      index: INDEX,
+      now: () => clock,
+      orphanQueuedTtlMs: 50,
+      config: { defaultEnabled: true, maxPendingMessagesPerMember: 64 },
+    })
+    for (let index = 0; index < 63; index += 1) {
+      clock += 1
+      await h.service.sendMessage("ses_root", { to: "empiric-es_a", text: `m-${index}` })
+    }
+    const orphan = {
+      id: "msg-64",
+      revision: 1,
+      fromId: "ses_root",
+      fromName: "lead",
+      toId: "ses_a",
+      toName: "empiric-es_a",
+      text: "orphan report",
+      requestId: "req-orphan-s3",
+      state: "queued",
+      createdAt: clock,
+      updatedAt: clock,
+    } as const
+    await h.service.ledger!.transact("ses_root", (tx) => {
+      tx.append({ kind: "message", message: orphan })
+    })
+    const before = await h.service.ledger!.read("ses_root")
+    expect(
+      before.messages.filter((message) => message.state === "queued" || message.state === "accepted"),
+    ).toHaveLength(64)
+    clock += 50
+    // 64 pending = cap: the new send succeeds because the stale orphan is auto-failed first.
+    const fresh = await h.service.sendMessage("ses_root", {
+      to: "empiric-es_a",
+      text: "after ttl",
+      request_id: "req-fresh-s3",
+    })
+    expect(fresh).toMatchObject({ deduplicated: false, delivered: true, message: { state: "accepted" } })
+    const state = await h.service.ledger!.read("ses_root")
+    const orphanAfter = state.messages.find((message) => message.id === "msg-64")
+    expect(orphanAfter).toMatchObject({ state: "failed" })
+    expect(orphanAfter?.error).toContain("orphan queued")
+    // Sender retry heals the auto-failed message.
+    const healed = await h.service.sendMessage("ses_root", {
+      to: "empiric-es_a",
+      text: "orphan report",
+      request_id: "req-orphan-s3",
+    })
+    expect(healed).toMatchObject({
+      deduplicated: true,
+      delivered: true,
+      message: { id: "msg-64", state: "accepted" },
+    })
+    // wait_agent also heals a stale orphan without a new send.
+    let clock2 = 1_000
+    const h2 = await host({
+      sessions: TREE,
+      index: INDEX,
+      now: () => clock2,
+      orphanQueuedTtlMs: 50,
+      config: { defaultEnabled: true },
+    })
+    await h2.service.ledger!.transact("ses_root", (tx) => {
+      tx.append({
+        kind: "message",
+        message: {
+          ...orphan,
+          id: "msg-1",
+          toId: "ses_b",
+          toName: "invariant",
+          createdAt: clock2,
+          updatedAt: clock2,
+        },
+      })
+    })
+    clock2 += 50
+    expect(await h2.service.waitAgent("ses_b", { timeout_ms: 0 })).toEqual({ timedOut: true, messages: [] })
+    expect(
+      (await h2.service.ledger!.read("ses_root")).messages.find((message) => message.id === "msg-1"),
+    ).toMatchObject({ state: "failed" })
+  })
+
+  test("S5: lead cannot reassign a live member-claimed task to itself; after lease expiry and for own tasks it can", async () => {
+    let clock = 5_000
+    const h = await host({
+      sessions: TREE,
+      index: INDEX,
+      now: () => clock,
+      config: { defaultEnabled: true, leaseMs: 1_000 },
+    })
+    await h.service.createTask("ses_root", { subject: "member work", description: "d" })
+    await h.service.updateTask("ses_a", { task_id: "task-1", expected_revision: 1, action: "claim" })
+    const denied = await errorOf(
+      h.service.updateTask("ses_root", {
+        task_id: "task-1",
+        expected_revision: 2,
+        action: "reassign",
+        owner: "lead",
+      }),
+    )
+    expect(denied?.code).toBe("TEAM_FORBIDDEN")
+    expect(denied?.details).toMatchObject({ taskId: "task-1", ownerId: "ses_a" })
+    expect(await h.service.getTask("ses_root", "task-1")).toMatchObject({
+      status: "in_progress",
+      ownerId: "ses_a",
+      revision: 2,
+    })
+    // Reassigning to another member stays allowed (review action).
+    const toOther = await h.service.updateTask("ses_root", {
+      task_id: "task-1",
+      expected_revision: 2,
+      action: "reassign",
+      owner: "invariant",
+    })
+    expect(toOther).toMatchObject({ ownerId: "ses_b", revision: 3 })
+    // After the owner's lease expires the lead may reassign to itself and complete its own task.
+    clock = 6_001
+    const toSelf = await h.service.updateTask("ses_root", {
+      task_id: "task-1",
+      expected_revision: 3,
+      action: "reassign",
+      owner: "lead",
+    })
+    expect(toSelf).toMatchObject({ status: "in_progress", ownerId: "ses_root", revision: 4 })
+    const completed = await h.service.updateTask("ses_root", {
+      task_id: "task-1",
+      expected_revision: 4,
+      action: "complete",
+    })
+    expect(completed).toMatchObject({ status: "completed", ownerId: "ses_root", revision: 5 })
+    // Lead reassigning its own task to itself is allowed.
+    await h.service.createTask("ses_root", { subject: "own work", description: "d" })
+    await h.service.updateTask("ses_root", { task_id: "task-2", expected_revision: 1, action: "claim" })
+    const own = await h.service.updateTask("ses_root", {
+      task_id: "task-2",
+      expected_revision: 2,
+      action: "reassign",
+      owner: "lead",
+    })
+    expect(own).toMatchObject({ status: "in_progress", ownerId: "ses_root", revision: 3 })
   })
 })

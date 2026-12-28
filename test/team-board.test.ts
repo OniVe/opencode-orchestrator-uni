@@ -8,6 +8,7 @@ import {
   applyTaskAction,
   createTaskSnapshot,
   DEFAULT_TEAM_LIMITS,
+  decodeLogDocument,
   deriveTeamTelemetry,
   emptyState,
   inboxFor,
@@ -654,8 +655,10 @@ describe("team board: audit fixes R1/R4/R9/R12", () => {
     }
     expect(state.requests).toHaveLength(MAX_REQUEST_REGISTRY)
     expect(state.requests.find((entry) => entry.requestId === "req-0")).toBeUndefined()
-    expect(state.requests[0]).toMatchObject({ requestId: "req-1", id: "msg-2" })
+    expect(state.requests[0]).toMatchObject({ requestId: "req-1", messageId: "msg-2" })
     expect(state.requests.at(-1)?.requestId).toBe(`req-${MAX_REQUEST_REGISTRY}`)
+    // S2: compact tombstones stay far below 1 MB for 2048 records.
+    expect(JSON.stringify(state.requests).length).toBeLessThan(1_000_000)
     // Beyond the registry cap the evicted key behaves like a new one; inside it dedups.
     const inside = planMessage(state, { from: lead, to: target, text: "m-1", requestId: "req-1" }, 5000, wide)
     expect(inside.existing?.id).toBe("msg-2")
@@ -721,6 +724,84 @@ describe("team board: audit fixes R1/R4/R9/R12", () => {
       planMessage(state, { from: lead, to: target, text: "я".repeat(32768), requestId: undefined }, 10, limits).snapshot
         ?.id,
     ).toBe("msg-1")
+  })
+
+  test("S2: registry records are compact tombstones without text; equal-length conflict; legacy snapshots migrate", () => {
+    const longText = "a".repeat(65_536)
+    const state = emptyState("ses_root")
+    const planned = planMessage(state, { from: lead, to: target, text: longText, requestId: "req-long" }, 10, limits)
+      .snapshot as TeamMessageSnapshot
+    const after = applyEvent(state, { kind: "message", message: planned }, 10)
+    const record = after.requests[0]
+    expect(record).toMatchObject({
+      requestId: "req-long",
+      fromId: "ses_root",
+      toId: "ses_a",
+      messageId: "msg-1",
+      state: "queued",
+    })
+    expect(record?.textHash).toMatch(/^[0-9a-f]{64}$/)
+    const registryJson = JSON.stringify(after.requests)
+    expect(registryJson).not.toContain("a".repeat(100))
+    expect(registryJson.length).toBeLessThan(1000)
+    // Equal-length different text still conflicts (hash compare).
+    expect(
+      codeOf(() =>
+        planMessage(after, { from: lead, to: target, text: "b".repeat(65_536), requestId: "req-long" }, 11, limits),
+      ),
+    ).toBe("TEAM_REQUEST_CONFLICT")
+    expect(
+      planMessage(after, { from: lead, to: target, text: longText, requestId: "req-long" }, 12, limits).existing?.id,
+    ).toBe("msg-1")
+    // Legacy v1 checkpoint that stored full snapshots in `requests` still decodes.
+    const legacyDoc = {
+      v: 1,
+      rootId: "ses_root",
+      seq: 2,
+      writerId: null,
+      writerSeenAt: 0,
+      epoch: 0,
+      checkpoint: { seq: 2, state: { ...after, requests: [planned] } },
+      events: [],
+    }
+    const decoded = decodeLogDocument(legacyDoc, "ses_root")
+    expect(decoded?.checkpoint?.state.requests[0]).toMatchObject({
+      requestId: "req-long",
+      messageId: "msg-1",
+      textHash: expect.stringMatching(/^[0-9a-f]{64}$/),
+    })
+    expect(JSON.stringify(decoded?.checkpoint?.state.requests)).not.toContain("a".repeat(100))
+  })
+
+  test("S4: linear rebuildState matches sequential applyEvent over a long log with registry and eviction", () => {
+    const events: TeamLogEvent[] = []
+    let seq = 0
+    const add = (event: TeamLogEvent["event"]) => events.push({ seq: ++seq, at: seq, event })
+    add({ kind: "mode", enabled: true })
+    for (let index = 0; index < 600; index += 1) {
+      const message: TeamMessageSnapshot = {
+        id: `msg-${index + 1}`,
+        revision: 1,
+        fromId: lead.id,
+        fromName: lead.name,
+        toId: target.id,
+        toName: target.name,
+        text: `text-${index}`,
+        requestId: `req-${index}`,
+        state: "queued",
+        createdAt: index + 1,
+        updatedAt: index + 1,
+      }
+      add({ kind: "message", message })
+      add({ kind: "message", message: transitionMessage(message, "read", index + 2) })
+    }
+    const replayed = rebuildState("ses_root", undefined, events, 500)
+    let sequential = emptyState("ses_root")
+    for (const entry of events) sequential = applyEvent(sequential, entry.event, 500)
+    expect(replayed).toEqual(sequential)
+    expect(replayed.requests).toHaveLength(600)
+    expect(replayed.messages.length).toBeLessThanOrEqual(500)
+    expect(replayed.messages.at(-1)?.id).toBe("msg-600")
   })
 })
 

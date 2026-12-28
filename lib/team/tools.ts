@@ -276,7 +276,8 @@ export function teamToolDefinitions(service: TeamService): TeamToolDefinition[] 
         'Canonical call: tools.orch_uni.team_task_update({ task_id: "task-1", expected_revision: 1, action: "claim" }). ' +
         "CAS. Actions: claim (pending/ready or expired lease), release, renew, complete (evidence when required), " +
         "reopen, edit, set_dependencies, reassign (lead only), delete. Mutations allow owner or lead; complete only " +
-        "the owner: the lead never completes a member-claimed task (TEAM_FORBIDDEN). Stale expected_revision answers " +
+        "the owner: the lead never completes a member-claimed task (TEAM_FORBIDDEN), nor reassigns it to itself " +
+        "while its lease is live. Stale expected_revision answers " +
         "TEAM_TASK_STALE_REVISION: re-read team_task_get; if completed, do not repeat complete or resend. Task " +
         "changes do not wake; send_message wakes. Returns {ok, task} or TEAM_* " +
         "(STALE_REVISION, BLOCKED, EVIDENCE_REQUIRED, FORBIDDEN, DISABLED).",
