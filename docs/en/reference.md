@@ -1628,35 +1628,55 @@ activity/order changes and on mode changes; it never mutates the ledger.
   `TEAM_TASK_NOT_FOUND` on get/update and never appear in stats or the board.
 - `tools.orch_uni.send_message`, `tools.orch_uni.list_agents`,
   `tools.orch_uni.wait_agent`, `tools.orch_uni.interrupt_agent` — the peer inbox
-  and tree control. `send_message` is idempotent by `request_id` (same text →
-  the existing message, `deduplicated: true`; different text →
-  `TEAM_REQUEST_CONFLICT`). When the existing message is `accepted` or `read`
-  it returns `delivered: true` without resending; when it is `failed`
-  (`delivered: false` on the first attempt), retrying the SAME `request_id`
-  and text re-runs delivery for that message — success moves `failed →
-  accepted` (`delivered: true`), another failure keeps `failed` with the
-  updated error (`delivered: false`). Retries of one `request_id` are serialized
-  in process, so concurrent or repeated retries deliver the message at most
-  once; a `queued` message found on retry is delivered like `failed`. A
-  successful delivery is remembered in process: if finalization then fails
-  (`TEAM_UNCONFIRMED`, `TEAM_FENCED`, storage error), the retry only re-runs
-  finalization (`failed`/`queued` → `accepted`) and never delivers again. An
-  abort after the queue commit or after delivery started still delivers and
-  finalizes the message (`accepted`/`failed`), never leaving an orphan `queued`
-  or a delivered `failed`. `read` is terminal: when `wait_agent` reads a
-  message while its delivery is still in flight (or if that delivery later
-  fails), the late finalization keeps `read` without bumping its revision and
-  `wait_agent` never returns the message again. The at-most-once guarantee is
-  in-process best-effort: after a restart the memory is empty, and the
-  delivery memory is bounded (FIFO cap of 2048 delivered ids), so after
-  eviction or restart a message left `failed`/`queued` may be delivered again
-  on retry. Send one final report per task (no
-  ack/status/cycle-closed chatter); on error, `TEAM_FENCED` or timeout retry
+  and tree control. `send_message` is idempotent by `request_id` scoped to
+  `(fromId, toId, request_id)`: the key lives in a persistent bounded registry
+  in the ledger state (`requests`, FIFO cap 2048), independent of message
+  retention (`maxMessagesKept`), so it survives message eviction and
+  checkpoint/restart. Same key and text returns the recorded message
+  (`deduplicated: true`); different text answers `TEAM_REQUEST_CONFLICT`. When
+  the recorded message is `accepted` or `read`, the retry returns the snapshot
+  with `delivered: true` without resending; when it is `failed` (`delivered:
+  false` on the first attempt) and still retained, retrying the SAME
+  `request_id` and text re-runs delivery for that message — success moves
+  `failed → accepted` (`delivered: true`), another failure keeps `failed` with
+  the updated error (`delivered: false`). A `queued` message found on retry is
+  delivered like `failed`; an orphan queued message is healed only by such a
+  retry. If the recorded snapshot was evicted from retention, the registry
+  still answers without a new message or delivery (`deduplicated: true`,
+  `evicted: true`; `delivered` only for `read`). A delivery timeout (default
+  5 s) marks the message `failed` with `maybeDelivered: true` (delivery status
+  uncertain); retries of that `request_id` never resend it (at-most-once) and
+  only report the recorded failed state (`delivered: false`). Retries of one
+  `request_id` are serialized in process, so concurrent or repeated retries
+  deliver the message at most once; a successful delivery is remembered in
+  process (bounded FIFO cap of 2048 delivered ids, cleared after a successful
+  finalization): if finalization then fails (`TEAM_UNCONFIRMED`,
+  `TEAM_FENCED`, storage error), the retry only re-runs finalization
+  (`failed`/`queued` → `accepted`) and never delivers again. An abort after the
+  queue commit or after delivery started still delivers and finalizes the
+  message (`accepted`/`failed`), never leaving an orphan `queued` or a
+  delivered `failed`; a retry checks the writer fence before any delivery side
+  effect (a foreign live writer answers `TEAM_FENCED` with no session
+  delivery). If finalization finds the snapshot already evicted, the answer is
+  `delivered: false` with `evicted: true` (never `delivered: true` with a
+  `failed`/`queued` snapshot). `read` is terminal: a late finalization keeps
+  `read` without bumping its revision. The at-most-once guarantee is in-process
+  best-effort: after a restart the in-process delivery memory is empty, and
+  both the request registry (2048 request keys) and the delivery memory (FIFO
+  2048 ids) are bounded; after registry eviction a request key behaves like a
+  new one, and after a restart a `failed`/`queued` message (except a
+  `maybeDelivered` one) may be delivered again on retry. Send one final report
+  per task (protocol discipline; a repeat with a new `request_id` is delivered
+  and counted as a duplicate wake); on error, `TEAM_FENCED` or timeout retry
   the SAME `request_id` and text; never resend the same report with a new
   `request_id`. `send_message` answers typed codes `TEAM_DISABLED|TEAM_FENCED|
   TEAM_INVALID_ARGUMENT|TEAM_NOT_FOUND|TEAM_REQUEST_CONFLICT|TEAM_MESSAGE_LIMIT|
-  TEAM_UNAVAILABLE|TEAM_TIMEOUT|TEAM_UNCONFIRMED`. `wait_agent` returns and
-  marks read only the caller's unread inbox; task and mode changes never end a
+  TEAM_UNAVAILABLE|TEAM_TIMEOUT|TEAM_UNCONFIRMED`; `text` is schema-limited to
+  `maxLength: 65536` and oversized raw input is rejected before trimming and
+  UTF-8 encoding. `wait_agent` returns and marks read only the caller's unread
+  `accepted` inbox (an in-flight `queued` message is not returned; the sender's
+  retry heals an orphan), so one content is not returned twice; concurrent
+  waiters never both receive one message; task and mode changes never end a
   wait; `timeout_ms` above `options.team.waitMaxMs` is clamped to that cap (not
   an error); a non-integer or negative value answers `TEAM_INVALID_ARGUMENT`.
   `interrupt_agent` is ancestor-only (self, siblings and unrelated sessions
@@ -1674,10 +1694,11 @@ report). Mechanics: mutations (`release`, `complete`, `reopen`, `edit`,
 `set_dependencies`, `delete`) are allowed to the owner or the lead
 (`ownerOrLead`); only the lead may reassign a task, and any member may claim a
 ready `pending` task or reclaim an `in_progress` task whose lease expired (CAS,
-`generation + 1`). Protocol rule: `complete` is executed by the owner
-(executor); the lead never completes a member-claimed task (only its own) and
-reviews with `team_task_get`/`list_agents` (if needed, `reassign` or
-`release`). A blocked claim answers `TEAM_TASK_BLOCKED` with the unfinished
+  `generation + 1`). `complete` is owner-only: the tool refuses a lead's
+  `complete` on a task claimed by another member with `TEAM_FORBIDDEN` (the
+  task and its revision stay unchanged); the owner completes its task and the
+  lead completes its own or unowned tasks; the lead reviews with
+  `team_task_get`/`list_agents` (if needed, `reassign` or `release`). A blocked claim answers `TEAM_TASK_BLOCKED` with the unfinished
 blockers; a cycle answers `TEAM_TASK_DEPENDENCY_CYCLE`; `maxTasks`
 exhaustion answers `TEAM_TASK_LIMIT` (deleted tombstones do not count).
 Overlapping `writeScopes` only produce advisory `writeScopeWarnings` — they
@@ -1711,20 +1732,24 @@ answer `TEAM_DISABLED`, Team mode is off; the lead can enable it with
 `team_mode({enabled:true})`. Finish rule: the lead does not reply to a report
 with an acknowledgement; a member concludes after `send_message` to the lead
 and does not answer acknowledgements; exchange substantive updates only.
-One final report per task: no acknowledgement, status, "cycle closed", repeat
-report or delivery summary — neither in `send_message` nor in the reply to the
-user. The user reply states only the work result and never Team internals
+One final report per task (protocol discipline, not mechanically enforced; a
+repeat with a new `request_id` is delivered and counted as a duplicate wake):
+no acknowledgement, status, "cycle closed", repeat report or delivery summary —
+neither in `send_message` nor in the reply to the user. The user reply states
+only the work result and never Team internals
 (task/message ids, revisions, `TEAM_FENCED`, `TEAM_TASK_STALE_REVISION`,
-delivery, duplicates, cycle closed). Protocol rule: `complete` is executed by
-the executor-owner; the lead never completes a member-claimed task (only its
-own; mechanics allow the owner or the lead, the protocol forbids the lead's
-completion of a member-claimed task). On `TEAM_TASK_STALE_REVISION` re-read
+delivery, duplicates, cycle closed). Task mechanics enforce the rule: `complete`
+is owner-only, and the lead never completes a member-claimed task
+(`TEAM_FORBIDDEN`); the lead completes its own or unowned tasks. On `TEAM_TASK_STALE_REVISION` re-read
 `team_task_get`; if the task is already `completed`, do not repeat `complete`
 or resend the report. `send_message` retries reuse the SAME `request_id` and
-text (if the first write landed it returns `deduplicated: true`; when
-`delivered: false` and `message.state` is `failed`, the retry re-delivers it;
-accepted/read returns `deduplicated: true` without resending); never resend
-the same report with a new `request_id`.
+text (the persistent request registry keyed by `(sender, recipient, id)` keeps
+this answer across message eviction and restarts: if the first write landed it
+returns `deduplicated: true`; when `delivered: false` and `message.state` is
+`failed` and the snapshot is retained, the retry re-delivers it; a
+`maybeDelivered` timeout result is never re-sent; an evicted snapshot answers
+`evicted: true` without a new message; accepted/read returns `deduplicated:
+true` without resending); never resend the same report with a new `request_id`.
 Member names come from `list_agents`. The protocol is also delivered
 dynamically as the transient tail system note in `session.context` for root
 and child sessions (and stated compactly in the orchestrator prompt). The lead
@@ -1784,10 +1809,18 @@ session id), but never create a ledger and never resurrect an expired lease.
   `seq`, the writer claim (`writerId`, `writerSeenAt`, `epoch`), an optional
   compaction `checkpoint` and the event suffix (`mode`, `task`, `message`
   snapshots). State is a projection rebuilt from the checkpoint and the suffix
-  on every read, so a reload loses nothing.
-- One writer per root: a foreign writer token seen within `writerTtlMs`
-  rejects mutations with `TEAM_FENCED`; once the claim is stale the next writer
-  takes over and bumps `epoch`. A write that is not confirmed persisted answers
+  on every read, so a reload loses nothing; the projection includes the bounded
+  `requests` registry (2048 request_id snapshots, independent of message
+  retention).
+- One writer per root per OS process: a process-scoped writer token
+  (`globalThis`, shared by every plugin instance in one process) lets root
+  heartbeat/auto-task writes and child mutations on the same root proceed
+  without fencing each other. A foreign OS process (different token) seen
+  within `writerTtlMs` rejects mutations with `TEAM_FENCED` after a bounded
+  wait (default 500 ms) for its claim window: the transaction re-reads and
+  retries its plan when the window frees, and answers `TEAM_FENCED` while the
+  claim stays live; once the claim is stale the next writer takes over and
+  bumps `epoch`. A write that is not confirmed persisted answers
   `TEAM_UNCONFIRMED` ("read the board before retrying"); a corrupt or
   unsupported document answers `TEAM_STATE_CORRUPT`; every storage and session
   call is bounded (`TEAM_TIMEOUT`, `TEAM_ABORTED`).
@@ -1813,23 +1846,31 @@ session id), but never create a ledger and never resurrect an expired lease.
   kept); `session.deleted` releases directly. Tasks owned by a live, merely
   idle session are not released — the lease TTL is the backstop.
 - Messages: `queued` (committed before delivery) → `accepted` (delivered to the
-  target session with steer) or `failed` (with the error, never lost) → `read`
-  (returned by `wait_agent`). Delivery uses the host `session.synthetic` API
+  target session with steer) or `failed` (with the error; a timeout also sets
+  `maybeDelivered: true` and retries never resend it) → `read` (returned by
+  `wait_agent`, which returns only `accepted` messages). Delivery uses the host `session.synthetic` API
   (fallback `session.prompt`) with `delivery: "steer"` and no `resume: false`,
   so whether an idle recipient wakes follows the host default (live idle-wake
   behavior is host-defined and not asserted by unit tests; the durable message
   states are the contract). Per-recipient unread messages are capped by
   `maxPendingMessagesPerMember`; retained snapshots by `maxMessagesKept`.
-  Noise discipline: one final report per task, no acknowledgement/status/cycle-
-  closed chatter, and no Team internals in the user reply; retries reuse the
-  same `request_id` and text.
+  Retention evicts the oldest terminal (`read`/`failed`) snapshots first and
+  never drops a live `queued`/`accepted` snapshot silently, so the stored array
+  may temporarily exceed `maxMessagesKept` while live messages exist. The
+  request_id registry (`requests`, FIFO cap 2048) lives in this state beside the
+  messages and is independent of the retention window. Noise discipline
+  (protocol): one final report per task, no acknowledgement/status/cycle-closed
+  chatter, and no Team internals in the user reply; a repeat with a new
+  `request_id` is still delivered and counted in `duplicateWakes`; retries
+  reuse the same `request_id` and text.
 - Telemetry: the ledger records durable metric events — `claim_collision` (a
   claim rejected on another member's live lease) and `stale_lease_reclaim` (a
   claim that succeeded on an expired lease) — projected into `counters`.
   `wakes` counts delivered messages (`accepted` or `read`); `duplicateWakes`
-  counts delivered messages repeating the same sender, recipient and text while
-  an earlier copy was still unread (a nudge that slipped past `request_id`).
-  `duplicateWakeRate = duplicateWakes / wakes` (null without wakes). After each
+  counts delivered messages repeating the same sender, recipient and text of
+  any earlier delivered message (read or unread — a repeat that slipped past
+  `request_id`, including one after a read). `duplicateWakeRate = duplicateWakes
+  / wakes` (null without wakes). After each
   committed mutation the block is mirrored into root session metadata under
   `orchestrator.uni.team` (bounded, fail-open, merged with existing metadata);
   the ledger stays authoritative and `tools.orch_uni.team_stats` reads it.
@@ -1851,9 +1892,11 @@ session id), but never create a ledger and never resurrect an expired lease.
 ### Team limits
 
 - One live writer per root: a second plugin instance is fenced until its
-  `writerTtlMs` claim window expires; there is no cross-process lock beyond
-  that fencing token; post-write verification catches a detected overwrite
-  (`TEAM_FENCED`) but stays best-effort.
+  `writerTtlMs` claim window expires, with a bounded wait (default 500 ms)
+  inside a transaction before `TEAM_FENCED`; instances in one OS process share
+  the writer token and never fence each other. There is no cross-process lock
+  beyond that fencing token; post-write verification catches a detected
+  overwrite (`TEAM_FENCED`) but stays best-effort.
 - A shared checkout: `writeScopes` are advisory; there is no worktree manager,
   no auto-merge and no filesystem lock.
 - Membership is discovered from the shared session index (plus a bounded

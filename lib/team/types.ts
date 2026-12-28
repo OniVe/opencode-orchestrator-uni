@@ -162,6 +162,11 @@ export interface TeamMessageSnapshot {
   readonly requestId?: string
   readonly state: TeamMessageState
   readonly error?: string
+  /**
+   * Set when a delivery attempt timed out: the host call may have delivered
+   * the message, so an at-most-once retry must not resend it.
+   */
+  readonly maybeDelivered?: boolean
   readonly createdAt: number
   readonly updatedAt: number
 }
@@ -204,6 +209,13 @@ export interface TeamState {
   readonly nextMessageNumber: number
   readonly tasks: readonly TeamTaskSnapshot[]
   readonly messages: readonly TeamMessageSnapshot[]
+  /**
+   * Persistent bounded request_id registry, keyed by (fromId, toId, requestId)
+   * and independent of message retention (`maxMessagesKept`). Holds the last
+   * snapshot of every request_id send (FIFO cap 2048) so idempotency survives
+   * message eviction and checkpoint/restart.
+   */
+  readonly requests: readonly TeamMessageSnapshot[]
   readonly counters: TeamCounters
 }
 

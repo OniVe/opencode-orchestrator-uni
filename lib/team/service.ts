@@ -117,6 +117,8 @@ export interface TeamSendReport {
   readonly message: TeamMessageSnapshot
   readonly deduplicated: boolean
   readonly delivered: boolean
+  /** `true` when the message snapshot was evicted from retention before finalization/dedup. */
+  readonly evicted?: true
 }
 
 export interface TeamAgentsReport {
@@ -163,6 +165,10 @@ export interface TeamServiceOptions {
   /** Bound for one storage/session call, ms. Default 1000. */
   readonly timeoutMs?: number
   readonly writerId?: string
+  /** Bounded wait for a foreign writer's claim window before TEAM_FENCED (test seam; default 500). */
+  readonly fenceWaitMs?: number
+  /** Delivery timeout override, ms (test seam; default max(timeoutMs, 5000)). */
+  readonly deliveryTimeoutMs?: number
   readonly storage?: Plugin.Context["storage"]
   /** Audit-profile evidence validator; defaults to the snapshot/report/test/diff rule. */
   readonly evidenceCheck?: (caller: TeamCaller, evidence: readonly string[]) => string | undefined
@@ -425,6 +431,7 @@ export async function createTeamService(ctx: Plugin.Context, options: TeamServic
       now,
       ...(options.writerId === undefined ? {} : { writerId: options.writerId }),
       writerTtlMs: config.writerTtlMs,
+      ...(options.fenceWaitMs === undefined ? {} : { fenceWaitMs: options.fenceWaitMs }),
       maxLogEvents: config.maxLogEvents,
       maxMessagesKept: config.maxMessagesKept,
     },
@@ -837,11 +844,11 @@ export async function createTeamService(ctx: Plugin.Context, options: TeamServic
     text: string,
     fromName: string,
     messageID: string,
-  ): Promise<{ ok: true } | { ok: false; error: string }> => {
+  ): Promise<{ ok: true } | { ok: false; error: string; uncertain?: boolean }> => {
     const api = (ctx as { session?: Record<string, unknown> }).session
     if (api === undefined) return { ok: false, error: "host session API is unavailable" }
     const body = `[Team message ${messageID} from ${fromName}]\n${text}\n\nReply with send_message({ to: "${fromName === "lead" ? "lead" : fromName}", ... }).`
-    const deliveryMs = Math.max(timeoutMs, 5000)
+    const deliveryMs = options.deliveryTimeoutMs ?? Math.max(timeoutMs, 5000)
     try {
       if (typeof api.synthetic === "function") {
         await boundedWait(
@@ -875,7 +882,13 @@ export async function createTeamService(ctx: Plugin.Context, options: TeamServic
       }
       return { ok: false, error: "host exposes neither session.synthetic nor session.prompt" }
     } catch (error) {
-      if (isTimeoutError(error)) return { ok: false, error: `delivery timed out after ${deliveryMs} ms` }
+      if (isTimeoutError(error)) {
+        return {
+          ok: false,
+          error: `delivery timed out after ${deliveryMs} ms; the message may have been delivered (at-most-once: retries do not resend)`,
+          uncertain: true,
+        }
+      }
       return { ok: false, error: errorMessage(error) }
     }
   }
@@ -909,17 +922,22 @@ export async function createTeamService(ctx: Plugin.Context, options: TeamServic
    * empty, so a message left `failed`/`queued` may be delivered again.
    */
   const deliveredMessageIds = new Set<string>()
+  /** In-process memory of timed-out deliveries that may have landed; never re-sent. */
+  const uncertainMessageIds = new Set<string>()
   const DELIVERED_MEMORY_MAX = 2048
   const deliveredKey = (rootId: string, messageId: string): string => `${rootId}:${messageId}`
-  const rememberDelivery = (rootId: string, messageId: string): void => {
-    const key = deliveredKey(rootId, messageId)
-    if (deliveredMessageIds.has(key)) return
-    if (deliveredMessageIds.size >= DELIVERED_MEMORY_MAX) {
-      const oldest = deliveredMessageIds.values().next().value
-      if (oldest !== undefined) deliveredMessageIds.delete(oldest)
+  const rememberBounded = (memory: Set<string>, key: string): void => {
+    if (memory.has(key)) return
+    if (memory.size >= DELIVERED_MEMORY_MAX) {
+      const oldest = memory.values().next().value
+      if (oldest !== undefined) memory.delete(oldest)
     }
-    deliveredMessageIds.add(key)
+    memory.add(key)
   }
+  const rememberDelivery = (rootId: string, messageId: string): void =>
+    rememberBounded(deliveredMessageIds, deliveredKey(rootId, messageId))
+  const rememberUncertain = (rootId: string, messageId: string): void =>
+    rememberBounded(uncertainMessageIds, deliveredKey(rootId, messageId))
 
   const sendMessage = async (sessionID: string, args: unknown, signal?: AbortSignal): Promise<TeamSendReport> => {
     const record = inputRecord(args)
@@ -949,15 +967,21 @@ export async function createTeamService(ctx: Plugin.Context, options: TeamServic
             tx.now,
             limits,
           )
-          if (plan.existing !== undefined) return { existing: plan.existing }
+          if (plan.existing !== undefined) return { existing: plan.existing, retained: plan.retained === true }
           const snapshot = plan.snapshot as TeamMessageSnapshot
           tx.append({ kind: "message", message: snapshot })
-          return { snapshot }
+          return { snapshot, retained: false }
         },
         signal,
       )
       if ("existing" in planned && planned.existing !== undefined) {
         const existing = planned.existing
+        if (planned.retained === false) {
+          // The message snapshot was evicted from retention; the persistent
+          // request registry still answers without a new message or delivery.
+          const delivered = existing.state === "accepted" || existing.state === "read"
+          return { message: existing, deduplicated: true, delivered, evicted: true }
+        }
         if (existing.state !== "failed" && existing.state !== "queued") {
           const delivered = existing.state === "accepted" || existing.state === "read"
           return { message: existing, deduplicated: true, delivered }
@@ -967,18 +991,37 @@ export async function createTeamService(ctx: Plugin.Context, options: TeamServic
         // once in-process; a message already delivered in this process only
         // re-runs finalization (a finalization failure must not double-deliver).
         if (signal?.aborted === true) throw new TeamError("TEAM_ABORTED", "send_message aborted")
-        const alreadyDelivered = deliveredMessageIds.has(deliveredKey(rootId, existing.id))
-        const retryDelivery = alreadyDelivered
-          ? ({ ok: true } as const)
-          : await deliverMessage(recipient.sessionID, existing.text, caller.name, existing.id)
+        const key = deliveredKey(rootId, existing.id)
+        const maybeDelivered = existing.maybeDelivered === true || uncertainMessageIds.has(key)
+        let retryDelivery: { ok: true } | { ok: false; error: string; uncertain?: boolean }
+        if (maybeDelivered) {
+          // At-most-once on an ambiguous timeout: never resend; finalization only
+          // records the uncertain failed state.
+          retryDelivery = {
+            ok: false,
+            error: existing.error ?? "delivery timed out; the message may have been delivered (not re-sent)",
+            uncertain: true,
+          }
+        } else {
+          // Check the writer fence before any delivery side effect: a fenced
+          // retry must not call session.synthetic.
+          await ledger.assertWritable(rootId, signal)
+          const alreadyDelivered = deliveredMessageIds.has(key)
+          retryDelivery = alreadyDelivered
+            ? ({ ok: true } as const)
+            : await deliverMessage(recipient.sessionID, existing.text, caller.name, existing.id)
+        }
         if (retryDelivery.ok) rememberDelivery(rootId, existing.id)
+        else if (retryDelivery.uncertain === true) rememberUncertain(rootId, existing.id)
         let retryState: TeamState | undefined
+        let missing = false
         // Finalize without the caller signal: once delivery started, an abort
         // must never leave a delivered message failed/queued.
         const final = await ledger.transact(rootId, (tx) => {
           const current = tx.state.messages.find((message) => message.id === existing.id)
           if (current === undefined) {
             retryState = tx.state
+            missing = true
             return existing
           }
           const next =
@@ -986,7 +1029,7 @@ export async function createTeamService(ctx: Plugin.Context, options: TeamServic
               ? current
               : retryDelivery.ok
                 ? transitionMessage(current, "accepted", tx.now)
-                : transitionMessage(current, "failed", tx.now, retryDelivery.error)
+                : transitionMessage(current, "failed", tx.now, retryDelivery.error, retryDelivery.uncertain === true)
           if (next !== current) tx.append({ kind: "message", message: next })
           retryState =
             next !== current
@@ -995,9 +1038,12 @@ export async function createTeamService(ctx: Plugin.Context, options: TeamServic
           return next
         })
         if (retryState !== undefined) await publishTelemetry(rootId, retryState)
-        const delivered = retryDelivery.ok || final.state === "read" || final.state === "accepted"
-        if (delivered) deliveredMessageIds.delete(deliveredKey(rootId, existing.id))
-        return { message: final, deduplicated: true, delivered }
+        const delivered = !missing && (retryDelivery.ok || final.state === "read" || final.state === "accepted")
+        if (delivered) {
+          deliveredMessageIds.delete(key)
+          uncertainMessageIds.delete(key)
+        }
+        return { message: final, deduplicated: true, delivered, ...(missing ? { evicted: true as const } : {}) }
       }
       const snapshot = planned.snapshot as TeamMessageSnapshot
       // An abort before the queue commit rejects inside ledger.transact above
@@ -1005,14 +1051,18 @@ export async function createTeamService(ctx: Plugin.Context, options: TeamServic
       // message: it delivers and finalizes even if the caller aborts meanwhile,
       // so no orphan queued message is left behind.
       const delivery = await deliverMessage(recipient.sessionID, snapshot.text, caller.name, snapshot.id)
+      const key = deliveredKey(rootId, snapshot.id)
       if (delivery.ok) rememberDelivery(rootId, snapshot.id)
+      else if (delivery.uncertain === true) rememberUncertain(rootId, snapshot.id)
       let finalState: TeamState | undefined
+      let missing = false
       // Finalize without the caller signal: once delivery started, an abort
       // must never leave a delivered message queued.
       const final = await ledger.transact(rootId, (tx) => {
         const current = tx.state.messages.find((message) => message.id === snapshot.id)
         if (current === undefined) {
           finalState = tx.state
+          missing = true
           return snapshot
         }
         const next =
@@ -1020,16 +1070,19 @@ export async function createTeamService(ctx: Plugin.Context, options: TeamServic
             ? current
             : delivery.ok
               ? transitionMessage(current, "accepted", tx.now)
-              : transitionMessage(current, "failed", tx.now, delivery.error)
+              : transitionMessage(current, "failed", tx.now, delivery.error, delivery.uncertain === true)
         if (next !== current) tx.append({ kind: "message", message: next })
         finalState =
           next !== current ? applyEvent(tx.state, { kind: "message", message: next }, config.maxMessagesKept) : tx.state
         return next
       })
       if (finalState !== undefined) await publishTelemetry(rootId, finalState)
-      const delivered = delivery.ok || final.state === "read" || final.state === "accepted"
-      if (delivered) deliveredMessageIds.delete(deliveredKey(rootId, snapshot.id))
-      return { message: final, deduplicated: false, delivered }
+      const delivered = !missing && (delivery.ok || final.state === "read" || final.state === "accepted")
+      if (delivered) {
+        deliveredMessageIds.delete(key)
+        uncertainMessageIds.delete(key)
+      }
+      return { message: final, deduplicated: false, delivered, ...(missing ? { evicted: true as const } : {}) }
     }
     const requestId = typeof record.request_id === "string" ? record.request_id : undefined
     if (requestId === undefined) return await attempt()
@@ -1060,6 +1113,7 @@ export async function createTeamService(ctx: Plugin.Context, options: TeamServic
       const unread = inboxFor(state, sessionID, 50)
       if (unread.length > 0) {
         let readState: TeamState | undefined
+        let changed = false
         const read = await ledger.transact(
           rootId,
           (tx) => {
@@ -1072,16 +1126,17 @@ export async function createTeamService(ctx: Plugin.Context, options: TeamServic
               if (next !== current) {
                 tx.append({ kind: "message", message: next })
                 nextState = applyEvent(nextState, { kind: "message", message: next }, config.maxMessagesKept)
+                results.push(next)
+                changed = true
               }
-              results.push(next)
             }
             readState = nextState
             return results
           },
           signal,
         )
-        if (readState !== undefined) await publishTelemetry(rootId, readState)
-        return { timedOut: false, messages: read }
+        if (changed && readState !== undefined) await publishTelemetry(rootId, readState)
+        if (read.length > 0) return { timedOut: false, messages: read }
       }
       const remaining = deadline - now()
       if (remaining <= 0) return { timedOut: true, messages: [] }
@@ -1672,6 +1727,7 @@ export async function createTeamService(ctx: Plugin.Context, options: TeamServic
     lastStartedCreated.clear()
     sendChains.clear()
     deliveredMessageIds.clear()
+    uncertainMessageIds.clear()
     lastActivityStamp = undefined
   }
 

@@ -27,6 +27,8 @@ interface HostOptions {
   readonly index?: Record<string, string>
   readonly config?: Partial<TeamConfig>
   readonly writerId?: string
+  readonly fenceWaitMs?: number
+  readonly deliveryTimeoutMs?: number
   readonly now?: () => number
   readonly timeoutMs?: number
   readonly failSynthetic?: boolean
@@ -105,6 +107,8 @@ async function host(options: HostOptions = {}) {
     events: false,
     ...(options.config === undefined ? {} : { config: options.config }),
     ...(options.writerId === undefined ? {} : { writerId: options.writerId }),
+    ...(options.fenceWaitMs === undefined ? {} : { fenceWaitMs: options.fenceWaitMs }),
+    ...(options.deliveryTimeoutMs === undefined ? {} : { deliveryTimeoutMs: options.deliveryTimeoutMs }),
     ...(options.now === undefined ? {} : { now: options.now }),
     ...(options.timeoutMs === undefined ? {} : { timeoutMs: options.timeoutMs }),
     ...(options.modeOf === undefined ? {} : { modeOf: options.modeOf }),
@@ -784,16 +788,35 @@ describe("team service: task board", () => {
     expect((await service.getTask("ses_root", "task-2")).status).toBe("deleted")
   })
 
-  test("M1 mechanics: lead may complete a member-claimed task (ownerOrLead); the protocol rule is documentation only", async () => {
+  test("R8: complete is owner-only; the lead cannot complete a member-claimed task; owner and lead-owned tasks complete", async () => {
     const { service } = await host({ sessions: TREE, index: INDEX, config: { defaultEnabled: true } })
     await service.createTask("ses_root", { subject: "member work", description: "d" })
+    await service.createTask("ses_root", { subject: "lead work", description: "d" })
     await service.updateTask("ses_a", { task_id: "task-1", expected_revision: 1, action: "claim" })
-    const completed = await service.updateTask("ses_root", {
-      task_id: "task-1",
+    const forbidden = await errorOf(
+      service.updateTask("ses_root", {
+        task_id: "task-1",
+        expected_revision: 2,
+        action: "complete",
+      }),
+    )
+    expect(forbidden?.code).toBe("TEAM_FORBIDDEN")
+    expect(forbidden?.details).toMatchObject({ taskId: "task-1", ownerId: "ses_a" })
+    expect(await service.getTask("ses_root", "task-1")).toMatchObject({
+      status: "in_progress",
+      revision: 2,
+      ownerId: "ses_a",
+    })
+    // The owner completes its own task; the lead completes its own task.
+    const ownerDone = await service.updateTask("ses_a", { task_id: "task-1", expected_revision: 2, action: "complete" })
+    expect(ownerDone).toMatchObject({ status: "completed", ownerId: "ses_a", revision: 3 })
+    await service.updateTask("ses_root", { task_id: "task-2", expected_revision: 1, action: "claim" })
+    const leadDone = await service.updateTask("ses_root", {
+      task_id: "task-2",
       expected_revision: 2,
       action: "complete",
     })
-    expect(completed).toMatchObject({ status: "completed", ownerId: "ses_a", revision: 3 })
+    expect(leadDone).toMatchObject({ status: "completed", ownerId: "ses_root", revision: 3 })
   })
 
   test("claim requires readiness; lead-only reassign resolves the member; evidence gate applies in full policy", async () => {
@@ -1484,7 +1507,7 @@ describe("team service: inbox, wait and interrupt", () => {
     expect(h.synthetic).toHaveLength(1)
   })
 
-  test("I6: wait_agent may read a queued message while delivery is pending; late finalization keeps read", async () => {
+  test("R7: wait_agent does not return an in-flight queued message; after acceptance it is returned once", async () => {
     const h = await host({ sessions: TREE, index: INDEX, config: { defaultEnabled: true } })
     const original = h.ctx.session.synthetic
     let release!: () => void
@@ -1505,25 +1528,28 @@ describe("team service: inbox, wait and interrupt", () => {
       request_id: "req-read-race",
     })
     while (!deliveryStarted) await new Promise((resolve) => setTimeout(resolve, 1))
-    const waited = await h.service.waitAgent("ses_a", { timeout_ms: 100 })
-    expect(waited.timedOut).toBe(false)
-    expect(waited.messages).toHaveLength(1)
-    expect(waited.messages[0]).toMatchObject({ id: "msg-1", state: "read", revision: 2 })
+    // The queued in-flight message is not returned (no double content with the pending synthetic delivery).
+    const early = await h.service.waitAgent("ses_a", { timeout_ms: 30 })
+    expect(early).toEqual({ timedOut: true, messages: [] })
     release()
     const sent = await sending
     expect(sent).toMatchObject({
       deduplicated: false,
       delivered: true,
-      message: { id: "msg-1", state: "read", revision: 2 },
+      message: { id: "msg-1", state: "accepted", revision: 2 },
     })
     expect(deliveries).toBe(1)
     expect(h.synthetic).toHaveLength(1)
-    // No second event/bump and the message is not returned again.
+    const waited = await h.service.waitAgent("ses_a", { timeout_ms: 0 })
+    expect(waited.timedOut).toBe(false)
+    expect(waited.messages).toHaveLength(1)
+    expect(waited.messages[0]).toMatchObject({ id: "msg-1", state: "read", revision: 3 })
+    // Returned exactly once: the inbox is drained now.
     expect(await h.service.waitAgent("ses_a", { timeout_ms: 0 })).toEqual({ timedOut: true, messages: [] })
     expect(await h.service.teamStats("ses_root", {})).toMatchObject({ telemetry: { wakes: 1, duplicateWakes: 0 } })
   })
 
-  test("I6: a failed delivery after wait_agent read the queued message keeps read and its revision", async () => {
+  test("R7: a failed in-flight delivery is not returned by wait_agent; the message stays failed", async () => {
     const h = await host({ sessions: TREE, index: INDEX, config: { defaultEnabled: true }, failSynthetic: true })
     const original = h.ctx.session.synthetic
     let release!: () => void
@@ -1542,16 +1568,14 @@ describe("team service: inbox, wait and interrupt", () => {
       request_id: "req-read-fail",
     })
     while (!deliveryStarted) await new Promise((resolve) => setTimeout(resolve, 1))
-    const waited = await h.service.waitAgent("ses_a", { timeout_ms: 100 })
-    expect(waited.messages[0]).toMatchObject({ id: "msg-1", state: "read", revision: 2 })
+    expect(await h.service.waitAgent("ses_a", { timeout_ms: 30 })).toEqual({ timedOut: true, messages: [] })
     release()
     const sent = await sending
     expect(sent).toMatchObject({
       deduplicated: false,
-      delivered: true,
-      message: { id: "msg-1", state: "read", revision: 2 },
+      delivered: false,
+      message: { id: "msg-1", state: "failed" },
     })
-    expect(sent.message.error).toBeUndefined()
     expect(h.synthetic).toHaveLength(0)
     expect(await h.service.waitAgent("ses_a", { timeout_ms: 0 })).toEqual({ timedOut: true, messages: [] })
   })
@@ -2862,5 +2886,467 @@ describe("team service: auto tasks from session events", () => {
     await service.handleEvent({ type: "session.execution.started", data: { sessionID: "ses_c" } })
     await service.handleEvent({ type: "session.idle", data: { sessionID: "ses_c" } })
     expect(await childTask("ses_c")).toMatchObject({ status: "completed" })
+  })
+})
+
+describe("team service: audit fixes R1-R14", () => {
+  test("R1/R14: request_id dedup survives message eviction and checkpoint/restart; key is (sender, recipient, id)", async () => {
+    let clock = 1_000
+    const storage = new Map<string, unknown>()
+    const h = await host({
+      storage,
+      sessions: TREE,
+      index: INDEX,
+      now: () => clock,
+      writerId: "writer-r1",
+      config: { defaultEnabled: true, maxMessagesKept: 2, maxLogEvents: 4 },
+    })
+    let deliveries = 0
+    const original = h.ctx.session.synthetic
+    h.ctx.session.synthetic = async (input: unknown) => {
+      deliveries += 1
+      return original(input)
+    }
+    const first = await h.service.sendMessage("ses_root", {
+      to: "empiric-es_a",
+      text: "report",
+      request_id: "req-1",
+    })
+    expect(first).toMatchObject({ deduplicated: false, delivered: true, message: { id: "msg-1", state: "accepted" } })
+    expect((await h.service.waitAgent("ses_a", { timeout_ms: 0 })).messages.map((message) => message.id)).toEqual([
+      "msg-1",
+    ])
+    for (let index = 0; index < 4; index += 1) {
+      clock += 1
+      await h.service.sendMessage("ses_root", { to: "empiric-es_a", text: `filler ${index}` })
+      await h.service.waitAgent("ses_a", { timeout_ms: 0 })
+    }
+    expect((await h.service.ledger!.read("ses_root")).messages.some((message) => message.id === "msg-1")).toBe(false)
+    // Force a checkpoint that stores the projected state including the request registry.
+    clock += 1
+    await h.service.sendMessage("ses_root", { to: "invariant", text: "compact" })
+    const doc = storage.get(`${TEAM_LEDGER_KEY_PREFIX}ses_root`) as {
+      checkpoint?: { state: { requests?: unknown[] } }
+    }
+    expect(doc.checkpoint).toBeDefined()
+    expect(doc.checkpoint?.state.requests?.length ?? 0).toBeGreaterThan(0)
+    const beforeRetry = deliveries
+    const retry = await h.service.sendMessage("ses_root", {
+      to: "empiric-es_a",
+      text: "report",
+      request_id: "req-1",
+    })
+    expect(retry).toMatchObject({
+      deduplicated: true,
+      delivered: true,
+      evicted: true,
+      message: { id: "msg-1", state: "read" },
+    })
+    expect(deliveries).toBe(beforeRetry)
+    const conflict = await errorOf(
+      h.service.sendMessage("ses_root", { to: "empiric-es_a", text: "other text", request_id: "req-1" }),
+    )
+    expect(conflict?.code).toBe("TEAM_REQUEST_CONFLICT")
+    const other = await h.service.sendMessage("ses_root", {
+      to: "empiric-es_a",
+      text: "report",
+      request_id: "req-2",
+    })
+    expect(other).toMatchObject({ deduplicated: false, delivered: true, message: { state: "accepted" } })
+    // Restart from the same storage: the registry persists through checkpoint/replay.
+    clock += 30_001
+    const restarted = await host({
+      storage,
+      sessions: TREE,
+      index: INDEX,
+      now: () => clock,
+      writerId: "writer-r1",
+      config: { defaultEnabled: true, maxMessagesKept: 2, maxLogEvents: 4 },
+    })
+    const restartedRetry = await restarted.service.sendMessage("ses_root", {
+      to: "empiric-es_a",
+      text: "report",
+      request_id: "req-1",
+    })
+    expect(restartedRetry).toMatchObject({
+      deduplicated: true,
+      delivered: true,
+      evicted: true,
+      message: { id: "msg-1" },
+    })
+    const restartedConflict = await errorOf(
+      restarted.service.sendMessage("ses_root", { to: "empiric-es_a", text: "changed", request_id: "req-1" }),
+    )
+    expect(restartedConflict?.code).toBe("TEAM_REQUEST_CONFLICT")
+    // R14: another recipient is a different idempotency scope.
+    const otherScope = await restarted.service.sendMessage("ses_root", {
+      to: "invariant",
+      text: "report",
+      request_id: "req-1",
+    })
+    expect(otherScope).toMatchObject({ deduplicated: false, delivered: true })
+  })
+
+  test("R2: two plugin instances in one process share a writer token and never fence each other under root heartbeats", async () => {
+    let clock = 1_000
+    const storage = new Map<string, unknown>()
+    const config = { defaultEnabled: true, leaseMs: 1_000 }
+    const root = await host({ storage, sessions: TREE, index: INDEX, now: () => clock, config })
+    const child = await host({ storage, sessions: TREE, index: INDEX, now: () => clock, config })
+    expect(root.service.ledger!.writerId).toBe(child.service.ledger!.writerId)
+    await root.service.createTask("ses_root", { subject: "work", description: "d" })
+    await child.service.updateTask("ses_a", { task_id: "task-1", expected_revision: 1, action: "claim" })
+    // The root instance keeps writing heartbeats and auto-task bookkeeping on the same root.
+    for (let index = 0; index < 5; index += 1) {
+      clock += 200
+      await root.service.handleEvent({ type: "session.step.started", data: { sessionID: "ses_a" } })
+      await root.service.handleEvent({ type: "session.execution.started", data: { sessionID: "ses_b" } })
+    }
+    const done = await child.service.updateTask("ses_a", {
+      task_id: "task-1",
+      expected_revision: 2,
+      action: "complete",
+    })
+    expect(done).toMatchObject({ status: "completed", revision: 3 })
+    const sent = await child.service.sendMessage("ses_a", { to: "lead", text: "done", request_id: "req-r2" })
+    expect(sent).toMatchObject({ deduplicated: false, delivered: true, message: { state: "accepted" } })
+  })
+
+  test("R2: a foreign OS writer gets a bounded wait to its claim window, then epoch takeover succeeds", async () => {
+    const storage = new Map<string, unknown>()
+    const key = `${TEAM_LEDGER_KEY_PREFIX}ses_root`
+    const foreign = await host({
+      storage,
+      sessions: TREE,
+      index: INDEX,
+      writerId: "writer-foreign",
+      config: { defaultEnabled: true },
+    })
+    await foreign.service.createTask("ses_root", { subject: "one", description: "d" })
+    const before = storage.get(key) as { epoch: number; writerId: string }
+    expect(before.writerId).toBe("writer-foreign")
+    const ours = await host({
+      storage,
+      sessions: TREE,
+      index: INDEX,
+      writerId: "writer-ours",
+      fenceWaitMs: 500,
+      config: { defaultEnabled: true, writerTtlMs: 60 },
+    })
+    const started = Date.now()
+    const created = await ours.service.createTask("ses_root", { subject: "two", description: "d" })
+    expect(created.id).toBe("task-2")
+    expect(Date.now() - started).toBeLessThan(1_000)
+    const after = storage.get(key) as { epoch: number; writerId: string }
+    expect(after.writerId).toBe("writer-ours")
+    expect(after.epoch).toBe(before.epoch + 1)
+  })
+
+  test("R2: a continuously refreshing foreign writer hits a bounded TEAM_FENCED wait (no infinite fence)", async () => {
+    const storage = new Map<string, unknown>()
+    const key = `${TEAM_LEDGER_KEY_PREFIX}ses_root`
+    const foreign = await host({
+      storage,
+      sessions: TREE,
+      index: INDEX,
+      writerId: "writer-foreign",
+      config: { defaultEnabled: true },
+    })
+    await foreign.service.createTask("ses_root", { subject: "one", description: "d" })
+    const ours = await host({
+      storage,
+      sessions: TREE,
+      index: INDEX,
+      writerId: "writer-ours",
+      fenceWaitMs: 80,
+      storageGetHook: (getKey, value) => {
+        if (getKey !== key || typeof value !== "object" || value === null) return value
+        const doc = value as Record<string, unknown>
+        if (doc.writerId !== "writer-foreign") return value
+        return { ...doc, writerSeenAt: Date.now() }
+      },
+    })
+    const started = Date.now()
+    const fenced = await errorOf(ours.service.createTask("ses_root", { subject: "two", description: "d" }))
+    expect(fenced?.code).toBe("TEAM_FENCED")
+    expect(fenced?.details).toMatchObject({ writerId: "writer-foreign" })
+    expect(fenced?.message).toContain("bounded wait")
+    expect(Date.now() - started).toBeLessThan(1_500)
+  })
+
+  test("R3: a fenced retry delivers zero times; a finalize-only retry after TEAM_UNCONFIRMED still does not re-deliver", async () => {
+    let clock = 5_000
+    const h = await host({
+      sessions: TREE,
+      index: INDEX,
+      now: () => clock,
+      writerId: "writer-retry",
+      fenceWaitMs: 0,
+      config: { defaultEnabled: true },
+      failSynthetic: true,
+    })
+    const failed = await h.service.sendMessage("ses_root", {
+      to: "empiric-es_a",
+      text: "report",
+      request_id: "req-fence",
+    })
+    expect(failed).toMatchObject({ delivered: false, message: { id: "msg-1", state: "failed" } })
+    const key = `${TEAM_LEDGER_KEY_PREFIX}ses_root`
+    const doc = h.storage.get(key) as Record<string, unknown>
+    h.storage.set(key, { ...doc, writerId: "writer-foreign", writerSeenAt: clock, epoch: (doc.epoch as number) + 1 })
+    let deliveries = 0
+    h.ctx.session.synthetic = async () => {
+      deliveries += 1
+      return { id: "should-not-happen" }
+    }
+    const fenced = await errorOf(
+      h.service.sendMessage("ses_root", { to: "empiric-es_a", text: "report", request_id: "req-fence" }),
+    )
+    expect(fenced?.code).toBe("TEAM_FENCED")
+    expect(deliveries).toBe(0)
+    expect(h.synthetic).toHaveLength(0)
+    // Once the foreign claim is stale the same retry delivers exactly once.
+    clock += 30_001
+    h.setFailWrite(false)
+    const retried = await h.service.sendMessage("ses_root", {
+      to: "empiric-es_a",
+      text: "report",
+      request_id: "req-fence",
+    })
+    expect(retried).toMatchObject({ deduplicated: true, delivered: true, message: { id: "msg-1", state: "accepted" } })
+    expect(deliveries).toBe(1)
+
+    // Finalize-only retry after TEAM_UNCONFIRMED (existing I3 path): no re-delivery.
+    const f = await host({
+      sessions: TREE,
+      index: INDEX,
+      config: { defaultEnabled: true },
+      failSynthetic: true,
+    })
+    const initial = await f.service.sendMessage("ses_root", {
+      to: "empiric-es_a",
+      text: "report",
+      request_id: "req-finalize-only",
+    })
+    expect(initial).toMatchObject({ delivered: false, message: { id: "msg-1", state: "failed" } })
+    let finalizeDeliveries = 0
+    f.ctx.session.synthetic = async () => {
+      finalizeDeliveries += 1
+      f.setFailWrite(true)
+      return { id: "ok" }
+    }
+    const broken = await errorOf(
+      f.service.sendMessage("ses_root", { to: "empiric-es_a", text: "report", request_id: "req-finalize-only" }),
+    )
+    expect(broken?.code).toBe("TEAM_UNCONFIRMED")
+    expect(finalizeDeliveries).toBe(1)
+    f.setFailWrite(false)
+    const healed = await f.service.sendMessage("ses_root", {
+      to: "empiric-es_a",
+      text: "report",
+      request_id: "req-finalize-only",
+    })
+    expect(healed).toMatchObject({ deduplicated: true, delivered: true, message: { state: "accepted" } })
+    expect(finalizeDeliveries).toBe(1)
+  })
+
+  test("R4: wait_agent returns every accepted message; live snapshots are not evicted at retention overflow", async () => {
+    const h = await host({ sessions: TREE, index: INDEX, config: { defaultEnabled: true, maxMessagesKept: 2 } })
+    await h.service.sendMessage("ses_root", { to: "empiric-es_a", text: "m1" })
+    await h.service.sendMessage("ses_root", { to: "empiric-es_a", text: "m2" })
+    await h.service.sendMessage("ses_root", { to: "empiric-es_a", text: "m3" })
+    const rawBefore = await h.service.ledger!.read("ses_root")
+    expect(rawBefore.messages.map((message) => message.id)).toEqual(["msg-1", "msg-2", "msg-3"])
+    const inbox = await h.service.waitAgent("ses_a", { timeout_ms: 0 })
+    expect(inbox.messages.map((message) => message.text)).toEqual(["m1", "m2", "m3"])
+    const rawAfter = await h.service.ledger!.read("ses_root")
+    expect(rawAfter.messages.length).toBeLessThanOrEqual(2)
+    expect(rawAfter.messages.every((message) => message.state === "read")).toBe(true)
+  })
+
+  test("R5: a delivery timeout marks failed maybeDelivered; a same-request_id retry never resends", async () => {
+    const h = await host({
+      sessions: TREE,
+      index: INDEX,
+      config: { defaultEnabled: true },
+      deliveryTimeoutMs: 25,
+    })
+    let calls = 0
+    h.ctx.session.synthetic = async () => {
+      calls += 1
+      await new Promise<never>(() => {})
+      return { id: "late" }
+    }
+    const first = await h.service.sendMessage("ses_root", {
+      to: "empiric-es_a",
+      text: "report",
+      request_id: "req-timeout",
+    })
+    expect(first).toMatchObject({
+      deduplicated: false,
+      delivered: false,
+      message: { id: "msg-1", state: "failed", maybeDelivered: true },
+    })
+    expect(first.message.error).toContain("timed out")
+    expect(first.message.error).toContain("may have been delivered")
+    expect(calls).toBe(1)
+    const retry = await h.service.sendMessage("ses_root", {
+      to: "empiric-es_a",
+      text: "report",
+      request_id: "req-timeout",
+    })
+    expect(retry).toMatchObject({
+      deduplicated: true,
+      delivered: false,
+      message: { id: "msg-1", state: "failed", maybeDelivered: true },
+    })
+    expect(calls).toBe(1)
+    expect(h.synthetic).toHaveLength(0)
+  })
+
+  test("R6: concurrent wait_agent calls never return the same message twice", async () => {
+    const { service } = await host({ sessions: TREE, index: INDEX, config: { defaultEnabled: true } })
+    await service.sendMessage("ses_root", { to: "empiric-es_a", text: "once" })
+    const [left, right] = await Promise.all([
+      service.waitAgent("ses_a", { timeout_ms: 40 }),
+      service.waitAgent("ses_a", { timeout_ms: 40 }),
+    ])
+    const delivered = [...left.messages, ...right.messages]
+    expect(delivered.map((message) => message.id)).toEqual(["msg-1"])
+    expect(delivered[0]).toMatchObject({ state: "read", revision: 3 })
+    expect([left.timedOut, right.timedOut].sort()).toEqual([false, true])
+  })
+
+  test("R9: a repeat with a new request_id after a read is delivered and observable in duplicateWakes", async () => {
+    let clock = 1_000
+    const h = await host({ sessions: TREE, index: INDEX, config: { defaultEnabled: true }, now: () => clock })
+    await h.service.sendMessage("ses_root", {
+      to: "empiric-es_a",
+      text: "final report",
+      request_id: "req-a",
+    })
+    expect((await h.service.waitAgent("ses_a", { timeout_ms: 0 })).messages).toHaveLength(1)
+    clock = 2_000
+    const repeat = await h.service.sendMessage("ses_root", {
+      to: "empiric-es_a",
+      text: "final report",
+      request_id: "req-b",
+    })
+    expect(repeat).toMatchObject({ deduplicated: false, delivered: true })
+    expect(h.synthetic).toHaveLength(2)
+    expect((await h.service.teamStats("ses_root", {})).telemetry).toEqual({
+      claimCollisions: 0,
+      staleLeaseReclaims: 0,
+      wakes: 2,
+      duplicateWakes: 1,
+      duplicateWakeRate: 0.5,
+    })
+    expect(h.metadata.get("ses_root")?.[TEAM_METADATA_KEY]).toMatchObject({
+      wakes: 2,
+      duplicateWakes: 1,
+      duplicateWakeRate: 0.5,
+    })
+  })
+
+  test("R10: buildTeamBoard omits deleted tombstones from tasks/total while counts.deleted keeps them", async () => {
+    const h = await host({ sessions: TREE, index: INDEX, config: { defaultEnabled: true } })
+    await h.service.createTask("ses_root", { subject: "live", description: "d" })
+    await h.service.createTask("ses_root", { subject: "gone", description: "d" })
+    await h.service.updateTask("ses_root", { task_id: "task-2", expected_revision: 1, action: "delete" })
+    const board = await buildTeamBoard(h.service, "ses_root")
+    expect(board.tasks.map((task) => task.id)).toEqual(["task-1"])
+    expect(board.total).toBe(1)
+    expect(board.counts).toEqual({ pending: 1, in_progress: 0, completed: 0, deleted: 1 })
+    const snapshot = await h.service.boardSnapshot("ses_root", 100)
+    expect(snapshot.tasks.map((task) => task.id)).toEqual(["task-1"])
+    expect(snapshot.total).toBe(1)
+  })
+
+  test("R11: abort before the first queue commit writes nothing and delivers nothing", async () => {
+    const h = await host({ sessions: TREE, index: INDEX, config: { defaultEnabled: true } })
+    const pre = await errorOf(
+      h.service.sendMessage(
+        "ses_root",
+        { to: "empiric-es_a", text: "never", request_id: "req-abort-pre" },
+        AbortSignal.abort(),
+      ),
+    )
+    expect(pre?.code).toBe("TEAM_ABORTED")
+    expect([...h.storage.keys()].filter((key) => key.startsWith(TEAM_LEDGER_KEY_PREFIX))).toEqual([])
+    expect(h.synthetic).toHaveLength(0)
+    const controller = new AbortController()
+    const h2 = await host({
+      sessions: TREE,
+      index: INDEX,
+      config: { defaultEnabled: true },
+      storageGetHook: (key, value) => {
+        if (key.startsWith(TEAM_LEDGER_KEY_PREFIX)) controller.abort()
+        return value
+      },
+    })
+    const mid = await errorOf(
+      h2.service.sendMessage(
+        "ses_root",
+        { to: "empiric-es_a", text: "never", request_id: "req-abort-mid" },
+        controller.signal,
+      ),
+    )
+    expect(mid?.code).toBe("TEAM_ABORTED")
+    expect((await h2.service.ledger!.read("ses_root")).messages).toEqual([])
+    expect(h2.synthetic).toHaveLength(0)
+  })
+
+  test("R13: finalization of an evicted snapshot answers delivered:false with evicted:true", async () => {
+    let clock = 1_000
+    const h = await host({
+      sessions: TREE,
+      index: INDEX,
+      now: () => clock,
+      config: { defaultEnabled: true, maxMessagesKept: 2 },
+      failSynthetic: true,
+    })
+    const failed = await h.service.sendMessage("ses_root", {
+      to: "empiric-es_a",
+      text: "report",
+      request_id: "req-evict",
+    })
+    expect(failed).toMatchObject({ delivered: false, message: { id: "msg-1", state: "failed" } })
+    let release!: () => void
+    const gate = new Promise<void>((resolve) => {
+      release = resolve
+    })
+    let deliveryStarted = false
+    let deliveries = 0
+    h.ctx.session.synthetic = async (input: unknown) => {
+      const target = (input as { readonly sessionID?: unknown }).sessionID
+      if (target === "ses_a") {
+        deliveries += 1
+        deliveryStarted = true
+        await gate
+      }
+      return { id: "ok" }
+    }
+    const retrying = h.service.sendMessage("ses_root", {
+      to: "empiric-es_a",
+      text: "report",
+      request_id: "req-evict",
+    })
+    while (!deliveryStarted) await new Promise((resolve) => setTimeout(resolve, 1))
+    for (let index = 0; index < 3; index += 1) {
+      clock += 1
+      await h.service.sendMessage("ses_root", { to: "invariant", text: `filler ${index}` })
+      await h.service.waitAgent("ses_b", { timeout_ms: 0 })
+    }
+    expect((await h.service.ledger!.read("ses_root")).messages.some((message) => message.id === "msg-1")).toBe(false)
+    release()
+    const result = await retrying
+    expect(result).toMatchObject({
+      deduplicated: true,
+      delivered: false,
+      evicted: true,
+      message: { id: "msg-1", state: "failed" },
+    })
+    expect(deliveries).toBe(1)
+    expect((await h.service.ledger!.read("ses_root")).messages.some((message) => message.id === "msg-1")).toBe(false)
   })
 })

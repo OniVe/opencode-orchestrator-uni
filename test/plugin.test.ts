@@ -3053,11 +3053,11 @@ describe("runtime mode switching (/uni, RPC, persistence, Desktop bridge)", () =
         expect(note).toContain("team_mode")
         expect(note).toMatch(locale === "ru" ? /не будят wait_agent/ : /do not wake wait_agent/)
         expect(note).toMatch(locale === "ru" ? /без ack/ : /acknowledgement/)
-        // M1: mechanics (owner or lead) and protocol rule (executor completes, lead does not) are split.
+        // R8: complete is owner-only and the lead cannot complete a member-claimed task (enforced).
         expect(note).toMatch(
           locale === "ru"
-            ? /API: мутации разрешены владельцу или лиду; правило протокола: complete — исполнитель-владелец, лид не завершает задачу участника/
-            : /API: mutations allow owner or lead; protocol: executor-owner completes, lead never completes a member-claimed task/,
+            ? /API: мутации владельцу или лиду; complete только владельцу — лид никогда не завершает задачу участника/
+            : /API: mutations owner or lead; complete owner only — the lead never completes a member-claimed task/,
         )
         expect(note).toMatch(locale === "ru" ? /ОДИН send_message/ : /ONE send_message/)
         expect(note).toMatch(locale === "ru" ? /без ack\/статусов\/«цикл закрыт»/ : /no ack\/status\/cycle-closed/)
@@ -3073,13 +3073,13 @@ describe("runtime mode switching (/uni, RPC, persistence, Desktop bridge)", () =
         expect(note).toMatch(locale === "ru" ? /тот же request_id и текст/ : /the SAME request_id and text/)
         expect(note).toContain(
           locale === "ru"
-            ? "delivered:false/state failed повторяй тот же request_id и текст (failed доставляется повторно; deduplicated:true; accepted/read без повтора"
-            : "delivered:false/state failed retry the SAME request_id and text (failed re-delivers; deduplicated:true; accepted/read no resend",
+            ? "delivered:false/state failed повторяй тот же request_id и текст (failed доставляется повторно; таймаут помечает maybeDelivered, не пересылается; deduplicated:true; accepted/read без повтора"
+            : "delivered:false/state failed retry the SAME request_id and text (failed re-delivers; timeout marks maybeDelivered, never resent; deduplicated:true; accepted/read no resend",
         )
         expect(note).toMatch(
           locale === "ru"
-            ? /никогда не пересылай отчёт с новым request_id/
-            : /never resend the report with a new request_id/,
+            ? /не с новым request_id|никогда не пересылай отчёт с новым request_id/
+            : /never new request_id|never resend the report with a new request_id/,
         )
         expect(note).toMatch(
           locale === "ru"
