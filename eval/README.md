@@ -523,7 +523,7 @@ baseline без `team`-блока правила пропускаются; ес�
 кейсе стенда в режиме `"mode": "team"`: лид включает Team mode, создаёт задачу с
 `write_scopes`, тиммейт забирает её, пишет `reports/team-report.md`, закрывает с
 evidence `diff:reports/team-report.md` и шлёт сообщение лиду
-(`send_message` + `request_id`), лид читает его через `wait_agent` и отвечает
+(`send_message` + `request_id`), лид получает его push-доставкой в контекст и отвечает
 `TEAM-CELL-OK`. Скрипт проверяет файл результата, дерево сессий, durable-журнал
 Team в БД OpenCode, metadata-телеметрию и считает все пять метрик `team`-блока;
 `run.json` пишется в `eval/results/<ts>-team-<кейс>/run.json`.

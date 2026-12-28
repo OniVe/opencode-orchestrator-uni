@@ -24,10 +24,6 @@ export interface TeamConfig {
   readonly maxPendingMessagesPerMember: number
   /** Maximum message snapshots kept in the ledger state (default 500). */
   readonly maxMessagesKept: number
-  /** Default `wait_agent` timeout, ms (default 10000). */
-  readonly waitDefaultMs: number
-  /** Maximum `wait_agent` timeout a caller may request, ms (default 60000). */
-  readonly waitMaxMs: number
   /**
    * Require evidence on `complete` when `options.team.requireEvidence` is true; a task's
    * `evidence_required` can add the requirement but cannot disable this policy.
@@ -50,8 +46,6 @@ export const DEFAULT_TEAM_CONFIG: TeamConfig = {
   maxMessageBytes: 65_536,
   maxPendingMessagesPerMember: 64,
   maxMessagesKept: 500,
-  waitDefaultMs: 10_000,
-  waitMaxMs: 60_000,
   requireEvidence: false,
   writerTtlMs: 30_000,
   maxLogEvents: 2000,
@@ -145,22 +139,6 @@ export function readTeamOptions(
       10,
       10_000,
       "options.team.maxMessagesKept",
-      warn,
-    ),
-    waitDefaultMs: readInteger(
-      record?.waitDefaultMs,
-      DEFAULT_TEAM_CONFIG.waitDefaultMs,
-      0,
-      300_000,
-      "options.team.waitDefaultMs",
-      warn,
-    ),
-    waitMaxMs: readInteger(
-      record?.waitMaxMs,
-      DEFAULT_TEAM_CONFIG.waitMaxMs,
-      0,
-      300_000,
-      "options.team.waitMaxMs",
       warn,
     ),
     requireEvidence: readRequireEvidence(

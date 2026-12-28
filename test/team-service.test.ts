@@ -280,7 +280,6 @@ describe("team service: modes and identity", () => {
       h.service.updateTask("ses_other", { task_id: "task-1", expected_revision: 1, action: "claim" }),
       h.service.sendMessage("ses_other", { to: "lead", text: "x" }),
       h.service.listAgents("ses_other"),
-      h.service.waitAgent("ses_other", { timeout_ms: 0 }),
       h.service.interruptAgent("ses_other", { agent: "empiric" }),
       h.service.teamStats("ses_other", {}),
       h.service.boardSnapshot("ses_other", 10),
@@ -1118,14 +1117,12 @@ describe("team service: inbox, wait and interrupt", () => {
     })
     expect(attempts).toBe(2)
     expect(h.synthetic).toHaveLength(1)
-    const inbox = await h.service.waitAgent("ses_a", { timeout_ms: 0 })
-    expect(inbox.messages.map((message) => message.id)).toEqual(["msg-1"])
-    const read = await h.service.sendMessage("ses_root", {
+    const again = await h.service.sendMessage("ses_root", {
       to: "empiric-es_a",
       text: "report ready",
       request_id: "req-retry",
     })
-    expect(read).toMatchObject({ deduplicated: true, delivered: true, message: { id: "msg-1", state: "read" } })
+    expect(again).toMatchObject({ deduplicated: true, delivered: true, message: { id: "msg-1", state: "accepted" } })
     expect(attempts).toBe(2)
     // One message only, one wake: telemetry has one wake and no duplicate.
     expect(await h.service.teamStats("ses_root", {})).toMatchObject({ telemetry: { wakes: 1, duplicateWakes: 0 } })
@@ -1458,14 +1455,15 @@ describe("team service: inbox, wait and interrupt", () => {
     expect(sent).toMatchObject({ deduplicated: false, delivered: true, message: { id: "msg-1", state: "accepted" } })
     expect(deliveries).toBe(1)
     expect(h.synthetic).toHaveLength(1)
-    const inbox = await h.service.waitAgent("ses_a", { timeout_ms: 0 })
-    expect(inbox.messages.map((message) => message.id)).toEqual(["msg-1"])
+    expect((await h.service.ledger!.read("ses_root")).messages.find((message) => message.id === "msg-1")).toMatchObject(
+      { state: "accepted" },
+    )
     const again = await h.service.sendMessage("ses_root", {
       to: "empiric-es_a",
       text: "report",
       request_id: "req-queued-abort",
     })
-    expect(again).toMatchObject({ deduplicated: true, delivered: true, message: { id: "msg-1", state: "read" } })
+    expect(again).toMatchObject({ deduplicated: true, delivered: true, message: { id: "msg-1", state: "accepted" } })
     expect(deliveries).toBe(1)
   })
 
@@ -1509,77 +1507,27 @@ describe("team service: inbox, wait and interrupt", () => {
     expect(h.synthetic).toHaveLength(1)
   })
 
-  test("R7: wait_agent does not return an in-flight queued message; after acceptance it is returned once", async () => {
+  test("push-only: send_message finalizes accepted (push called); 65 delivered messages do not hit TEAM_MESSAGE_LIMIT", async () => {
     const h = await host({ sessions: TREE, index: INDEX, config: { defaultEnabled: true } })
-    const original = h.ctx.session.synthetic
-    let release!: () => void
-    const gate = new Promise<void>((resolve) => {
-      release = resolve
-    })
-    let deliveryStarted = false
-    let deliveries = 0
-    h.ctx.session.synthetic = async (input: unknown) => {
-      deliveries += 1
-      deliveryStarted = true
-      await gate
-      return original(input)
+    for (let index = 0; index < 65; index += 1) {
+      const sent = await h.service.sendMessage("ses_root", {
+        to: "empiric-es_a",
+        text: `m-${index}`,
+        request_id: `req-push-${index}`,
+      })
+      expect(sent).toMatchObject({
+        deduplicated: false,
+        delivered: true,
+        message: { state: "accepted" },
+      })
     }
-    const sending = h.service.sendMessage("ses_root", {
-      to: "empiric-es_a",
-      text: "hello",
-      request_id: "req-read-race",
-    })
-    while (!deliveryStarted) await new Promise((resolve) => setTimeout(resolve, 1))
-    // The queued in-flight message is not returned (no double content with the pending synthetic delivery).
-    const early = await h.service.waitAgent("ses_a", { timeout_ms: 30 })
-    expect(early).toEqual({ timedOut: true, messages: [] })
-    release()
-    const sent = await sending
-    expect(sent).toMatchObject({
-      deduplicated: false,
-      delivered: true,
-      message: { id: "msg-1", state: "accepted", revision: 2 },
-    })
-    expect(deliveries).toBe(1)
-    expect(h.synthetic).toHaveLength(1)
-    const waited = await h.service.waitAgent("ses_a", { timeout_ms: 0 })
-    expect(waited.timedOut).toBe(false)
-    expect(waited.messages).toHaveLength(1)
-    expect(waited.messages[0]).toMatchObject({ id: "msg-1", state: "read", revision: 3 })
-    // Returned exactly once: the inbox is drained now.
-    expect(await h.service.waitAgent("ses_a", { timeout_ms: 0 })).toEqual({ timedOut: true, messages: [] })
-    expect(await h.service.teamStats("ses_root", {})).toMatchObject({ telemetry: { wakes: 1, duplicateWakes: 0 } })
-  })
-
-  test("R7: a failed in-flight delivery is not returned by wait_agent; the message stays failed", async () => {
-    const h = await host({ sessions: TREE, index: INDEX, config: { defaultEnabled: true }, failSynthetic: true })
-    const original = h.ctx.session.synthetic
-    let release!: () => void
-    const gate = new Promise<void>((resolve) => {
-      release = resolve
-    })
-    let deliveryStarted = false
-    h.ctx.session.synthetic = async (input: unknown) => {
-      deliveryStarted = true
-      await gate
-      return original(input)
-    }
-    const sending = h.service.sendMessage("ses_root", {
-      to: "empiric-es_a",
-      text: "hello",
-      request_id: "req-read-fail",
-    })
-    while (!deliveryStarted) await new Promise((resolve) => setTimeout(resolve, 1))
-    expect(await h.service.waitAgent("ses_a", { timeout_ms: 30 })).toEqual({ timedOut: true, messages: [] })
-    release()
-    const sent = await sending
-    expect(sent).toMatchObject({
-      deduplicated: false,
-      delivered: false,
-      message: { id: "msg-1", state: "failed" },
-    })
-    expect(h.synthetic).toHaveLength(0)
-    expect(await h.service.waitAgent("ses_a", { timeout_ms: 0 })).toEqual({ timedOut: true, messages: [] })
+    expect(h.synthetic).toHaveLength(65)
+    const raw = await h.service.ledger!.read("ses_root")
+    expect(raw.messages).toHaveLength(65)
+    expect(raw.messages.every((message) => message.state === "accepted")).toBe(true)
+    expect((await h.service.teamStats("ses_root", {})).telemetry).toMatchObject({ wakes: 65, duplicateWakes: 0 })
+    // No waiting service/tool surface remains.
+    expect("waitAgent" in h.service).toBe(false)
   })
 
   test("I6: transitionMessage keeps read terminal for every target without bumping revision", () => {
@@ -1602,50 +1550,6 @@ describe("team service: inbox, wait and interrupt", () => {
       expect(next.updatedAt).toBe(5)
       expect(next.error).toBeUndefined()
     }
-  })
-
-  test("wait_agent returns the caller's unread inbox and marks it read; task changes do not end the wait", async () => {
-    const { service } = await host({ sessions: TREE, index: INDEX, config: { defaultEnabled: true } })
-    await service.sendMessage("ses_root", { to: "empiric-es_a", text: "first" })
-    const waited = await service.waitAgent("ses_a", { timeout_ms: 100 })
-    expect(waited.timedOut).toBe(false)
-    expect(waited.messages).toHaveLength(1)
-    expect(waited.messages[0]).toMatchObject({ id: "msg-1", text: "first", state: "read", revision: 3 })
-    // The inbox is drained now: a second wait times out immediately.
-    expect(await service.waitAgent("ses_a", { timeout_ms: 0 })).toEqual({ timedOut: true, messages: [] })
-
-    // A task created while a member waits does not end the wait.
-    const pendingWait = service.waitAgent("ses_a", { timeout_ms: 120 })
-    await service.createTask("ses_root", { subject: "no wake", description: "d" })
-    const result = await pendingWait
-    expect(result.timedOut).toBe(true)
-    expect(result.messages).toEqual([])
-    // A message sent during the wait does end it.
-    const liveWait = service.waitAgent("ses_b", { timeout_ms: 2_000 })
-    setTimeout(() => {
-      void service.sendMessage("ses_root", { to: "invariant", text: "ping" })
-    }, 30)
-    const delivered = await liveWait
-    expect(delivered.timedOut).toBe(false)
-    expect(delivered.messages.map((message) => message.text)).toEqual(["ping"])
-    expect((await errorOf(service.waitAgent("ses_a", { timeout_ms: -1 })))?.code).toBe("TEAM_INVALID_ARGUMENT")
-  })
-
-  test("wait_agent caps timeout_ms above waitMaxMs instead of rejecting; invalid integers still fail", async () => {
-    const h = await host({
-      sessions: TREE,
-      index: INDEX,
-      config: { defaultEnabled: true, waitMaxMs: 40, waitDefaultMs: 10 },
-    })
-    const started = Date.now()
-    const capped = await h.service.waitAgent("ses_root", { timeout_ms: 10_000 })
-    const elapsed = Date.now() - started
-    expect(capped).toEqual({ timedOut: true, messages: [] })
-    expect(elapsed).toBeGreaterThanOrEqual(25)
-    expect(elapsed).toBeLessThan(1_500)
-    // The cap is also honored when the default exceeds waitMaxMs.
-    expect((await errorOf(h.service.waitAgent("ses_root", { timeout_ms: -1 })))?.code).toBe("TEAM_INVALID_ARGUMENT")
-    expect((await errorOf(h.service.waitAgent("ses_root", { timeout_ms: 1.5 })))?.code).toBe("TEAM_INVALID_ARGUMENT")
   })
 
   test("interrupt_agent is ancestor-only: lead or parent may interrupt a descendant, siblings and self may not", async () => {
@@ -1761,10 +1665,7 @@ describe("team service: coordination telemetry", () => {
       duplicateWakes: 1,
       duplicateWakeRate: 0.5,
     })
-    clock = 1_020
-    const read = await service.waitAgent("ses_a", { timeout_ms: 0 })
-    expect(read.messages).toHaveLength(2)
-    // Late read does not erase the historical duplicate; the mirror still reports it.
+    // Duplicates stay observable in telemetry regardless of any legacy read state.
     expect((await service.teamStats("ses_root", {})).telemetry).toMatchObject({ wakes: 2, duplicateWakes: 1 })
     // A request_id retry is deduplicated (no second wake) and is not a duplicate.
     clock = 1_030
@@ -2915,13 +2816,9 @@ describe("team service: audit fixes R1-R14", () => {
       request_id: "req-1",
     })
     expect(first).toMatchObject({ deduplicated: false, delivered: true, message: { id: "msg-1", state: "accepted" } })
-    expect((await h.service.waitAgent("ses_a", { timeout_ms: 0 })).messages.map((message) => message.id)).toEqual([
-      "msg-1",
-    ])
     for (let index = 0; index < 4; index += 1) {
       clock += 1
       await h.service.sendMessage("ses_root", { to: "empiric-es_a", text: `filler ${index}` })
-      await h.service.waitAgent("ses_a", { timeout_ms: 0 })
     }
     expect((await h.service.ledger!.read("ses_root")).messages.some((message) => message.id === "msg-1")).toBe(false)
     // Force a checkpoint that stores the projected state including the request registry.
@@ -2942,7 +2839,7 @@ describe("team service: audit fixes R1-R14", () => {
       deduplicated: true,
       delivered: true,
       evicted: true,
-      message: { id: "msg-1", state: "read" },
+      message: { id: "msg-1", state: "accepted" },
     })
     expect(deliveries).toBe(beforeRetry)
     const conflict = await errorOf(
@@ -3152,18 +3049,20 @@ describe("team service: audit fixes R1-R14", () => {
     expect(finalizeDeliveries).toBe(1)
   })
 
-  test("R4: wait_agent returns every accepted message; live snapshots are not evicted at retention overflow", async () => {
+  test("R4: retention evicts accepted snapshots at overflow; delivered messages do not occupy the pending cap", async () => {
     const h = await host({ sessions: TREE, index: INDEX, config: { defaultEnabled: true, maxMessagesKept: 2 } })
     await h.service.sendMessage("ses_root", { to: "empiric-es_a", text: "m1" })
     await h.service.sendMessage("ses_root", { to: "empiric-es_a", text: "m2" })
     await h.service.sendMessage("ses_root", { to: "empiric-es_a", text: "m3" })
-    const rawBefore = await h.service.ledger!.read("ses_root")
-    expect(rawBefore.messages.map((message) => message.id)).toEqual(["msg-1", "msg-2", "msg-3"])
-    const inbox = await h.service.waitAgent("ses_a", { timeout_ms: 0 })
-    expect(inbox.messages.map((message) => message.text)).toEqual(["m1", "m2", "m3"])
-    const rawAfter = await h.service.ledger!.read("ses_root")
-    expect(rawAfter.messages.length).toBeLessThanOrEqual(2)
-    expect(rawAfter.messages.every((message) => message.state === "read")).toBe(true)
+    const raw = await h.service.ledger!.read("ses_root")
+    expect(raw.messages.map((message) => message.id)).toEqual(["msg-2", "msg-3"])
+    expect(raw.messages.every((message) => message.state === "accepted")).toBe(true)
+    for (let index = 0; index < 65; index += 1) {
+      await h.service.sendMessage("ses_root", { to: "empiric-es_a", text: `bulk-${index}` })
+    }
+    const afterBulk = await h.service.ledger!.read("ses_root")
+    expect(afterBulk.messages).toHaveLength(2)
+    expect(afterBulk.messages.every((message) => message.state === "accepted")).toBe(true)
   })
 
   test("R5: a delivery timeout marks failed maybeDelivered; a same-request_id retry never resends", async () => {
@@ -3206,20 +3105,7 @@ describe("team service: audit fixes R1-R14", () => {
     expect(h.synthetic).toHaveLength(0)
   })
 
-  test("R6: concurrent wait_agent calls never return the same message twice", async () => {
-    const { service } = await host({ sessions: TREE, index: INDEX, config: { defaultEnabled: true } })
-    await service.sendMessage("ses_root", { to: "empiric-es_a", text: "once" })
-    const [left, right] = await Promise.all([
-      service.waitAgent("ses_a", { timeout_ms: 40 }),
-      service.waitAgent("ses_a", { timeout_ms: 40 }),
-    ])
-    const delivered = [...left.messages, ...right.messages]
-    expect(delivered.map((message) => message.id)).toEqual(["msg-1"])
-    expect(delivered[0]).toMatchObject({ state: "read", revision: 3 })
-    expect([left.timedOut, right.timedOut].sort()).toEqual([false, true])
-  })
-
-  test("R9: a repeat with a new request_id after a read is delivered and observable in duplicateWakes", async () => {
+  test("R9: a repeat with a new request_id after delivery is observable in duplicateWakes", async () => {
     let clock = 1_000
     const h = await host({ sessions: TREE, index: INDEX, config: { defaultEnabled: true }, now: () => clock })
     await h.service.sendMessage("ses_root", {
@@ -3227,7 +3113,6 @@ describe("team service: audit fixes R1-R14", () => {
       text: "final report",
       request_id: "req-a",
     })
-    expect((await h.service.waitAgent("ses_a", { timeout_ms: 0 })).messages).toHaveLength(1)
     clock = 2_000
     const repeat = await h.service.sendMessage("ses_root", {
       to: "empiric-es_a",
@@ -3337,7 +3222,6 @@ describe("team service: audit fixes R1-R14", () => {
     for (let index = 0; index < 3; index += 1) {
       clock += 1
       await h.service.sendMessage("ses_root", { to: "invariant", text: `filler ${index}` })
-      await h.service.waitAgent("ses_b", { timeout_ms: 0 })
     }
     expect((await h.service.ledger!.read("ses_root")).messages.some((message) => message.id === "msg-1")).toBe(false)
     release()
@@ -3372,11 +3256,9 @@ describe("team service: audit round 2 fixes S2/S3/S5", () => {
       request_id: "req-s2",
     })
     expect(sent).toMatchObject({ deduplicated: false, delivered: true, message: { id: "msg-1", state: "accepted" } })
-    await h.service.waitAgent("ses_a", { timeout_ms: 0 })
     for (let index = 0; index < 3; index += 1) {
       clock += 1
       await h.service.sendMessage("ses_root", { to: "empiric-es_a", text: `filler ${index}` })
-      await h.service.waitAgent("ses_a", { timeout_ms: 0 })
     }
     const doc = storage.get(`${TEAM_LEDGER_KEY_PREFIX}ses_root`) as {
       checkpoint?: { state: { requests?: unknown[] } }
@@ -3393,7 +3275,7 @@ describe("team service: audit round 2 fixes S2/S3/S5", () => {
       deduplicated: true,
       delivered: true,
       evicted: true,
-      message: { id: "msg-1", state: "read", text: "" },
+      message: { id: "msg-1", state: "accepted", text: "" },
     })
     const sameLengthConflict = await errorOf(
       h.service.sendMessage("ses_root", {
@@ -3421,7 +3303,7 @@ describe("team service: audit round 2 fixes S2/S3/S5", () => {
       deduplicated: true,
       delivered: true,
       evicted: true,
-      message: { id: "msg-1", state: "read" },
+      message: { id: "msg-1", state: "accepted" },
     })
   })
 
@@ -3481,33 +3363,6 @@ describe("team service: audit round 2 fixes S2/S3/S5", () => {
       delivered: true,
       message: { id: "msg-64", state: "accepted" },
     })
-    // wait_agent also heals a stale orphan without a new send.
-    let clock2 = 1_000
-    const h2 = await host({
-      sessions: TREE,
-      index: INDEX,
-      now: () => clock2,
-      orphanQueuedTtlMs: 50,
-      config: { defaultEnabled: true },
-    })
-    await h2.service.ledger!.transact("ses_root", (tx) => {
-      tx.append({
-        kind: "message",
-        message: {
-          ...orphan,
-          id: "msg-1",
-          toId: "ses_b",
-          toName: "invariant",
-          createdAt: clock2,
-          updatedAt: clock2,
-        },
-      })
-    })
-    clock2 += 50
-    expect(await h2.service.waitAgent("ses_b", { timeout_ms: 0 })).toEqual({ timedOut: true, messages: [] })
-    expect(
-      (await h2.service.ledger!.read("ses_root")).messages.find((message) => message.id === "msg-1"),
-    ).toMatchObject({ state: "failed" })
   })
 
   test("S5: lead cannot reassign a live member-claimed task to itself; after lease expiry and for own tasks it can", async () => {

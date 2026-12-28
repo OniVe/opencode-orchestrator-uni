@@ -7,8 +7,8 @@
  * - mode selection (`team_mode`, lead-only) and the `TEAM_DISABLED` gate;
  * - the task board commands (`team_task_*`) with compare-and-set revisions,
  *   DAG validation, leases and the evidence gate;
- * - the peer inbox (`send_message`, `list_agents`, `wait_agent`,
- *   `interrupt_agent`) with request-id idempotency and ancestor-only interrupt;
+ * - the peer inbox (`send_message`, `list_agents`, `interrupt_agent`) with
+ *   request-id idempotency, push delivery and ancestor-only interrupt;
  * - lease heartbeats from step events and release on a terminal session state
  *   with a liveness check;
  * - cleanup of its single event subscription.
@@ -27,7 +27,6 @@ import {
   deriveTeamTelemetry,
   EVIDENCE_REPORT,
   EVIDENCE_SNAPSHOT,
-  inboxFor,
   isBookkeepingTask,
   isLeaseExpired,
   MAX_DESCRIPTION,
@@ -94,7 +93,6 @@ export const TEAM_TERMINAL_EVENTS: ReadonlySet<string> = new Set([
 const MAX_MEMBERS = 128
 const MAX_ACTIVE_SESSIONS = 512
 const MAX_TREE_DEPTH = 32
-const WAIT_POLL_MS = 150
 const DEFAULT_ORPHAN_QUEUED_TTL_MS = 30_000
 
 function clampText(value: string, max: number): string {
@@ -125,11 +123,6 @@ export interface TeamSendReport {
 export interface TeamAgentsReport {
   readonly teamRoot: string
   readonly members: ReadonlyArray<TeamMember & { readonly current: boolean }>
-}
-
-export interface TeamWaitReport {
-  readonly timedOut: boolean
-  readonly messages: readonly TeamMessageSnapshot[]
 }
 
 export interface TeamInterruptReport {
@@ -173,8 +166,6 @@ export interface TeamServiceOptions {
   readonly storage?: Plugin.Context["storage"]
   /** Audit-profile evidence validator; defaults to the snapshot/report/test/diff rule. */
   readonly evidenceCheck?: (caller: TeamCaller, evidence: readonly string[]) => string | undefined
-  /** `wait_agent` poll interval, ms (test seam). */
-  readonly pollMs?: number
   /** Queued messages older than this without finalization are auto-failed as orphans, ms (test seam; default 30000). */
   readonly orphanQueuedTtlMs?: number
   /** Called once when a session's active working membership toggles. */
@@ -198,7 +189,6 @@ export interface TeamService {
   updateTask(sessionID: string, args: unknown, signal?: AbortSignal): Promise<TeamTaskView>
   sendMessage(sessionID: string, args: unknown, signal?: AbortSignal): Promise<TeamSendReport>
   listAgents(sessionID: string, signal?: AbortSignal): Promise<TeamAgentsReport>
-  waitAgent(sessionID: string, args: unknown, signal?: AbortSignal): Promise<TeamWaitReport>
   interruptAgent(sessionID: string, args: unknown, signal?: AbortSignal): Promise<TeamInterruptReport>
   teamStats(sessionID: string, args: unknown, signal?: AbortSignal): Promise<TeamStatsReport>
   /** Consistent read-only board snapshot for the Desktop `getTeam` RPC. */
@@ -270,26 +260,6 @@ function isNotFound(error: unknown): boolean {
   return message.includes("not found") || message.includes("no such session")
 }
 
-async function sleep(ms: number, signal?: AbortSignal): Promise<void> {
-  if (ms <= 0) return
-  await new Promise<void>((resolve, reject) => {
-    if (signal?.aborted === true) {
-      reject(new TeamError("TEAM_ABORTED", "wait aborted"))
-      return
-    }
-    const timer = setTimeout(() => {
-      signal?.removeEventListener("abort", onAbort)
-      resolve()
-    }, ms)
-    ;(timer as { unref?: () => void }).unref?.()
-    const onAbort = () => {
-      clearTimeout(timer)
-      reject(new TeamError("TEAM_ABORTED", "wait aborted"))
-    }
-    signal?.addEventListener("abort", onAbort, { once: true })
-  })
-}
-
 /**
  * Create the Team service for one plugin instance. Never throws: a host
  * without plugin storage gets a typed-unavailable service whose operations
@@ -335,7 +305,6 @@ export async function createTeamService(ctx: Plugin.Context, options: TeamServic
   }
   const now = options.now ?? Date.now
   const timeoutMs = options.timeoutMs ?? 1000
-  const pollMs = options.pollMs ?? WAIT_POLL_MS
   const orphanQueuedTtlMs = options.orphanQueuedTtlMs ?? DEFAULT_ORPHAN_QUEUED_TTL_MS
   /**
    * Live member activity (sessionID -> { active, lastActiveAt }), bounded so a
@@ -420,7 +389,6 @@ export async function createTeamService(ctx: Plugin.Context, options: TeamServic
       updateTask: async () => unavailable(),
       sendMessage: async () => unavailable(),
       listAgents: async () => unavailable(),
-      waitAgent: async () => unavailable(),
       interruptAgent: async () => unavailable(),
       teamStats: async () => unavailable(),
       boardSnapshot: async () => unavailable(),
@@ -945,8 +913,8 @@ export async function createTeamService(ctx: Plugin.Context, options: TeamServic
 
   /**
    * Auto-fail stale `queued` messages (an orphan left by a crash between the
-   * queue commit and finalization): deterministic cleanup on the next send or
-   * wait transaction, freeing the per-recipient pending slot for new sends.
+   * queue commit and finalization): deterministic cleanup on the next send
+   * transaction, freeing the per-recipient pending slot for new sends.
    * A sender retry with the same `request_id` still heals the failed message.
    */
   const sweepOrphanQueued = (state: TeamState, at: number): { events: TeamEvent[]; state: TeamState } => {
@@ -1129,70 +1097,6 @@ export async function createTeamService(ctx: Plugin.Context, options: TeamServic
     return {
       teamRoot: rootId,
       members: members.map((member) => ({ ...member, current: member.sessionID === sessionID })),
-    }
-  }
-
-  const waitAgent = async (sessionID: string, args: unknown, signal?: AbortSignal): Promise<TeamWaitReport> => {
-    const record = inputRecord(args)
-    const requested = optionalInteger(record.timeout_ms, "timeout_ms", 0, Number.MAX_SAFE_INTEGER)
-    const timeout = Math.min(requested ?? config.waitDefaultMs, config.waitMaxMs)
-    const { rootId } = await callerOf(sessionID)
-    await requireTeamMode(rootId)
-    const deadline = now() + timeout
-    while (true) {
-      if (signal?.aborted === true) throw new TeamError("TEAM_ABORTED", "wait_agent aborted")
-      const state = await ledger.read(rootId, signal)
-      requireEnabled(state)
-      const atNow = now()
-      if (
-        orphanQueuedTtlMs > 0 &&
-        state.messages.some((message) => message.state === "queued" && atNow - message.updatedAt >= orphanQueuedTtlMs)
-      ) {
-        let sweptState: TeamState | undefined
-        await ledger.transact(
-          rootId,
-          (tx) => {
-            const swept = sweepOrphanQueued(tx.state, tx.now)
-            if (swept.events.length === 0) return
-            for (const event of swept.events) tx.append(event)
-            sweptState = swept.state
-          },
-          signal,
-        )
-        if (sweptState !== undefined) await publishTelemetry(rootId, sweptState)
-        continue
-      }
-      const unread = inboxFor(state, sessionID, 50)
-      if (unread.length > 0) {
-        let readState: TeamState | undefined
-        let changed = false
-        const read = await ledger.transact(
-          rootId,
-          (tx) => {
-            const results: TeamMessageSnapshot[] = []
-            let nextState = tx.state
-            for (const queued of unread) {
-              const current = tx.state.messages.find((message) => message.id === queued.id)
-              if (current === undefined) continue
-              const next = transitionMessage(current, "read", tx.now)
-              if (next !== current) {
-                tx.append({ kind: "message", message: next })
-                nextState = applyEvent(nextState, { kind: "message", message: next }, config.maxMessagesKept)
-                results.push(next)
-                changed = true
-              }
-            }
-            readState = nextState
-            return results
-          },
-          signal,
-        )
-        if (changed && readState !== undefined) await publishTelemetry(rootId, readState)
-        if (read.length > 0) return { timedOut: false, messages: read }
-      }
-      const remaining = deadline - now()
-      if (remaining <= 0) return { timedOut: true, messages: [] }
-      await sleep(Math.min(pollMs, remaining), signal)
     }
   }
 
@@ -1794,7 +1698,6 @@ export async function createTeamService(ctx: Plugin.Context, options: TeamServic
     updateTask,
     sendMessage,
     listAgents,
-    waitAgent,
     interruptAgent,
     teamStats,
     boardSnapshot,

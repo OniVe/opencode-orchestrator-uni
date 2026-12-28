@@ -123,7 +123,7 @@ by its children/subagents, so switching one session never changes another:
   `rootID`) after each effective session change (there is no global initial
   event) and
   `rpc.orchestrator.uni.teamChanged` after successful mutating Team tool calls
-  (task create/update, send_message, wait_agent and a `team_mode` write;
+  (task create/update, send_message and a `team_mode` write;
   read-only tools and failed calls emit nothing) and whenever a Team member's
   live activity or queue order changes (subagent start, restart or stop). The
   Desktop GUI part (`./gui-experimental` → `gui/plugin.toml`, capability
@@ -269,7 +269,7 @@ by its children/subagents, so switching one session never changes another:
   enforced boundary. The matcher hides only exact Team tool names or names under this
   plugin's own namespace (`orch_uni.`, `orch_uni_`, `tools.orch_uni.`,
   `tools.orch_uni_`); a foreign tool that merely shares a Team tool's suffix
-  (for example `vendor.send_message` or `foo_wait_agent`) is kept. Changing a
+  (for example `vendor.send_message` or `foo_interrupt_agent`) is kept. Changing a
   session's mode therefore changes its visible tool
   definitions on its next request (expected prefix change within that session);
   other sessions keep their own prefixes. Dynamic runtime notes are appended as
@@ -1537,11 +1537,11 @@ messages, plus a short Team protocol note appended to every request of a
 `team`/`full` session (root and children) as a transient tail `role:"system"`
 context-note message (not the static prompt, not part of the cached prefix; no
 note in `light`). Team tools plus that protocol are the coordination mechanism:
-there is no automatic teammate spawning, task assignment or auto-wake — the
-root decides whom to spawn and message; task and mode changes never wake
-`wait_agent`; messages arrive via `send_message` and are read with `wait_agent`
-(whether delivery resumes an idle session is host-defined); member names come
-from `list_agents`. Live
+there is no automatic teammate spawning or task assignment — the root decides
+whom to spawn and message; `send_message` pushes into the recipient's session
+(steer; whether an idle recipient resumes is host-defined), so no
+waiting/polling tool is needed; task and mode changes send no messages; member
+names come from `list_agents`. Live
 checks in the repository: `tools/live-team-smoke.ts`,
 `tools/live-team-peer-smoke.ts`, `tools/live-team-full-smoke.ts` and the
 natural-prompt `tools/live-team-natural-smoke.ts` (`smoke:team:natural`); they
@@ -1630,8 +1630,11 @@ activity/order changes and on mode changes; it never mutates the ledger.
   mirrors (`origin` set / `auto-*` ids) are hidden from list/total, answer
   `TEAM_TASK_NOT_FOUND` on get/update and never appear in stats or the board.
 - `tools.orch_uni.send_message`, `tools.orch_uni.list_agents`,
-  `tools.orch_uni.wait_agent`, `tools.orch_uni.interrupt_agent` — the peer inbox
-  and tree control. `send_message` is idempotent by `request_id` scoped to
+  `tools.orch_uni.interrupt_agent` — the peer inbox and tree control.
+  `send_message` delivers push-style (host `session.synthetic`, fallback
+  `session.prompt`, `delivery: "steer"`): `queued` → `accepted` means delivered
+  (final) or `failed`; there is no wait/polling tool. It is idempotent by
+  `request_id` scoped to
   `(fromId, toId, request_id)`: the key lives in a persistent bounded registry
   in the ledger state (`requests`, FIFO cap 2048 of compact tombstones with a
   SHA-256 `textHash` instead of the message text), independent of message
@@ -1645,8 +1648,8 @@ activity/order changes and on mode changes; it never mutates the ledger.
   `failed → accepted` (`delivered: true`), another failure keeps `failed` with
   the updated error (`delivered: false`). A `queued` message found on retry is
   delivered like `failed`; an orphan queued message older than 30 s without
-  finalization is auto-failed on the next send/wait transaction (freeing its
-  inbox slot) and a sender retry with the same `request_id` re-delivers it while
+  finalization is auto-failed on the next send transaction (freeing its
+  pending slot) and a sender retry with the same `request_id` re-delivers it while
   its failed snapshot is retained; after retention eviction the same retry
   answers `deduplicated: true`, `delivered: false`, `evicted: true` without
   delivery. If the recorded snapshot
@@ -1669,29 +1672,26 @@ activity/order changes and on mode changes; it never mutates the ledger.
   effect (a foreign live writer answers `TEAM_FENCED` with no session
   delivery). If finalization finds the snapshot already evicted, the answer is
   `delivered: false` with `evicted: true` (never `delivered: true` with a
-  `failed`/`queued` snapshot). `read` is terminal: a late finalization keeps
-  `read` without bumping its revision. The at-most-once guarantee is in-process
+  `failed`/`queued` snapshot). `read` is a legacy state (decode and terminal
+  guard only; new deliveries finalize `accepted` and never create `read`); a
+  late finalization keeps `read` without bumping its revision. The at-most-once guarantee is in-process
   best-effort: after a restart the in-process delivery memory is empty, and
   both the request registry (2048 request keys) and the delivery memory (FIFO
   2048 ids) are bounded; after registry eviction a request key behaves like a
   new one, and after a restart a `failed`/`queued` message (except a
   `maybeDelivered` one) may be delivered again on retry. Send one final report
   per task (protocol discipline; a repeat with a new `request_id` is delivered
-  and counted as a duplicate wake); on error, `TEAM_FENCED` or timeout retry
+  and counted in `duplicateWakes`); on error, `TEAM_FENCED` or timeout retry
   the SAME `request_id` and text; never resend the same report with a new
   `request_id`. `send_message` answers typed codes `TEAM_DISABLED|TEAM_FENCED|
   TEAM_INVALID_ARGUMENT|TEAM_NOT_FOUND|TEAM_REQUEST_CONFLICT|TEAM_MESSAGE_LIMIT|
   TEAM_UNAVAILABLE|TEAM_TIMEOUT|TEAM_UNCONFIRMED`; `text` is schema-limited to
   `maxLength: 65536` and oversized raw input is rejected before trimming and
-  UTF-8 encoding. `wait_agent` returns and marks read only the caller's unread
-  `accepted` inbox (an in-flight `queued` message is not returned; the sender's
-  retry heals an orphan only while its failed snapshot is retained — after
-  retention eviction the same retry answers `deduplicated: true`,
-  `delivered: false`, `evicted: true` without delivery), so one content is not
-  returned twice; concurrent
-  waiters never both receive one message; task and mode changes never end a
-  wait; `timeout_ms` above `options.team.waitMaxMs` is clamped to that cap (not
-  an error); a non-integer or negative value answers `TEAM_INVALID_ARGUMENT`.
+  UTF-8 encoding. Delivery is push-only into the recipient session (`accepted`
+  is final; an in-flight `queued` message is not delivered yet; the sender's
+  retry heals an orphan queued/failed message only while its snapshot is
+  retained — after retention eviction the same retry answers `deduplicated:
+  true`, `delivered: false`, `evicted: true` without delivery).
   `interrupt_agent` is ancestor-only (self, siblings and unrelated sessions
   answer `TEAM_FORBIDDEN`).
 - `tools.orch_uni.team_stats` — read-only coordination telemetry of the
@@ -1736,21 +1736,20 @@ from the per-root `requireEvidenceFor` policy.
 explicitly tracks every delegated workstream as a Team task: it creates the
 task with `tools.orch_uni.team_task_create`, passes the returned `task_id` in
 the child's `subagent` task and asks the child to claim → do the work →
-complete → `send_message` to the lead; then the lead calls
-`tools.orch_uni.list_agents` and `tools.orch_uni.wait_agent`. A member
+complete → `send_message` to the lead; then the lead reviews with
+`tools.orch_uni.list_agents` and `tools.orch_uni.team_task_list`. A member
 (child): `tools.orch_uni.team_task_list`/`tools.orch_uni.team_task_get`,
 `tools.orch_uni.team_task_update` action `claim`, do the work, `complete`
 (`full` requires evidence on `complete`: `snapshot:<sha256>`,
 `report:<schema>/v1`, `test:<name>` or `diff:<ref>`; `team` keeps it
-optional), `send_message` to the lead, then `wait_agent` (`timeout_ms` capped
-by `options.team.waitMaxMs`). Task and mode changes never wake `wait_agent`;
-messages arrive via `send_message` — read them with `wait_agent`. If Team tools
+optional), `send_message` to the lead (push delivery into the lead's session;
+no waiting/polling). Task and mode changes send no messages. If Team tools
 answer `TEAM_DISABLED`, Team mode is off; the lead can enable it with
 `team_mode({enabled:true})`. Finish rule: the lead does not reply to a report
 with an acknowledgement; a member concludes after `send_message` to the lead
 and does not answer acknowledgements; exchange substantive updates only.
 One final report per task (protocol discipline, not mechanically enforced; a
-repeat with a new `request_id` is delivered and counted as a duplicate wake):
+repeat with a new `request_id` is delivered and counted in `duplicateWakes`):
 no acknowledgement, status, "cycle closed", repeat report or delivery summary —
 neither in `send_message` nor in the reply to the user. The user reply states
 only the work result and never Team internals
@@ -1777,7 +1776,7 @@ reviews the board with `tools.orch_uni.team_task_list`/
 `tools.orch_uni.team_task_get` and keeps statuses current as ownership or state
 changes. In `light` no Team tasks are required and no Team tools are available.
 Explicit tasks are the audited work items; there is no automatic teammate
-spawning, task assignment or auto-wake — Team tools plus this protocol only.
+spawning or task assignment — Team tools plus this protocol only.
 
 In addition, when Team mode is enabled the Team service event loop maintains
 internal bookkeeping mirrors from host session events (not automatic task creation from
@@ -1867,22 +1866,24 @@ session id), but never create a ledger and never resurrect an expired lease.
   kept); `session.deleted` releases directly. Tasks owned by a live, merely
   idle session are not released — the lease TTL is the backstop.
 - Messages: `queued` (committed before delivery) → `accepted` (delivered to the
-  target session with steer) or `failed` (with the error; a timeout also sets
-  `maybeDelivered: true` and retries never resend it) → `read` (returned by
-  `wait_agent`, which returns only `accepted` messages). Delivery uses the host `session.synthetic` API
+  target session with steer; final delivered state) or `failed` (with the
+  error; a timeout also sets `maybeDelivered: true` and retries never resend
+  it). `read` is a legacy state (decode and terminal guard only; new deliveries
+  finalize `accepted` and never create `read`). Delivery uses the host `session.synthetic` API
   (fallback `session.prompt`) with `delivery: "steer"` and no `resume: false`,
-  so whether an idle recipient wakes follows the host default (live idle-wake
+  so whether an idle recipient resumes follows the host default (live resume
   behavior is host-defined and not asserted by unit tests; the durable message
-  states are the contract). Per-recipient unread messages are capped by
-  `maxPendingMessagesPerMember`; retained snapshots by `maxMessagesKept`.
-  Retention evicts the oldest terminal (`read`/`failed`) snapshots first and
-  never drops a live `queued`/`accepted` snapshot silently, so the stored array
-  may temporarily exceed `maxMessagesKept` while live messages exist. The
+  states are the contract). Per-recipient in-flight (`queued`) messages are
+  capped by `maxPendingMessagesPerMember`; delivered `accepted` messages do not
+  occupy a pending slot; retained snapshots by `maxMessagesKept`.
+  Retention evicts the oldest terminal (`accepted`/`read`/`failed`) snapshots
+  first and never drops a live `queued` snapshot silently, so the stored array
+  may temporarily exceed `maxMessagesKept` while in-flight messages exist. The
   request_id registry (`requests`, FIFO cap 2048 of compact tombstones with a
   SHA-256 `textHash`, no message text) lives in this state beside the messages
   and is independent of the retention window. An orphan `queued` message older
-  than 30 s without finalization is auto-failed on the next send/wait
-  transaction (`error` explains; its inbox slot is freed), and a sender retry
+  than 30 s without finalization is auto-failed on the next send transaction
+  (`error` explains; its pending slot is freed), and a sender retry
   with the same `request_id` re-delivers it while its failed snapshot is
   retained, and after retention eviction answers `deduplicated: true`,
   `delivered: false`, `evicted: true` without delivery. Noise discipline
@@ -1895,8 +1896,8 @@ session id), but never create a ledger and never resurrect an expired lease.
   claim that succeeded on an expired lease) — projected into `counters`.
   `wakes` counts delivered messages (`accepted` or `read`); `duplicateWakes`
   counts delivered messages repeating the same sender, recipient and text of
-  any earlier delivered message (read or unread — a repeat that slipped past
-  `request_id`, including one after a read). `duplicateWakeRate = duplicateWakes
+  any earlier delivered message (accepted or legacy read — a repeat that
+  slipped past `request_id`). `duplicateWakeRate = duplicateWakes
   / wakes` (null without wakes). After each
   committed mutation the block is mirrored into root session metadata under
   `orchestrator.uni.team` (bounded, fail-open, merged with existing metadata);
@@ -1904,7 +1905,7 @@ session id), but never create a ledger and never resurrect an expired lease.
 - Team options (`options.team`): `defaultEnabled` (default `true`; `false`
   restores per-root opt-in), `maxTasks`, `leaseMs`,
   `maxMessageBytes`, `maxPendingMessagesPerMember`, `maxMessagesKept`,
-  `waitDefaultMs`, `waitMaxMs`, `requireEvidence`, `writerTtlMs`, `maxLogEvents`.
+  `requireEvidence`, `writerTtlMs`, `maxLogEvents`.
   Invalid values warn with the option path and fall back to the default; an
   invalid `requireEvidence` under the dynamic policy is reported as ignored
   with the mode default (`full=true, team=false`).

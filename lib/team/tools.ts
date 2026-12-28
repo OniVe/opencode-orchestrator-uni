@@ -1,10 +1,10 @@
 /**
  * team/tools — model-facing Team tools over the `orch_uni` namespace.
  *
- * Ten tools: `team_mode`, the four task-board tools (`team_task_create`,
- * `team_task_list`, `team_task_get`, `team_task_update`) and the four peer
- * inbox/control tools (`send_message`, `list_agents`, `wait_agent`,
- * `interrupt_agent`), plus `team_stats` (coordination telemetry). Every answer
+ * Nine tools: `team_mode`, the four task-board tools (`team_task_create`,
+ * `team_task_list`, `team_task_get`, `team_task_update`) and the three peer
+ * inbox/control tools (`send_message`, `list_agents`, `interrupt_agent`),
+ * plus `team_stats` (coordination telemetry). Every answer
  * is compact JSON: `{ ok: true, ... }` on
  * success, `{ ok: false, code, message, details? }` on a typed `TeamError`.
  * The tools add no system-prompt text, so the prefix cache stays stable.
@@ -25,7 +25,6 @@ export const TEAM_TOOL_NAMES = [
   "team_task_update",
   "send_message",
   "list_agents",
-  "wait_agent",
   "interrupt_agent",
   "team_stats",
 ] as const
@@ -178,17 +177,6 @@ const SEND_MESSAGE_INPUT = {
 
 const LIST_AGENTS_INPUT = { type: "object", properties: {}, additionalProperties: false } as const
 
-const WAIT_AGENT_INPUT = {
-  type: "object",
-  properties: {
-    timeout_ms: {
-      type: "integer",
-      description: "Max wait in ms (default 10000, capped by options.team.waitMaxMs).",
-    },
-  },
-  additionalProperties: false,
-} as const
-
 const INTERRUPT_AGENT_INPUT = {
   type: "object",
   required: ["agent"],
@@ -279,7 +267,7 @@ export function teamToolDefinitions(service: TeamService): TeamToolDefinition[] 
         "the owner: the lead never completes a member-claimed task (TEAM_FORBIDDEN), nor reassigns it to itself " +
         "while its lease is live. Stale expected_revision answers " +
         "TEAM_TASK_STALE_REVISION: re-read team_task_get; if completed, do not repeat complete or resend. Task " +
-        "changes do not wake; send_message wakes. Returns {ok, task} or TEAM_* " +
+        "changes send no messages; send_message pushes to the recipient. Returns {ok, task} or TEAM_* " +
         "(STALE_REVISION, BLOCKED, EVIDENCE_REQUIRED, FORBIDDEN, DISABLED).",
       input: TEAM_TASK_UPDATE_INPUT,
       execute: (input, context) =>
@@ -289,12 +277,13 @@ export function teamToolDefinitions(service: TeamService): TeamToolDefinition[] 
       name: "send_message",
       description:
         'Canonical call: tools.orch_uni.send_message({ to: "<member name>", text: "..." }). ' +
-        "Member/'lead'/session id; durable queue, steer; failure=failed. request_id key (sender,recipient,id) in " +
-        "persistent 2048-key registry (not retention): same key+text returns it " +
+        "Member/'lead'/session id; queue->push steer (accepted=delivered final; no wait); fail=failed. " +
+        "request_id key (sender,recipient,id) in " +
+        "persistent 2048-key registry: same key+text returns it " +
         "(deduplicated:true; accepted/read no resend; failed/queued retry once in-process; timeout maybeDelivered, " +
-        "never resent; serialized; abort after start finalizes); other text TEAM_REQUEST_CONFLICT; " +
-        "evicted:true if retention-evicted. One final report/task; on error/TEAM_FENCED/timeout/delivered:false " +
-        "retry SAME request_id+text; never new request_id. " +
+        "not resent; serialized; abort after start finalizes); other text TEAM_REQUEST_CONFLICT; " +
+        "evicted:true if evicted. One final report; retry SAME request_id+text on error/timeout/delivered:false; " +
+        "never new request_id. " +
         "Returns {ok, message, deduplicated, delivered, evicted?} or codes (TEAM_DISABLED|" +
         "TEAM_FENCED|TEAM_INVALID_ARGUMENT|TEAM_NOT_FOUND|TEAM_REQUEST_CONFLICT|TEAM_MESSAGE_LIMIT|TEAM_UNAVAILABLE|" +
         "TEAM_TIMEOUT|TEAM_UNCONFIRMED).",
@@ -326,23 +315,6 @@ export function teamToolDefinitions(service: TeamService): TeamToolDefinition[] 
         }),
     },
     {
-      name: "wait_agent",
-      description:
-        "Canonical call: tools.orch_uni.wait_agent({ timeout_ms: 10000 }). " +
-        "Wait timeout_ms (default 10000, cap options.team.waitMaxMs) for unread accepted inbox: " +
-        "returns/marks accepted messages read; queued in-flight not returned (orphan healed by sender retry while " +
-        "failed snapshot retained; after eviction: deduplicated:true, delivered:false, evicted:true, no delivery); " +
-        "only inbox ends wait; task/mode changes never wake it. " +
-        "Returns {ok, timedOut, messages} or " +
-        "TEAM_DISABLED|TEAM_INVALID_ARGUMENT|TEAM_UNAVAILABLE|TEAM_TIMEOUT|TEAM_ABORTED.",
-      input: WAIT_AGENT_INPUT,
-      execute: (input, context) =>
-        run(async () => {
-          const report = await service.waitAgent(context.sessionID, input, context.signal)
-          return { timedOut: report.timedOut, messages: report.messages }
-        }),
-    },
-    {
       name: "interrupt_agent",
       description:
         'Canonical call: tools.orch_uni.interrupt_agent({ agent: "<descendant name>" }). ' +
@@ -363,7 +335,7 @@ export function teamToolDefinitions(service: TeamService): TeamToolDefinition[] 
         "Canonical call: tools.orch_uni.team_stats({}). " +
         "Read-only coordination telemetry of the caller root: task counts and " +
         "{claimCollisions, staleLeaseReclaims, wakes, duplicateWakes, duplicateWakeRate}: live-lease rejections, " +
-        "expired-lease claims, delivered messages, repeated sender/recipient/text (read or unread). Works with Team " +
+        "expired-lease claims, delivered messages, repeated sender/recipient/text. Works with Team " +
         "off. Returns {ok, root, enabled, tasks, telemetry} or " +
         "TEAM_INVALID_ARGUMENT|TEAM_UNAVAILABLE|TEAM_TIMEOUT|TEAM_ABORTED.",
       input: TEAM_STATS_INPUT,

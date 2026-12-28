@@ -207,13 +207,16 @@ export function applyEvent(
       ? [...state.messages, message]
       : state.messages.map((candidate) => (candidate.id === message.id ? message : candidate))
   if (messages.length > maxMessagesKept) {
-    // Drop the oldest terminal (read/failed) messages first; never drop a live
-    // queued/accepted one silently, so the array may temporarily exceed the cap
-    // while live messages exist. The request_id registry below keeps idempotency
-    // independent of this retention window.
+    // Drop the oldest terminal (accepted/read/failed) messages first; never drop
+    // a live queued one silently, so the array may temporarily exceed the cap
+    // while in-flight messages exist. The request_id registry below keeps
+    // idempotency independent of this retention window.
     let overflow = messages.length - maxMessagesKept
     messages = messages.filter((candidate) => {
-      if (overflow > 0 && (candidate.state === "read" || candidate.state === "failed")) {
+      if (
+        overflow > 0 &&
+        (candidate.state === "accepted" || candidate.state === "read" || candidate.state === "failed")
+      ) {
         overflow -= 1
         return false
       }
@@ -264,7 +267,7 @@ export function rebuildState(
     nextSeq += 1
   }
   // Min-heap of terminal message insertion sequences: O(log n) eviction of the
-  // oldest read/failed snapshot (array order == insertion order).
+  // oldest terminal (accepted/read/failed) snapshot (array order == insertion order).
   const terminalHeap: number[] = []
   const pushTerminal = (seq: number): void => {
     terminalHeap.push(seq)
@@ -305,7 +308,7 @@ export function rebuildState(
     return min
   }
   for (const message of messageMap.values()) {
-    if (message.state === "read" || message.state === "failed") {
+    if (message.state === "accepted" || message.state === "read" || message.state === "failed") {
       pushTerminal(messageSeq.get(message.id) as number)
     }
   }
@@ -341,7 +344,7 @@ export function rebuildState(
     }
     const message = event.message
     const previous = messageMap.get(message.id)
-    const terminal = message.state === "read" || message.state === "failed"
+    const terminal = message.state === "accepted" || message.state === "read" || message.state === "failed"
     if (previous === undefined) {
       const seq = nextSeq
       messageSeq.set(message.id, seq)
@@ -351,7 +354,7 @@ export function rebuildState(
       if (terminal) pushTerminal(seq)
     } else {
       messageMap.set(message.id, message)
-      if (terminal && previous.state !== "read" && previous.state !== "failed") {
+      if (terminal && previous.state !== "accepted" && previous.state !== "read" && previous.state !== "failed") {
         pushTerminal(messageSeq.get(message.id) as number)
       }
     }
@@ -360,7 +363,10 @@ export function rebuildState(
       if (seq === undefined) break
       const id = seqToId[seq]
       const candidate = messageMap.get(id)
-      if (candidate !== undefined && (candidate.state === "read" || candidate.state === "failed")) {
+      if (
+        candidate !== undefined &&
+        (candidate.state === "accepted" || candidate.state === "read" || candidate.state === "failed")
+      ) {
         messageMap.delete(id)
       }
     }
@@ -627,20 +633,13 @@ export function projectTaskView(state: TeamState, task: TeamTaskSnapshot, now: n
 }
 
 /**
- * Unread accepted messages addressed to `sessionID`, oldest first. A `queued`
- * message still in flight is not returned: the sender's request_id retry heals
- * an orphan queued message, and the delivery finalization moves it to
- * `accepted`, so the content is never returned twice.
+ * Count of in-flight (`queued`) messages for one recipient. A delivered
+ * `accepted` message is final and does not hold a pending slot.
  */
-export function inboxFor(state: TeamState, sessionID: string, limit = 50): TeamMessageSnapshot[] {
-  return state.messages.filter((message) => message.toId === sessionID && message.state === "accepted").slice(0, limit)
-}
-
-/** Count of unread (queued|accepted) messages for one recipient. */
 export function pendingMessageCount(state: TeamState, toId: string): number {
   let count = 0
   for (const message of state.messages) {
-    if (message.toId === toId && (message.state === "queued" || message.state === "accepted")) count += 1
+    if (message.toId === toId && message.state === "queued") count += 1
   }
   return count
 }

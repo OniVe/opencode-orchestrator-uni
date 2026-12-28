@@ -20,7 +20,7 @@ const TEAM_TOOL_SET: ReadonlySet<string> = new Set(TEAM_TOOL_NAMES)
  * `orch_uni.<name>`, the flat compatibility form is `orch_uni_<name>`, and
  * prompts/references name the canonical call `tools.orch_uni.<name>`. Only
  * these prefixes plus exact Team tool names match — a foreign tool that merely
- * shares a Team tool's suffix (`vendor.send_message`, `foo_wait_agent`) is
+ * shares a Team tool's suffix (`vendor.send_message`, `foo_interrupt_agent`) is
  * never hidden.
  */
 const OWN_NAMESPACE_PREFIXES = ["orch_uni.", "orch_uni_", "tools.orch_uni.", "tools.orch_uni_"] as const

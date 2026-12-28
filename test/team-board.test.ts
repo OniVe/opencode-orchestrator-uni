@@ -11,9 +11,9 @@ import {
   decodeLogDocument,
   deriveTeamTelemetry,
   emptyState,
-  inboxFor,
   MAX_REQUEST_REGISTRY,
   normalizeWriteScopes,
+  pendingMessageCount,
   planMessage,
   projectTaskView,
   rebuildState,
@@ -452,22 +452,26 @@ describe("team board: inbox", () => {
     ).toBe("TEAM_INVALID_ARGUMENT")
   })
 
-  test("transitions bump the revision, inbox holds only accepted for the target (R7), read clears it", () => {
+  test("transitions bump the revision; pendingMessageCount counts only in-flight queued; read is legacy terminal", () => {
     const state = emptyState("ses_root")
     const planned = planMessage(state, { from: lead, to: target, text: "hello", requestId: undefined }, 10, limits)
     const current = planned.snapshot!
     let next = applyEvent(state, { kind: "message", message: current })
-    expect(inboxFor(next, "ses_a")).toHaveLength(0)
-    expect(inboxFor(next, "ses_b")).toHaveLength(0)
+    expect(pendingMessageCount(next, "ses_a")).toBe(1)
+    expect(pendingMessageCount(next, "ses_b")).toBe(0)
     const accepted = transitionMessage(current, "accepted", 20)
     expect(accepted.revision).toBe(2)
     next = applyEvent(next, { kind: "message", message: accepted })
-    expect(inboxFor(next, "ses_a")[0]?.state).toBe("accepted")
+    // accepted is delivered/final and no longer occupies a pending slot
+    expect(pendingMessageCount(next, "ses_a")).toBe(0)
+    expect(next.messages[0]?.state).toBe("accepted")
     const failed = transitionMessage(accepted, "failed", 30, "boom")
     next = applyEvent(next, { kind: "message", message: failed })
-    expect(inboxFor(next, "ses_a")).toHaveLength(0)
+    expect(pendingMessageCount(next, "ses_a")).toBe(0)
     const read = transitionMessage(failed, "read", 40)
     expect(read.state).toBe("read")
+    // legacy read is terminal: a later transition returns the same snapshot
+    expect(transitionMessage(read, "accepted", 50)).toBe(read)
   })
 })
 
@@ -523,6 +527,36 @@ describe("team board: log replay", () => {
     const legacy = { ...base, counters: undefined }
     const decoded = rebuildState("r", { seq: 0, state: legacy as unknown as TeamState }, [])
     expect(decoded.counters).toEqual({ claimCollisions: 0, staleLeaseReclaims: 0 })
+  })
+
+  test("legacy read state decodes and replays terminal (new deliveries never create read)", () => {
+    const queued = {
+      id: "msg-1",
+      revision: 1,
+      fromId: "ses_root",
+      fromName: "lead",
+      toId: "ses_a",
+      toName: "empiric",
+      text: "legacy",
+      state: "queued" as const,
+      createdAt: 1,
+      updatedAt: 1,
+    }
+    const read = transitionMessage(queued, "read", 2)
+    const doc = {
+      v: 1,
+      rootId: "ses_root",
+      seq: 1,
+      writerId: null,
+      writerSeenAt: 0,
+      epoch: 0,
+      events: [{ seq: 1, at: 2, event: { kind: "message" as const, message: read } }],
+    }
+    const decoded = decodeLogDocument(doc, "ses_root")
+    expect(decoded?.events[0]?.event).toMatchObject({ kind: "message", message: { id: "msg-1", state: "read" } })
+    const replayed = rebuildState("ses_root", undefined, decoded?.events ?? [], 500)
+    expect(replayed.messages[0]).toMatchObject({ id: "msg-1", state: "read" })
+    expect(transitionMessage(replayed.messages[0]!, "accepted", 9)).toBe(replayed.messages[0])
   })
 })
 
@@ -664,9 +698,9 @@ describe("team board: audit fixes R1/R4/R9/R12", () => {
     expect(inside.existing?.id).toBe("msg-2")
   })
 
-  test("R4: retention never drops a live queued/accepted snapshot; terminal read/failed snapshots evict first", () => {
+  test("R4: retention evicts the oldest terminal (accepted/read/failed) first; live queued is never dropped", () => {
     let state = emptyState("ses_root")
-    for (let index = 0; index < 3; index += 1) {
+    for (let index = 0; index < 2; index += 1) {
       const message = planMessage(
         state,
         { from: lead, to: target, text: `m${index}`, requestId: undefined },
@@ -676,17 +710,29 @@ describe("team board: audit fixes R1/R4/R9/R12", () => {
       state = applyEvent(state, { kind: "message", message }, 2)
       state = applyEvent(state, { kind: "message", message: transitionMessage(message, "accepted", 20) }, 2)
     }
-    // 3 live accepted messages with maxMessagesKept=2: none is dropped silently.
-    expect(state.messages.map((message) => message.id)).toEqual(["msg-1", "msg-2", "msg-3"])
-    for (const message of [...state.messages]) {
-      state = applyEvent(state, { kind: "message", message: transitionMessage(message, "read", 30) }, 2)
-    }
-    const extra = planMessage(state, { from: lead, to: target, text: "extra", requestId: undefined }, 40, limits)
+    expect(state.messages.map((message) => message.id)).toEqual(["msg-1", "msg-2"])
+    // A new queued message pushes over maxMessagesKept=2: the oldest terminal
+    // accepted snapshot is evicted, the live queued one stays.
+    const queued = planMessage(state, { from: lead, to: target, text: "queued", requestId: undefined }, 30, limits)
       .snapshot as TeamMessageSnapshot
-    state = applyEvent(state, { kind: "message", message: extra }, 2)
-    state = applyEvent(state, { kind: "message", message: transitionMessage(extra, "accepted", 41) }, 2)
-    expect(state.messages.length).toBeLessThanOrEqual(2)
-    expect(state.messages.some((message) => message.id === "msg-1")).toBe(false)
+    state = applyEvent(state, { kind: "message", message: queued }, 2)
+    expect(state.messages.map((message) => [message.id, message.state])).toEqual([
+      ["msg-2", "accepted"],
+      ["msg-3", "queued"],
+    ])
+    // Live queued snapshots are never dropped silently even when they exceed the cap.
+    let queuedOnly = emptyState("ses_root")
+    for (let index = 0; index < 2; index += 1) {
+      const message = planMessage(
+        queuedOnly,
+        { from: lead, to: target, text: `q${index}`, requestId: undefined },
+        40 + index,
+        limits,
+      ).snapshot as TeamMessageSnapshot
+      queuedOnly = applyEvent(queuedOnly, { kind: "message", message }, 1)
+    }
+    expect(queuedOnly.messages.map((message) => message.id)).toEqual(["msg-1", "msg-2"])
+    expect(pendingMessageCount(queuedOnly, "ses_a")).toBe(2)
   })
 
   test("R12: oversized raw text is rejected before trim/UTF-8 encode while the exact byte boundary still passes", () => {

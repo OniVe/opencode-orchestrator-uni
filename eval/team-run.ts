@@ -13,7 +13,7 @@
  * тестом в режиме `"mode": "team"`; лид включает Team mode, создаёт задачу,
  * запускает настоящего субагента `general`; тиммейт забирает задачу, пишет
  * `reports/team-report.md`, закрывает задачу с evidence и шлёт сообщение лиду;
- * лид ждёт сообщение через `wait_agent` и отвечает `TEAM-CELL-OK`.
+ * лид получает сообщение push-доставкой в контекст и отвечает `TEAM-CELL-OK`.
  *
  * Проверки: файл результата, дерево сессий (есть дочерняя сессия), durable-журнал
  * Team в БД OpenCode (задача `task-1` completed@3 с evidence и владельцем-не-лидом,
@@ -155,8 +155,8 @@ function leadPrompt(caseId: string): string {
     `2. Create a shared task: tools.orch_uni.team_task_create({ "subject": "Write team report", "description": "A teammate must read case.md and spec.md, then write ${REPORT_PATH} with a concise summary of the case and at least one risk.", "write_scopes": ["${REPORT_PATH}"] }). The created task id is task-1.`,
     '3. Start one fresh subagent (agent "general") with the subagent tool and give it exactly these instructions:',
     teammateInstruction("task-1"),
-    '4. After the subagent finishes, call tools.orch_uni.list_agents({}), tools.orch_uni.team_task_list({}), tools.orch_uni.team_stats({}) and tools.orch_uni.wait_agent({ "timeout_ms": 3000 }).',
-    "5. If the wait returned the teammate's message and the report exists, reply with exactly: TEAM-CELL-OK",
+    "4. After the subagent finishes, call tools.orch_uni.list_agents({}), tools.orch_uni.team_task_list({}) and tools.orch_uni.team_stats({}); the teammate report is pushed into your context (no wait tool).",
+    "5. If the teammate's message arrived and the report exists, reply with exactly: TEAM-CELL-OK",
   ].join("\n")
 }
 

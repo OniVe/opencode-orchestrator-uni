@@ -10,10 +10,10 @@ describe("team options", () => {
       defaultEnabled: true,
       maxTasks: 256,
       leaseMs: 120_000,
-      waitDefaultMs: 10_000,
-      waitMaxMs: 60_000,
       requireEvidence: false,
     })
+    expect(Object.keys(DEFAULT_TEAM_CONFIG)).not.toContain("waitDefaultMs")
+    expect(Object.keys(DEFAULT_TEAM_CONFIG)).not.toContain("waitMaxMs")
   })
 
   test("valid values are kept", () => {
@@ -26,8 +26,6 @@ describe("team options", () => {
           maxMessageBytes: 1_024,
           maxPendingMessagesPerMember: 3,
           maxMessagesKept: 40,
-          waitDefaultMs: 0,
-          waitMaxMs: 20_000,
           requireEvidence: true,
           writerTtlMs: 2_000,
           maxLogEvents: 150,
@@ -42,8 +40,6 @@ describe("team options", () => {
       maxMessageBytes: 1_024,
       maxPendingMessagesPerMember: 3,
       maxMessagesKept: 40,
-      waitDefaultMs: 0,
-      waitMaxMs: 20_000,
       requireEvidence: true,
       writerTtlMs: 2_000,
       maxLogEvents: 150,
@@ -59,7 +55,6 @@ describe("team options", () => {
           maxTasks: 0,
           leaseMs: 1.5,
           maxMessageBytes: 10,
-          waitMaxMs: 999_999,
           requireEvidence: 1,
         },
       },
@@ -70,14 +65,12 @@ describe("team options", () => {
     expect(config.maxTasks).toBe(DEFAULT_TEAM_CONFIG.maxTasks)
     expect(config.leaseMs).toBe(DEFAULT_TEAM_CONFIG.leaseMs)
     expect(config.maxMessageBytes).toBe(DEFAULT_TEAM_CONFIG.maxMessageBytes)
-    expect(config.waitMaxMs).toBe(DEFAULT_TEAM_CONFIG.waitMaxMs)
     expect(config.requireEvidence).toBe(DEFAULT_TEAM_CONFIG.requireEvidence)
     for (const path of [
       "options.team.defaultEnabled",
       "options.team.maxTasks",
       "options.team.leaseMs",
       "options.team.maxMessageBytes",
-      "options.team.waitMaxMs",
       "options.team.requireEvidence",
     ]) {
       expect(

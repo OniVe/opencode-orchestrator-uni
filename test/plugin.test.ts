@@ -855,7 +855,7 @@ describe("opencode-orchestrator-uni", () => {
     expect(registrations.reference).toBe(1)
     expect(references.has(REFERENCE_NAME)).toBe(true)
     expect(registrations.tool).toBe(1)
-    expect(tools.size).toBe(17)
+    expect(tools.size).toBe(16)
     expect([...commands.keys()].sort()).toEqual(["agents-md", "handoff", "spec", "uni"])
     expect(registrations.command).toBe(1)
     expect(registrations.permissionHooks).toBe(1)
@@ -1253,7 +1253,6 @@ describe("opencode-orchestrator-uni", () => {
       "orch_uni.team_task_list",
       "orch_uni.team_task_update",
       "orch_uni.validate_report",
-      "orch_uni.wait_agent",
       "orch_uni_validate_report",
     ])
   })
@@ -2124,7 +2123,7 @@ describe("runtime mode switching (/uni, RPC, persistence, Desktop bridge)", () =
       return { agents, references, tools, order: [...target.tools.keys()] }
     }
     const initial = snapshot(harness)
-    expect(harness.tools.size).toBe(17)
+    expect(harness.tools.size).toBe(16)
     expect(harness.agents.size).toBe(9)
     expect(harness.agents.get("meta")?.model).toEqual({ providerID: "deepseek", id: "deepseek-reasoner" })
     await executeUni(harness, "/uni light", "ses_surface_a")
@@ -2154,7 +2153,7 @@ describe("runtime mode switching (/uni, RPC, persistence, Desktop bridge)", () =
       record["orch_uni_team_mode"] = { description: "flat team", input: { type: "object" } }
       record["tools.orch_uni.send_message"] = { description: "canonical team call", input: { type: "object" } }
       record["vendor.send_message"] = { description: "foreign dot suffix", input: { type: "object" } }
-      record["foo_wait_agent"] = { description: "foreign underscore suffix", input: { type: "object" } }
+      record["foo_interrupt_agent"] = { description: "foreign underscore suffix", input: { type: "object" } }
       record["orch_uni.context_lint"] = { description: "core dot", input: { type: "object" } }
       record["orch_uni_context_lint"] = { description: "core flat", input: { type: "object" } }
       return record
@@ -2166,7 +2165,7 @@ describe("runtime mode switching (/uni, RPC, persistence, Desktop bridge)", () =
     }
     const light = await run("ses_light")
     expect(Object.keys(light).sort()).toEqual(
-      [...CORE_TOOL_IDS, "foo_wait_agent", "orch_uni_context_lint", "vendor.send_message"].sort(),
+      [...CORE_TOOL_IDS, "foo_interrupt_agent", "orch_uni_context_lint", "vendor.send_message"].sort(),
     )
     const team = await run("ses_team")
     expect(Object.keys(team).sort()).toEqual(Object.keys(shapeTools()).sort())
@@ -2177,7 +2176,7 @@ describe("runtime mode switching (/uni, RPC, persistence, Desktop bridge)", () =
     expect(isTeamToolName("orch_uni_team_mode")).toBe(true)
     expect(isTeamToolName("tools.orch_uni.send_message")).toBe(true)
     expect(isTeamToolName("vendor.send_message")).toBe(false)
-    expect(isTeamToolName("foo_wait_agent")).toBe(false)
+    expect(isTeamToolName("foo_interrupt_agent")).toBe(false)
   })
 
   test("tool visibility hook runs before session-budget context estimation", async () => {
@@ -2779,17 +2778,15 @@ describe("runtime mode switching (/uni, RPC, persistence, Desktop bridge)", () =
       delivered: true,
     })
     expect(events()).toHaveLength(3)
-    expect(await invokeTeamTool(harness, "wait_agent", { timeout_ms: 0 }, "ses_board")).toMatchObject({ ok: true })
-    expect(events()).toHaveLength(4)
     expect(await invokeTeamTool(harness, "team_mode", { enabled: true }, "ses_board")).toMatchObject({ ok: true })
-    expect(events()).toHaveLength(5)
+    expect(events()).toHaveLength(4)
 
     // interrupt_agent changes no ledger state.
     expect(await invokeTeamTool(harness, "interrupt_agent", { agent: "member" }, "ses_board")).toMatchObject({
       ok: true,
       name: "member",
     })
-    expect(events()).toHaveLength(5)
+    expect(events()).toHaveLength(4)
 
     // Failed mutating calls emit nothing.
     expect(
@@ -2803,7 +2800,7 @@ describe("runtime mode switching (/uni, RPC, persistence, Desktop bridge)", () =
         "ses_board",
       ),
     ).toMatchObject({ ok: false })
-    expect(events()).toHaveLength(5)
+    expect(events()).toHaveLength(4)
   })
 
   test("a hung teamChanged emit is bounded and does not break a Team tool result", async () => {
@@ -3037,7 +3034,6 @@ describe("runtime mode switching (/uni, RPC, persistence, Desktop bridge)", () =
       "complete",
       "send_message",
       "list_agents",
-      "wait_agent",
       "team_task_list",
       "team_task_get",
       "team_task_update",
@@ -3051,7 +3047,8 @@ describe("runtime mode switching (/uni, RPC, persistence, Desktop bridge)", () =
         for (const ref of evidence) expect(note).toContain(ref)
         expect(note).toContain("TEAM_DISABLED")
         expect(note).toContain("team_mode")
-        expect(note).toMatch(locale === "ru" ? /не будят wait_agent/ : /do not wake wait_agent/)
+        expect(note).not.toContain("wait_agent")
+        expect(note).toContain("Push-only")
         expect(note).toMatch(locale === "ru" ? /без ack/ : /acknowledgement/)
         // R8: complete is owner-only and the lead cannot complete a member-claimed task (enforced).
         expect(note).toMatch(
@@ -3401,7 +3398,7 @@ describe("runtime mode switching (/uni, RPC, persistence, Desktop bridge)", () =
     const positive = [
       ...invoke(lead, 'return await tools.orch_uni.team_task_create({subject:"s",description:"d"})'),
       ...invoke(lead, "return await tools.orch_uni.list_agents({})"),
-      ...invoke(lead, "return await tools.orch_uni.wait_agent({timeout_ms:1000})"),
+      ...invoke(lead, "return await tools.orch_uni.team_stats({})"),
       ...invoke(child, 'return await tools.orch_uni.team_task_get({task_id: "task-1"})'),
       ...invoke(
         child,

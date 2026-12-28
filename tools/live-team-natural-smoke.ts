@@ -244,7 +244,6 @@ const TEAM_TOOL_BASE = [
   "team_task_list",
   "team_task_get",
   "send_message",
-  "wait_agent",
   "list_agents",
   "team_mode",
   "team_stats",

@@ -2659,7 +2659,6 @@ function teamServiceStub(overrides: Partial<TeamService> = {}): TeamService {
     updateTask: notStubbed as TeamService["updateTask"],
     sendMessage: notStubbed as TeamService["sendMessage"],
     listAgents: notStubbed as TeamService["listAgents"],
-    waitAgent: notStubbed as TeamService["waitAgent"],
     interruptAgent: notStubbed as TeamService["interruptAgent"],
     teamStats: notStubbed as TeamService["teamStats"],
     boardSnapshot: notStubbed as TeamService["boardSnapshot"],

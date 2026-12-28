@@ -7,13 +7,13 @@
  * `"mode": "team"`. The lead enables Team mode, creates a shared task, starts
  * a real subagent teammate and the teammate claims the task, writes
  * `notes.txt`, completes the task with evidence and messages the lead back
- * (`send_message` with a `request_id`); the lead then lists agents, waits on
- * its inbox and answers `TEAM-PEER-OK`.
+ * (`send_message` with a `request_id`, push delivery into the lead session);
+ * the lead then lists agents, and answers `TEAM-PEER-OK`.
  *
  * After the run the smoke checks the workspace file, the child session in the
  * OpenCode database and the durable Team ledger: the task was owned and closed
  * by a non-lead member, and the peer message from that member reached the lead
- * inbox (state `read` after `wait_agent`).
+ * session (durable state `accepted` after push delivery).
  *
  * Exit codes: 0 = OK, 1 = FAIL, 2 = SKIP (no `opencode` binary found).
  *
@@ -51,8 +51,8 @@ const PROMPT = [
   '2. Create a shared task: tools.orch_uni.team_task_create({ "subject": "Write notes.txt", "description": "A teammate must write exactly PEER-LIVE-OK to notes.txt in the project root and report back." }).',
   '3. Start one fresh subagent (agent "general") with the subagent tool and give it exactly these instructions:',
   TEAMMATE_INSTRUCTION,
-  '4. After the subagent finishes, call tools.orch_uni.list_agents({}) and tools.orch_uni.wait_agent({ "timeout_ms": 3000 }).',
-  "5. If the wait returned the teammate's message, reply with exactly: TEAM-PEER-OK",
+  "4. After the subagent finishes, call tools.orch_uni.list_agents({}) and tools.orch_uni.team_task_list({}); the teammate message arrives in your context via push delivery (no wait tool).",
+  "5. If the teammate's message arrived in your context, reply with exactly: TEAM-PEER-OK",
 ].join("\n")
 
 interface Options {
@@ -279,8 +279,8 @@ export function checkPeerRun(sessionID: string, dbPath: string = DB_PATH): PeerC
       if (task !== undefined && message.fromId !== task.ownerId)
         problems.push(`${message.id} sender is not the task owner`)
       if (message.toName !== "lead") problems.push(`${message.id} recipient is ${message.toName}, expected lead`)
-      if (message.state !== "read")
-        problems.push(`${message.id} state is ${message.state}, expected read after wait_agent`)
+      if (message.state !== "accepted")
+        problems.push(`${message.id} state is ${message.state}, expected accepted after push delivery`)
     }
     return {
       ok: problems.length === 0,

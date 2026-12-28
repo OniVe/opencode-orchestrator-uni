@@ -492,6 +492,10 @@ describe("team reference contract sync", () => {
     ["TEAM_FORBIDDEN gate", /TEAM_FORBIDDEN/],
     ["deleted not in board tasks", /counts\.deleted/],
     ["evicted failed retry result", /`deduplicated: true`, `delivered: false`, `evicted: true`/],
+    ["push-only delivery", /push-only/],
+    ["accepted is final delivery", /`accepted` (?:is final|финален|means delivered|= доставлено)/],
+    ["legacy read state", /legacy/],
+    ["queued pending cap", /maxPendingMessagesPerMember/],
   ]
   const LOCALE_REQUIRED: Readonly<Record<string, ReadonlyArray<readonly [string, RegExp]>>> = {
     en: [
@@ -499,7 +503,8 @@ describe("team reference contract sync", () => {
       ["non-deleted board rows", /non-deleted/],
       ["orphan queued auto-fail", /orphan `queued`|orphan queued/i],
       ["process-scoped writer token", /process-scoped writer token/],
-      ["wait_agent accepted inbox", /`accepted` inbox/],
+      ["no polling tool", /no wait\/polling tool|no wait\/poll tool/],
+      ["queued-only pending cap", /in-flight \(`queued`\) messages are\s+capped/],
       ["lead cannot reassign-to-self", /cannot `reassign` a member-claimed task to itself/],
       ["orphan retry retention caveat", /failed snapshot is retained/],
     ],
@@ -508,7 +513,8 @@ describe("team reference contract sync", () => {
       ["non-deleted board rows", /неудалённые/],
       ["orphan queued auto-fail", /Orphan\s+`queued`|orphan `queued`/],
       ["process-scoped writer token", /процессный токен писателя/],
-      ["wait_agent accepted inbox", /`accepted`-inbox/],
+      ["no polling tool", /инструмента ожидания\/поллинга нет/],
+      ["queued-only pending cap", /In-flight \(`queued`\) сообщения\s+получателя ограничены/],
       ["lead cannot reassign-to-self", /не может `reassign` заклеймленную участником задачу на себя/],
       ["orphan retry retention caveat", /failed-снапшот удерживается/],
     ],
@@ -521,6 +527,11 @@ describe("team reference contract sync", () => {
       ["unqualified orphan heal", /still healed by (such a retry|the sender's retry)/],
       ["unqualified retry heal", /retry heals an orphan\)/],
       ["unconditional redeliver", /still re-delivers it\./],
+      ["stale wait tool", /wait_agent|waitAgent/],
+      ["stale wait options", /waitDefaultMs|waitMaxMs/],
+      ["stale wake wording", /auto-wake|do not wake|never wake/],
+      ["stale read-with-wait wording", /read them with/],
+      ["stale unread inbox wording", /unread `accepted` inbox/],
     ],
     ru: [
       ["protocol-only complete", /Правило протокола: `complete` выполняет владелец/],
@@ -529,6 +540,11 @@ describe("team reference contract sync", () => {
       ["old 2048 id horizon wording", /FIFO-окно 2048 id/],
       ["unqualified orphan heal", /по-прежнему лечится|лечится повтором отправителя\)/],
       ["unconditional redeliver", /по-прежнему доставляет его заново/],
+      ["stale wait tool", /wait_agent|waitAgent/],
+      ["stale wait options", /waitDefaultMs|waitMaxMs/],
+      ["stale wake wording", /авто-пробужд|не будят|не будят\s+`?wait/],
+      ["stale read-with-wait wording", /читай их/],
+      ["stale unread inbox wording", /непрочитанный inbox|`accepted`-inbox вызывающего/],
     ],
   }
 
@@ -564,6 +580,11 @@ describe("team reference contract sync", () => {
       expect(readme, `${locale} README no unqualified heal`).not.toMatch(
         locale === "en" ? /still healed by (such a retry|the sender's retry)/ : /по-прежнему лечится/,
       )
+      expect(readme, `${locale} README push-only`).toContain("push-only")
+      expect(readme, `${locale} README no stale wait surface`).not.toMatch(
+        /wait_agent|waitAgent|waitDefaultMs|waitMaxMs/,
+      )
+      expect(readme, `${locale} README legacy read`).toContain("legacy")
     }
   })
 })
@@ -571,7 +592,7 @@ describe("team reference contract sync", () => {
 // R6-5/R7-7: both READMEs state the same shipped test count and the same file
 // count, and the English count equals the pinned constant, so a round that adds
 // tests cannot leave both locales stale at the same old number.
-const SHIPPED_TEST_COUNT = 1342
+const SHIPPED_TEST_COUNT = 1339
 describe("README test count", () => {
   test("both READMEs agree on the shipped test count and 40 files", async () => {
     const guards = [
